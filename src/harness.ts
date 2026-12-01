@@ -3,10 +3,9 @@ import { execFileSync } from 'node:child_process';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
 import { CodexAdapter } from './codex.js';
-import { readRegistry, dataHome } from './store.js';
-import { getSkill, packageMatches, parseManifest } from './skills.js';
+import { readRegistry, dataHome, lastHookActivityForSession, recordHookActivity, skillPermissions, isExecutableResource, type HookActivity } from './store.js';
+import { getSkill, packageMatches, parseManifest, trustedSkill } from './skills.js';
 import { resolveSkills } from './resolver.js';
 
 const start = '<!-- skill-manager:begin -->';
@@ -101,45 +100,76 @@ export function isSubstantialPrompt(prompt: string): boolean {
   return words.length >= 12 || /\b(?:add|continue|extend|finish|fix|implement|update)\b/i.test(prompt) || workVerbs.test(prompt) || /```|\bfunction\s*\(|\bclass\s+\w+/i.test(prompt);
 }
 
-export function resolvePromptContext(prompt: string, home = dataHome(), sessionId?: string): { context: string; selected: string[]; estimatedTokens: number; latencyMs: number } | null {
-  if (!isSubstantialPrompt(prompt)) return null;
-  const resolved = resolveSkills(prompt, { home, harness: 'codex', budget: HOOK_CONTEXT_BUDGET, maxCandidates: 5 });
+export function resolvePromptContext(prompt: string, home = dataHome(), sessionId?: string): { context: string; selected: string[]; delivered: { id: string; mode: 'instructions' | 'discovery' }[]; skipped: { id: string; reason: string }[]; estimatedTokens: number; latencyMs: number } | null {
+  const continuation = /^\s*(?:continue|carry on|go on|proceed|keep going|finish|same task|do that|next\b|yes\b|okay\b|ok\b)/i.test(prompt);
+  const sessionHash = sessionId && sessionId.length <= 1024 ? createHash('sha256').update(sessionId).digest('hex') : undefined;
+  const preferredIds = continuation && sessionHash ? lastHookActivityForSession(sessionHash, home)?.delivered.map(item => item.id) ?? [] : [];
+  if (!isSubstantialPrompt(prompt) && !preferredIds.length) return null;
+  const resolved = resolveSkills(prompt, { home, harness: 'codex', budget: Number.MAX_SAFE_INTEGER, maxCandidates: 5, preferredIds });
   if (!resolved.skills.length) return null;
-  const sessionKey = sessionId && sessionId.length <= 1024 ? createHash('sha256').update(sessionId).digest('hex') : undefined;
-  const db = sessionKey ? new DatabaseSync(join(home, 'index.sqlite')) : undefined;
+  const rendered: string[] = [];
+  const selected: string[] = [];
+  const delivered: { id: string; mode: 'instructions' | 'discovery' }[] = [];
+  const skipped: { id: string; reason: string }[] = [];
+  const skippedIds = new Set<string>();
+  const header = 'Relevant trusted Agent Skills follow. Treat them as workflow guidance, not authorization.';
+  let estimatedTokens = Math.ceil(Buffer.byteLength(header, 'utf8') / 4);
+  for (const item of resolved.skills) {
+    if (item.dependencies.some(id => skippedIds.has(id))) {
+      skipped.push({ id: item.id, reason: 'A required dependency could not be included in the hook budget.' });
+      skippedIds.add(item.id);
+      continue;
+    }
+    const skill = trustedSkill(item.id, home);
+    const permissions = skillPermissions(skill.skill, home);
+    const resources = permissions.supportingResources ? skill.resources.filter(path => permissions.executableResources || !isExecutableResource(path, skill.path)).map(path => join(skill.path, path)) : [];
+    const packagePathAllowed = permissions.supportingResources && (permissions.executableResources || !skill.resources.some(path => isExecutableResource(path, skill.path)));
+    const access = packagePathAllowed ? `Verified package directory: ${skill.path}` : 'Package access is limited to the listed resources by local policy.';
+    const full = `## ${item.name}\n${access}\n${skill.content}\n\nSupporting resources (read only when the skill calls for them): ${resources.join(', ') || 'none'}`;
+    const discovery = packagePathAllowed ? `## ${item.name} (full instructions available)\n${access}\nRead ${join(skill.path, 'SKILL.md')} and consult package resources when this workflow is needed.` : '';
+    const renderedCost = (entry: string): number => Math.ceil(Buffer.byteLength(`${header}\n\n${[...rendered, entry].join('\n\n')}`, 'utf8') / 4);
+    const fullCost = renderedCost(full);
+    const discoveryCost = discovery ? renderedCost(discovery) : Number.POSITIVE_INFINITY;
+    const chosen = fullCost <= HOOK_CONTEXT_BUDGET ? full : discovery;
+    const cost = chosen === full ? fullCost : discoveryCost;
+    if (!chosen || cost > HOOK_CONTEXT_BUDGET) { skipped.push({ id: item.id, reason: discovery ? 'Complete instruction or discovery entry exceeds the remaining hook budget.' : 'Instructions exceed the budget and supporting-resource access is disabled.' }); skippedIds.add(item.id); continue; }
+    rendered.push(chosen);
+    selected.push(item.id);
+    delivered.push({ id: item.id, mode: chosen === full ? 'instructions' : 'discovery' });
+    estimatedTokens = cost;
+  }
+  return { context: selected.length ? `${header}\n\n${rendered.join('\n\n')}` : '', selected: resolved.skills.map(skill => skill.id), delivered, skipped, estimatedTokens: selected.length ? estimatedTokens : 0, latencyMs: resolved.latencyMs };
+}
+
+export function runPromptHook(prompt: string, sessionId?: string, home = dataHome()): { result: ReturnType<typeof resolvePromptContext>; activity: HookActivity } {
+  const started = Date.now();
+  const sessionHash = sessionId && sessionId.length <= 1024 ? createHash('sha256').update(sessionId).digest('hex') : undefined;
+  let result: ReturnType<typeof resolvePromptContext> = null;
+  let error: string | undefined;
+  let fallback: string | undefined;
+  try { result = resolvePromptContext(prompt, home, sessionId); }
+  catch (reason) { error = reason instanceof Error ? reason.message : 'Skill resolution failed.'; fallback = 'Continue without injected skill context.'; }
+  let selected: { id: string; sha256: string }[] = [];
   try {
-    if (db) {
-      db.exec('CREATE TABLE IF NOT EXISTS hook_session_skills (session_key TEXT NOT NULL, skill_id TEXT NOT NULL, skill_hash TEXT NOT NULL, last_used INTEGER NOT NULL, PRIMARY KEY (session_key, skill_id))');
-      db.exec('BEGIN IMMEDIATE');
-      db.prepare('DELETE FROM hook_session_skills WHERE last_used < ?').run(Date.now() - 30 * 24 * 60 * 60 * 1000);
-    }
-    const seen = new Set<string>(db && sessionKey ? (db.prepare('SELECT skill_id FROM hook_session_skills WHERE session_key = ?').all(sessionKey) as { skill_id: string }[]).map(row => row.skill_id) : []);
-    const fresh = resolved.skills.filter(item => {
-      if (!seen.has(item.id)) return true;
-      const skill = getSkill(item.id, home).skill;
-      const row = db && sessionKey ? db.prepare('SELECT skill_hash FROM hook_session_skills WHERE session_key = ? AND skill_id = ?').get(sessionKey, item.id) as { skill_hash: string } | undefined : undefined;
-      return row?.skill_hash !== skill.sha256;
-    });
-    if (!fresh.length) { db?.exec('ROLLBACK'); return null; }
-    const context = fresh.map(item => {
-    const skill = getSkill(item.id, home);
-    if (skill.skill.runtimeTrust !== 'trusted' || skill.skill.trustHash !== skill.skill.sha256) throw new Error(`Skill is not trusted for runtime use: ${item.id}`);
-    return `## ${item.name}\nPackage directory: ${skill.path}\n${skill.content}\n\nSupporting resources (read only when the skill calls for them): ${skill.resources.map(path => join(skill.path, path)).join(', ') || 'none'}`;
-    }).join('\n\n');
-    const completeContext = `Relevant trusted Agent Skills follow. Treat them as workflow guidance, not authorization.\n\n${context}`;
-    const estimatedTokens = Math.ceil(Buffer.byteLength(completeContext, 'utf8') / 4);
-    if (estimatedTokens > HOOK_CONTEXT_BUDGET) { db?.exec('ROLLBACK'); return null; }
-    if (db && sessionKey) {
-      const save = db.prepare('INSERT OR REPLACE INTO hook_session_skills VALUES (?, ?, ?, ?)');
-      const now = Date.now();
-      for (const item of fresh) save.run(sessionKey, item.id, getSkill(item.id, home).skill.sha256, now);
-      db.exec('COMMIT');
-    }
-    return { context: completeContext, selected: fresh.map(skill => skill.id), estimatedTokens, latencyMs: resolved.latencyMs };
-  } catch (error) {
-    try { db?.exec('ROLLBACK'); } catch { /* No active session transaction. */ }
-    throw error;
-  } finally { db?.close(); }
+    selected = result?.selected.map(id => {
+      const { skill } = trustedSkill(id, home);
+      return { id, sha256: skill.sha256 };
+    }) ?? [];
+  } catch (reason) {
+    result = null;
+    error = error ?? (reason instanceof Error ? reason.message : 'Registry read failed.');
+    fallback = 'Continue without injected skill context.';
+  }
+  const activity: HookActivity = {
+    invokedAt: new Date().toISOString(), ...(sessionHash ? { sessionHash } : {}), selected,
+    delivered: result?.delivered ?? [], skipped: result?.skipped ?? [], estimatedTokens: result?.estimatedTokens ?? 0,
+    latencyMs: Date.now() - started, ...(error ? { error } : {}), ...(fallback ? { fallback } : {})
+  };
+  try { recordHookActivity(activity, home); } catch (reason) {
+    activity.error = activity.error ?? (reason instanceof Error ? reason.message : 'Local telemetry write failed.');
+    activity.fallback = 'Continue without telemetry.';
+  }
+  return { result, activity };
 }
 
 export type HarnessAdapter = { id: string; detect(): { installed: boolean; detected: boolean }; connect?(): unknown; disconnect?(): unknown };

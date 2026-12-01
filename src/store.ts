@@ -1,7 +1,13 @@
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
-import type { Registry, SkillRecord } from './types.js';
+import type { Registry, SkillPermissions, SkillRecord, TrustPolicy } from './types.js';
+
+function validTrustPreferences(policy: TrustPolicy): boolean {
+  const validId = (id: unknown): boolean => typeof id === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id);
+  if (policy.preferredSkills !== undefined && (!Array.isArray(policy.preferredSkills) || !policy.preferredSkills.every(validId))) return false;
+  return policy.preferredPacks === undefined || (!!policy.preferredPacks && typeof policy.preferredPacks === 'object' && !Array.isArray(policy.preferredPacks) && Object.entries(policy.preferredPacks).every(([name, ids]) => /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) && Array.isArray(ids) && ids.every(validId)));
+}
 
 export const dataHome = (): string => process.env.SKILL_MANAGER_HOME ?? join(process.env.HOME ?? '.', '.local', 'share', 'skill-manager');
 
@@ -13,6 +19,12 @@ export function readRegistry(home = dataHome()): Registry {
       if (version !== 1 && version !== 2) throw new Error('Unsupported skill registry version.');
       const migrated = version === 1 ? { version: 2, skills: value.skills.map((skill: Record<string, unknown>) => ({ ...skill, runtimeTrust: 'untrusted', ...(skill.reviewRequired === false ? { syncApprovalHash: skill.sha256 } : {}) })) } : value;
       const registry = migrated as Registry;
+      if (registry.trustPolicy !== undefined) {
+        const policy = registry.trustPolicy;
+        if (policy.version !== 1 || !policy.skills || typeof policy.skills !== 'object' || Array.isArray(policy.skills)) throw new Error('Invalid local trust policy.');
+        for (const [id, entry] of Object.entries(policy.skills)) if (!/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id) || !/^[a-f0-9]{64}$/.test(entry?.sha256 ?? '') || ['instructionLoading', 'supportingResources', 'executableResources', 'privateGithubBackup'].some(key => typeof (entry?.permissions as unknown as Record<string, unknown> | undefined)?.[key] !== 'boolean')) throw new Error('Invalid local trust policy entry.');
+        if (!validTrustPreferences(policy)) throw new Error('Invalid local trust preferences.');
+      }
       const ids = new Set<string>();
       for (const skill of registry.skills) {
         if (typeof skill.name !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(skill.name) || typeof skill.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(skill.sha256) || skill.id !== `${skill.name}--${skill.sha256.slice(0, 16)}` || typeof skill.description !== 'string' || !skill.description.trim() || skill.description.length > 1024 || !Array.isArray(skill.files) || !Array.isArray(skill.sources) || !Array.isArray(skill.reviewReasons) || skill.reviewReasons.some(reason => typeof reason !== 'string') || typeof skill.reviewRequired !== 'boolean' || !['untrusted', 'trusted', 'quarantined'].includes(skill.runtimeTrust) || (skill.trustHash !== undefined && !/^[a-f0-9]{64}$/.test(skill.trustHash)) || (skill.syncApprovalHash !== undefined && !/^[a-f0-9]{64}$/.test(skill.syncApprovalHash)) || ids.has(skill.id)) throw new Error('Invalid skill registry record.');
@@ -43,6 +55,30 @@ export function writeRegistry(registry: Registry, home = dataHome()): void {
   renameSync(temporary, target);
 }
 
+export function readTrustPolicy(home = dataHome()): TrustPolicy {
+  const policy = readRegistry(home).trustPolicy;
+  if (policy === undefined) return { version: 1, skills: {} };
+  if (policy.version !== 1 || !policy.skills || typeof policy.skills !== 'object' || Array.isArray(policy.skills)) throw new Error('Invalid local trust policy.');
+  for (const [id, entry] of Object.entries(policy.skills)) {
+      const permissions = entry?.permissions;
+      if (!/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id) || !/^[a-f0-9]{64}$/.test(entry?.sha256 ?? '') || !permissions || ['instructionLoading', 'supportingResources', 'executableResources', 'privateGithubBackup'].some(key => typeof (permissions as unknown as Record<string, unknown>)[key] !== 'boolean')) throw new Error('Invalid local trust policy entry.');
+  }
+  if (!validTrustPreferences(policy)) throw new Error('Invalid local trust preferences.');
+  return policy;
+}
+
+export function skillPermissions(skill: SkillRecord, home = dataHome(), policy = readTrustPolicy(home)): SkillPermissions {
+  const configured = policy.skills[skill.id];
+  if (configured) return configured.sha256 === skill.sha256 ? configured.permissions : { instructionLoading: false, supportingResources: false, executableResources: false, privateGithubBackup: false };
+  const trusted = skill.runtimeTrust === 'trusted' && skill.trustHash === skill.sha256;
+  return {
+    instructionLoading: trusted,
+    supportingResources: trusted,
+    executableResources: false,
+    privateGithubBackup: skill.syncApprovalHash === skill.sha256 && !skill.reviewRequired && skill.runtimeTrust !== 'quarantined'
+  };
+}
+
 export function rebuildIndex(home = dataHome()): void {
   mkdirSync(dirname(join(home, 'index.sqlite')), { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(join(home, 'index.sqlite'));
@@ -67,6 +103,66 @@ export function rebuildIndex(home = dataHome()): void {
   } finally {
     db.close();
   }
+}
+
+export type HookActivity = {
+  invokedAt: string;
+  sessionHash?: string;
+  selected: { id: string; sha256: string }[];
+  delivered: { id: string; mode: 'instructions' | 'discovery' }[];
+  skipped: { id: string; reason: string }[];
+  estimatedTokens: number;
+  latencyMs: number;
+  error?: string;
+  fallback?: string;
+};
+
+type HookActivityRow = { invoked_at: string; session_hash: string | null; selected: string; delivered: string; skipped: string; estimated_tokens: number; latency_ms: number; error: string | null; fallback: string | null };
+
+function parseHookActivity(row: HookActivityRow): HookActivity | undefined {
+  try {
+    const selected = JSON.parse(row.selected) as HookActivity['selected'];
+    const rawDelivered = JSON.parse(row.delivered) as (string | HookActivity['delivered'][number])[];
+    const delivered = rawDelivered.map(item => typeof item === 'string' ? { id: item, mode: 'instructions' as const } : item);
+    const skipped = JSON.parse(row.skipped) as HookActivity['skipped'];
+    const validId = (id: unknown): boolean => typeof id === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id);
+    if (typeof row.invoked_at !== 'string' || !Array.isArray(selected) || selected.some(item => !item || !validId(item.id) || !/^[a-f0-9]{64}$/.test(item.sha256)) || !Array.isArray(delivered) || delivered.some(item => !item || !validId(item.id) || !['instructions', 'discovery'].includes(item.mode)) || !Array.isArray(skipped) || skipped.some(item => !item || !validId(item.id) || typeof item.reason !== 'string') || !Number.isSafeInteger(row.estimated_tokens) || row.estimated_tokens < 0 || !Number.isFinite(row.latency_ms) || row.latency_ms < 0) return undefined;
+    return { invokedAt: row.invoked_at, ...(row.session_hash ? { sessionHash: row.session_hash } : {}), selected, delivered, skipped, estimatedTokens: row.estimated_tokens, latencyMs: row.latency_ms, ...(row.error ? { error: row.error } : {}), ...(row.fallback ? { fallback: row.fallback } : {}) };
+  } catch { return undefined; }
+}
+
+export function isExecutableResource(path: string, packagePath?: string): boolean {
+  if (/\.(?:sh|bash|zsh|fish|py|pyw|js|mjs|cjs|ts|tsx|jsx|rb|pl|php|ps1|bat|cmd|exe|bin|jar)$/i.test(path)) return true;
+  try { return Boolean(packagePath && (statSync(join(packagePath, path)).mode & 0o111)); } catch { return false; }
+}
+
+export function recordHookActivity(activity: HookActivity, home = dataHome()): void {
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(join(home, 'index.sqlite'));
+  try {
+    db.exec('PRAGMA busy_timeout = 5000; CREATE TABLE IF NOT EXISTS hook_activity (id INTEGER PRIMARY KEY, invoked_at TEXT NOT NULL, session_hash TEXT, selected TEXT NOT NULL, delivered TEXT NOT NULL, skipped TEXT NOT NULL, estimated_tokens INTEGER NOT NULL, latency_ms REAL NOT NULL, error TEXT, fallback TEXT); CREATE INDEX IF NOT EXISTS hook_activity_session_id ON hook_activity(session_hash, id)');
+    db.prepare('INSERT INTO hook_activity (invoked_at, session_hash, selected, delivered, skipped, estimated_tokens, latency_ms, error, fallback) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(activity.invokedAt, activity.sessionHash ?? null, JSON.stringify(activity.selected), JSON.stringify(activity.delivered), JSON.stringify(activity.skipped), activity.estimatedTokens, activity.latencyMs, activity.error ?? null, activity.fallback ?? null);
+  } finally { db.close(); }
+}
+
+export function recentHookActivity(limit = 20, home = dataHome()): HookActivity[] {
+  const db = new DatabaseSync(join(home, 'index.sqlite'), { readOnly: true });
+  try {
+    if (!(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hook_activity'").get())) return [];
+    const boundedLimit = Number.isSafeInteger(limit) ? Math.max(1, Math.min(limit, 200)) : 20;
+    const rows = db.prepare('SELECT invoked_at, session_hash, selected, delivered, skipped, estimated_tokens, latency_ms, error, fallback FROM hook_activity ORDER BY id DESC LIMIT ?').all(boundedLimit) as HookActivityRow[];
+    return rows.flatMap(row => { const activity = parseHookActivity(row); return activity ? [activity] : []; });
+  } finally { db.close(); }
+}
+
+export function lastHookActivityForSession(sessionHash: string, home = dataHome()): HookActivity | undefined {
+  if (!/^[a-f0-9]{64}$/.test(sessionHash)) return undefined;
+  const db = new DatabaseSync(join(home, 'index.sqlite'), { readOnly: true });
+  try {
+    if (!(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hook_activity'").get())) return undefined;
+    const row = db.prepare('SELECT invoked_at, session_hash, selected, delivered, skipped, estimated_tokens, latency_ms, error, fallback FROM hook_activity WHERE session_hash = ? ORDER BY id DESC LIMIT 1').get(sessionHash) as HookActivityRow | undefined;
+    return row ? parseHookActivity(row) : undefined;
+  } finally { db.close(); }
 }
 
 export type SearchHit = Pick<SkillRecord, 'id' | 'name' | 'description' | 'sha256'> & { score: number };

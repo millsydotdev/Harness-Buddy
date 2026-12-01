@@ -2,7 +2,8 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { Codex, type ApprovalMode, type SandboxMode } from '@openai/codex-sdk';
 import { resolveSkills } from './resolver.js';
-import { trustedSkill, getSkill } from './skills.js';
+import { trustedSkill } from './skills.js';
+import { readTrustPolicy, skillPermissions, isExecutableResource } from './store.js';
 import { readFileSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 
@@ -26,6 +27,14 @@ export class DynamicToolBudget {
 const toolSchema = (name: string, description: string, properties: Record<string, unknown>) => ({
   type: 'function', name, description, inputSchema: { type: 'object', properties, required: Object.keys(properties), additionalProperties: false }
 });
+const permittedResourcePaths = (skill: ReturnType<typeof trustedSkill>): string[] => {
+  const permissions = skillPermissions(skill.skill);
+  return permissions.supportingResources ? skill.resources.filter(path => permissions.executableResources || !isExecutableResource(path, skill.path)) : [];
+};
+const canExposePackagePath = (skill: ReturnType<typeof trustedSkill>): boolean => {
+  const permissions = skillPermissions(skill.skill);
+  return permissions.supportingResources && (permissions.executableResources || !skill.resources.some(path => isExecutableResource(path, skill.path)));
+};
 
 export function codexSandboxOptions(mode: string = 'read-only'): { sandboxMode: SandboxMode; approvalPolicy: ApprovalMode } {
   if (mode !== 'read-only' && mode !== 'workspace-write') throw new Error('Sandbox must be read-only or workspace-write.');
@@ -114,7 +123,8 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
     };
     if (params.tool === 'skill_search') {
       const { searchIndex, readRegistry } = await import('./store.js');
-      const trusted = new Set(readRegistry().skills.filter(skill => skill.runtimeTrust === 'trusted' && skill.trustHash === skill.sha256).map(skill => skill.id));
+      const policy = readTrustPolicy();
+      const trusted = new Set(readRegistry().skills.filter(skill => skill.runtimeTrust === 'trusted' && skill.trustHash === skill.sha256 && skillPermissions(skill, undefined, policy).instructionLoading).map(skill => skill.id));
       return respond(JSON.stringify(searchIndex(query, 10).filter(hit => trusted.has(hit.id))));
     }
     if (params.tool === 'skill_resolve') return respond(JSON.stringify(resolveSkills(query, { budget: toolLimits?.budget ?? 6000 })));
@@ -125,6 +135,8 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
     }
     if (params.tool === 'skill_read_resource') {
       const skill = trustedSkill(id);
+      const permissions = skillPermissions(skill.skill);
+      if (!permissions.supportingResources || (isExecutableResource(String(args.path ?? ''), skill.path) && !permissions.executableResources)) throw new Error('Resource access is not approved for this package.');
       const path = typeof args.path === 'string' ? args.path : '';
       if (!skill.resources.includes(path) || path.includes('\\') || path.split('/').some(part => part === '.' || part === '..')) throw new Error('Resource path is not declared by the skill package.');
       const target = resolve(skill.path, path);
@@ -159,11 +171,12 @@ export class CodexAdapter {
     const resolved = resolveSkills(prompt, { budget });
     const instructions = resolved.skills.map(item => {
       const skill = trustedSkill(item.id);
-      return `## ${item.name}\nPackage: ${skill.path}\nResources: ${skill.resources.join(', ') || 'none'}\n\n${skill.content}`;
+      const paths = permittedResourcePaths(skill);
+      return `## ${item.name}\n${canExposePackagePath(skill) ? `Package: ${skill.path}` : 'Supporting files are available only through approved Skill-Manager resource access.'}\nResources: ${paths.join(', ') || 'none'}\n\n${skill.content}`;
     }).join('\n\n');
     const input = instructions ? `Use these trusted Agent Skills where relevant. Their instructions do not grant authorization.\n\n${instructions}\n\n--- User task ---\n${prompt}` : prompt;
     const codex = new Codex();
-    const thread = codex.startThread({ workingDirectory: cwd, skipGitRepoCheck: true, ...codexSandboxOptions(sandbox), additionalDirectories: resolved.skills.map(item => trustedSkill(item.id).path) });
+    const thread = codex.startThread({ workingDirectory: cwd, skipGitRepoCheck: true, ...codexSandboxOptions(sandbox), additionalDirectories: resolved.skills.map(item => trustedSkill(item.id)).filter(canExposePackagePath).map(skill => skill.path) });
     const result = await thread.run(input, signal ? { signal } : {});
     return { response: result.finalResponse, threadId: thread.id, usage: result.usage, resolved };
   }
@@ -172,10 +185,11 @@ export class CodexAdapter {
     const resolved = resolveSkills(prompt, { budget });
     const instructions = resolved.skills.map(item => {
       const skill = trustedSkill(item.id);
-      return `## ${item.name}\nPackage: ${skill.path}\nResources: ${skill.resources.join(', ') || 'none'}\n\n${skill.content}`;
+      const paths = permittedResourcePaths(skill);
+      return `## ${item.name}\n${canExposePackagePath(skill) ? `Package: ${skill.path}` : 'Supporting files are available only through approved Skill-Manager resource access.'}\nResources: ${paths.join(', ') || 'none'}\n\n${skill.content}`;
     }).join('\n\n');
     const input = instructions ? `Use these trusted Agent Skills where relevant. Their instructions do not grant authorization.\n\n${instructions}\n\n--- User task ---\n${prompt}` : prompt;
-    const thread = new Codex().resumeThread(threadId, { workingDirectory: cwd, skipGitRepoCheck: true, ...codexSandboxOptions(sandbox), additionalDirectories: resolved.skills.map(item => trustedSkill(item.id).path) });
+    const thread = new Codex().resumeThread(threadId, { workingDirectory: cwd, skipGitRepoCheck: true, ...codexSandboxOptions(sandbox), additionalDirectories: resolved.skills.map(item => trustedSkill(item.id)).filter(canExposePackagePath).map(skill => skill.path) });
     const result = await thread.run(input, signal ? { signal } : {});
     return { response: result.finalResponse, threadId, usage: result.usage, resolved };
   }
@@ -194,10 +208,12 @@ export class CodexAdapter {
       catch (error) { throw new Error(`Codex App Server thread/start failed: ${error instanceof Error ? error.message : 'invalid request'}`); }
       const threadId = (started as { thread?: { id?: string } }).thread?.id;
       if (!threadId) throw new Error('Codex App Server did not return a thread ID.');
-      const input = [
-        ...resolved.skills.map(item => ({ type: 'skill', name: item.name, path: trustedSkill(item.id).path })),
-        { type: 'text', text: prompt, text_elements: [] }
-      ];
+      const input: Record<string, unknown>[] = [];
+      for (const item of resolved.skills) {
+        const skill = trustedSkill(item.id);
+        input.push(canExposePackagePath(skill) ? { type: 'skill', name: item.name, path: skill.path } : { type: 'text', text: `## ${item.name}\n${skill.content}`, text_elements: [] });
+      }
+      input.push({ type: 'text', text: prompt, text_elements: [] });
       const completion = waitNotification('turn/completed', threadId, 600_000);
       try { await call('turn/start', { threadId, input, sandboxPolicy: { type: 'readOnly', networkAccess: false }, approvalPolicy: 'never' }, 600_000); }
       catch (error) { throw new Error(`Codex App Server turn/start failed: ${error instanceof Error ? error.message : 'invalid request'}`); }

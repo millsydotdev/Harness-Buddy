@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { extname, join } from 'node:path';
 import { parseDocument } from 'yaml';
-import { readRegistry, writeRegistry, dataHome } from './store.js';
+import { readRegistry, writeRegistry, dataHome, skillPermissions } from './store.js';
 import { getSkill } from './skills.js';
+import type { Registry } from './types.js';
 
 type Risk = 'critical' | 'high' | 'medium' | 'low';
 type Finding = { code: string; risk: Risk; files: string[]; evidence: string };
@@ -37,7 +38,7 @@ function licenseStatus(files: { path: string; content: string }[]): License {
   return license ? 'other' : 'unknown';
 }
 
-function assess(id: string, home = dataHome()): Assessment {
+function assess(id: string, home = dataHome(), policy = readRegistry(home).trustPolicy ?? { version: 1 as const, skills: {} }) : Assessment {
   const { skill, path } = getSkill(id, home);
   const files = skill.files.map(file => ({ path: file.path, content: readFileSync(join(path, file.path), 'utf8') }));
   const all = files.map(file => file.content).join('\n');
@@ -69,14 +70,15 @@ function assess(id: string, home = dataHome()): Assessment {
     id, name: skill.name, sha256: skill.sha256, risk, findings, sources,
     provenance: sourceClass, license, localRuntimeEligible: !['critical', 'high'].includes(risk) && !projectSpecific && sourceClass !== 'unknown',
     documentationOnly, executableResources,
-    runtimePermission: skill.runtimeTrust === 'trusted' && skill.trustHash === skill.sha256 ? 'trusted' : skill.runtimeTrust,
-    syncPermission: skill.syncApprovalHash === skill.sha256 && !skill.reviewRequired ? 'approved' : skill.reviewRequired ? 'pending-review' : 'not-approved'
+    runtimePermission: skillPermissions(skill, home, policy).instructionLoading && skill.runtimeTrust === 'trusted' && skill.trustHash === skill.sha256 ? 'trusted' : skill.runtimeTrust,
+    syncPermission: skillPermissions(skill, home, policy).privateGithubBackup && skill.syncApprovalHash === skill.sha256 && !skill.reviewRequired ? 'approved' : skill.reviewRequired ? 'pending-review' : 'not-approved'
   };
 }
 
 export function reviewReport(home = dataHome()): { analyzed: number; groups: { id: string; source: string; risk: Risk; provenance: string; license: License; packageKind: 'documentation-only' | 'executable-resources'; count: number; runtimeTrusted: number; syncApproved: number; skills: Assessment[] }[] } {
   const registry = readRegistry(home);
-  const rows = registry.skills.map(skill => assess(skill.id, home));
+  const policy = registry.trustPolicy ?? { version: 1 as const, skills: {} };
+  const rows = registry.skills.map(skill => assess(skill.id, home, policy));
   const grouped = new Map<string, Assessment[]>();
   for (const row of rows) {
     const packageKind = row.documentationOnly ? 'documentation-only' : 'executable-resources';
@@ -99,12 +101,63 @@ export function approveReviewGroup(id: string, target: 'runtime' | 'sync', home 
   if (target === 'runtime' && (['critical', 'high'].includes(group.risk) || group.skills.some(skill => !skill.localRuntimeEligible))) throw new Error('This group is not eligible for batch runtime trust; inspect packages individually.');
   if (target === 'sync' && (group.license !== 'permissive' || ['project-specific', 'unknown'].includes(group.provenance))) throw new Error('This group requires permissive licensing and known provenance before sync approval.');
   const registry = readRegistry(home);
+  registry.trustPolicy ??= { version: 1, skills: {} };
   for (const item of group.skills) {
     const skill = registry.skills.find(record => record.id === item.id)!;
     if (skill.sha256 !== item.sha256) throw new Error('Package changed during review; group approval stopped.');
-    if (target === 'runtime') { skill.runtimeTrust = 'trusted'; skill.trustHash = skill.sha256; }
-    else { skill.reviewRequired = false; skill.syncApprovalHash = skill.sha256; }
+    const permissions = skillPermissions(skill, home, registry.trustPolicy);
+    if (target === 'runtime') {
+      if (registry.trustPolicy.skills[skill.id]?.sha256 === skill.sha256 && !permissions.instructionLoading) throw new Error(`Package has an explicit instruction revocation: ${skill.id}`);
+      skill.runtimeTrust = 'trusted'; skill.trustHash = skill.sha256;
+      registry.trustPolicy.skills[skill.id] = { sha256: skill.sha256, permissions: { ...permissions, instructionLoading: true } };
+    } else {
+      skill.reviewRequired = false; skill.syncApprovalHash = skill.sha256;
+      registry.trustPolicy.skills[skill.id] = { sha256: skill.sha256, permissions: { ...permissions, privateGithubBackup: true } };
+    }
   }
   writeRegistry(registry, home);
   return { group: id, approved: group.count };
+}
+
+export function applyRuntimeTrustPlan(planPath: string, digest: string, home = dataHome()): { transaction: string; approved: number; backup: string } {
+  const plan = JSON.parse(readFileSync(planPath, 'utf8')) as { batches?: Record<string, { packages?: { id: string; sha256: string }[] }>; approval?: { decisionDigest?: string } };
+  const packages = Object.values(plan.batches ?? {}).flatMap(batch => batch.packages ?? []);
+  const actualDigest = createHash('sha256').update(packages.map(item => `${item.id}:${item.sha256}`).sort().join('\n')).digest('hex');
+  if (!packages.length || plan.approval?.decisionDigest !== digest || actualDigest !== digest || new Set(packages.map(item => item.id)).size !== packages.length) throw new Error('Approval plan digest is invalid or stale.');
+  const current = reviewReport(home).groups.flatMap(group => group.skills);
+  const assessed = new Map(current.map(skill => [skill.id, skill]));
+  const registry = readRegistry(home);
+  for (const item of packages) {
+    const assessment = assessed.get(item.id);
+    const skill = registry.skills.find(row => row.id === item.id);
+    if (!skill || !assessment || skill.runtimeTrust !== 'untrusted' || skill.sha256 !== item.sha256 || assessment.sha256 !== item.sha256 || !assessment.localRuntimeEligible || assessment.risk !== 'low' || !assessment.documentationOnly || assessment.executableResources.length) throw new Error(`Package is no longer eligible for runtime migration: ${item.id}`);
+    if (registry.trustPolicy?.skills[item.id]?.sha256 === item.sha256 && !registry.trustPolicy.skills[item.id]?.permissions.instructionLoading) throw new Error(`Package has an explicit instruction revocation: ${item.id}`);
+  }
+  const backupDir = join(home, 'backups');
+  mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+  const transaction = `${new Date().toISOString().replaceAll(':', '-')}-${Math.random().toString(36).slice(2, 8)}`;
+  const backup = join(backupDir, `trust-policy-${transaction}.json`);
+  writeFileSync(backup, `${JSON.stringify(registry, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+  registry.trustPolicy ??= { version: 1, skills: {} };
+  for (const item of packages) {
+    const skill = registry.skills.find(row => row.id === item.id)!;
+    skill.runtimeTrust = 'trusted';
+    skill.trustHash = skill.sha256;
+    const permissions = skillPermissions(skill, home, registry.trustPolicy);
+    registry.trustPolicy.skills[item.id] = { sha256: skill.sha256, permissions: { ...permissions, instructionLoading: true } };
+  }
+  try { writeRegistry(registry, home); }
+  catch (error) { writeRegistry(JSON.parse(readFileSync(backup, 'utf8')) as Registry, home); throw error; }
+  return { transaction, approved: packages.length, backup };
+}
+
+export function restoreRuntimeTrustPlan(transaction: string, home = dataHome()): { transaction: string; restored: number } {
+  if (!/^[\w.-]+$/.test(transaction)) throw new Error('Invalid trust-policy transaction identifier.');
+  const backup = join(home, 'backups', `trust-policy-${transaction}.json`);
+  if (!existsSync(backup)) throw new Error('No matching trust-policy rollback manifest exists.');
+  const registry = JSON.parse(readFileSync(backup, 'utf8')) as Registry;
+  if (registry.version !== 2 || !Array.isArray(registry.skills)) throw new Error('Invalid trust-policy rollback manifest.');
+  const restored = readRegistry(home).skills.length;
+  writeRegistry(registry, home);
+  return { transaction, restored };
 }

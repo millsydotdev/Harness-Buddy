@@ -3,12 +3,12 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathS
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { approveSkill, getSkill, importSkills, installSource, parseManifest, quarantineSkill, registryCounts, scanSkills, trustSkill, trustedSkill } from './skills.js';
-import { dataHome, readRegistry, rebuildIndex, searchIndex, writeRegistry } from './store.js';
+import { approveSkill, getSkill, importSkills, installSource, parseManifest, quarantineSkill, registryCounts, scanSkills, setPreferredPack, setPreferredSkill, removePreferredPack, setSkillPermission, trustSkill, trustedSkill } from './skills.js';
+import { dataHome, readRegistry, rebuildIndex, searchIndex, writeRegistry, recentHookActivity, skillPermissions, isExecutableResource } from './store.js';
 import { CodexAdapter, codexSandboxOptions } from './codex.js';
 import { resolveSkills } from './resolver.js';
-import { approveReviewGroup, reviewReport } from './review.js';
-import { codexConsolidateApply, codexConsolidationDryRun, codexGatewayConnected, codexPromptHookConnected, codexHome, connectCodex, disconnectCodex, harnessStatus, resolvePromptContext, restoreCodex, writeReviewSummary } from './harness.js';
+import { approveReviewGroup, applyRuntimeTrustPlan, restoreRuntimeTrustPlan, reviewReport } from './review.js';
+import { codexConsolidateApply, codexConsolidationDryRun, codexGatewayConnected, codexPromptHookConnected, codexHome, connectCodex, disconnectCodex, harnessStatus, runPromptHook, restoreCodex, writeReviewSummary } from './harness.js';
 import { syncDryRun, syncPull, syncPush } from './remote.js';
 
 const args = process.argv.slice(2);
@@ -81,7 +81,7 @@ function validateLibrary(): { valid: number; invalid: { id: string; reason: stri
 
 async function main(): Promise<void> {
   if (!command || ['help', '--help', '-h'].includes(command)) {
-    output('skill-manager setup|init|scan|import --all|list|search <query>|resolve <task> [--harness codex] [--budget tokens]|get <trusted-id>|inspect <id>|install <source>|validate|health|codex run|resume|doctor|harness list|detect|status|connect|disconnect|consolidate|review|sync|restore|index rebuild');
+    output('skill-manager setup|init|scan|import --all|list|search <query>|resolve <task>|explain <task>|activity [limit]|policy|prefer|install <source>|validate|health|codex run|resume|doctor|harness list|detect|status|connect|disconnect|consolidate|review|sync|restore|index rebuild');
     return;
   }
   switch (command) {
@@ -125,6 +125,80 @@ async function main(): Promise<void> {
       output(resolveSkills(task, { harness: flagValue('--harness', 'codex'), budget: Number(flagValue('--budget', '6000')), maxCandidates: Number(flagValue('--max', '5')) }));
       return;
     }
+    case 'explain': {
+      const task = rest.join(' ').replace(/^-/, '');
+      const result = resolveSkills(task, { harness: flagValue('--harness', 'codex'), budget: Number(flagValue('--budget', '6000')), maxCandidates: Number(flagValue('--max', '5')) });
+      const registry = readRegistry(home);
+      const policy = registry.trustPolicy ?? { version: 1 as const, skills: {} };
+      const selectedIds = new Set(result.skills.map(skill => skill.id));
+      const notSelected = searchIndex(task, 20, home).filter(hit => !selectedIds.has(hit.id)).map(hit => {
+        const skill = registry.skills.find(item => item.id === hit.id)!;
+        const reason = skill.runtimeTrust === 'quarantined' ? 'Package is quarantined.' : skill.runtimeTrust !== 'trusted' || skill.trustHash !== skill.sha256 ? 'Package is not trusted for automatic instruction loading.' : !skillPermissions(skill, home, policy).instructionLoading ? 'Instruction loading is denied by local trust policy.' : 'Candidate did not fit the resolver rank, dependency, or context-budget limits.';
+        return { id: hit.id, name: hit.name, reason };
+      });
+      output({ task: result.task, selected: result.skills.map(skill => ({ id: skill.id, name: skill.name, score: skill.score, reasons: skill.reasons, dependencies: skill.dependencies, estimatedTokens: skill.estimatedTokens })), notSelected });
+      return;
+    }
+    case 'policy': {
+      const [action, id, permission, decision] = rest;
+      if (action === 'apply-plan') {
+        const planPath = id ?? '';
+        const digest = flagValue('--digest', '');
+        if (!planPath || !digest || !rest.includes('--apply')) throw new Error('Usage: skill-manager policy apply-plan <exact-plan.json> --digest <sha256> --apply');
+        const applied = applyRuntimeTrustPlan(planPath, digest, home);
+        const validation = validateLibrary();
+        if (validation.invalid.length) {
+          restoreRuntimeTrustPlan(applied.transaction, home);
+          throw new Error(`Library validation failed; trust transaction ${applied.transaction} was rolled back.`);
+        }
+        output({ ...applied, validation: validation.valid });
+        return;
+      }
+      if (action === 'restore') {
+        output(restoreRuntimeTrustPlan(id ?? '', home));
+        return;
+      }
+      if (action === 'show') {
+        const { skill } = getSkill(id ?? '');
+        output({ id: skill.id, sha256: skill.sha256, permissions: skillPermissions(skill) });
+        return;
+      }
+      if (action === 'set') {
+        const keys = ['instructionLoading', 'supportingResources', 'executableResources', 'privateGithubBackup'] as const;
+        if (!id || !keys.includes(permission as typeof keys[number]) || !['allow', 'deny'].includes(decision ?? '')) throw new Error('Usage: skill-manager policy set <id> <instructionLoading|supportingResources|executableResources|privateGithubBackup> allow|deny');
+        const skill = setSkillPermission(id, permission as typeof keys[number], decision === 'allow', home);
+        output({ id: skill.id, sha256: skill.sha256, permissions: skillPermissions(skill, home) });
+        return;
+      }
+      throw new Error('Usage: skill-manager policy show <id> | policy set <id> <permission> allow|deny | policy apply-plan <file> --digest <sha256> --apply | policy restore <transaction>');
+    }
+    case 'prefer': {
+      const [kind, name, action] = rest;
+      if (kind === 'skill' && name && ['--add', '--remove'].includes(action ?? '')) {
+        setPreferredSkill(name, action === '--add', home);
+        output({ preferredSkill: name, preferred: action === '--add' });
+        return;
+      }
+      if (kind === 'pack' && name && action === '--remove') {
+        removePreferredPack(name, home);
+        output({ preferredPack: name, removed: true });
+        return;
+      }
+      if (kind === 'pack' && name && action === '--add') {
+        const ids = rest.slice(3).filter(value => !value.startsWith('--'));
+        setPreferredPack(name, ids, home);
+        output({ preferredPack: name, skills: ids });
+        return;
+      }
+      throw new Error('Usage: skill-manager prefer skill <id> --add|--remove | prefer pack <name> --add <trusted-id>... | prefer pack <name> --remove');
+    }
+    case 'activity': {
+      let records: ReturnType<typeof recentHookActivity>;
+      try { records = recentHookActivity(Number(rest[0] ?? 20), home); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; records = []; }
+      output(records);
+      return;
+    }
     case 'health': {
       const registry = readRegistry(home);
       let native: { enabled: number; errors: unknown[] } = { enabled: 0, errors: [] };
@@ -138,12 +212,14 @@ async function main(): Promise<void> {
       try { const { repository, branch, approved, packages } = syncDryRun(); githubBackup = { available: true, repository: repository.name, branch, approved, eligible: packages }; }
       catch (error) { githubBackup = { available: false, error: error instanceof Error ? error.message : 'GitHub status unavailable.' }; }
       const gatewayInstalled = codexGatewayConnected() && codexPromptHookConnected();
-      output({ skills: registryCounts(registry), nativeEnabledSkills: native.enabled, gatewayInstalled, harnessVerified: gatewayInstalled && appServerVerified, appServerVerified, harnessErrors: native.errors, library: join(home, 'library'), githubBackup });
+      output({ skills: registryCounts(registry, home), nativeEnabledSkills: native.enabled, gatewayInstalled, harnessVerified: gatewayInstalled && appServerVerified, appServerVerified, harnessErrors: native.errors, library: join(home, 'library'), githubBackup });
       return;
     }
     case 'get': {
       const result = trustedSkill(rest[0] ?? '');
-      output(json ? result : `${result.content}\n\nSupporting resources:\n${result.resources.map(path => `- ${path}`).join('\n')}`);
+      const permissions = skillPermissions(result.skill, home);
+      const resources = permissions.supportingResources ? result.resources.filter(path => permissions.executableResources || !isExecutableResource(path, result.path)) : [];
+      output(json ? { ...result, resources } : `${result.content}\n\nSupporting resources:\n${resources.map(path => `- ${path}`).join('\n') || 'Access denied by local trust policy.'}`);
       return;
     }
     case 'hook': {
@@ -151,8 +227,8 @@ async function main(): Promise<void> {
       try {
         const payload = JSON.parse(await readStdin()) as { prompt?: unknown; session_id?: unknown };
         if (typeof payload.prompt === 'string') {
-          const result = resolvePromptContext(payload.prompt, undefined, typeof payload.session_id === 'string' ? payload.session_id : undefined);
-          if (result) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: result.context } }));
+          const { result } = runPromptHook(payload.prompt, typeof payload.session_id === 'string' ? payload.session_id : undefined);
+          if (result?.context) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: result.context } }));
         }
       } catch (error) {
         if (process.env.SKILL_MANAGER_HOOK_DEBUG) console.error(error);

@@ -8,8 +8,10 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test dist/*.test.js"
+    "test": "npm run build && node --test dist/*.test.js",
+    "prepack": "npm run build"
   },
+  "files": ["dist/cli.js", "dist/codex.js", "dist/harness.js", "dist/remote.js", "dist/resolver.js", "dist/review.js", "dist/skills.js", "dist/store.js", "dist/types.js", "README.md", "ARCHITECTURE.md", "docs"],
   "engines": {
     "node": ">=22.13"
   },

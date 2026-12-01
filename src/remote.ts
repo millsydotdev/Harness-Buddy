@@ -4,6 +4,7 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { dataHome, readRegistry, rebuildIndex, writeRegistry } from './store.js';
 import { getSkill } from './skills.js';
+import { skillPermissions } from './store.js';
 import type { SkillRecord } from './types.js';
 
 const repository = (): string => process.env.SKILL_MANAGER_GITHUB_REPOSITORY ?? 'millsydotdev/Skill-Manager';
@@ -143,7 +144,9 @@ function validatePortablePackage(value: unknown): asserts value is PortablePacka
 }
 
 function approvedPackages(): PortablePackage[] {
-  return readRegistry().skills.filter(skill => skill.syncApprovalHash === skill.sha256 && !skill.reviewRequired && skill.runtimeTrust !== 'quarantined')
+  const registry = readRegistry();
+  const policy = registry.trustPolicy ?? { version: 1 as const, skills: {} };
+  return registry.skills.filter(skill => skill.syncApprovalHash === skill.sha256 && !skill.reviewRequired && skill.runtimeTrust !== 'quarantined' && skillPermissions(skill, dataHome(), policy).privateGithubBackup)
     .map(skill => { getSkill(skill.id); return { id: skill.id, name: skill.name, description: skill.description, sha256: skill.sha256, files: skill.files }; });
 }
 

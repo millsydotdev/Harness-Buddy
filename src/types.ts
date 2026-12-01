@@ -15,7 +15,9 @@ export type SkillRecord = {
   importedAt: string;
 };
 
-export type Registry = { version: 2; skills: SkillRecord[] };
+export type SkillPermissions = { instructionLoading: boolean; supportingResources: boolean; executableResources: boolean; privateGithubBackup: boolean };
+export type TrustPolicy = { version: 1; skills: Record<string, { sha256: string; permissions: SkillPermissions }>; preferredSkills?: string[]; preferredPacks?: Record<string, string[]> };
+export type Registry = { version: 2; skills: SkillRecord[]; trustPolicy?: TrustPolicy };
 
 export type DiscoveredSkill = {
   path: string;

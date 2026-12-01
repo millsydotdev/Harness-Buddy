@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, test } from 'node:test';
-import { getSkill, importSkills, parseManifest, quarantineSkill, scanSkills, skillDependencies, trustSkill, trustedSkill } from './skills.js';
-import { readRegistry, searchIndex } from './store.js';
+import { getSkill, importSkills, parseManifest, quarantineSkill, scanSkills, setPreferredPack, setPreferredSkill, setSkillPermission, skillDependencies, trustSkill, trustedSkill } from './skills.js';
+import { readRegistry, searchIndex, recentHookActivity, skillPermissions } from './store.js';
 import { resolveSkills } from './resolver.js';
-import { approveReviewGroup, reviewReport } from './review.js';
-import { codexConsolidationPlan, codexHome, codexPromptHookConnected, HOOK_CONTEXT_BUDGET, isSubstantialPrompt, resolvePromptContext } from './harness.js';
+import { approveReviewGroup, applyRuntimeTrustPlan, restoreRuntimeTrustPlan, reviewReport } from './review.js';
+import { codexConsolidationPlan, codexHome, codexPromptHookConnected, HOOK_CONTEXT_BUDGET, isSubstantialPrompt, resolvePromptContext, runPromptHook } from './harness.js';
 import { connectCodex, disconnectCodex, codexGatewayConnected } from './harness.js';
 import { mergePortablePackages, porcelainPaths, pushDestinationsMatch, registerPortablePackage, restorePortablePackage, unpublishedCommitCount } from './remote.js';
 import { codexSandboxOptions, DynamicToolBudget } from './codex.js';
@@ -219,6 +221,38 @@ test('resolver selects the matching domain fixture without indexed single-word s
   assert.deepEqual(resolveSkills('Tell me one brief, family-friendly joke.', { home }).skills, []);
 });
 
+test('resolver maps accessibility language and downranks explicitly negated domains', () => {
+  const root = temp();
+  createSkill(root, 'accessibility', 'accessibility', 'Design inclusive UI with WCAG keyboard and screen reader support.');
+  createSkill(root, 'research', 'research', 'Conduct research and synthesize source findings.');
+  createSkill(root, 'frontend-design', 'frontend-design', 'Build polished responsive websites with clear visual hierarchy.');
+  const home = join(temp(), 'semantic-data');
+  const skills = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills;
+  skills.forEach(skill => trustSkill(skill.id, home));
+  const task = 'Design an accessible settings panel with keyboard navigation and screen reader support; do not use research methods.';
+  const result = resolveSkills(task, { home });
+  assert.equal(result.skills[0]?.name, 'accessibility');
+  assert.equal(result.skills.some(skill => skill.name === 'research'), false);
+  assert.equal(resolveSkills('Create a polished responsive landing page with strong visual hierarchy.', { home }).skills[0]?.name, 'frontend-design');
+});
+
+test('preferred skills and packs bias only relevant trusted matches', () => {
+  const root = temp();
+  createSkill(root, 'api-design', 'api-design', 'Design API schemas, pagination, status codes, and versioning.');
+  createSkill(root, 'python-testing', 'python-testing', 'Test Python applications with pytest fixtures.');
+  const home = join(temp(), 'preferences-data');
+  const skills = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills;
+  skills.forEach(skill => trustSkill(skill.id, home));
+  const api = skills.find(skill => skill.name === 'api-design')!;
+  const python = skills.find(skill => skill.name === 'python-testing')!;
+  setPreferredSkill(api.id, true, home);
+  setPreferredPack('api-work', [api.id], home);
+  const result = resolveSkills('Design a versioned API with pagination.', { home });
+  assert.equal(result.skills[0]?.id, api.id);
+  assert.ok(result.skills[0]?.reasons.includes('Preferred skill or pack member.'));
+  assert.equal(result.skills.some(skill => skill.id === python.id), false);
+});
+
 test('resolver loads declared dependencies, detects cycles, and deduplicates same-name variants', () => {
   const root = temp();
   const parent = createSkill(root, 'workflow-amber', 'workflow-amber', 'Perform amber workflow tasks.');
@@ -425,6 +459,7 @@ test('prompt hook skips short conversation and returns only trusted relevant ins
   const packagePath = join(home, 'library', skill.id, skill.name);
   assert.equal(resolvePromptContext('Draft a checklist for accessible settings panels with keyboard navigation.', home), null);
   trustSkill(skill.id, home);
+  setSkillPermission(skill.id, 'supportingResources', true, home);
   const result = resolvePromptContext('Draft a checklist for accessible settings panels with keyboard navigation.', home);
   assert.deepEqual(result?.selected, [skill.id]);
   assert.match(result?.context ?? '', /accessible settings/i);
@@ -433,19 +468,39 @@ test('prompt hook skips short conversation and returns only trusted relevant ins
   assert.equal(resolvePromptContext('What is the capital of Japan?', home), null);
 });
 
-test('prompt hook caps the complete context including excessive supporting-resource paths', () => {
+test('prompt hook falls back to a discovery entry when one skill has excessive resource metadata', () => {
   const root = temp();
   const resources = Object.fromEntries(Array.from({ length: 55 }, (_, index) => [`references/${String(index).padStart(3, '0')}-${'a'.repeat(180)}.md`, 'reference']));
   createSkill(root, 'resource-heavy', 'resource-heavy', 'A workflow for resource metadata limits.', resources);
   const home = join(temp(), 'data');
   const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
   trustSkill(skill.id, home);
-  const result = resolvePromptContext('Use the resource-heavy workflow and inspect its references.', home);
-  assert.equal(result, null);
+  setSkillPermission(skill.id, 'supportingResources', true, home);
+  const result = resolvePromptContext('Use the resource-heavy workflow and inspect all of its supporting references before proceeding with the task.', home);
+  assert.ok(result);
+  assert.deepEqual(result.selected, [skill.id]);
+  assert.deepEqual(result.delivered, [{ id: skill.id, mode: 'discovery' }]);
+  assert.match(result.context, /full instructions available/);
+  assert.ok(result.estimatedTokens <= HOOK_CONTEXT_BUDGET);
   assert.equal(HOOK_CONTEXT_BUDGET, 2000);
 });
 
-test('prompt hook injects each trusted skill once per Codex session', () => {
+test('hook budget skips a dependent skill when its oversized dependency cannot be discovered', () => {
+  const root = temp();
+  const dependency = createSkill(root, 'huge-workflow', 'huge-workflow', 'A large dependency workflow.');
+  writeFileSync(join(dependency, 'SKILL.md'), `---\nname: huge-workflow\ndescription: A large dependency workflow.\n---\n\n${'Detailed instruction. '.repeat(900)}`);
+  const dependent = createSkill(root, 'compact-workflow', 'compact-workflow', 'A compact workflow with one required dependency.');
+  writeFileSync(join(dependent, 'SKILL.md'), `---\nname: compact-workflow\ndescription: A compact workflow with one required dependency.\ndependencies: [huge-workflow]\n---\n\nUse the dependency first.`);
+  const home = join(temp(), 'dependency-budget-data');
+  const skills = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills;
+  skills.forEach(skill => trustSkill(skill.id, home));
+  const result = resolvePromptContext('Use the compact workflow for this dependency task with complete instructions and a careful review before implementation.', home);
+  assert.deepEqual(result?.delivered, []);
+  assert.deepEqual(result?.skipped.map(item => item.id).sort(), skills.map(skill => skill.id).sort());
+  assert.match(result?.skipped.at(-1)?.reason ?? '', /required dependency|supporting-resource/);
+});
+
+test('prompt hook allows a skill to be loaded again later in the same session', () => {
   const root = temp();
   createSkill(root, 'accessible-settings', 'accessible-settings', 'Design accessible settings panels with keyboard navigation.');
   const home = join(temp(), 'data');
@@ -453,9 +508,116 @@ test('prompt hook injects each trusted skill once per Codex session', () => {
   trustSkill(skill.id, home);
   const prompt = 'Draft a checklist for accessible settings panels with keyboard navigation.';
   assert.deepEqual(resolvePromptContext(prompt, home, 'session-a')?.selected, [skill.id]);
-  assert.equal(resolvePromptContext(prompt, home, 'session-a'), null);
+  assert.deepEqual(resolvePromptContext(prompt, home, 'session-a')?.selected, [skill.id]);
   assert.deepEqual(resolvePromptContext(prompt, home, 'session-b')?.selected, [skill.id]);
   assert.deepEqual(resolvePromptContext(prompt, home)?.selected, [skill.id]);
+});
+
+test('supporting-resource access omits executable files unless separately approved', () => {
+  const root = temp();
+  createSkill(root, 'script-backed-workflow', 'script-backed-workflow', 'Run parser workflow checks with supporting files.', { 'references/guide.md': 'Check the parser input.', 'scripts/check.py': 'print("do not execute")' });
+  const home = join(temp(), 'script-policy-data');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(skill.id, home);
+  setSkillPermission(skill.id, 'supportingResources', true, home);
+  const result = resolvePromptContext('Run the parser workflow checks and inspect its supporting files in detail.', home);
+  assert.ok(result);
+  assert.match(result.context, /references\/guide\.md/);
+  assert.doesNotMatch(result.context, /scripts\/check\.py/);
+  assert.doesNotMatch(result.context, /Verified package directory/);
+});
+
+test('hook telemetry stores hashes and actual delivered IDs without retaining prompt text', () => {
+  const root = temp();
+  createSkill(root, 'accessible-settings', 'accessible-settings', 'Design accessible settings panels with keyboard navigation.');
+  const home = join(temp(), 'telemetry-data');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(skill.id, home);
+  const { result, activity } = runPromptHook('Draft a checklist for accessible settings panels with keyboard navigation.', 'secret-session-id', home);
+  assert.deepEqual(result?.delivered, [{ id: skill.id, mode: 'instructions' }]);
+  assert.equal(activity.selected[0]?.sha256, skill.sha256);
+  assert.equal(activity.sessionHash?.includes('secret-session-id'), false);
+  assert.deepEqual(recentHookActivity(5, home), [activity]);
+  assert.equal(JSON.stringify(activity).includes('Draft a checklist'), false);
+  const db = new DatabaseSync(join(home, 'index.sqlite'));
+  db.prepare('UPDATE hook_activity SET delivered = ? WHERE id = (SELECT MAX(id) FROM hook_activity)').run(JSON.stringify([skill.id]));
+  db.close();
+  assert.deepEqual(recentHookActivity(5, home)[0]?.delivered, [{ id: skill.id, mode: 'instructions' }]);
+});
+
+test('concurrent prompt-hook processes all deliver and record telemetry safely', async () => {
+  const root = temp();
+  createSkill(root, 'api-design', 'api-design', 'Design API schemas, pagination, and versioning.');
+  const home = join(temp(), 'parallel-hook-data');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(skill.id, home);
+  const prompt = JSON.stringify({ prompt: 'Design an API schema with pagination, response codes, and stable versioning.', session_id: 'parallel-session' });
+  const outputs = await Promise.all(Array.from({ length: 4 }, () => new Promise<string>((resolve, reject) => {
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'hook', 'prompt'], { env: { ...process.env, SKILL_MANAGER_HOME: home } });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+    child.once('error', reject);
+    child.once('close', code => code === 0 ? resolve(stdout) : reject(new Error(stderr)));
+    child.stdin.end(prompt);
+  })));
+  assert.equal(outputs.filter(value => value.includes('## api-design')).length, 4);
+  assert.equal(recentHookActivity(20, home).length, 4);
+});
+
+test('short follow-ups reload the most recently delivered trusted skill for that session', () => {
+  const root = temp();
+  createSkill(root, 'python-testing', 'python-testing', 'Use pytest fixtures and mocks to test Python code.');
+  const home = join(temp(), 'followup-data');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(skill.id, home);
+  const first = runPromptHook('Add pytest coverage for parser edge cases using fixtures and parametrized tests.', 'followup-session', home);
+  assert.deepEqual(first.result?.delivered.map(item => item.id), [skill.id]);
+  const followup = runPromptHook('Continue', 'followup-session', home);
+  assert.deepEqual(followup.result?.delivered.map(item => item.id), [skill.id]);
+  assert.match(followup.result?.context ?? '', /full instructions available|# python-testing/);
+});
+
+test('local permissions are independent, hash-bound, and revocable', () => {
+  const root = temp();
+  createSkill(root, 'permission-check', 'permission-check', 'Check package trust policy.', { 'references/check.md': 'Details.' });
+  const home = join(temp(), 'permission-data');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(skill.id, home);
+  assert.equal(skillPermissions(readRegistry(home).skills[0]!, home).instructionLoading, true);
+  assert.equal(skillPermissions(readRegistry(home).skills[0]!, home).privateGithubBackup, false);
+  setSkillPermission(skill.id, 'supportingResources', false, home);
+  assert.equal(skillPermissions(readRegistry(home).skills[0]!, home).supportingResources, false);
+  setSkillPermission(skill.id, 'instructionLoading', false, home);
+  assert.throws(() => trustedSkill(skill.id, home), /not trusted/);
+  const changed = { ...readRegistry(home).skills[0]!, sha256: 'f'.repeat(64) };
+  assert.equal(skillPermissions(changed, home).instructionLoading, false);
+  assert.equal(skillPermissions(changed, home).executableResources, false);
+});
+
+test('corrupt local trust policy is rejected instead of broadening permissions', () => {
+  const home = join(temp(), 'corrupt-policy');
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, 'registry.json'), JSON.stringify({ version: 2, skills: [], trustPolicy: { version: 1, skills: { 'unsafe--0000000000000000': { sha256: '0'.repeat(64), permissions: { instructionLoading: true } } } } }));
+  assert.throws(() => readRegistry(home), /trust policy/);
+});
+
+test('runtime approval plan applies as one hash-bound registry transaction and restores from backup', () => {
+  const root = temp();
+  createSkill(root, 'migration-candidate', 'migration-candidate', 'A low-risk documentation workflow.');
+  const home = join(temp(), 'plan-data');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'Claude Code' }]), home).skills[0]!;
+  const digest = createHash('sha256').update(`${skill.id}:${skill.sha256}`).digest('hex');
+  const planPath = join(temp(), 'exact-plan.json');
+  writeFileSync(planPath, JSON.stringify({ batches: { docs: { packages: [{ id: skill.id, sha256: skill.sha256 }] } }, approval: { decisionDigest: digest } }));
+  const applied = applyRuntimeTrustPlan(planPath, digest, home);
+  assert.equal(applied.approved, 1);
+  assert.equal(trustedSkill(skill.id, home).skill.trustHash, skill.sha256);
+  assert.equal(skillPermissions(readRegistry(home).skills[0]!, home).privateGithubBackup, false);
+  assert.throws(() => applyRuntimeTrustPlan(planPath, '0'.repeat(64), home), /digest/);
+  restoreRuntimeTrustPlan(applied.transaction, home);
+  assert.equal(readRegistry(home).skills[0]!.runtimeTrust, 'untrusted');
 });
 
 test('hook CLI fails open when registry data is corrupt', () => {
