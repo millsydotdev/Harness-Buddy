@@ -45,7 +45,8 @@ export function resolveSkills(task: string, options: ResolveOptions = {}): { tas
   let estimatedTokens = 0;
   const add = (id: string, score: number, reasons: string[], required = false): boolean => {
     const skill = trustedSkill(id, home);
-    if (selected.some(item => item.name === skill.skill.name)) return true;
+    const sameName = selected.find(item => item.name === skill.skill.name);
+    if (sameName) return sameName.id === id;
     if (visiting.has(id) || visitingNames.has(skill.skill.name) || selected.length >= maxCandidates) return false;
     const selectedBefore = selected.length;
     const costBefore = estimatedTokens;

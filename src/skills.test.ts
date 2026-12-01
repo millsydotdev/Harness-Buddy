@@ -264,6 +264,24 @@ test('named dependencies use the best same-name variant and never add a duplicat
   assert.ok(resolved.skills.find(skill => skill.name === 'amber-workflow')?.dependencies.includes(preferred.id));
 });
 
+test('exact package-ID dependencies are not replaced by a selected same-name variant', () => {
+  const root = temp();
+  const parent = createSkill(root, 'z-workflow', 'z-workflow', 'Amber workflow instructions.');
+  createSkill(root, 'notes-a/notes', 'notes', 'Notes about general topics.');
+  createSkill(root, 'notes-z/notes', 'notes', 'Amber deployment reference notes for release checks.');
+  const firstHome = join(temp(), 'first-data');
+  const firstImport = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), firstHome).skills;
+  const pinned = firstImport.find(skill => skill.name === 'notes' && skill.description.startsWith('Notes about'))!;
+  writeFileSync(join(parent, 'SKILL.md'), `---\nname: z-workflow\ndescription: Amber workflow instructions.\ndependencies:\n  - ${pinned.id}\n---\n\n# Workflow\n`);
+  const home = join(temp(), 'data');
+  const imported = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills;
+  imported.forEach(skill => trustSkill(skill.id, home));
+  const resolved = resolveSkills('Use amber workflow notes for deployment reference planning.', { home });
+  const winner = imported.find(skill => skill.name === 'notes' && skill.description.startsWith('Amber deployment'))!;
+  assert.ok(resolved.skills.some(skill => skill.id === winner.id));
+  assert.ok(!resolved.skills.some(skill => skill.name === 'z-workflow'));
+});
+
 test('registry v1 migrates without granting runtime trust and retains old sync approval hashes', () => {
   const root = temp();
   createSkill(root, 'legacy-package', 'legacy-package', 'Legacy skill package.');
