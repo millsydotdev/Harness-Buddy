@@ -495,6 +495,8 @@ test('sync refuses a push URL that differs from the verified private repository'
   execFileSync('git', ['-C', checkout, 'remote', 'add', 'origin', 'https://github.com/millsydotdev/Skill-Manager.git']);
   execFileSync('git', ['-C', checkout, 'remote', 'set-url', '--push', 'origin', 'https://github.com/public/Skill-Manager.git']);
   assert.equal(pushDestinationsMatch(checkout, 'millsydotdev/Skill-Manager'), false);
+  execFileSync('git', ['-C', checkout, 'remote', 'set-url', '--push', 'origin', 'https://notgithub.com/millsydotdev/Skill-Manager.git']);
+  assert.equal(pushDestinationsMatch(checkout, 'millsydotdev/Skill-Manager'), false);
   execFileSync('git', ['-C', checkout, 'remote', 'set-url', '--push', 'origin', 'git@github.com:millsydotdev/Skill-Manager.git']);
   assert.equal(pushDestinationsMatch(checkout, 'millsydotdev/Skill-Manager'), true);
 });

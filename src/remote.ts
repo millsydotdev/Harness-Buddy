@@ -19,7 +19,13 @@ function verifyRepository(): { name: string; url: string; visibility: string; de
 }
 
 function githubRepositoryFromUrl(url: string): string | undefined {
-  return url.replace(/\/$/, '').match(/github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?$/i)?.[1]?.toLowerCase();
+  const scp = url.match(/^(?:[^/@:]+@)?github\.com:([^/]+\/[^/]+?)(?:\.git)?$/i);
+  if (scp) return scp[1]?.toLowerCase();
+  try {
+    const parsed = new URL(url);
+    if (parsed.hostname.toLowerCase() !== 'github.com' || !['https:', 'ssh:'].includes(parsed.protocol)) return undefined;
+    return parsed.pathname.match(/^\/([^/]+\/[^/]+?)(?:\.git)?\/?$/)?.[1]?.toLowerCase();
+  } catch { return undefined; }
 }
 
 export function pushDestinationsMatch(root: string, repositoryName: string): boolean {
