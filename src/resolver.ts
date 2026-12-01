@@ -41,23 +41,27 @@ export function resolveSkills(task: string, options: ResolveOptions = {}): { tas
 
   const selected: ResolvedSkill[] = [];
   const visiting = new Set<string>();
+  const visitingNames = new Set<string>();
   let estimatedTokens = 0;
   const add = (id: string, score: number, reasons: string[], required = false): boolean => {
-    if (selected.some(item => item.id === id)) return true;
-    if (visiting.has(id) || selected.length >= maxCandidates) return false;
+    const skill = trustedSkill(id, home);
+    if (selected.some(item => item.name === skill.skill.name)) return true;
+    if (visiting.has(id) || visitingNames.has(skill.skill.name) || selected.length >= maxCandidates) return false;
     const selectedBefore = selected.length;
     const costBefore = estimatedTokens;
     const rollback = (): void => { selected.length = selectedBefore; estimatedTokens = costBefore; };
     visiting.add(id);
-    const skill = trustedSkill(id, home);
+    visitingNames.add(skill.skill.name);
     const dependencies = skillDependencies(id, home);
     const dependencyIds: string[] = [];
     for (const dependency of dependencies) {
-      const target = records.find(record => (record.id === dependency || record.name === dependency) && record.runtimeTrust === 'trusted' && record.trustHash === record.sha256);
-      if (!target || !add(target.id, 0, [`Declared dependency of ${skill.skill.name}.`], true)) { visiting.delete(id); rollback(); return false; }
-      dependencyIds.push(target.id);
+      const trusted = (record: typeof records[number]): boolean => record.runtimeTrust === 'trusted' && record.trustHash === record.sha256;
+      const target = records.find(record => record.id === dependency && trusted(record)) ?? bestByName.get(dependency)?.skill ?? records.find(record => record.name === dependency && trusted(record));
+      if (!target || !add(target.id, 0, [`Declared dependency of ${skill.skill.name}.`], true)) { visiting.delete(id); visitingNames.delete(skill.skill.name); rollback(); return false; }
+      dependencyIds.push(selected.find(item => item.name === target.name)?.id ?? target.id);
     }
     visiting.delete(id);
+    visitingNames.delete(skill.skill.name);
     const cost = contextCost(skill);
     if (selected.length >= maxCandidates || estimatedTokens + cost > budget) { rollback(); return false; }
     estimatedTokens += cost;

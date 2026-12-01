@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync,
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, test } from 'node:test';
-import { getSkill, importSkills, parseManifest, quarantineSkill, scanSkills, trustSkill, trustedSkill } from './skills.js';
+import { getSkill, importSkills, parseManifest, quarantineSkill, scanSkills, skillDependencies, trustSkill, trustedSkill } from './skills.js';
 import { readRegistry, searchIndex } from './store.js';
 import { resolveSkills } from './resolver.js';
 import { approveReviewGroup, reviewReport } from './review.js';
@@ -241,6 +241,27 @@ test('resolver loads declared dependencies, detects cycles, and deduplicates sam
   const cycle = resolveSkills('amber workflow tasks', { home });
   assert.deepEqual(cycle.skills, []);
   assert.ok(other.endsWith('workflow-amber'));
+});
+
+test('named dependencies use the best same-name variant and never add a duplicate variant', () => {
+  const root = temp();
+  createSkill(root, 'amber-workflow', 'amber-workflow', 'Run amber orchestration workflows.');
+  const parent = join(root, 'amber-workflow');
+  writeFileSync(join(parent, 'SKILL.md'), '---\nname: amber-workflow\ndescription: Run amber orchestration workflows.\ndependencies:\n  - notes\n---\n\n# Amber workflow\n');
+  createSkill(root, 'notes-a/notes', 'notes', 'General reference notes for unrelated topics.');
+  createSkill(root, 'notes-z/notes', 'notes', 'Amber workflow reference notes for deployment procedures.');
+  const home = join(temp(), 'data');
+  const imported = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills;
+  imported.forEach(skill => trustSkill(skill.id, home));
+  const parentRecord = imported.find(skill => skill.name === 'amber-workflow')!;
+  assert.deepEqual(skillDependencies(parentRecord.id, home), ['notes']);
+  assert.ok(resolveSkills('amber-workflow', { home }).skills.length > 0);
+  const preferred = imported.find(skill => skill.description.includes('Amber workflow reference'))!;
+  const resolved = resolveSkills('Run the amber workflow using reference notes for deployment.', { home });
+  assert.ok(resolved.skills.length > 0, JSON.stringify(resolved));
+  assert.equal(resolved.skills.filter(skill => skill.name === 'notes').length, 1);
+  assert.ok(resolved.skills.some(skill => skill.id === preferred.id));
+  assert.ok(resolved.skills.find(skill => skill.name === 'amber-workflow')?.dependencies.includes(preferred.id));
 });
 
 test('registry v1 migrates without granting runtime trust and retains old sync approval hashes', () => {
