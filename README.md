@@ -4,7 +4,7 @@ Local-first registry for Agent Skills packages. Canonical package files and sour
 
 ## Requirements
 
-- Node.js 22.13 or newer (uses the built-in `node:sqlite` module with FTS5)
+- Node.js 22.23.1 or newer (uses the built-in `node:sqlite` module with FTS5)
 - Git
 - GitHub CLI only for the private GitHub `sync` command
 - Codex CLI for native Codex discovery and SDK execution

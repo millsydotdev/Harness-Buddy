@@ -13,7 +13,7 @@
   },
   "files": ["dist/cli.js", "dist/codex.js", "dist/harness.js", "dist/remote.js", "dist/resolver.js", "dist/review.js", "dist/skills.js", "dist/store.js", "dist/types.js", "README.md", "ARCHITECTURE.md", "docs"],
   "engines": {
-    "node": ">=22.13"
+    "node": ">=22.23.1"
   },
   "dependencies": {
     "@openai/codex-sdk": "^0.172.0",
