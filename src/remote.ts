@@ -18,14 +18,26 @@ function verifyRepository(): { name: string; url: string; visibility: string; de
   return { name: result.nameWithOwner, url: result.url, visibility: result.visibility, defaultBranch: result.defaultBranchRef?.name ?? 'main' };
 }
 
+function githubRepositoryFromUrl(url: string): string | undefined {
+  return url.replace(/\/$/, '').match(/github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?$/i)?.[1]?.toLowerCase();
+}
+
+export function pushDestinationsMatch(root: string, repositoryName: string): boolean {
+  const destinations = execFileSync('git', ['-C', root, 'remote', 'get-url', '--push', '--all', 'origin'], { encoding: 'utf8' }).trim().split('\n').filter(Boolean);
+  return destinations.length > 0 && destinations.every(url => githubRepositoryFromUrl(url) === repositoryName.toLowerCase());
+}
+
+function verifyPushDestinations(root: string, remote: ReturnType<typeof verifyRepository>): void {
+  if (!pushDestinationsMatch(root, remote.name)) throw new Error('Sync stopped: every Git push destination must be the verified private repository.');
+}
+
 function repositoryRoot(remote: ReturnType<typeof verifyRepository>): string {
   const configured = process.env.SKILL_MANAGER_REPOSITORY_PATH;
   const target = configured ?? join(dataHome(), 'repository');
   if (existsSync(target)) {
     const root = realpathSync(execFileSync('git', ['-C', target, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim());
-    const remote = execFileSync('git', ['-C', root, 'remote', 'get-url', 'origin'], { encoding: 'utf8' }).trim();
-    const match = remote.match(/github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?$/i);
-    if (match?.[1]?.toLowerCase() !== repository().toLowerCase()) throw new Error('Configured sync checkout points at a different repository.');
+    const fetchUrl = execFileSync('git', ['-C', root, 'remote', 'get-url', 'origin'], { encoding: 'utf8' }).trim();
+    if (githubRepositoryFromUrl(fetchUrl) !== remote.name.toLowerCase()) throw new Error('Configured sync checkout points at a different repository.');
     const current = realpathSync(process.cwd());
     if (root === current) throw new Error('Library sync requires its dedicated checkout; it cannot use the current working repository.');
     return root;
@@ -46,6 +58,12 @@ function checkoutLibraryBranch(root: string, remote: ReturnType<typeof verifyRep
     execFileSync('git', ['-C', root, 'switch', '--create', branch, '--track', remoteBranch ? `origin/${branch}` : `origin/${remote.defaultBranch}`], { stdio: 'ignore' });
   } else execFileSync('git', ['-C', root, 'switch', branch], { stdio: 'ignore' });
   if (remoteBranch) execFileSync('git', ['-C', root, 'pull', '--ff-only', 'origin', branch], { stdio: 'ignore', timeout: 120_000 });
+}
+
+export function unpublishedCommitCount(root: string, branch: string, defaultBranch: string): number {
+  const remoteBranch = execFileSync('git', ['-C', root, 'branch', '--list', '--remotes', `origin/${branch}`], { encoding: 'utf8' }).trim();
+  const base = remoteBranch ? `origin/${branch}` : `origin/${defaultBranch}`;
+  return Number(execFileSync('git', ['-C', root, 'rev-list', '--count', `${base}..HEAD`], { encoding: 'utf8' }).trim());
 }
 
 function safePath(root: string, target: string): void {
@@ -135,6 +153,7 @@ export function syncPush(): { repository: string; branch: string; synced: number
   const packages = approvedPackages();
   if (!packages.length) return { repository: remote.name, branch: repositoryBranch(), synced: 0, files: 0, pushed: false };
   const root = repositoryRoot(remote);
+  verifyPushDestinations(root, remote);
   checkoutLibraryBranch(root, remote);
   const stagedBefore = execFileSync('git', ['-C', root, 'diff', '--cached', '--name-only'], { encoding: 'utf8' }).trim();
   if (stagedBefore) throw new Error('Sync stopped because unrelated files are already staged.');
@@ -188,10 +207,13 @@ export function syncPush(): { repository: string; branch: string; synced: number
   const staged = execFileSync('git', ['-C', root, 'diff', '--cached', '--name-only'], { encoding: 'utf8' }).trim().split('\n').filter(Boolean);
   if (staged.some(path => !allowedSet.has(path))) throw new Error('Sync stopped because unrelated or unapproved files became staged.');
   const changes = execFileSync('git', ['-C', root, 'diff', '--cached', '--name-only'], { encoding: 'utf8' }).trim();
-  if (!changes) return { repository: remote.name, branch: execFileSync('git', ['-C', root, 'branch', '--show-current'], { encoding: 'utf8' }).trim(), synced: packages.length, files: 0, pushed: false };
-  execFileSync('git', ['-C', root, 'commit', '-m', 'Sync approved skill library'], { stdio: 'ignore' });
-  execFileSync('git', ['-C', root, 'push', 'origin', `HEAD:refs/heads/${repositoryBranch()}`], { stdio: 'inherit' });
-  return { repository: remote.name, branch: execFileSync('git', ['-C', root, 'branch', '--show-current'], { encoding: 'utf8' }).trim(), synced: packages.length, files: staged.length, pushed: true };
+  if (changes) execFileSync('git', ['-C', root, 'commit', '-m', 'Sync approved skill library'], { stdio: 'ignore' });
+  const pending = unpublishedCommitCount(root, repositoryBranch(), remote.defaultBranch);
+  if (pending) {
+    verifyPushDestinations(root, remote);
+    execFileSync('git', ['-C', root, 'push', 'origin', `HEAD:refs/heads/${repositoryBranch()}`], { stdio: 'inherit' });
+  }
+  return { repository: remote.name, branch: execFileSync('git', ['-C', root, 'branch', '--show-current'], { encoding: 'utf8' }).trim(), synced: packages.length, files: staged.length, pushed: pending > 0 };
 }
 
 export function restorePortablePackage(portable: PortablePackage, root: string, home = dataHome()): boolean {

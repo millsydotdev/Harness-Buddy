@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -10,7 +10,7 @@ import { resolveSkills } from './resolver.js';
 import { approveReviewGroup, reviewReport } from './review.js';
 import { codexConsolidationPlan, codexHome, codexPromptHookConnected, isSubstantialPrompt, resolvePromptContext } from './harness.js';
 import { connectCodex, disconnectCodex, codexGatewayConnected } from './harness.js';
-import { mergePortablePackages, porcelainPaths, registerPortablePackage, restorePortablePackage } from './remote.js';
+import { mergePortablePackages, porcelainPaths, pushDestinationsMatch, registerPortablePackage, restorePortablePackage, unpublishedCommitCount } from './remote.js';
 import { codexSandboxOptions, DynamicToolBudget } from './codex.js';
 
 const temporaryDirectories: string[] = [];
@@ -464,4 +464,37 @@ test('pull retry registers a package whose files were restored before an earlier
   assert.equal(registry.skills.length, 1);
   assert.equal(registry.skills[0]?.runtimeTrust, 'untrusted');
   assert.equal(registry.skills[0]?.syncApprovalHash, portable.sha256);
+});
+
+test('sync retry detects commits left unpublished after a failed push', () => {
+  const repository = temp();
+  const checkout = join(repository, 'checkout');
+  const remote = join(repository, 'remote.git');
+  execFileSync('git', ['init', '--bare', remote]);
+  execFileSync('git', ['init', checkout]);
+  execFileSync('git', ['-C', checkout, 'config', 'user.name', 'Skill Manager Test']);
+  execFileSync('git', ['-C', checkout, 'config', 'user.email', 'test@example.invalid']);
+  writeFileSync(join(checkout, 'README.md'), 'initial\n');
+  execFileSync('git', ['-C', checkout, 'add', 'README.md']);
+  execFileSync('git', ['-C', checkout, 'commit', '-m', 'initial']);
+  execFileSync('git', ['-C', checkout, 'branch', '-M', 'main']);
+  execFileSync('git', ['-C', checkout, 'remote', 'add', 'origin', remote]);
+  execFileSync('git', ['-C', checkout, 'push', '-u', 'origin', 'main']);
+  execFileSync('git', ['-C', checkout, 'switch', '-c', 'skill-library', '--track', 'origin/main']);
+  writeFileSync(join(checkout, 'README.md'), 'pending\n');
+  execFileSync('git', ['-C', checkout, 'commit', '-am', 'pending sync']);
+  assert.equal(unpublishedCommitCount(checkout, 'skill-library', 'main'), 1);
+  execFileSync('git', ['-C', checkout, 'push', 'origin', 'HEAD:refs/heads/skill-library']);
+  execFileSync('git', ['-C', checkout, 'fetch', 'origin']);
+  assert.equal(unpublishedCommitCount(checkout, 'skill-library', 'main'), 0);
+});
+
+test('sync refuses a push URL that differs from the verified private repository', () => {
+  const checkout = temp();
+  execFileSync('git', ['init', checkout]);
+  execFileSync('git', ['-C', checkout, 'remote', 'add', 'origin', 'https://github.com/millsydotdev/Skill-Manager.git']);
+  execFileSync('git', ['-C', checkout, 'remote', 'set-url', '--push', 'origin', 'https://github.com/public/Skill-Manager.git']);
+  assert.equal(pushDestinationsMatch(checkout, 'millsydotdev/Skill-Manager'), false);
+  execFileSync('git', ['-C', checkout, 'remote', 'set-url', '--push', 'origin', 'git@github.com:millsydotdev/Skill-Manager.git']);
+  assert.equal(pushDestinationsMatch(checkout, 'millsydotdev/Skill-Manager'), true);
 });
