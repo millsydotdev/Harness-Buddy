@@ -8,9 +8,10 @@ import { getSkill, importSkills, parseManifest, quarantineSkill, scanSkills, tru
 import { readRegistry, searchIndex } from './store.js';
 import { resolveSkills } from './resolver.js';
 import { approveReviewGroup, reviewReport } from './review.js';
-import { codexConsolidationPlan } from './harness.js';
+import { codexConsolidationPlan, codexHome, codexPromptHookConnected, isSubstantialPrompt, resolvePromptContext } from './harness.js';
 import { connectCodex, disconnectCodex, codexGatewayConnected } from './harness.js';
-import { restorePortablePackage } from './remote.js';
+import { mergePortablePackages, porcelainPaths, restorePortablePackage } from './remote.js';
+import { codexSandboxOptions, DynamicToolBudget } from './codex.js';
 
 const temporaryDirectories: string[] = [];
 const temp = (): string => {
@@ -112,6 +113,35 @@ test('CLI JSON output stays machine-readable', () => {
   assert.deepEqual(JSON.parse(error.stderr), { error: 'Unknown command: unknown' });
 });
 
+test('CLI get refuses untrusted instructions while inspect remains administrative', () => {
+  const root = temp();
+  createSkill(root, 'untrusted-notes', 'untrusted-notes', 'Notes for an untrusted package.');
+  const home = join(temp(), 'data');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  const env = { ...process.env, SKILL_MANAGER_HOME: home };
+  const get = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'get', skill.id, '--json'], { encoding: 'utf8', env });
+  assert.equal(get.status, 1);
+  assert.match(JSON.parse(get.stderr).error, /not trusted for runtime use/);
+  const inspect = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'inspect', skill.id, '--json'], { encoding: 'utf8', env });
+  assert.equal(inspect.status, 0, inspect.stderr);
+  assert.equal(JSON.parse(inspect.stdout).runtimeTrust, 'untrusted');
+  assert.match(JSON.parse(inspect.stdout).warning, /do not follow/);
+});
+
+test('Codex workspace-write mode keeps on-request approvals and read-only remains the default', () => {
+  assert.deepEqual(codexSandboxOptions(), { sandboxMode: 'read-only', approvalPolicy: 'never' });
+  assert.deepEqual(codexSandboxOptions('workspace-write'), { sandboxMode: 'workspace-write', approvalPolicy: 'on-request' });
+  assert.throws(() => codexSandboxOptions('danger-full-access'), /read-only or workspace-write/);
+});
+
+test('dynamic skill tool outputs share one per-turn call and context budget', () => {
+  const budget = new DynamicToolBudget(2, 2, 1);
+  budget.beginCall(); budget.consume('abcd');
+  assert.throws(() => budget.consume('x'), /context budget reached/);
+  budget.beginCall();
+  assert.throws(() => budget.beginCall(), /tool call limit reached/);
+});
+
 test('runtime trust is separate from sync approval and package integrity is checked on every load', () => {
   const root = temp();
   const source = createSkill(root, 'secure-workflow', 'secure-workflow', 'Security workflow instructions.');
@@ -137,6 +167,56 @@ test('resolver ranks exact task matches, excludes untrusted skills, and respects
   assert.equal(result.skills[0]?.name, 'python-security');
   assert.deepEqual(resolveSkills('Use python-security to inspect Python security issues', { home, budget: 1 }).skills, []);
   assert.ok(result.skills.every(skill => skill.name !== 'rust-security'));
+});
+
+test('resolver never selects unrelated same-harness skills for provenance alone', () => {
+  const root = temp();
+  createSkill(root, 'spectral-indexing', 'spectral-indexing', 'Analyze high energy spectral datasets.');
+  const home = join(temp(), 'data');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'Codex' }]), home).skills[0]!;
+  trustSkill(skill.id, home);
+  assert.deepEqual(resolveSkills('Paint a watercolor seascape in indigo.', { home, harness: 'codex' }).skills, []);
+});
+
+test('resolver ignores common prompt filler and generic action words', () => {
+  const root = temp();
+  createSkill(root, 'code-review', 'code-review', 'Review TypeScript and code for edge cases, bugs, and small fixes.');
+  createSkill(root, 'security-review', 'security-review', 'Threat model workflows and identify defensive security checks.');
+  createSkill(root, 'test-design', 'test-design', 'Design boundary and regression tests for software behavior.');
+  const home = join(temp(), 'data');
+  const skills = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills;
+  skills.forEach(skill => trustSkill(skill.id, home));
+  const result = resolveSkills('Review this TypeScript function for edge cases and suggest the smallest fix.', { home });
+  assert.deepEqual(result.skills.map(skill => skill.name), ['code-review']);
+});
+
+test('resolver selects the matching domain fixture without indexed single-word spillover', () => {
+  const root = temp();
+  const skills: [string, string][] = [
+    ['code-review', 'Review TypeScript code for edge cases, bugs, and correctness.'],
+    ['accessibility-design', 'Design accessible user interfaces with keyboard navigation and screen readers.'],
+    ['research-planning', 'Plan research briefs comparing primary sources, evidence, and citations.'],
+    ['security-review', 'Threat model password reset workflows, abuse cases, and defensive checks.'],
+    ['technical-writing', 'Write technical documentation, README outlines, and migration checklists.'],
+    ['test-design', 'Design boundary and regression tests for software behavior and command-line arguments.'],
+    ['database-search', 'Explain SQLite FTS5 full-text search and local indexing tradeoffs.'],
+    ['refactoring', 'Refactor parsers; separate validation from writes and reduce coupling.']
+  ];
+  for (const [name, description] of skills) createSkill(root, name, name, description);
+  const home = join(temp(), 'data');
+  importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills.forEach(skill => trustSkill(skill.id, home));
+  const prompts: [string, string][] = [
+    ['Review this TypeScript function for edge cases and suggest a fix.', 'code-review'],
+    ['Draft an accessible settings checklist with keyboard navigation and screen readers.', 'accessibility-design'],
+    ['Plan research using primary sources, evidence comparison, and citations.', 'research-planning'],
+    ['Create a threat model for a password reset flow and list defensive checks.', 'security-review'],
+    ['Write a README outline for a command-line tool.', 'technical-writing'],
+    ['Design boundary tests for command-line arguments.', 'test-design'],
+    ['Explain SQLite FTS5 tradeoffs for local search.', 'database-search'],
+    ['Plan a refactor for a parser that validates paths before writing records.', 'refactoring']
+  ];
+  for (const [prompt, expected] of prompts) assert.deepEqual(resolveSkills(prompt, { home }).skills.map(skill => skill.name), [expected]);
+  assert.deepEqual(resolveSkills('Tell me one brief, family-friendly joke.', { home }).skills, []);
 });
 
 test('resolver loads declared dependencies, detects cycles, and deduplicates same-name variants', () => {
@@ -182,7 +262,7 @@ test('static review groups recommend but do not approve, and group approval is c
   const root = temp();
   createSkill(root, 'review-target', 'review-target', 'Review a task.');
   const home = join(temp(), 'data');
-  const item = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  const item = importSkills(scanSkills(root, [{ path: root, harness: 'Codex / shared Agent Skills' }]), home).skills[0]!;
   const report = reviewReport(home);
   const group = report.groups.find(row => row.skills.some(skill => skill.id === item.id))!;
   assert.equal(group.runtimeTrusted, 0);
@@ -190,22 +270,35 @@ test('static review groups recommend but do not approve, and group approval is c
   assert.equal(reviewReport(home).groups.find(row => row.id === group.id)?.runtimeTrusted, 1);
   const registry = readRegistry(home);
   assert.equal(registry.skills[0]?.syncApprovalHash, undefined);
+  const unknown = join(temp(), 'unknown');
+  createSkill(unknown, 'unknown-source', 'unknown-source', 'An unknown-source package.');
+  const unknownSkill = importSkills(scanSkills(unknown, [{ path: unknown, harness: 'fixture' }]), home).skills.at(-1)!;
+  const unknownGroup = reviewReport(home).groups.find(row => row.skills.some(skill => skill.id === unknownSkill.id))!;
+  assert.throws(() => approveReviewGroup(unknownGroup.id, 'runtime', home), /not eligible for batch runtime trust/);
 });
 
 test('Codex consolidation proposes only verified user copies and preserves plugin and project skills', () => {
   const root = temp();
   const source = createSkill(root, 'managed-copy', 'managed-copy', 'Managed package.');
   const home = join(temp(), 'data');
-  importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home);
+  const imported = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
   const native = [
     { name: 'managed-copy', path: join(source, 'SKILL.md'), scope: 'user', enabled: true },
+    { name: 'skill-manager', path: '/home/user/.agents/skills/skill-manager/SKILL.md', scope: 'user', enabled: true },
     { name: 'plugin-skill', path: '/plugins/cache/plugin/SKILL.md', scope: 'user', enabled: true, pluginId: 'plugin' },
     { name: 'project-skill', path: '/project/.agents/skills/project-skill/SKILL.md', scope: 'project', enabled: true }
   ];
-  const plan = codexConsolidationPlan(native, '/project', home);
+  assert.equal(codexConsolidationPlan(native, '/project', home)[0]?.reason, 'Matching central package is not runtime-trusted.');
+  trustSkill(imported.id, home);
+  let plan = codexConsolidationPlan(native, '/project', home);
   assert.equal(plan[0]?.action, 'disable');
-  assert.equal(plan[1]?.action, 'keep');
+  assert.equal(plan[1]?.reason, 'The Skill-Manager gateway is always kept.');
   assert.equal(plan[2]?.action, 'keep');
+  assert.equal(plan[3]?.action, 'keep');
+  writeFileSync(join(source, 'SKILL.md'), '---\nname: managed-copy\ndescription: Changed native copy.\n---\n');
+  plan = codexConsolidationPlan(native, '/project', home);
+  assert.equal(plan[0]?.action, 'keep');
+  assert.match(plan[0]?.reason ?? '', /does not exactly match/);
 });
 
 test('resolver caps selection at five and skips the Skill-Manager gateway package', () => {
@@ -234,16 +327,65 @@ test('dependency and parent selection rolls back when their combined context exc
   assert.ok(dependency.endsWith('small-reference'));
 });
 
+test('dependency closures cannot exceed the candidate limit', () => {
+  const root = temp();
+  const skills = [] as string[];
+  for (let index = 0; index < 6; index++) {
+    const directory = `chain-${index}`;
+    const name = `chain-${index}`;
+    const description = index === 0 ? 'Run a violet deployment workflow.' : `Reference fragment ${index}.`;
+    const skillPath = createSkill(root, directory, name, description);
+    skills.push(skillPath);
+    if (index < 5) writeFileSync(join(skillPath, 'SKILL.md'), `---\nname: ${name}\ndescription: ${description}\ndependencies:\n  - chain-${index + 1}\n---\n\n# ${name}\n`);
+  }
+  const home = join(temp(), 'data');
+  const imported = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills;
+  imported.forEach(skill => trustSkill(skill.id, home));
+  assert.deepEqual(resolveSkills('violet deployment workflow', { home, maxCandidates: 1 }).skills, []);
+  assert.deepEqual(resolveSkills('violet deployment workflow', { home, maxCandidates: 5 }).skills, []);
+  assert.equal(skills.length, 6);
+});
+
 test('gateway installation is idempotent and disconnect removes only its managed block', () => {
   const path = join(temp(), '.codex', 'AGENTS.md');
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, 'Personal Codex instructions.\n');
+  const hooksPath = join(dirname(path), 'hooks.json');
+  writeFileSync(hooksPath, JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'personal-hook' }] }] } }));
   connectCodex(path); connectCodex(path);
   assert.equal(codexGatewayConnected(path), true);
+  assert.equal(codexPromptHookConnected(hooksPath), true);
   assert.equal((readFileSync(path, 'utf8').match(/skill-manager:begin/g) ?? []).length, 1);
+  assert.equal(JSON.parse(readFileSync(hooksPath, 'utf8')).hooks.UserPromptSubmit.length, 1);
   disconnectCodex(path);
   assert.equal(readFileSync(path, 'utf8'), 'Personal Codex instructions.\n');
+  assert.deepEqual(JSON.parse(readFileSync(hooksPath, 'utf8')).hooks, { SessionStart: [{ hooks: [{ type: 'command', command: 'personal-hook' }] }] });
   assert.equal(codexGatewayConnected(path), false);
+  assert.equal(codexPromptHookConnected(hooksPath), false);
+});
+
+test('Codex home override is used for the native user configuration root', () => {
+  const previous = process.env.CODEX_HOME;
+  const root = temp();
+  process.env.CODEX_HOME = root;
+  try { assert.equal(codexHome(), root); }
+  finally { if (previous === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = previous; }
+});
+
+test('prompt hook skips short conversation and returns only trusted relevant instructions', () => {
+  assert.equal(isSubstantialPrompt('What is the capital of Japan?'), false);
+  assert.equal(isSubstantialPrompt('Tell me a brief family-friendly joke.'), false);
+  assert.equal(isSubstantialPrompt('Draft a concise design checklist for an accessible settings panel.'), true);
+  const root = temp();
+  createSkill(root, 'accessible-settings', 'accessible-settings', 'Design and test accessible settings panels with keyboard navigation.');
+  const home = join(temp(), 'data');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  assert.equal(resolvePromptContext('Draft a checklist for accessible settings panels with keyboard navigation.', home), null);
+  trustSkill(skill.id, home);
+  const result = resolvePromptContext('Draft a checklist for accessible settings panels with keyboard navigation.', home);
+  assert.deepEqual(result?.selected, [skill.id]);
+  assert.match(result?.context ?? '', /accessible settings/i);
+  assert.equal(resolvePromptContext('What is the capital of Japan?', home), null);
 });
 
 test('static review flags prompt injection and destructive instructions without executing resources', () => {
@@ -281,4 +423,18 @@ test('portable restoration verifies hashes, is idempotent, and preserves a damag
   assert.equal(restorePortablePackage(portable, repository, home), true);
   assert.equal(readFileSync(restoredFile, 'utf8').includes('Portable skill instructions.'), true);
   assert.equal(readdirSync(join(home, 'backups')).length, 1);
+});
+
+test('porcelain v1 NUL parsing preserves the leading status column and paths with spaces', () => {
+  const output = porcelainPaths(' M library/manifest.json\0?? library/skills/one file/SKILL.md\0');
+  assert.deepEqual(output, ['library/manifest.json', 'library/skills/one file/SKILL.md']);
+  assert.throws(() => porcelainPaths(' M'), /Invalid NUL-delimited Git status record/);
+});
+
+test('portable manifest merging retains remote packages and rejects same-id conflicts', () => {
+  const entry = (name: string, marker: string) => ({ id: `${name}--${marker.repeat(16)}`, name, description: `${name} package`, sha256: marker.repeat(64), files: [{ path: 'SKILL.md', sha256: 'b'.repeat(64), size: 10 }] });
+  const local = entry('local', 'a');
+  const remote = entry('remote', 'b');
+  assert.deepEqual(mergePortablePackages([remote], [local]).map(item => item.id), [local.id, remote.id].sort((a, b) => a.localeCompare(b)));
+  assert.throws(() => mergePortablePackages([local], [{ ...local, description: 'changed' }]), /Conflicting portable package metadata/);
 });

@@ -7,20 +7,16 @@ skill-manager resolve "task description" --json
 skill-manager resolve "task description" --harness codex --budget 6000
 ```
 
-The output includes each selected package ID, relevance score, reasons, estimated instruction tokens, declared dependency IDs, and supporting resource paths. Default selection is at most five packages. An empty selection is valid.
+The output lists package IDs, scores, match reasons, estimated instruction tokens, dependencies and supporting resource paths. Resolution may return no skills. Selection is capped at five packages.
 
 ## Ranking and safety
 
-The local resolver uses FTS5 over names, descriptions and indexed package resources, plus exact name matches, partial name matches, and token overlap with descriptions. Harness provenance gives a small compatibility adjustment. Same-name variants are reduced to the best ranked package. No remote model, embedding service, API key or vector store is required.
+The deterministic local resolver combines name and description matches with FTS5 evidence from package text. Common prompt filler and action words are ignored. A candidate needs a meaningful name or description match; package-text search and harness provenance only adjust ranking and cannot select an otherwise unrelated skill. Weaker matches below 30% of the strongest candidate are dropped.
 
-Only packages whose runtime trust is `trusted`, whose trust hash matches the registry hash, and whose current files pass integrity verification can be selected. Quarantined and untrusted packages are omitted. The `skill-manager` gateway package is never imported into or resolved from its own library.
+Same-name variants are reduced to the best ranked package. Declared dependencies may be package IDs or names. Cycles are rejected, and a candidate is rolled back if its dependency closure exceeds either the token budget or five-package limit.
 
-Declared dependencies can be listed as `dependencies` in YAML frontmatter or `metadata.dependencies`. Dependencies may be package IDs or names. Resolution tracks visited IDs, rejects cycles, and rolls back a candidate if its dependency closure cannot fit the context budget or five-package limit.
+Only packages with runtime trust set to `trusted`, a matching trust hash, and current package integrity can be selected. Untrusted and quarantined packages are omitted. The Skill-Manager gateway package is excluded from its own results. Estimated tokens are based on `SKILL.md` bytes divided by four; supporting resources are listed but loaded only when requested by the caller.
 
-Token estimates use the registered size of `SKILL.md` divided by four and rounded up. Supporting resources are listed but not charged until a caller chooses to load them. This is a planning estimate, not model tokenizer accounting.
+## Limits and measurements
 
-## Limits
-
-Ranking is lexical and deterministic. It does not infer intent semantically and can miss a useful package whose wording differs from the task. The resolver avoids filling unused slots with low-scoring candidates.
-
-On the current 1,610-package local registry, 30 local resolver runs measured 22.79 ms median and 31.34 ms p95. No results were selected because all packages remain runtime-untrusted. Estimates cover only `SKILL.md`; they do not measure actual tokenizer usage or dynamically read resources.
+Ranking is lexical, not semantic. The fixed low-signal list and 30% relative-score threshold can miss a useful skill when its description uses different wording. The 20-prompt synthetic fixture evaluation measured 10.6 ms median and 12.19 ms p95 resolver latency. The real personal registry currently has no runtime-trusted packages, so ordinary resolution against that library returns no skills until an owner approves them.

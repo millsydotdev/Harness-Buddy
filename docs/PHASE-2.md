@@ -1,4 +1,6 @@
-# Phase 2: automatic skill runtime
+# Phase 2: automatic skill runtime (historical baseline)
+
+Phase 3 supersedes the operational status and benchmark conclusions below; this page preserves the original baseline for comparison.
 
 ## Delivered in this branch
 

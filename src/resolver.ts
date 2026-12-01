@@ -6,6 +6,8 @@ export type ResolveOptions = { harness?: string; budget?: number; maxCandidates?
 export type ResolvedSkill = { id: string; name: string; score: number; estimatedTokens: number; reasons: string[]; dependencies: string[]; resourcePaths: string[] };
 
 const tokens = (value: string): string[] => [...new Set((value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter(word => word.length > 1))];
+const lowSignal = new Set('a an and are as at be been being by can could did do does for from had has have how i if in into is it its may might no not of on or our please should that the their them then there these this those to we what when where which who why will with would you your review draft plan create write writes writing written design test audit analyze analyse compare implement debug refactor explain summarize summarise research investigate outline build document secure improve suggest recommend check code small identify concise checklist cases reviewed command line data flow local reduce user brief'.split(' '));
+const matches = (left: string, right: string): boolean => left === right || (left.length >= 4 && right.length >= 4 && (left.startsWith(right) || right.startsWith(left)));
 const contextCost = (skill: ReturnType<typeof trustedSkill>): number => Math.max(1, Math.ceil(skill.skill.files.reduce((sum, file) => sum + (file.path === 'SKILL.md' ? file.size : 0), 0) / 4));
 
 export function resolveSkills(task: string, options: ResolveOptions = {}): { task: string; harness: string; budget: number; estimatedTokens: number; latencyMs: number; skills: ResolvedSkill[] } {
@@ -17,22 +19,25 @@ export function resolveSkills(task: string, options: ResolveOptions = {}): { tas
   if (options.maxCandidates !== undefined && (!Number.isSafeInteger(options.maxCandidates) || options.maxCandidates < 1)) throw new Error('Candidate limit must be a positive integer.');
   const budget = options.budget ?? 6000;
   const maxCandidates = options.maxCandidates === undefined ? 5 : Math.max(1, Math.min(Math.floor(options.maxCandidates), 5));
-  const terms = tokens(task);
-  const indexed = new Set(searchIndex(task, 100, home).map(hit => hit.id));
+  const terms = tokens(task).filter(term => !lowSignal.has(term));
+  const indexed = new Set(terms.length ? searchIndex(terms.join(' '), 100, home).map(hit => hit.id) : []);
   const records = readRegistry(home).skills;
   const scored = records.filter(skill => skill.name !== 'skill-manager' && skill.runtimeTrust === 'trusted' && skill.trustHash === skill.sha256)
     .map(skill => {
       const nameTokens = tokens(skill.name);
       const descriptionTokens = tokens(skill.description);
-      const overlapName = terms.filter(term => nameTokens.some(value => value === term || value.includes(term) || term.includes(value)));
-      const overlapDescription = terms.filter(term => descriptionTokens.some(value => value === term || value.includes(term) || term.includes(value)));
+      const overlapName = terms.filter(term => nameTokens.some(value => matches(value, term)));
+      const overlapDescription = terms.filter(term => descriptionTokens.some(value => matches(value, term)));
       const exact = task.toLowerCase().includes(skill.name.replaceAll('-', ' ')) || task.toLowerCase().includes(skill.name);
-      const score = (exact ? 100 : 0) + overlapName.length * 12 + overlapDescription.length * 5 + (indexed.has(skill.id) ? 8 : 0) + (skill.sources.some(source => source.harness.toLowerCase().includes(harness.toLowerCase())) ? 2 : 0);
+      const relevance = (exact ? 100 : 0) + overlapName.length * 12 + overlapDescription.length * 10;
+      const score = relevance + (indexed.has(skill.id) ? 3 : 0) + (relevance > 0 && skill.sources.some(source => source.harness.toLowerCase().includes(harness.toLowerCase())) ? 2 : 0);
       const reasons = [...(exact ? ['Exact skill name match.'] : []), ...(overlapName.length ? [`Name matches: ${overlapName.join(', ')}.`] : []), ...(overlapDescription.length ? [`Description matches: ${overlapDescription.join(', ')}.`] : []), ...(indexed.has(skill.id) ? ['Full package text matches the task.'] : [])];
-      return { skill, score, reasons };
-    }).filter(item => item.score > 0).sort((a, b) => b.score - a.score || a.skill.name.localeCompare(b.skill.name) || a.skill.id.localeCompare(b.skill.id));
+      return { skill, score, relevance, reasons };
+    }).filter(item => item.relevance >= 10).sort((a, b) => b.score - a.score || a.skill.name.localeCompare(b.skill.name) || a.skill.id.localeCompare(b.skill.id));
+  // shortcut: candidates below 30% of the strongest match are dropped; change this only if measured false negatives justify it.
+  const minimumScore = (scored[0]?.score ?? 0) * 0.3;
   const bestByName = new Map<string, typeof scored[number]>();
-  for (const item of scored) if (!bestByName.has(item.skill.name)) bestByName.set(item.skill.name, item);
+  for (const item of scored) if (item.score >= minimumScore && !bestByName.has(item.skill.name)) bestByName.set(item.skill.name, item);
 
   const selected: ResolvedSkill[] = [];
   const visiting = new Set<string>();
@@ -54,7 +59,7 @@ export function resolveSkills(task: string, options: ResolveOptions = {}): { tas
     }
     visiting.delete(id);
     const cost = contextCost(skill);
-    if (estimatedTokens + cost > budget) { rollback(); return false; }
+    if (selected.length >= maxCandidates || estimatedTokens + cost > budget) { rollback(); return false; }
     estimatedTokens += cost;
     selected.push({ id, name: skill.skill.name, score, estimatedTokens: cost, reasons: required ? [...reasons, 'Loaded as a declared dependency.'] : reasons, dependencies: dependencyIds, resourcePaths: skill.resources });
     return true;

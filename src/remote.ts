@@ -7,27 +7,45 @@ import { getSkill } from './skills.js';
 import type { SkillRecord } from './types.js';
 
 const repository = (): string => process.env.SKILL_MANAGER_GITHUB_REPOSITORY ?? 'millsydotdev/Skill-Manager';
-function verifyRepository(): { name: string; url: string; visibility: string } {
+const repositoryBranch = (): string => process.env.SKILL_MANAGER_GITHUB_BRANCH ?? 'skill-library';
+function verifyRepository(): { name: string; url: string; visibility: string; defaultBranch: string } {
   const name = repository();
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(name)) throw new Error('Invalid configured GitHub repository.');
-  const result = JSON.parse(execFileSync('gh', ['repo', 'view', name, '--json', 'nameWithOwner,url,visibility'], { encoding: 'utf8' })) as { nameWithOwner: string; url: string; visibility: string };
+  const result = JSON.parse(execFileSync('gh', ['repo', 'view', name, '--json', 'nameWithOwner,url,visibility,defaultBranchRef'], { encoding: 'utf8' })) as { nameWithOwner: string; url: string; visibility: string; defaultBranchRef?: { name?: string } };
   if (result.nameWithOwner.toLowerCase() !== name.toLowerCase() || result.visibility !== 'PRIVATE') throw new Error('Sync stopped: canonical repository identity or private visibility check failed.');
-  return { name: result.nameWithOwner, url: result.url, visibility: result.visibility };
+  const branch = repositoryBranch();
+  if (!branch || execFileSync('git', ['check-ref-format', '--branch', branch], { encoding: 'utf8' }).trim() !== branch) throw new Error('Invalid configured GitHub library branch.');
+  return { name: result.nameWithOwner, url: result.url, visibility: result.visibility, defaultBranch: result.defaultBranchRef?.name ?? 'main' };
 }
 
-function repositoryRoot(): string {
+function repositoryRoot(remote: ReturnType<typeof verifyRepository>): string {
   const configured = process.env.SKILL_MANAGER_REPOSITORY_PATH;
-  const candidates = [configured, process.cwd(), join(dataHome(), 'repository')].filter((value): value is string => Boolean(value));
-  for (const candidate of candidates) try {
-    const root = realpathSync(execFileSync('git', ['-C', candidate, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim());
+  const target = configured ?? join(dataHome(), 'repository');
+  if (existsSync(target)) {
+    const root = realpathSync(execFileSync('git', ['-C', target, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim());
     const remote = execFileSync('git', ['-C', root, 'remote', 'get-url', 'origin'], { encoding: 'utf8' }).trim();
     const match = remote.match(/github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?$/i);
-    if (match?.[1]?.toLowerCase() === repository().toLowerCase()) return root;
-  } catch { /* Try the configured checkout candidates. */ }
-  const target = join(dataHome(), 'repository');
+    if (match?.[1]?.toLowerCase() !== repository().toLowerCase()) throw new Error('Configured sync checkout points at a different repository.');
+    const current = realpathSync(process.cwd());
+    if (root === current) throw new Error('Library sync requires its dedicated checkout; it cannot use the current working repository.');
+    return root;
+  }
   mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
-  execFileSync('gh', ['repo', 'clone', repository(), target], { stdio: 'ignore', timeout: 120_000 });
+  execFileSync('gh', ['repo', 'clone', remote.name, target, '--', '--branch', remote.defaultBranch], { stdio: 'ignore', timeout: 120_000 });
   return realpathSync(target);
+}
+
+function checkoutLibraryBranch(root: string, remote: ReturnType<typeof verifyRepository>): void {
+  const branch = repositoryBranch();
+  const dirty = execFileSync('git', ['-C', root, 'status', '--porcelain=v1', '-z'], { encoding: 'utf8' });
+  if (dirty) throw new Error('Sync stopped because the dedicated library checkout has local changes.');
+  execFileSync('git', ['-C', root, 'fetch', 'origin'], { stdio: 'ignore', timeout: 120_000 });
+  const remoteBranch = execFileSync('git', ['-C', root, 'branch', '--list', `--remotes`, `origin/${branch}`], { encoding: 'utf8' }).trim();
+  const localBranch = execFileSync('git', ['-C', root, 'branch', '--list', branch], { encoding: 'utf8' }).trim();
+  if (!localBranch) {
+    execFileSync('git', ['-C', root, 'switch', '--create', branch, '--track', remoteBranch ? `origin/${branch}` : `origin/${remote.defaultBranch}`], { stdio: 'ignore' });
+  } else execFileSync('git', ['-C', root, 'switch', branch], { stdio: 'ignore' });
+  if (remoteBranch) execFileSync('git', ['-C', root, 'pull', '--ff-only', 'origin', branch], { stdio: 'ignore', timeout: 120_000 });
 }
 
 function safePath(root: string, target: string): void {
@@ -65,6 +83,23 @@ function matchesPortablePackage(packagePath: string, portable: PortablePackage):
 }
 
 type PortablePackage = { id: string; name: string; description: string; sha256: string; files: SkillRecord['files'] };
+export function mergePortablePackages(remotePackages: unknown[], localPackages: PortablePackage[]): PortablePackage[] {
+  const merged = new Map<string, PortablePackage>();
+  for (const value of [...remotePackages, ...localPackages]) {
+    validatePortablePackage(value);
+    const existing = merged.get(value.id);
+    if (existing && JSON.stringify(existing) !== JSON.stringify(value)) throw new Error(`Conflicting portable package metadata for ${value.id}.`);
+    merged.set(value.id, value);
+  }
+  return [...merged.values()].sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+}
+export function porcelainPaths(output: string): string[] {
+  return output.split('\0').filter(Boolean).map(record => {
+    if (record.length < 4 || record[2] !== ' ') throw new Error('Invalid NUL-delimited Git status record.');
+    return record.slice(3);
+  });
+}
+
 function validatePortablePackage(value: unknown): asserts value is PortablePackage {
   if (!value || typeof value !== 'object') throw new Error('Invalid portable skill entry.');
   const skill = value as Partial<PortablePackage>;
@@ -82,18 +117,19 @@ function approvedPackages(): PortablePackage[] {
     .map(skill => { getSkill(skill.id); return { id: skill.id, name: skill.name, description: skill.description, sha256: skill.sha256, files: skill.files }; });
 }
 
-export function syncDryRun(): { repository: { name: string; url: string; visibility: string }; approved: number; pendingReview: number; packages: { id: string; name: string; files: number }[]; action: 'dry-run' } {
+export function syncDryRun(): { repository: { name: string; url: string; visibility: string }; branch: string; approved: number; pendingReview: number; packages: { id: string; name: string; files: number }[]; action: 'dry-run' } {
   const remote = verifyRepository();
   const registry = readRegistry();
   const packages = approvedPackages();
-  return { repository: remote, approved: packages.length, pendingReview: registry.skills.length - packages.length, packages: packages.map(skill => ({ id: skill.id, name: skill.name, files: skill.files.length })), action: 'dry-run' };
+  return { repository: remote, branch: repositoryBranch(), approved: packages.length, pendingReview: registry.skills.length - packages.length, packages: packages.map(skill => ({ id: skill.id, name: skill.name, files: skill.files.length })), action: 'dry-run' };
 }
 
 export function syncPush(): { repository: string; branch: string; synced: number; files: number; pushed: boolean } {
   const remote = verifyRepository();
   const packages = approvedPackages();
-  if (!packages.length) return { repository: remote.name, branch: '', synced: 0, files: 0, pushed: false };
-  const root = repositoryRoot();
+  if (!packages.length) return { repository: remote.name, branch: repositoryBranch(), synced: 0, files: 0, pushed: false };
+  const root = repositoryRoot(remote);
+  checkoutLibraryBranch(root, remote);
   const stagedBefore = execFileSync('git', ['-C', root, 'diff', '--cached', '--name-only'], { encoding: 'utf8' }).trim();
   if (stagedBefore) throw new Error('Sync stopped because unrelated files are already staged.');
   const destinationRoot = join(root, 'library', 'skills');
@@ -113,7 +149,24 @@ export function syncPush(): { repository: string; branch: string; synced: number
   }
   const manifestPath = join(root, 'library', 'manifest.json');
   safePath(root, manifestPath);
-  const manifestContent = `${JSON.stringify({ version: 1, repository: remote.name, packages }, null, 2)}\n`;
+  let remotePackages: unknown[] = [];
+  if (existsSync(manifestPath)) {
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { version: number; repository: string; packages: unknown };
+    if (manifest.version !== 1 || typeof manifest.repository !== 'string' || manifest.repository.toLowerCase() !== remote.name.toLowerCase() || !Array.isArray(manifest.packages)) throw new Error('Sync stopped because the existing portable manifest is invalid.');
+    remotePackages = manifest.packages;
+    for (const pkg of remotePackages) {
+      validatePortablePackage(pkg);
+      const rootPath = join(root, 'library', 'skills', pkg.id, pkg.name);
+      for (const file of pkg.files) {
+        safePath(root, join(rootPath, file.path));
+        const bytes = readFileSync(join(rootPath, file.path));
+        if (bytes.byteLength !== file.size || createHash('sha256').update(bytes).digest('hex') !== file.sha256) throw new Error(`Existing repository package failed hash verification: ${pkg.id}/${file.path}`);
+      }
+      if (createHash('sha256').update(pkg.files.map(file => `${file.path}\0${file.sha256}\0${file.size}`).join('\n')).digest('hex') !== pkg.sha256) throw new Error(`Existing repository package tree hash failed: ${pkg.id}`);
+    }
+  }
+  const merged = mergePortablePackages(remotePackages, packages);
+  const manifestContent = `${JSON.stringify({ version: 1, repository: remote.name, packages: merged }, null, 2)}\n`;
   if (existsSync(manifestPath)) {
     const staged = execFileSync('git', ['-C', root, 'status', '--porcelain', '--', 'library/manifest.json'], { encoding: 'utf8' }).trim();
     if (staged) throw new Error('Sync stopped because the portable manifest has local changes.');
@@ -122,16 +175,16 @@ export function syncPush(): { repository: string; branch: string; synced: number
   }
   writeFileSync(manifestPath, manifestContent);
   allowed.push('library/manifest.json');
-  const status = execFileSync('git', ['-C', root, 'status', '--porcelain', '--untracked-files=all'], { encoding: 'utf8' }).trim().split('\n').filter(Boolean);
+  const status = porcelainPaths(execFileSync('git', ['-C', root, 'status', '--porcelain=v1', '-z', '--untracked-files=all'], { encoding: 'utf8' }));
   const allowedSet = new Set(allowed);
-  if (status.some(line => !allowedSet.has(line.slice(3)))) throw new Error('Sync stopped because unrelated or unapproved working-tree changes exist.');
+  if (status.some(path => !allowedSet.has(path))) throw new Error('Sync stopped because unrelated or unapproved working-tree changes exist.');
   for (let offset = 0; offset < allowed.length; offset += 100) execFileSync('git', ['-C', root, 'add', '--force', '--', ...allowed.slice(offset, offset + 100)], { stdio: 'ignore' });
   const staged = execFileSync('git', ['-C', root, 'diff', '--cached', '--name-only'], { encoding: 'utf8' }).trim().split('\n').filter(Boolean);
   if (staged.some(path => !allowedSet.has(path))) throw new Error('Sync stopped because unrelated or unapproved files became staged.');
   const changes = execFileSync('git', ['-C', root, 'diff', '--cached', '--name-only'], { encoding: 'utf8' }).trim();
   if (!changes) return { repository: remote.name, branch: execFileSync('git', ['-C', root, 'branch', '--show-current'], { encoding: 'utf8' }).trim(), synced: packages.length, files: 0, pushed: false };
   execFileSync('git', ['-C', root, 'commit', '-m', 'Sync approved skill library'], { stdio: 'ignore' });
-  execFileSync('git', ['-C', root, 'push', 'origin', 'HEAD'], { stdio: 'inherit' });
+  execFileSync('git', ['-C', root, 'push', 'origin', `HEAD:refs/heads/${repositoryBranch()}`], { stdio: 'inherit' });
   return { repository: remote.name, branch: execFileSync('git', ['-C', root, 'branch', '--show-current'], { encoding: 'utf8' }).trim(), synced: packages.length, files: staged.length, pushed: true };
 }
 
@@ -175,10 +228,10 @@ export function restorePortablePackage(portable: PortablePackage, root: string, 
 
 export function syncPull(): { repository: string; restored: number; skipped: number } {
   const remote = verifyRepository();
-  const root = repositoryRoot();
+  const root = repositoryRoot(remote);
+  checkoutLibraryBranch(root, remote);
   const status = execFileSync('git', ['-C', root, 'status', '--porcelain'], { encoding: 'utf8' }).trim();
   if (status) throw new Error('Pull stopped because the configured repository checkout has local changes.');
-  execFileSync('git', ['-C', root, 'pull', '--ff-only'], { stdio: 'ignore' });
   const manifestPath = join(root, 'library', 'manifest.json');
   if (!existsSync(manifestPath)) throw new Error('Private repository has no portable skill manifest.');
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { version: number; repository: string; packages: PortablePackage[] };

@@ -132,6 +132,13 @@ function packageFiles(skillDir: string): { files: SkillFile[]; secret: boolean }
   return { files: found, secret };
 }
 
+export function packageMatches(path: string, expected: SkillFile[], sha256: string): boolean {
+  try {
+    const current = packageFiles(path);
+    return !current.secret && JSON.stringify(current.files) === JSON.stringify(expected) && hash(current.files.map(file => `${file.path}\0${file.sha256}\0${file.size}`).join('\n')) === sha256;
+  } catch { return false; }
+}
+
 export function scanSkills(cwd = process.cwd(), rootOverrides?: { path: string; harness: string }[]): ScanResult {
   const roots = rootOverrides ?? rootsForScan(cwd);
   const skills: DiscoveredSkill[] = [];

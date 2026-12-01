@@ -1,19 +1,35 @@
 # Trust review
 
-Imported packages begin with four independent facts: imported, integrity-checkable, runtime-untrusted, and not approved for private sync. The registry stores runtime trust and sync approval separately, each tied to the current package hash. A changed package no longer matches its previous approval.
+The registry separates package integrity, local runtime trust, quarantine and GitHub sync approval. Trust and sync approval are bound to the package hash. A content change invalidates the corresponding approval.
 
-## Static checks
+## Static review
 
-`skill-manager review report` examines instructions and supporting files as text. Checks flag credential patterns, destructive shell commands, network access, prompt-injection phrases, shell/script execution, unknown licensing, and project-specific provenance. It never runs imported scripts.
+`skill-manager review report` analyzes package text without running imported scripts. It reports credential-like material, prompt-injection phrases, sensitive local paths, destructive commands, dependency manifests, license signals, project-specific origin, executable resources, provenance class and local-runtime eligibility. Ordinary documentation URLs and code examples do not by themselves raise security findings.
 
-The report groups by source harness and risk, and gives each group a short ID derived from package IDs and content hashes. It recommends review work; it does not approve packages. Use `skill-manager review group <group-id> --trust` for runtime trust or `--sync` for GitHub approval. These approvals are separate. A stale group ID must be regenerated after package contents change.
+Review groups count each package once. They recommend work but do not grant trust. Group runtime trust is limited to eligible, non-high-risk packages; group sync approval requires a permissive license and known provenance. Unknown or restrictive licenses stay out of batch sync approval. Individual approvals remain explicit and hash-bound.
 
-Individual controls are `review <skill-id> --trust`, `--approve`, and `--quarantine`. `get` also verifies package integrity before returning content. Runtime loading requires trust; sync requires a matching sync approval hash and private repository verification.
+## Current local inventory
+
+The Phase 3 static pass analyzed 1,610 unique packages in 33 groups:
+
+| Measure | Count |
+|---|---:|
+| Critical risk | 0 |
+| High risk | 22 |
+| Medium risk | 11 |
+| Low risk | 1,577 |
+| Documentation-only, with no executable resources | 1,450 |
+| Packages with executable resources | 122 |
+| Locally runtime-eligible candidates | 1,588 |
+| Permissive license signal | 39 |
+| Restrictive license signal | 11 |
+| Unknown license | 1,559 |
+| Other license text | 1 |
+
+All 1,610 packages remain runtime-untrusted; none is quarantined or approved for sync. Static eligibility is a review aid, not proof of safety or authorship. The 22 high-risk packages remain unavailable to runtime resolution unless individually reviewed and explicitly approved. No source path or provenance detail is included in generated repository documentation.
+
+The 25-package pilot request covers development, design, research, testing and documentation. Each candidate is low-risk under these checks, documentation-only and has no executable resources. Most have an unknown-license finding; one has a different, unclassified license text. Their installed-source provenance does not establish author identity. The private owner report contains hashes, findings, source provenance, exact paths and the simulated native consolidation plan. Runtime trust is requested; sync approval is not.
 
 ## Limits
 
-Static patterns can produce false positives and miss indirect or obfuscated behavior. License findings indicate unknown licensing, not a legal conclusion. Review group approval is a human action and must be based on inspecting the listed packages and findings.
-
-## Current library report
-
-The current registry contains 1,610 packages in 21 source/risk groups. Deduplicated by package and assigned its highest detected risk: 0 critical, 47 high, 1,533 medium, and 30 low. These are static pattern classifications, not manual reviews or proof of safety. No packages are runtime-trusted, quarantined, or approved for sync. Existing packages and provenance remain in the local registry.
+Static patterns can miss indirect or obfuscated behavior and do not establish license rights. Unknown license is not a legal conclusion. Inspect the package contents before granting runtime trust. Do not use the static report as a reason to bulk-trust the full library.

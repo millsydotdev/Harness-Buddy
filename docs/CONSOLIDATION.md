@@ -1,11 +1,17 @@
 # Codex skill consolidation
 
-`skill-manager harness consolidate codex --dry-run` lists every native Codex skill with its path, category, current enabled state, proposed action and reason. Categories include user-managed, shared Agent Skills, plugin-owned, project-local and system skills.
+`skill-manager harness consolidate codex --dry-run` lists the native Codex skills, their paths, categories, enabled state, proposed action and reason. It proposes disabling only an enabled user/shared skill whose native file set and content hashes exactly match the central package and whose current package hash is runtime-trusted. The Skill-Manager gateway, plugin-owned skills, project-local skills and system skills are kept.
 
-Only enabled user-managed or shared Agent Skills with an exact source match in the central library and a successful current integrity check are proposed for disabling. Plugin-owned, project-local and system packages are retained. The implementation uses Codex App Server `skills/config/write`; it does not move or delete skill files.
+`--apply` records a transaction-specific, permission-restricted restoration manifest before changing App Server enable flags. The result includes a transaction ID. Roll back that transaction with:
 
-`--apply` writes a permission-restricted restoration manifest before changing any enable flags. `skill-manager harness restore codex` re-enables the previous states from the latest manifest. Setup never applies consolidation.
+```sh
+skill-manager harness restore codex <transaction-id>
+```
 
-The code-level planning algorithm is covered with fixture skills. The real-machine dry run listed 1,251 skills: 841 shared Agent Skills (828 proposed disable, 13 keep), 364 user-managed skills (301 proposed disable, 63 keep), 40 plugin-owned skills (keep), and 6 system skills (keep). Total: 1,129 disable proposals and 122 keeps. No real-machine changes were made.
+Omitting the ID restores the latest transaction. A failed partial apply attempts to restore its own transaction. Package files are never deleted or moved. Other harnesses keep their files and configuration; only Codex enable flags change.
 
-An isolated temporary Codex home verified the actual App Server enable flag cycle for a fixture skill: enabled → disabled → restored (`true → false → true`). It did not run task prompts before and after. The real machine was not changed, as requested; the plan remains unapplied pending explicit approval.
+## Current machine and pilot preview
+
+The real App Server currently reports 1,249 enabled native skills. All central packages are runtime-untrusted, so the current consolidation plan proposes zero disables. No real-machine enable flags were changed.
+
+An isolated preview simulated approval of 25 exact pilot hashes against the live native catalog. It found 25 native matches: 23 enabled shared-skill copies with identical content are possible disables, while two plugin-owned copies are kept. The 23 possible disables and two keeps are recorded with their full native paths in the private owner approval report. The preview changed neither the real registry nor App Server settings. Re-run a fresh dry run after any owner approvals and review the exact paths before applying.
