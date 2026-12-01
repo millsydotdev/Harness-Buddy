@@ -140,8 +140,12 @@ export function recordHookActivity(activity: HookActivity, home = dataHome()): v
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(join(home, 'index.sqlite'));
   try {
-    db.exec('PRAGMA busy_timeout = 5000; CREATE TABLE IF NOT EXISTS hook_activity (id INTEGER PRIMARY KEY, invoked_at TEXT NOT NULL, session_hash TEXT, selected TEXT NOT NULL, delivered TEXT NOT NULL, skipped TEXT NOT NULL, estimated_tokens INTEGER NOT NULL, latency_ms REAL NOT NULL, error TEXT, fallback TEXT); CREATE INDEX IF NOT EXISTS hook_activity_session_id ON hook_activity(session_hash, id)');
+    db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS hook_activity (id INTEGER PRIMARY KEY, invoked_at TEXT NOT NULL, session_hash TEXT, selected TEXT NOT NULL, delivered TEXT NOT NULL, skipped TEXT NOT NULL, estimated_tokens INTEGER NOT NULL, latency_ms REAL NOT NULL, error TEXT, fallback TEXT); CREATE INDEX IF NOT EXISTS hook_activity_session_id ON hook_activity(session_hash, id)');
     db.prepare('INSERT INTO hook_activity (invoked_at, session_hash, selected, delivered, skipped, estimated_tokens, latency_ms, error, fallback) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(activity.invokedAt, activity.sessionHash ?? null, JSON.stringify(activity.selected), JSON.stringify(activity.delivered), JSON.stringify(activity.skipped), activity.estimatedTokens, activity.latencyMs, activity.error ?? null, activity.fallback ?? null);
+    db.exec('COMMIT');
+  } catch (error) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw error;
   } finally { db.close(); }
 }
 
