@@ -8,7 +8,7 @@ import { getSkill, importSkills, parseManifest, quarantineSkill, scanSkills, ski
 import { readRegistry, searchIndex } from './store.js';
 import { resolveSkills } from './resolver.js';
 import { approveReviewGroup, reviewReport } from './review.js';
-import { codexConsolidationPlan, codexHome, codexPromptHookConnected, isSubstantialPrompt, resolvePromptContext } from './harness.js';
+import { codexConsolidationPlan, codexHome, codexPromptHookConnected, HOOK_CONTEXT_BUDGET, isSubstantialPrompt, resolvePromptContext } from './harness.js';
 import { connectCodex, disconnectCodex, codexGatewayConnected } from './harness.js';
 import { mergePortablePackages, porcelainPaths, pushDestinationsMatch, registerPortablePackage, restorePortablePackage, unpublishedCommitCount } from './remote.js';
 import { codexSandboxOptions, DynamicToolBudget } from './codex.js';
@@ -390,15 +390,16 @@ test('gateway installation is idempotent and disconnect removes only its managed
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, 'Personal Codex instructions.\n');
   const hooksPath = join(dirname(path), 'hooks.json');
-  writeFileSync(hooksPath, JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'personal-hook' }] }] } }));
+  writeFileSync(hooksPath, JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'personal-hook' }] }], UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'personal-prompt-hook' }] }] } }));
   connectCodex(path); connectCodex(path);
   assert.equal(codexGatewayConnected(path), true);
   assert.equal(codexPromptHookConnected(hooksPath), true);
   assert.equal((readFileSync(path, 'utf8').match(/skill-manager:begin/g) ?? []).length, 1);
-  assert.equal(JSON.parse(readFileSync(hooksPath, 'utf8')).hooks.UserPromptSubmit.length, 1);
+  assert.equal(JSON.parse(readFileSync(hooksPath, 'utf8')).hooks.UserPromptSubmit.length, 2);
+  assert.ok(JSON.parse(readFileSync(hooksPath, 'utf8')).hooks.UserPromptSubmit[0].hooks.some((hook: { command: string }) => hook.command === 'personal-prompt-hook'));
   disconnectCodex(path);
   assert.equal(readFileSync(path, 'utf8'), 'Personal Codex instructions.\n');
-  assert.deepEqual(JSON.parse(readFileSync(hooksPath, 'utf8')).hooks, { SessionStart: [{ hooks: [{ type: 'command', command: 'personal-hook' }] }] });
+  assert.deepEqual(JSON.parse(readFileSync(hooksPath, 'utf8')).hooks, { SessionStart: [{ hooks: [{ type: 'command', command: 'personal-hook' }] }], UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'personal-prompt-hook' }] }] });
   assert.equal(codexGatewayConnected(path), false);
   assert.equal(codexPromptHookConnected(hooksPath), false);
 });
@@ -414,6 +415,8 @@ test('Codex home override is used for the native user configuration root', () =>
 test('prompt hook skips short conversation and returns only trusted relevant instructions', () => {
   assert.equal(isSubstantialPrompt('What is the capital of Japan?'), false);
   assert.equal(isSubstantialPrompt('Tell me a brief family-friendly joke.'), false);
+  assert.equal(isSubstantialPrompt('Fix that parser bug.'), true);
+  assert.equal(isSubstantialPrompt('Review '.repeat(20_001)), false);
   assert.equal(isSubstantialPrompt('Draft a concise design checklist for an accessible settings panel.'), true);
   const root = temp();
   createSkill(root, 'accessible-settings', 'accessible-settings', 'Design and test accessible settings panels with keyboard navigation.', { 'references/guide.md': 'Use these accessible settings checks.' });
@@ -428,6 +431,72 @@ test('prompt hook skips short conversation and returns only trusted relevant ins
   assert.match(result?.context ?? '', new RegExp(packagePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.match(result?.context ?? '', new RegExp(join(packagePath, 'references/guide.md').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.equal(resolvePromptContext('What is the capital of Japan?', home), null);
+});
+
+test('prompt hook caps the complete context including excessive supporting-resource paths', () => {
+  const root = temp();
+  const resources = Object.fromEntries(Array.from({ length: 55 }, (_, index) => [`references/${String(index).padStart(3, '0')}-${'a'.repeat(180)}.md`, 'reference']));
+  createSkill(root, 'resource-heavy', 'resource-heavy', 'A workflow for resource metadata limits.', resources);
+  const home = join(temp(), 'data');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(skill.id, home);
+  const result = resolvePromptContext('Use the resource-heavy workflow and inspect its references.', home);
+  assert.equal(result, null);
+  assert.equal(HOOK_CONTEXT_BUDGET, 2000);
+});
+
+test('prompt hook injects each trusted skill once per Codex session', () => {
+  const root = temp();
+  createSkill(root, 'accessible-settings', 'accessible-settings', 'Design accessible settings panels with keyboard navigation.');
+  const home = join(temp(), 'data');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(skill.id, home);
+  const prompt = 'Draft a checklist for accessible settings panels with keyboard navigation.';
+  assert.deepEqual(resolvePromptContext(prompt, home, 'session-a')?.selected, [skill.id]);
+  assert.equal(resolvePromptContext(prompt, home, 'session-a'), null);
+  assert.deepEqual(resolvePromptContext(prompt, home, 'session-b')?.selected, [skill.id]);
+  assert.deepEqual(resolvePromptContext(prompt, home)?.selected, [skill.id]);
+});
+
+test('hook CLI fails open when registry data is corrupt', () => {
+  const home = join(temp(), 'broken-home');
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, 'registry.json'), '{not-json');
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'hook', 'prompt'], {
+    encoding: 'utf8', input: JSON.stringify({ prompt: 'Implement a secure password reset workflow.' }),
+    env: { ...process.env, SKILL_MANAGER_HOME: home }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '');
+});
+
+test('hook CLI fails open when its search index is missing or corrupt', () => {
+  for (const state of ['missing', 'corrupt']) {
+    const home = join(temp(), state);
+    mkdirSync(home, { recursive: true });
+    if (state === 'corrupt') writeFileSync(join(home, 'index.sqlite'), 'not a sqlite database');
+    const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'hook', 'prompt'], {
+      encoding: 'utf8', input: JSON.stringify({ prompt: 'Implement a secure password reset workflow.' }),
+      env: { ...process.env, SKILL_MANAGER_HOME: home }
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, '');
+  }
+});
+
+test('hook CLI fails open when a trusted package changed after approval', () => {
+  const root = temp();
+  const source = createSkill(root, 'parser-workflow', 'parser-workflow', 'Fix parser bugs and review parsing edge cases.');
+  const home = join(temp(), 'modified-home');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(skill.id, home);
+  writeFileSync(join(home, 'library', skill.id, skill.name, 'SKILL.md'), 'tampered instructions');
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'hook', 'prompt'], {
+    encoding: 'utf8', input: JSON.stringify({ prompt: 'Fix parser bugs in this workflow.' }),
+    env: { ...process.env, SKILL_MANAGER_HOME: home }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '');
 });
 
 test('static review flags prompt injection and destructive instructions without executing resources', () => {

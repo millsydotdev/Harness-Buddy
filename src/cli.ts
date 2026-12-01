@@ -148,10 +148,15 @@ async function main(): Promise<void> {
     }
     case 'hook': {
       if (rest[0] !== 'prompt') throw new Error('Usage: skill-manager hook prompt');
-      const payload = JSON.parse(await readStdin()) as { prompt?: unknown };
-      if (typeof payload.prompt !== 'string') throw new Error('Codex hook input has no prompt.');
-      const result = resolvePromptContext(payload.prompt);
-      if (result) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: result.context } }));
+      try {
+        const payload = JSON.parse(await readStdin()) as { prompt?: unknown; session_id?: unknown };
+        if (typeof payload.prompt === 'string') {
+          const result = resolvePromptContext(payload.prompt, undefined, typeof payload.session_id === 'string' ? payload.session_id : undefined);
+          if (result) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: result.context } }));
+        }
+      } catch (error) {
+        if (process.env.SKILL_MANAGER_HOOK_DEBUG) console.error(error);
+      }
       return;
     }
     case 'inspect': {

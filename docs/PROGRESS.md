@@ -61,6 +61,6 @@ The filesystem package library is canonical, with per-file SHA-256 hashes and so
 
 ## Remaining work
 
-Other harnesses remain detected but unsupported. The real Codex consolidation plan remains dry-run only. Imported packages require human review before runtime use or synchronization; no package was automatically approved. Desktop UI remains deferred.
+Other harnesses remain detected but unsupported. The Phase 4 pilot now connects only Codex. Its exact local trust approvals and reversible consolidation are recorded in [Phase 4 results](PHASE-4.md). Desktop UI verification and all other harness integrations remain deferred.
 
-The live static review analyzed 1,610 packages in 21 groups: 0 critical, 47 high, 1,533 medium, 30 low. No package is runtime-trusted or approved for sync. A real-machine consolidation dry run proposes disabling 1,129 skills and keeping 122. An isolated temporary Codex home verified enable → disable → restore, but no real-machine changes or post-consolidation task comparison were made.
+The current static review analyzes 1,610 packages in 33 groups: 0 critical, 22 high, 11 medium, and 1,577 low. The live machine has 25 hash-bound runtime approvals, 0 sync approvals, and 1,226 enabled native skills after disabling 23 exact shared copies. See [trust review](TRUST-REVIEW.md) and [Phase 4 results](PHASE-4.md) for limits and proposed batches.

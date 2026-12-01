@@ -10,8 +10,10 @@ skill-manager harness restore codex <transaction-id>
 
 Omitting the ID restores the latest transaction. A failed partial apply attempts to restore its own transaction. Package files are never deleted or moved. Other harnesses keep their files and configuration; only Codex enable flags change.
 
-## Current machine and pilot preview
+## Phase 4 pilot result
 
-The real App Server currently reports 1,249 enabled native skills. All central packages are runtime-untrusted, so the current consolidation plan proposes zero disables. No real-machine enable flags were changed.
+The App Server reported 1,249 enabled native skills before the pilot and 1,226 afterward. Exactly 25 pilot packages are runtime-trusted by hash. A fresh plan proposed 23 matching shared copies for disable; two plugin-owned copies were kept. No source package was deleted or moved.
 
-An isolated preview simulated approval of 25 exact pilot hashes against the live native catalog. It found 25 native matches: 23 enabled shared-skill copies with identical content are possible disables, while two plugin-owned copies are kept. The 23 possible disables and two keeps are recorded with their full native paths in the private owner approval report. The preview changed neither the real registry nor App Server settings. Re-run a fresh dry run after any owner approvals and review the exact paths before applying.
+The applied transaction is `2026-12-01T22-06-50.338Z-o6k698`. Its private restoration manifest is stored locally. Roll back with `skill-manager harness restore codex 2026-12-01T22-06-50.338Z-o6k698`. The full machine report, paths and package hashes remain private.
+
+See [Phase 4 deployment results](PHASE-4.md) for ordinary-session checks and the proposed full-library batch policy.

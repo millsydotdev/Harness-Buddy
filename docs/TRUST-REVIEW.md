@@ -26,9 +26,9 @@ The Phase 3 static pass analyzed 1,610 unique packages in 33 groups:
 | Unknown license | 1,559 |
 | Other license text | 1 |
 
-All 1,610 packages remain runtime-untrusted; none is quarantined or approved for sync. Static eligibility is a review aid, not proof of safety or authorship. The 22 high-risk packages remain unavailable to runtime resolution unless individually reviewed and explicitly approved. No source path or provenance detail is included in generated repository documentation.
+Twenty-five of the 1,610 packages are runtime-trusted by exact hash for the local pilot; 1,585 remain untrusted. None is quarantined or approved for sync. Static eligibility is a review aid, not proof of safety or authorship. The 22 high-risk packages remain unavailable to runtime resolution unless individually reviewed and explicitly approved. No source path or provenance detail is included in generated repository documentation.
 
-The 25-package pilot request covers development, design, research, testing and documentation. Each candidate is low-risk under these checks, documentation-only and has no executable resources. Most have an unknown-license finding; one has a different, unclassified license text. Their installed-source provenance does not establish author identity. The private owner report contains hashes, findings, source provenance, exact paths and the simulated native consolidation plan. Runtime trust is requested; sync approval is not.
+The 25-package pilot covers development, design, research, testing and documentation. Each candidate is low-risk under these checks, documentation-only and has no executable resources. Most have an unknown-license finding; one has a different, unclassified license text. Their installed-source provenance does not establish author identity. The private owner report contains hashes, findings, source provenance, exact paths and the applied native consolidation plan. Runtime trust is granted for these exact hashes; sync approval is not.
 
 ## Limits
 
