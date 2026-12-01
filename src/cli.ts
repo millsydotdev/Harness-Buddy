@@ -3,9 +3,13 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathS
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { approveSkill, getSkill, importSkills, installSource, parseManifest, registryCounts, scanSkills } from './skills.js';
+import { approveSkill, getSkill, importSkills, installSource, parseManifest, quarantineSkill, registryCounts, scanSkills, trustSkill } from './skills.js';
 import { dataHome, readRegistry, rebuildIndex, searchIndex, writeRegistry } from './store.js';
 import { CodexAdapter } from './codex.js';
+import { resolveSkills } from './resolver.js';
+import { approveReviewGroup, reviewReport } from './review.js';
+import { codexConsolidateApply, codexConsolidationDryRun, connectCodex, disconnectCodex, harnessStatus, restoreCodex, writeReviewSummary } from './harness.js';
+import { syncDryRun, syncPull, syncPush } from './remote.js';
 
 const args = process.argv.slice(2);
 const json = args.includes('--json');
@@ -14,6 +18,22 @@ const [command, ...rest] = positional;
 const home = dataHome();
 
 function output(value: unknown): void { console.log(json ? JSON.stringify(value, null, 2) : typeof value === 'string' ? value : JSON.stringify(value, null, 2)); }
+
+function flagValue(name: string, fallback: string): string {
+  const index = positional.indexOf(name);
+  return index >= 0 ? positional[index + 1] ?? fallback : fallback;
+}
+
+function taskText(values: string[], valueFlags: string[] = [], booleanFlags: string[] = []): string {
+  const result: string[] = [];
+  for (let index = 0; index < values.length; index++) {
+    const value = values[index]!;
+    if (booleanFlags.includes(value)) continue;
+    if (valueFlags.includes(value)) { index++; continue; }
+    result.push(value);
+  }
+  return result.join(' ').trim();
+}
 
 function writeReports(scan: ReturnType<typeof scanSkills>, result?: ReturnType<typeof importSkills>): void {
   const byHarness = new Map<string, number>();
@@ -53,86 +73,15 @@ function validateLibrary(): { valid: number; invalid: { id: string; reason: stri
   return { valid: registry.skills.length - invalid.length, invalid };
 }
 
-function privateRemote(): { remote: string; repository: string } {
-  const remote = execFileSync('git', ['remote', 'get-url', 'origin'], { encoding: 'utf8' }).trim();
-  const match = remote.match(/github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?$/i);
-  if (!match) throw new Error('The origin remote must be a GitHub repository.');
-  const repository = match[1]!;
-  const visibility = execFileSync('gh', ['repo', 'view', repository, '--json', 'visibility', '-q', '.visibility'], { encoding: 'utf8' }).trim();
-  if (visibility !== 'PRIVATE') throw new Error('Sync stopped because the GitHub repository is not private.');
-  return { remote, repository };
-}
-
-function assertNoSymlinks(target: string, root: string): void {
-  const targetPath = resolve(target);
-  const relativePath = relative(root, targetPath);
-  if (relativePath === '..' || relativePath.startsWith(`..${sep}`)) throw new Error('Sync path escapes the repository.');
-  let current = root;
-  for (const part of relativePath.split(sep).filter(Boolean)) {
-    current = join(current, part);
-    try { if (lstatSync(current).isSymbolicLink()) throw new Error(`Sync refuses symbolic links: ${current}`); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-  }
-}
-
-function syncApproved(): { synced: number; skippedForReview: number; pushed: boolean; repository: string } {
-  const { repository } = privateRemote();
-  const repoRoot = realpathSync(execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim());
-  process.chdir(repoRoot);
-  const registry = readRegistry();
-  const approved = registry.skills.filter(skill => !skill.reviewRequired);
-  const destinationRoot = join(repoRoot, 'library', 'skills');
-  assertNoSymlinks(destinationRoot, repoRoot);
-  mkdirSync(destinationRoot, { recursive: true });
-  for (const skill of approved) {
-    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(skill.id)) throw new Error(`Unsafe registry id refused: ${skill.id}`);
-    const target = join(destinationRoot, skill.id, skill.name);
-    const source = join(home, 'library', skill.id, skill.name);
-    assertNoSymlinks(target, repoRoot);
-    if (existsSync(target)) {
-      const tracked = execFileSync('git', ['ls-files', '--', relative(process.cwd(), target)], { encoding: 'utf8' }).trim();
-      if (!tracked) throw new Error(`Sync destination already contains untracked content: ${target}`);
-      const dirty = execFileSync('git', ['status', '--porcelain', '--', relative(process.cwd(), target)], { encoding: 'utf8' }).trim();
-      if (dirty) throw new Error(`Sync destination has local changes: ${target}`);
-    }
-    for (const file of skill.files) {
-      const from = resolve(source, file.path);
-      const to = resolve(target, file.path);
-      if (relative(source, from).startsWith(`..${sep}`) || relative(target, to).startsWith(`..${sep}`)) throw new Error(`Unsafe package resource refused: ${file.path}`);
-      assertNoSymlinks(to, repoRoot);
-      const physical = realpathSync(from);
-      const physicalRelative = relative(realpathSync(source), physical);
-      if (physicalRelative === '..' || physicalRelative.startsWith(`..${sep}`)) throw new Error(`Package resource escapes its directory: ${file.path}`);
-      const content = readFileSync(physical);
-      const hash = createHash('sha256').update(content).digest('hex');
-      if (hash !== file.sha256 || content.byteLength !== file.size) throw new Error(`Reviewed package changed since approval: ${skill.id}/${file.path}`);
-      mkdirSync(dirname(to), { recursive: true });
-      assertNoSymlinks(to, repoRoot);
-      copyFileSync(physical, to);
-    }
-  }
-  const staged = approved.flatMap(skill => skill.files.map(file => join('library', 'skills', skill.id, skill.name, file.path).split(sep).join('/')));
-  if (!staged.length) return { synced: 0, skippedForReview: registry.skills.length, pushed: false, repository };
-  execFileSync('git', ['add', '--force', '--', ...staged], { stdio: 'ignore' });
-  const hasChanges = execFileSync('git', ['status', '--porcelain', '--', ...staged], { encoding: 'utf8' }).trim().length > 0;
-  if (!hasChanges) return { synced: approved.length, skippedForReview: registry.skills.length - approved.length, pushed: false, repository };
-  const stagedFiles = execFileSync('git', ['diff', '--cached', '--name-only'], { encoding: 'utf8' }).trim().split('\n').filter(Boolean);
-  const permitted = new Set(staged);
-  if (stagedFiles.some(file => !permitted.has(file))) throw new Error('Sync stopped because unrelated or unapproved files are already staged.');
-  execFileSync('git', ['commit', '-m', 'Sync reviewed skill packages'], { stdio: 'ignore' });
-  execFileSync('git', ['push', '--set-upstream', 'origin', 'HEAD'], { stdio: 'inherit' });
-  return { synced: approved.length, skippedForReview: registry.skills.length - approved.length, pushed: true, repository };
-}
-
 async function main(): Promise<void> {
   if (!command || ['help', '--help', '-h'].includes(command)) {
-    output('skill-manager init|scan|import --all|list|search <query>|get <skill-id>|install <source>|validate|doctor|sync|review <skill-id> --approve [--json]');
+    output('skill-manager setup|init|scan|import --all|list|search <query>|resolve <task> [--harness codex] [--budget tokens]|get <skill-id>|install <source>|validate|codex run|resume|doctor|harness list|detect|status|connect|disconnect|consolidate|review|sync|restore|index rebuild');
     return;
   }
   switch (command) {
     case 'init': {
       mkdirSync(join(home, 'library'), { recursive: true, mode: 0o700 });
-      if (!existsSync(join(home, 'registry.json'))) writeRegistry({ version: 1, skills: [] });
+      if (!existsSync(join(home, 'registry.json'))) writeRegistry({ version: 2, skills: [] });
       rebuildIndex();
       output({ initialized: true, dataHome: home });
       return;
@@ -165,6 +114,11 @@ async function main(): Promise<void> {
       output(json ? hits : hits.map(hit => `${hit.id}\t${hit.name}\t${hit.description}`).join('\n'));
       return;
     }
+    case 'resolve': {
+      const task = taskText(rest, ['--harness', '--budget', '--max']);
+      output(resolveSkills(task, { harness: flagValue('--harness', 'codex'), budget: Number(flagValue('--budget', '6000')), maxCandidates: Number(flagValue('--max', '5')) }));
+      return;
+    }
     case 'get': {
       const result = getSkill(rest[0] ?? '');
       output(json ? result : `${result.content}\n\nSupporting resources:\n${result.resources.map(path => `- ${path}`).join('\n')}`);
@@ -195,13 +149,108 @@ async function main(): Promise<void> {
       return;
     }
     case 'review': {
-      if (!rest.includes('--approve')) throw new Error('Usage: skill-manager review <skill-id> --approve');
-      const skill = approveSkill(rest.find(item => item !== '--approve' && item !== '--json') ?? '');
-      output({ id: skill.id, approvedForSync: true });
+      const [subcommand, id] = rest;
+      if (subcommand === 'report' || subcommand === 'analyze') {
+        const report = reviewReport();
+        output(rest.includes('--details') ? report : { analyzed: report.analyzed, groups: report.groups.map(({ skills, ...group }) => ({ ...group, findings: [...new Set(skills.flatMap(skill => skill.findings.map(finding => finding.code)))].sort() })) });
+        return;
+      }
+      if (subcommand === 'group') {
+        const target = rest.includes('--trust') ? 'runtime' : rest.includes('--sync') ? 'sync' : undefined;
+        if (!id || !target) throw new Error('Usage: skill-manager review group <group-id> --trust|--sync');
+        output(approveReviewGroup(id, target));
+        return;
+      }
+      const skillId = rest.find(item => !item.startsWith('--')) ?? '';
+      if (rest.includes('--trust')) { const skill = trustSkill(skillId); output({ id: skill.id, runtimeTrusted: true, trustHash: skill.trustHash }); return; }
+      if (rest.includes('--quarantine')) { const skill = quarantineSkill(skillId); output({ id: skill.id, quarantined: true }); return; }
+      if (!rest.includes('--approve')) throw new Error('Usage: skill-manager review report | review group <group-id> --trust|--sync | review <skill-id> --trust|--approve|--quarantine');
+      const skill = approveSkill(skillId);
+      output({ id: skill.id, approvedForSync: true, syncApprovalHash: skill.syncApprovalHash });
       return;
     }
     case 'sync': {
-      output(syncApproved());
+      output(rest.includes('--push') ? syncPush() : rest.includes('--pull') ? syncPull() : syncDryRun());
+      return;
+    }
+    case 'restore': {
+      output(syncPull());
+      return;
+    }
+    case 'index': {
+      if (rest[0] !== 'rebuild') throw new Error('Usage: skill-manager index rebuild');
+      rebuildIndex(); output({ rebuilt: true, skills: readRegistry().skills.length });
+      return;
+    }
+    case 'codex': {
+      const adapter = new CodexAdapter();
+      if (rest[0] === 'doctor') {
+        let appServer: unknown;
+        let error: string | undefined;
+        try { appServer = await adapter.listSkills(); } catch (reason) { error = reason instanceof Error ? reason.message : 'App Server unavailable.'; }
+        const data = appServer as { data?: { skills?: unknown[]; errors?: unknown[] }[] } | undefined;
+        output({ sdk: { available: true, operations: ['startThread', 'resumeThread'], dynamicTools: false }, appServer: error ? { available: false, error } : { available: true, dynamicTools: true, nativeSkillInputs: true, skills: data?.data?.reduce((sum, row) => sum + (row.skills?.length ?? 0), 0) ?? 0, errors: data?.data?.flatMap(row => row.errors ?? []) ?? [] }, gateway: { path: join(process.env.HOME ?? '.', '.codex', 'AGENTS.md'), connected: harnessStatus().find(item => item.id === 'codex')?.connected ?? false } });
+        return;
+      }
+      if (!['run', 'resume'].includes(rest[0] ?? '')) throw new Error('Usage: skill-manager codex run <task> | codex resume <thread-id> <task> | codex doctor');
+      const controller = new AbortController();
+      process.once('SIGINT', () => controller.abort());
+      const dynamic = rest.includes('--dynamic-tools');
+      const body = taskText(rest.slice(rest[0] === 'resume' ? 2 : 1), ['--budget'], ['--dynamic-tools']);
+      const budget = Number(flagValue('--budget', '6000'));
+      if (dynamic) {
+        if (rest[0] === 'resume') throw new Error('Dynamic tools are only available when starting a new thread.');
+        output(await adapter.runWithDynamicTools(body, process.cwd(), controller.signal, budget));
+      } else if (rest[0] === 'resume') {
+        output(await adapter.resumeTask(rest[1] ?? '', body, process.cwd(), controller.signal, budget));
+      } else output(await adapter.runTask(body, process.cwd(), controller.signal, budget));
+      return;
+    }
+    case 'harness': {
+      const [action, target] = rest;
+      if (action === 'list' || action === 'detect' || action === 'status') {
+        const rows = harnessStatus();
+        const codex = rows.find(item => item.id === 'codex');
+        if (codex?.detected && codex.connected) {
+          try {
+            const data = await new CodexAdapter().listSkills() as { data?: { errors?: unknown[] }[] };
+            codex.verified = !data.data?.some(row => (row.errors?.length ?? 0) > 0);
+          } catch { codex.verified = false; }
+        }
+        if (action === 'detect') output(rows.filter(item => item.detected));
+        else if (action === 'list') output(rows.map(item => ({ ...item, state: item.verified ? 'verified' : item.connected ? 'connected' : item.detected ? 'detected' : item.installed ? 'installed' : 'unsupported' })));
+        else output(rows);
+        return;
+      }
+      if (action === 'connect') {
+        if (!['codex', '--all'].includes(target ?? '')) throw new Error('Usage: skill-manager harness connect codex|--all');
+        output({ codex: connectCodex(), adapters: target === '--all' ? harnessStatus().filter(item => item.id !== 'codex' && item.detected).map(item => ({ id: item.id, connected: false, reason: 'No verified adapter.' })) : [] });
+        return;
+      }
+      if (action === 'disconnect') {
+        if (target !== 'codex') throw new Error('Usage: skill-manager harness disconnect codex');
+        output(disconnectCodex());
+        return;
+      }
+      if (action === 'restore') {
+        if (target !== 'codex') throw new Error('Usage: skill-manager harness restore codex');
+        output(await restoreCodex());
+        return;
+      }
+      if (action === 'consolidate') {
+        if (target !== 'codex' || !['--dry-run', '--apply'].some(item => rest.includes(item))) throw new Error('Usage: skill-manager harness consolidate codex --dry-run|--apply');
+        const plan = await codexConsolidationDryRun();
+        output(rest.includes('--apply') ? await codexConsolidateApply(plan) : plan);
+        return;
+      }
+      throw new Error('Usage: skill-manager harness list|detect|status|connect codex|--all|disconnect codex|consolidate codex --dry-run|--apply');
+    }
+    case 'setup': {
+      mkdirSync(join(home, 'library'), { recursive: true, mode: 0o700 });
+      if (!existsSync(join(home, 'registry.json'))) writeRegistry({ version: 2, skills: [] });
+      const scan = scanSkills();
+      const imported = importSkills(scan);
+      output({ initialized: true, discovered: scan.skills.length, imported: imported.imported, registry: registryCounts(), harnesses: harnessStatus(), codexGateway: connectCodex() });
       return;
     }
     default: throw new Error(`Unknown command: ${command}`);

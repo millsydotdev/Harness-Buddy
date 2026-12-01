@@ -150,6 +150,7 @@ export function scanSkills(cwd = process.cwd(), rootOverrides?: { path: string; 
       const errors: string[] = [];
       let details = { name: basename(skillDir), description: '' };
       try { details = parseManifest(file); } catch (error) { errors.push(error instanceof Error ? error.message : 'Invalid manifest.'); }
+      if (details.name === 'skill-manager') return;
       const packageInfo = packageFiles(skillDir);
       if (packageInfo.secret) errors.push('Package contains a credential-like file or secret pattern; excluded from import.');
       const reviewReasons = ['Human review required before synchronising this imported package.'];
@@ -204,7 +205,7 @@ export function importSkills(scan = scanSkills(), home = dataHome()): { discover
       const record: SkillRecord = {
         id, name: item.name, description: item.description, sha256: item.sha256, files: item.files,
         sources: [{ path: item.path, ...(item.harness === 'Git install' ? {} : { rootPath: item.rootPath }), harness: item.harness, firstSeen: new Date().toISOString() }],
-        reviewRequired: true, reviewReasons: item.reviewReasons, importedAt: new Date().toISOString()
+        reviewRequired: true, reviewReasons: item.reviewReasons, runtimeTrust: 'untrusted', importedAt: new Date().toISOString()
       };
       const destination = join(home, 'library', id, item.name);
       mkdirSync(destination, { recursive: true, mode: 0o700 });
@@ -238,21 +239,66 @@ export function getSkill(id: string, home = dataHome()): { skill: SkillRecord; p
   const skill = readRegistry(home).skills.find(record => record.id === id);
   if (!skill) throw new Error(`Unknown skill id: ${id}`);
   const path = join(home, 'library', skill.id, skill.name);
-  return { skill, path, content: readFileSync(join(path, 'SKILL.md'), 'utf8'), resources: skill.files.filter(file => file.path !== 'SKILL.md').map(file => file.path) };
+  const current = packageFiles(path);
+  if (current.secret || JSON.stringify(current.files) !== JSON.stringify(skill.files) || hash(current.files.map(file => `${file.path}\0${file.sha256}\0${file.size}`).join('\n')) !== skill.sha256) throw new Error(`Skill package integrity check failed: ${id}`);
+  const manifest = skill.files.find(file => file.path === 'SKILL.md')!;
+  const bytes = readFileSync(join(path, manifest.path));
+  if (bytes.byteLength !== manifest.size || hash(bytes) !== manifest.sha256) throw new Error(`Skill package integrity check failed: ${id}`);
+  return { skill, path, content: bytes.toString('utf8'), resources: skill.files.filter(file => file.path !== 'SKILL.md').map(file => file.path) };
+}
+
+export function trustSkill(id: string, home = dataHome()): SkillRecord {
+  const { skill } = getSkill(id, home);
+  const registry = readRegistry(home);
+  const record = registry.skills.find(item => item.id === id)!;
+  record.runtimeTrust = 'trusted';
+  record.trustHash = skill.sha256;
+  writeRegistry(registry, home);
+  return record;
+}
+
+export function quarantineSkill(id: string, home = dataHome()): SkillRecord {
+  const registry = readRegistry(home);
+  const skill = registry.skills.find(item => item.id === id);
+  if (!skill) throw new Error(`Unknown skill id: ${id}`);
+  skill.runtimeTrust = 'quarantined';
+  delete skill.trustHash;
+  delete skill.syncApprovalHash;
+  skill.reviewRequired = true;
+  writeRegistry(registry, home);
+  return skill;
 }
 
 export function approveSkill(id: string, home = dataHome()): SkillRecord {
   const registry: Registry = readRegistry(home);
   const skill = registry.skills.find(record => record.id === id);
   if (!skill) throw new Error(`Unknown skill id: ${id}`);
+  getSkill(id, home);
   skill.reviewRequired = false;
+  skill.syncApprovalHash = skill.sha256;
   skill.reviewReasons = [];
   writeRegistry(registry, home);
   return skill;
 }
 
+export function skillDependencies(id: string, home = dataHome()): string[] {
+  const { content } = getSkill(id, home);
+  const match = content.match(/^---\s*\r?\n([\s\S]*?)\r?\n---(?:\s*\r?\n|$)/);
+  if (!match) return [];
+  const value = parseDocument(match[1] ?? '', { uniqueKeys: true }).toJS() as Record<string, unknown>;
+  const raw = value.dependencies ?? (typeof value.metadata === 'object' && value.metadata ? (value.metadata as Record<string, unknown>).dependencies : undefined);
+  if (typeof raw === 'string') return [raw];
+  return Array.isArray(raw) ? raw.filter((item): item is string => typeof item === 'string') : [];
+}
+
+export function trustedSkill(id: string, home = dataHome()): ReturnType<typeof getSkill> {
+  const result = getSkill(id, home);
+  if (result.skill.runtimeTrust !== 'trusted' || result.skill.trustHash !== result.skill.sha256) throw new Error(`Skill is not trusted for runtime use: ${id}`);
+  return result;
+}
+
 export function registryCounts(registry = readRegistry()): Record<string, number> {
-  return { total: registry.skills.length, pendingReview: registry.skills.filter(skill => skill.reviewRequired).length, approvedForSync: registry.skills.filter(skill => !skill.reviewRequired).length };
+  return { total: registry.skills.length, pendingReview: registry.skills.filter(skill => skill.reviewRequired || skill.syncApprovalHash !== skill.sha256).length, approvedForSync: registry.skills.filter(skill => skill.syncApprovalHash === skill.sha256).length, runtimeTrusted: registry.skills.filter(skill => skill.runtimeTrust === 'trusted' && skill.trustHash === skill.sha256).length, quarantined: registry.skills.filter(skill => skill.runtimeTrust === 'quarantined').length };
 }
 
 export function installSource(source: string, home = dataHome()): ReturnType<typeof importSkills> {

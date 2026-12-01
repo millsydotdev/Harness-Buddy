@@ -10,13 +10,15 @@ Codex invokes a skill explicitly with `$skill-name`; it may also select a skill 
 
 ## Lifecycle, tools, and limits
 
-The SDK provides thread start/resume and turn execution. The App Server provides thread lifecycle RPCs and skill RPCs separately. Its experimental `thread/start.dynamicTools` field can register client-owned tools for a thread; Codex calls the client through `item/tool/call`, and the client returns content items. Dynamic tool names and namespaces must follow Responses API naming constraints and avoid Codex's reserved names. This interface is not exposed as a direct helper by the TypeScript SDK, and this phase does not wire it into the adapter or register one tool per skill.
+The SDK provides thread start/resume and turn execution. Its public TypeScript options do not expose dynamic tools or native `UserInput` skill elements. The installed App Server schema does support `thread/start.dynamicTools`, native skill input, and `item/tool/call`. Skill-Manager now has an opt-in App Server runner with four fixed client-owned tools; it uses read-only sandbox permissions and disables network access.
 
-Implicit selection is supported by Codex's skill description matching, but it is not guaranteed in every normal session: the host may omit skills when the catalog exceeds its context budget. Explicit `$skill-manager` invocation is the reliable route when the gateway must run.
+`skill-manager harness connect codex` adds a reversible block to the supported user-level `~/.codex/AGENTS.md`. It tells ordinary sessions to resolve trusted skills for substantial tasks and skip trivial conversation. The installed Codex build reads user-level instruction files from `~/.codex`; gateway activation still depends on model behavior and is measured separately.
 
 ## Smoke tests
 
-The build records whether the Codex SDK completed an authenticated read-only task and whether the App Server returned the skill catalog. Test results and the actual imported-skill retrieval demonstration are recorded in `docs/PROGRESS.md` after verification. The adapter never claims successful access when the SDK or App Server request fails.
+The build records whether the SDK completed an authenticated read-only task, whether App Server returned the skill catalog, and ordinary-session gateway activation. See `docs/PHASE-2.md` for the current eval results. The adapter never claims successful access when an SDK or App Server request fails.
+
+Live verification on Codex CLI 0.158.0 found 1,251 native skills and no App Server discovery errors. An SDK read-only run completed. The optional App Server dynamic-tool run completed and called `skill_search` four times; no skills were returned because the registry currently has no runtime-trusted packages. An isolated temporary Codex home also verified the App Server enable/disable/restore operation. The ordinary-session gateway invoked resolution in 2 of 15 substantial prompts and 0 of 5 trivial prompts; this is not reliable automatic activation.
 
 ## References
 

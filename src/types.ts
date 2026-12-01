@@ -9,10 +9,13 @@ export type SkillRecord = {
   sources: { path: string; rootPath?: string; harness: string; firstSeen: string }[];
   reviewRequired: boolean;
   reviewReasons: string[];
+  runtimeTrust: 'untrusted' | 'trusted' | 'quarantined';
+  trustHash?: string;
+  syncApprovalHash?: string;
   importedAt: string;
 };
 
-export type Registry = { version: 1; skills: SkillRecord[] };
+export type Registry = { version: 2; skills: SkillRecord[] };
 
 export type DiscoveredSkill = {
   path: string;

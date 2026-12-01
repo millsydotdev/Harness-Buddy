@@ -24,9 +24,13 @@ The library defaults to `~/.local/share/skill-manager`. Set `SKILL_MANAGER_HOME`
 
 ## CLI
 
-`skill-manager` supports `init`, `scan`, `import --all`, `list`, `search <query>`, `get <skill-id>`, `install <source>`, `validate`, `doctor`, `sync`, and `review <skill-id> --approve`. Add `--json` for machine-readable output.
+`skill-manager` supports repeatable `setup`, `init`, `scan`, `import --all`, `list`, `search`, `resolve`, integrity-checked `get`, `validate`, static review, trust controls, Codex SDK execution, harness management, and portable GitHub sync. Add `--json` for machine-readable output.
 
-`install` accepts a local skill or skill directory, a Git repository URL, or a GitHub repository/tree URL. Install does not execute package scripts. Imports with invalid manifests or credential-like content are excluded. Imported packages require `review --approve` before `sync`; sync verifies the configured GitHub repository is private, verifies package hashes, and pushes only approved package files.
+`resolve "task" --json` returns at most five relevant runtime-trusted packages. Newly imported packages are runtime-untrusted and not sync-approved. Use `review report`, then explicitly approve a package or a reviewed hash-bound group with `review group <id> --trust` and, separately, `--sync`. No imported code is executed during review.
+
+Codex commands include `codex run`, `codex resume`, `codex doctor`, and an opt-in experimental `codex run --dynamic-tools`. `harness connect codex` adds a reversible managed block to `~/.codex/AGENTS.md`; this is an instruction-based gateway and selection is not guaranteed. `harness consolidate codex --dry-run` reports every proposed native skill disable. `--apply` is a separate explicit action and `harness restore codex` uses its local restoration manifest.
+
+`install` accepts a local skill or skill directory, a Git repository URL, or a GitHub repository/tree URL. Install does not execute package scripts. `sync` defaults to a dry run; `sync --push` and `sync --pull` use the configured private repository (`SKILL_MANAGER_GITHUB_REPOSITORY`, default `millsydotdev/Skill-Manager`). Portable manifests omit source paths. Package files are staged only after hash verification and privacy checks.
 
 ## Development
 
@@ -34,4 +38,4 @@ The library defaults to `~/.local/share/skill-manager`. Set `SKILL_MANAGER_HOME`
 npm test
 ```
 
-See [ARCHITECTURE.md](ARCHITECTURE.md), [docs/CODEX-INTEGRATION.md](docs/CODEX-INTEGRATION.md), [docs/INVENTORY.md](docs/INVENTORY.md), and [docs/PROGRESS.md](docs/PROGRESS.md).
+See [ARCHITECTURE.md](ARCHITECTURE.md), [docs/PHASE-2.md](docs/PHASE-2.md), [docs/RESOLVER.md](docs/RESOLVER.md), [docs/TRUST-REVIEW.md](docs/TRUST-REVIEW.md), [docs/CONSOLIDATION.md](docs/CONSOLIDATION.md), [docs/HARNESS-COMPATIBILITY.md](docs/HARNESS-COMPATIBILITY.md), and [docs/PROGRESS.md](docs/PROGRESS.md).
