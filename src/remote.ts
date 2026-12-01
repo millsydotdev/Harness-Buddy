@@ -83,6 +83,12 @@ function matchesPortablePackage(packagePath: string, portable: PortablePackage):
 }
 
 type PortablePackage = { id: string; name: string; description: string; sha256: string; files: SkillRecord['files'] };
+export function registerPortablePackage(registry: ReturnType<typeof readRegistry>, portable: PortablePackage): boolean {
+  if (registry.skills.some(skill => skill.sha256 === portable.sha256)) return false;
+  registry.skills.push({ ...portable, sources: [], reviewRequired: false, reviewReasons: [], runtimeTrust: 'untrusted', syncApprovalHash: portable.sha256, importedAt: new Date().toISOString() });
+  return true;
+}
+
 export function mergePortablePackages(remotePackages: unknown[], localPackages: PortablePackage[]): PortablePackage[] {
   const merged = new Map<string, PortablePackage>();
   for (const value of [...remotePackages, ...localPackages]) {
@@ -237,16 +243,13 @@ export function syncPull(): { repository: string; restored: number; skipped: num
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { version: number; repository: string; packages: PortablePackage[] };
   if (manifest.version !== 1 || manifest.repository.toLowerCase() !== remote.name.toLowerCase() || !Array.isArray(manifest.packages)) throw new Error('Invalid portable library manifest.');
   const registry = readRegistry();
-  const byHash = new Map(registry.skills.map(skill => [skill.sha256, skill]));
   let restored = 0;
   let skipped = 0;
   for (const portable of manifest.packages) {
     validatePortablePackage(portable);
-    if (!restorePortablePackage(portable, root, dataHome())) { skipped++; continue; }
-    const existing = byHash.get(portable.sha256);
-    if (existing) { skipped++; continue; }
-    const record: SkillRecord = { ...portable, sources: [], reviewRequired: false, reviewReasons: [], runtimeTrust: 'untrusted', syncApprovalHash: portable.sha256, importedAt: new Date().toISOString() };
-    registry.skills.push(record); byHash.set(portable.sha256, record); restored++;
+    restorePortablePackage(portable, root, dataHome());
+    if (registerPortablePackage(registry, portable)) restored++;
+    else skipped++;
   }
   registry.version = 2;
   registry.skills.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));

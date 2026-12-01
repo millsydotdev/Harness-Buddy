@@ -10,7 +10,7 @@ import { resolveSkills } from './resolver.js';
 import { approveReviewGroup, reviewReport } from './review.js';
 import { codexConsolidationPlan, codexHome, codexPromptHookConnected, isSubstantialPrompt, resolvePromptContext } from './harness.js';
 import { connectCodex, disconnectCodex, codexGatewayConnected } from './harness.js';
-import { mergePortablePackages, porcelainPaths, restorePortablePackage } from './remote.js';
+import { mergePortablePackages, porcelainPaths, registerPortablePackage, restorePortablePackage } from './remote.js';
 import { codexSandboxOptions, DynamicToolBudget } from './codex.js';
 
 const temporaryDirectories: string[] = [];
@@ -377,14 +377,17 @@ test('prompt hook skips short conversation and returns only trusted relevant ins
   assert.equal(isSubstantialPrompt('Tell me a brief family-friendly joke.'), false);
   assert.equal(isSubstantialPrompt('Draft a concise design checklist for an accessible settings panel.'), true);
   const root = temp();
-  createSkill(root, 'accessible-settings', 'accessible-settings', 'Design and test accessible settings panels with keyboard navigation.');
+  createSkill(root, 'accessible-settings', 'accessible-settings', 'Design and test accessible settings panels with keyboard navigation.', { 'references/guide.md': 'Use these accessible settings checks.' });
   const home = join(temp(), 'data');
   const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  const packagePath = join(home, 'library', skill.id, skill.name);
   assert.equal(resolvePromptContext('Draft a checklist for accessible settings panels with keyboard navigation.', home), null);
   trustSkill(skill.id, home);
   const result = resolvePromptContext('Draft a checklist for accessible settings panels with keyboard navigation.', home);
   assert.deepEqual(result?.selected, [skill.id]);
   assert.match(result?.context ?? '', /accessible settings/i);
+  assert.match(result?.context ?? '', new RegExp(packagePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.match(result?.context ?? '', new RegExp(join(packagePath, 'references/guide.md').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.equal(resolvePromptContext('What is the capital of Japan?', home), null);
 });
 
@@ -437,4 +440,28 @@ test('portable manifest merging retains remote packages and rejects same-id conf
   const remote = entry('remote', 'b');
   assert.deepEqual(mergePortablePackages([remote], [local]).map(item => item.id), [local.id, remote.id].sort((a, b) => a.localeCompare(b)));
   assert.throws(() => mergePortablePackages([local], [{ ...local, description: 'changed' }]), /Conflicting portable package metadata/);
+});
+
+test('pull retry registers a package whose files were restored before an earlier pull failed', () => {
+  const root = temp();
+  createSkill(root, 'retry', 'retry', 'Retry package.');
+  const sourceHome = join(temp(), 'source-data');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), sourceHome).skills[0]!;
+  const repository = temp();
+  for (const file of skill.files) {
+    const source = join(sourceHome, 'library', skill.id, skill.name, file.path);
+    const target = join(repository, 'library', 'skills', skill.id, skill.name, file.path);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, readFileSync(source));
+  }
+  const portable = { id: skill.id, name: skill.name, description: skill.description, sha256: skill.sha256, files: skill.files };
+  const home = join(temp(), 'restored-data');
+  assert.equal(restorePortablePackage(portable, repository, home), true);
+  const registry = readRegistry(home);
+  assert.equal(restorePortablePackage(portable, repository, home), false);
+  assert.equal(registerPortablePackage(registry, portable), true);
+  assert.equal(registerPortablePackage(registry, portable), false);
+  assert.equal(registry.skills.length, 1);
+  assert.equal(registry.skills[0]?.runtimeTrust, 'untrusted');
+  assert.equal(registry.skills[0]?.syncApprovalHash, portable.sha256);
 });
