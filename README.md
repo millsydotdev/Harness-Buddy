@@ -30,6 +30,8 @@ The library defaults to `~/.local/share/skill-manager`. Set `SKILL_MANAGER_HOME`
 
 Codex commands include `codex run`, `codex resume`, `codex doctor`, and an opt-in experimental `codex run --dynamic-tools`. `harness connect codex` adds a reversible managed block to `~/.codex/AGENTS.md`; this is an instruction-based gateway and selection is not guaranteed. The hook packs skills within its full rendered-context budget and logs local records without prompt text; inspect them with `activity [limit]`. `explain "task"` shows selected skills and reasons. `harness consolidate codex --dry-run` reports every proposed native skill disable. `--apply` is a separate explicit action and `harness restore codex` uses its local restoration manifest.
 
+`skill-manager mcp serve` exposes the same library over stdio MCP with bounded search, resolution, trusted instruction loading, and permission-checked resource reads. It supports the 2025 handshake versions and the 2026 stateless discovery version. The server is read-only: trust and permission changes remain local CLI actions.
+
 `install` accepts a local skill or skill directory, a Git repository URL, or a GitHub repository/tree URL. Install does not execute package scripts. `sync` defaults to a dry run; `sync --push` and `sync --pull` use the configured private repository (`SKILL_MANAGER_GITHUB_REPOSITORY`, default `millsydotdev/Skill-Manager`). Portable manifests omit source paths. Package files are staged only after hash verification and privacy checks.
 
 ## Development
@@ -38,4 +40,4 @@ Codex commands include `codex run`, `codex resume`, `codex doctor`, and an opt-i
 npm test
 ```
 
-See [ARCHITECTURE.md](ARCHITECTURE.md), [docs/PHASE-2.md](docs/PHASE-2.md), [docs/PHASE-5.md](docs/PHASE-5.md), [docs/RESOLVER.md](docs/RESOLVER.md), [docs/TRUST-REVIEW.md](docs/TRUST-REVIEW.md), [docs/CONSOLIDATION.md](docs/CONSOLIDATION.md), [docs/HARNESS-COMPATIBILITY.md](docs/HARNESS-COMPATIBILITY.md), and [docs/PROGRESS.md](docs/PROGRESS.md).
+See [ARCHITECTURE.md](ARCHITECTURE.md), [docs/PHASE-2.md](docs/PHASE-2.md), [docs/PHASE-5.md](docs/PHASE-5.md), [docs/PHASE6-HARNESSES.md](docs/PHASE6-HARNESSES.md), [docs/RESOLVER.md](docs/RESOLVER.md), [docs/TRUST-REVIEW.md](docs/TRUST-REVIEW.md), [docs/CONSOLIDATION.md](docs/CONSOLIDATION.md), [docs/HARNESS-COMPATIBILITY.md](docs/HARNESS-COMPATIBILITY.md), and [docs/PROGRESS.md](docs/PROGRESS.md).

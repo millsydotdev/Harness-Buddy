@@ -15,9 +15,27 @@ export type SkillRecord = {
   importedAt: string;
 };
 
+export type CapabilityKind = 'tool' | 'mcp' | 'prompt-command' | 'shell-command' | 'agent' | 'subagent' | 'plugin' | 'hook';
+export type CapabilityRecord = {
+  id: string;
+  kind: CapabilityKind;
+  name: string;
+  description: string;
+  sha256: string;
+  files: SkillFile[];
+  sources: { path: string; harness: string; firstSeen: string }[];
+  reviewRequired: boolean;
+  reviewReasons: string[];
+  runtimeTrust: 'untrusted' | 'trusted' | 'quarantined';
+  trustHash?: string;
+  activationHash?: string;
+  syncApprovalHash?: string;
+  importedAt: string;
+};
+
 export type SkillPermissions = { instructionLoading: boolean; supportingResources: boolean; executableResources: boolean; privateGithubBackup: boolean };
 export type TrustPolicy = { version: 1; skills: Record<string, { sha256: string; permissions: SkillPermissions }>; preferredSkills?: string[]; preferredPacks?: Record<string, string[]> };
-export type Registry = { version: 2; skills: SkillRecord[]; trustPolicy?: TrustPolicy };
+export type Registry = { version: 3; skills: SkillRecord[]; capabilities: CapabilityRecord[]; trustPolicy?: TrustPolicy };
 
 export type DiscoveredSkill = {
   path: string;

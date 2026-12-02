@@ -5,7 +5,7 @@ import { parseDocument } from 'yaml';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync as removeTree } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dataHome, readRegistry, rebuildIndex, writeRegistry, readTrustPolicy, skillPermissions } from './store.js';
+import { dataHome, readRegistry, indexSkills, indexedTrustedSkill, writeRegistry, readTrustPolicy, skillPermissions, isExecutableResource } from './store.js';
 import type { DiscoveredSkill, Registry, ScanResult, SkillFile, SkillRecord } from './types.js';
 
 const hash = (value: Buffer | string): string => createHash('sha256').update(value).digest('hex');
@@ -32,7 +32,7 @@ function rootsForScan(cwd = process.cwd()): { path: string; harness: string }[] 
   return [...new Map(candidates.map(([path, harness]) => [resolve(path), { path: resolve(path), harness }])).values()];
 }
 
-function walk(root: string, onFile: (file: string) => void): { inaccessible: string[]; duplicateDirectories: number; circularLinks: number } {
+function walk(root: string, onFile: (file: string) => void, excludedPaths: string[] = []): { inaccessible: string[]; duplicateDirectories: number; circularLinks: number } {
   const inaccessible: string[] = [];
   let duplicateDirectories = 0;
   let circularLinks = 0;
@@ -40,8 +40,11 @@ function walk(root: string, onFile: (file: string) => void): { inaccessible: str
   try { realRoot = realpathSync(root); } catch { return { inaccessible: [root], duplicateDirectories, circularLinks }; }
   const visited = new Set<string>();
   const visit = (dir: string, active: Set<string>): void => {
+    const lexical = resolve(dir);
+    if (excludedPaths.some(path => lexical === path || lexical.startsWith(`${path}${sep}`))) return;
     let physical: string;
     try { physical = realpathSync(dir); } catch { return; }
+    if (excludedPaths.some(path => physical === path || physical.startsWith(`${path}${sep}`))) return;
     const rel = relative(realRoot, physical);
     if (rel === '..' || rel.startsWith(`..${sep}`) || resolve(physical) !== realRoot && !resolve(physical).startsWith(`${realRoot}${sep}`)) return;
     if (active.has(physical)) { circularLinks++; return; }
@@ -139,7 +142,7 @@ export function packageMatches(path: string, expected: SkillFile[], sha256: stri
   } catch { return false; }
 }
 
-export function scanSkills(cwd = process.cwd(), rootOverrides?: { path: string; harness: string }[]): ScanResult {
+export function scanSkills(cwd = process.cwd(), rootOverrides?: { path: string; harness: string }[], excludedPaths: string[] = []): ScanResult {
   const roots = rootOverrides ?? rootsForScan(cwd);
   const skills: DiscoveredSkill[] = [];
   const inaccessible: string[] = [];
@@ -173,7 +176,7 @@ export function scanSkills(cwd = process.cwd(), rootOverrides?: { path: string; 
         errors,
         reviewReasons
       });
-    });
+    }, excludedPaths.map(path => resolve(path)));
     inaccessible.push(...traversal.inaccessible);
     duplicateDirectories += traversal.duplicateDirectories;
     circularLinks += traversal.circularLinks;
@@ -193,6 +196,7 @@ export function importSkills(scan = scanSkills(), home = dataHome()): { discover
   let duplicated = 0;
   let excluded = 0;
   let failed = 0;
+  const newlyIndexed: SkillRecord[] = [];
   const scannedHashes = new Set<string>();
   for (const item of scan.skills) {
     if (!item.valid) { excluded++; continue; }
@@ -229,6 +233,7 @@ export function importSkills(scan = scanSkills(), home = dataHome()): { discover
       if (hash(packageFiles(destination).files.map(file => `${file.path}\0${file.sha256}\0${file.size}`).join('\n')) !== item.sha256) throw new Error('Copied skill package hash does not match source.');
       registry.skills.push(record);
       byHash.set(item.sha256, record);
+      newlyIndexed.push(record);
       imported++;
     } catch {
       failed++;
@@ -237,14 +242,12 @@ export function importSkills(scan = scanSkills(), home = dataHome()): { discover
   }
   registry.skills.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
   writeRegistry(registry, home);
-  rebuildIndex(home);
+  indexSkills(newlyIndexed, home);
   return { discovered: scan.skills.length, imported, duplicated, excluded, failed, skills: registry.skills };
 }
 
-export function getSkill(id: string, home = dataHome()): { skill: SkillRecord; path: string; content: string; resources: string[] } {
-  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id)) throw new Error(`Invalid skill id: ${id}`);
-  const skill = readRegistry(home).skills.find(record => record.id === id);
-  if (!skill) throw new Error(`Unknown skill id: ${id}`);
+function verifySkillPackage(skill: SkillRecord, home: string): { skill: SkillRecord; path: string; content: string; resources: string[] } {
+  const id = skill.id;
   const path = join(home, 'library', skill.id, skill.name);
   const current = packageFiles(path);
   if (current.secret || JSON.stringify(current.files) !== JSON.stringify(skill.files) || hash(current.files.map(file => `${file.path}\0${file.sha256}\0${file.size}`).join('\n')) !== skill.sha256) throw new Error(`Skill package integrity check failed: ${id}`);
@@ -252,6 +255,19 @@ export function getSkill(id: string, home = dataHome()): { skill: SkillRecord; p
   const bytes = readFileSync(join(path, manifest.path));
   if (bytes.byteLength !== manifest.size || hash(bytes) !== manifest.sha256) throw new Error(`Skill package integrity check failed: ${id}`);
   return { skill, path, content: bytes.toString('utf8'), resources: skill.files.filter(file => file.path !== 'SKILL.md').map(file => file.path) };
+}
+
+export function getSkill(id: string, home = dataHome(), registry = readRegistry(home)): { skill: SkillRecord; path: string; content: string; resources: string[] } {
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id)) throw new Error(`Invalid skill id: ${id}`);
+  const skill = registry.skills.find(record => record.id === id);
+  if (!skill) throw new Error(`Unknown skill id: ${id}`);
+  return verifySkillPackage(skill, home);
+}
+
+export function trustedIndexedSkill(id: string, home = dataHome()): ReturnType<typeof getSkill> {
+  const record = indexedTrustedSkill(id, home);
+  if (!record) throw new Error(`Skill is not trusted for runtime use: ${id}`);
+  return verifySkillPackage(record, home);
 }
 
 export function trustSkill(id: string, home = dataHome()): SkillRecord {
@@ -344,6 +360,10 @@ export function approveSkill(id: string, home = dataHome()): SkillRecord {
 
 export function skillDependencies(id: string, home = dataHome()): string[] {
   const { content } = getSkill(id, home);
+  return skillDependenciesFromContent(content);
+}
+
+export function skillDependenciesFromContent(content: string): string[] {
   const match = content.match(/^---\s*\r?\n([\s\S]*?)\r?\n---(?:\s*\r?\n|$)/);
   if (!match) return [];
   const value = parseDocument(match[1] ?? '', { uniqueKeys: true }).toJS() as Record<string, unknown>;
@@ -356,6 +376,19 @@ export function trustedSkill(id: string, home = dataHome()): ReturnType<typeof g
   const result = getSkill(id, home);
   if (result.skill.runtimeTrust !== 'trusted' || result.skill.trustHash !== result.skill.sha256 || !skillPermissions(result.skill, home).instructionLoading) throw new Error(`Skill is not trusted for runtime use: ${id}`);
   return result;
+}
+
+export function readTrustedSkillResource(id: string, path: string, home = dataHome()): string {
+  const skill = trustedSkill(id, home);
+  if (!path || path.includes('\\') || path.split('/').some(part => part === '.' || part === '..') || !skill.resources.includes(path)) throw new Error('Resource path is not declared by the skill package.');
+  const target = resolve(skill.path, path);
+  if (!target.startsWith(`${resolve(skill.path)}${sep}`)) throw new Error('Resource path escapes the package.');
+  const permissions = skillPermissions(skill.skill, home);
+  if (!permissions.supportingResources || (isExecutableResource(path, skill.path) && !permissions.executableResources)) throw new Error('Resource access is not approved for this package.');
+  const bytes = readFileSync(target);
+  const metadata = skill.skill.files.find(file => file.path === path);
+  if (!metadata || bytes.byteLength !== metadata.size || hash(bytes) !== metadata.sha256) throw new Error('Resource integrity check failed.');
+  return bytes.toString('utf8');
 }
 
 export function registryCounts(registry = readRegistry(), home = dataHome()): Record<string, number> {

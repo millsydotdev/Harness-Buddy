@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { approveSkill, getSkill, importSkills, parseManifest, quarantineSkill, scanSkills, setPreferredPack, setPreferredSkill, setSkillPermission, skillDependencies, trustSkill, trustedSkill } from './skills.js';
-import { readRegistry, searchIndex, recentHookActivity, lastHookActivityForSession, skillPermissions } from './store.js';
+import { readRegistry, searchIndex, searchTrustedSkills, recentHookActivity, lastHookActivityForSession, rebuildIndex, registryRevision, skillPermissions, writeRegistry } from './store.js';
 import { resolveSkills } from './resolver.js';
 import { approveReviewGroup, applyRuntimeTrustPlan, restoreRuntimeTrustPlan, reviewReport } from './review.js';
 import { codexConsolidationPlan, codexHome, codexPromptHookConnected, HOOK_CONTEXT_BUDGET, isSubstantialPrompt, resolvePromptContext, runPromptHook } from './harness.js';
@@ -40,6 +40,14 @@ test('parses Agent Skills metadata and rejects invalid folder names', () => {
   assert.deepEqual(parseManifest(join(skill, 'SKILL.md')), { name: 'pdf-analysis', description: 'Extract tables from PDF documents.' });
   const invalid = createSkill(root, 'Wrong_Name', 'Wrong_Name', 'Bad name');
   assert.throws(() => parseManifest(join(invalid, 'SKILL.md')));
+});
+
+test('does not traverse explicitly excluded skill subtrees', () => {
+  const root = temp();
+  createSkill(root, 'keep/keep', 'keep', 'A package to import.');
+  createSkill(root, 'canva/private-skill', 'private-skill', 'Must not be inspected.');
+  const scan = scanSkills(root, [{ path: root, harness: 'fixture' }], [join(root, 'canva')]);
+  assert.deepEqual(scan.skills.map(skill => skill.name), ['keep']);
 });
 
 test('imports complete packages, deduplicates identical content, rebuilds FTS, and stays idempotent', () => {
@@ -158,6 +166,126 @@ test('dynamic skill tool outputs share one per-turn call and context budget', ()
   assert.throws(() => budget.beginCall(), /tool call limit reached/);
 });
 
+test('MCP stdio tools use runtime trust and keep supporting-resource access separate', () => {
+  const root = temp();
+  createSkill(root, 'mcp-skill', 'mcp-skill', 'A local MCP test capability.', { 'references/guide.md': 'Approved resource text.' });
+  const home = join(temp(), 'mcp-data');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  const messages: Record<string, unknown>[] = [
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } } },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'skill_load', arguments: { id: skill.id } } },
+  ];
+  const run = (input: Record<string, unknown>[]) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], { encoding: 'utf8', input: `${input.map(message => JSON.stringify(message)).join('\n')}\n`, env: { ...process.env, SKILL_MANAGER_HOME: home } });
+  const untrusted = run(messages);
+  assert.equal(untrusted.status, 0, untrusted.stderr);
+  const firstReplies = untrusted.stdout.trim().split('\n').map(line => JSON.parse(line) as { id: number; result?: { tools?: { name: string }[]; isError?: boolean } });
+  assert.ok(firstReplies.find(reply => reply.id === 2)?.result?.tools?.some(tool => tool.name === 'skill_read_resource'));
+  assert.equal(firstReplies.find(reply => reply.id === 3)?.result?.isError, true);
+  trustSkill(skill.id, home);
+  const trusted = run([
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'skill_load', arguments: { id: skill.id } } },
+    { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'skill_read_resource', arguments: { id: skill.id, path: 'references/guide.md' } } }
+  ]);
+  assert.equal(trusted.status, 0, trusted.stderr);
+  const secondReplies = trusted.stdout.trim().split('\n').map(line => JSON.parse(line) as { id: number; result?: { content?: { text?: string }[]; isError?: boolean } });
+  assert.match(secondReplies.find(reply => reply.id === 4)?.result?.content?.[0]?.text ?? '', /local MCP test capability/);
+  assert.equal(secondReplies.find(reply => reply.id === 5)?.result?.isError, true);
+  const traversal = run([
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'skill_read_resource', arguments: { id: skill.id, path: '../../not-declared.py' } } }
+  ]);
+  const traversalReply = JSON.parse(traversal.stdout.trim().split('\n').at(-1)!) as { result?: { content?: { text?: string }[]; isError?: boolean } };
+  assert.equal(traversalReply.result?.isError, true);
+  assert.match(traversalReply.result?.content?.[0]?.text ?? '', /Resource path is not declared/);
+  const modernMeta = { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {} };
+  const modern = run([
+    { jsonrpc: '2.0', id: 6, method: 'server/discover', params: { _meta: modernMeta } },
+    { jsonrpc: '2.0', id: 7, method: 'tools/list', params: { _meta: modernMeta } }
+  ]);
+  assert.equal(modern.status, 0, modern.stderr);
+  const modernReplies = modern.stdout.trim().split('\n').map(line => JSON.parse(line) as { id: number; result?: { supportedVersions?: string[]; tools?: { name: string }[]; resultType?: string } });
+  assert.ok(modernReplies.find(reply => reply.id === 6)?.result?.supportedVersions?.includes('2026-07-28'));
+  assert.equal(modernReplies.find(reply => reply.id === 7)?.result?.resultType, 'complete');
+});
+
+test('MCP caps instruction and resource output to a bounded per-call context size', () => {
+  const root = temp();
+  createSkill(root, 'oversized', 'oversized', 'A large capability.', { 'references/large.md': 'y'.repeat(24_001) });
+  const manifest = join(root, 'oversized', 'SKILL.md');
+  writeFileSync(manifest, `${readFileSync(manifest, 'utf8')}\n${'x'.repeat(24_001)}`);
+  const home = join(temp(), 'mcp-budget-data');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(skill.id, home);
+  setSkillPermission(skill.id, 'supportingResources', true, home);
+  const input = [
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'skill_load', arguments: { id: skill.id } } },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'skill_read_resource', arguments: { id: skill.id, path: 'references/large.md' } } }
+  ].map(message => JSON.stringify(message)).join('\n');
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], { encoding: 'utf8', input: `${input}\n`, env: { ...process.env, SKILL_MANAGER_HOME: home } });
+  assert.equal(result.status, 0, result.stderr);
+  const replies = result.stdout.trim().split('\n').map(line => JSON.parse(line) as { id: number; result?: { isError?: boolean; content?: { text?: string }[] } });
+  for (const id of [2, 3]) {
+    const reply = replies.find(item => item.id === id)?.result;
+    assert.equal(reply?.isError, true);
+    assert.match(reply?.content?.[0]?.text ?? '', /6000-token per-call context budget/);
+  }
+});
+
+test('MCP applies one cumulative output budget per stdio session and honors cancellation', () => {
+  const root = temp();
+  createSkill(root, 'mcp-session-budget', 'mcp-session-budget', 'A session budget fixture.');
+  const manifest = join(root, 'mcp-session-budget', 'SKILL.md');
+  writeFileSync(manifest, `${readFileSync(manifest, 'utf8')}\n${'b'.repeat(16_000)}`);
+  const home = join(temp(), 'mcp-session-data');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(skill.id, home);
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], {
+    encoding: 'utf8',
+    input: [
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+      { jsonrpc: '2.0', method: 'notifications/initialized' },
+      { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'skill_load', arguments: { id: skill.id } } },
+      { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'skill_load', arguments: { id: skill.id } } },
+      { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'skill_search', arguments: { query: 'session budget fixture' } } },
+      { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 4, reason: 'test cancellation' } },
+      { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'skill_search', arguments: { query: 'session budget fixture' } } }
+    ].map(message => JSON.stringify(message)).join('\n') + '\n',
+    env: { ...process.env, SKILL_MANAGER_HOME: home }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const replies = result.stdout.trim().split('\n').map(line => JSON.parse(line) as { id: number; result?: { isError?: boolean; content?: { text?: string }[] } });
+  assert.equal([2, 3].filter(id => !replies.find(reply => reply.id === id)?.result?.isError).length, 1);
+  assert.equal([2, 3].filter(id => replies.find(reply => reply.id === id)?.result?.isError).length, 1);
+  assert.equal(replies.filter(reply => reply.id === 4).length, 1);
+});
+
+test('MCP rejects duplicate request IDs and caps concurrent workers', () => {
+  const root = temp();
+  createSkill(root, 'mcp-concurrency', 'mcp-concurrency', 'Bound concurrent MCP request work.');
+  const home = join(temp(), 'mcp-concurrency-data');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(skill.id, home);
+  const calls = [10, 10, ...Array.from({ length: 12 }, (_, index) => 11 + index)].map(id => ({
+    jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'skill_load', arguments: { id: skill.id } }
+  }));
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], {
+    encoding: 'utf8',
+    input: [{ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }, { jsonrpc: '2.0', method: 'notifications/initialized' }, ...calls].map(message => JSON.stringify(message)).join('\n') + '\n',
+    env: { ...process.env, SKILL_MANAGER_HOME: home }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const replies = result.stdout.trim().split('\n').map(line => JSON.parse(line) as { error?: { message: string } });
+  assert.ok(replies.some(reply => reply.error?.message === 'Duplicate in-flight request ID.'));
+  assert.ok(replies.some(reply => reply.error?.message === 'Too many concurrent tool calls.'));
+});
+
 test('runtime trust is separate from sync approval and package integrity is checked on every load', () => {
   const root = temp();
   const source = createSkill(root, 'secure-workflow', 'secure-workflow', 'Security workflow instructions.');
@@ -170,6 +298,91 @@ test('runtime trust is separate from sync approval and package integrity is chec
   writeFileSync(join(home, 'library', skill.id, skill.name, 'SKILL.md'), 'tampered');
   assert.throws(() => getSkill(skill.id, home), /integrity check failed/);
   assert.ok(source.endsWith('secure-workflow'));
+});
+
+test('indexed skill search filters exact runtime trust and revocations', () => {
+  const root = temp();
+  createSkill(root, 'trusted-search-target', 'trusted-search-target', 'Searchable bounded trust metadata.');
+  createSkill(root, 'revoked-search-target', 'revoked-search-target', 'Searchable bounded trust metadata.');
+  const home = join(temp(), 'indexed-trust-search-data');
+  const skills = importSkills(scanSkills(root, [{ path: root, harness: 'Codex' }]), home).skills;
+  for (const skill of skills) trustSkill(skill.id, home);
+  assert.equal(searchIndex('searchable bounded trust metadata', 10, home, true).length, 2);
+  setSkillPermission(skills.find(skill => skill.name === 'revoked-search-target')!.id, 'instructionLoading', false, home);
+  assert.deepEqual(searchIndex('searchable bounded trust metadata', 10, home, true).map(hit => hit.name), ['trusted-search-target']);
+});
+
+test('indexed resolver honors stale permission hashes and same-count registry replacements', () => {
+  const root = temp();
+  createSkill(root, 'kept-search-record', 'kept-search-record', 'Kept registry search phrase.');
+  createSkill(root, 'removed-search-record', 'removed-search-record', 'Removed registry search phrase.');
+  createSkill(root, 'replacement-search-record', 'replacement-search-record', 'Replacement registry search phrase.');
+  const home = join(temp(), 'indexed-revocation-data');
+  const skills = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills;
+  for (const skill of skills) trustSkill(skill.id, home);
+
+  const replacement = skills.find(skill => skill.name === 'replacement-search-record')!;
+  const registry = readRegistry(home);
+  registry.skills = registry.skills.filter(skill => skill.name !== 'removed-search-record');
+  const kept = registry.skills.find(skill => skill.name === 'kept-search-record')!;
+  registry.trustPolicy!.skills[kept.id] = {
+    sha256: 'f'.repeat(64),
+    permissions: { instructionLoading: true, supportingResources: true, executableResources: true, privateGithubBackup: true }
+  };
+
+  const db = new DatabaseSync(join(home, 'index.sqlite'));
+  try {
+    db.prepare('DELETE FROM skill_search WHERE id = ?').run(replacement.id);
+    db.prepare('DELETE FROM skills WHERE id = ?').run(replacement.id);
+    db.prepare("UPDATE index_state SET value = '2' WHERE key = 'registry_count'").run();
+  } finally { db.close(); }
+
+  writeRegistry(registry, home);
+  assert.deepEqual(searchTrustedSkills('replacement', 10, home).map(hit => hit.id), [replacement.id]);
+  assert.deepEqual(searchTrustedSkills('removed-search-record', 10, home), []);
+  assert.ok(!resolveSkills('Use kept-search-record for the kept registry search phrase.', { home }).skills.some(skill => skill.id === kept.id));
+  rebuildIndex(home);
+  assert.deepEqual(searchTrustedSkills('removed-search-record', 10, home), []);
+});
+
+test('stale registry snapshots cannot overwrite a later instruction revocation', () => {
+  const root = temp();
+  createSkill(root, 'concurrent-revocation', 'concurrent-revocation', 'Preserve current trust decisions on concurrent updates.');
+  const home = join(temp(), 'concurrent-revocation-data');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(skill.id, home);
+  const revision = registryRevision(home);
+  const stale = readRegistry(home);
+  setSkillPermission(skill.id, 'instructionLoading', false, home);
+  assert.throws(() => writeRegistry(stale, home, revision), /Registry changed/);
+  assert.equal(skillPermissions(readRegistry(home).skills[0]!, home).instructionLoading, false);
+  assert.deepEqual(searchTrustedSkills('concurrent revocation', 10, home), []);
+});
+
+test('trusted search stays bounded against a 10,000-entry indexed catalogue', () => {
+  const root = temp();
+  createSkill(root, 'catalogue-seed', 'catalogue-seed', 'Searchable capability for a synthetic catalogue scale check.');
+  const home = join(temp(), 'large-catalogue-data');
+  const seed = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(seed.id, home);
+  const db = new DatabaseSync(join(home, 'index.sqlite'));
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    const skillRow = db.prepare('INSERT INTO skills (id, name, description, body, sha256, record_json, runtime_trusted, instruction_loading, preferred) VALUES (?, ?, ?, ?, ?, ?, 1, 1, 0)');
+    const searchRow = db.prepare('INSERT INTO skill_search (id, name, description, body) VALUES (?, ?, ?, ?)');
+    for (let index = 0; index < 10_000; index++) {
+      const id = `synthetic-${index.toString().padStart(5, '0')}--${index.toString(16).padStart(16, '0')}`;
+      const skill = { ...seed, id, name: `synthetic-${index}`, description: 'Bounded catalogue search regression fixture.' };
+      skillRow.run(id, skill.name, skill.description, 'Bounded catalogue search regression fixture.', seed.sha256, JSON.stringify(skill));
+      searchRow.run(id, skill.name, skill.description, 'Bounded catalogue search regression fixture.');
+    }
+    db.prepare("UPDATE index_state SET value = '10001' WHERE key = 'registry_count'").run();
+    db.exec('COMMIT');
+  } catch (error) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw error;
+  } finally { db.close(); }
+  assert.equal(searchTrustedSkills('bounded catalogue search regression', 25, home).length, 25);
 });
 
 test('resolver ranks exact task matches, excludes untrusted skills, and respects token budgets', () => {
@@ -641,6 +854,24 @@ test('runtime approval plan applies as one hash-bound registry transaction and r
   assert.throws(() => applyRuntimeTrustPlan(planPath, '0'.repeat(64), home), /digest/);
   restoreRuntimeTrustPlan(applied.transaction, home);
   assert.equal(readRegistry(home).skills[0]!.runtimeTrust, 'untrusted');
+});
+
+test('runtime plan revalidates only selected packages before applying', () => {
+  const root = temp();
+  createSkill(root, 'selected', 'selected', 'A low-risk documentation workflow.');
+  createSkill(root, 'unrelated', 'unrelated', 'An unrelated documentation workflow.');
+  const home = join(temp(), 'targeted-plan-data');
+  const [selected, unrelated] = importSkills(scanSkills(root, [{ path: root, harness: 'Claude Code' }]), home).skills;
+  rmSync(join(home, 'library', unrelated!.id), { recursive: true, force: true });
+  const digest = createHash('sha256').update(`${selected!.id}:${selected!.sha256}`).digest('hex');
+  const planPath = join(temp(), 'targeted-plan.json');
+  writeFileSync(planPath, JSON.stringify({ batches: { docs: { packages: [{ id: selected!.id, sha256: selected!.sha256 }] } }, approval: { decisionDigest: digest } }));
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'policy', 'apply-plan', planPath, '--digest', digest, '--apply'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home } });
+  assert.equal(result.status, 0, result.stderr);
+  const applied = JSON.parse(result.stdout) as { approved: number };
+  assert.equal(applied.approved, 1);
+  assert.equal(skillPermissions(readRegistry(home).skills.find(skill => skill.id === selected!.id)!, home).executableResources, false);
+  assert.equal(skillPermissions(readRegistry(home).skills.find(skill => skill.id === selected!.id)!, home).privateGithubBackup, false);
 });
 
 test('runtime plan rollback refuses to overwrite a later quarantine or backup revocation', () => {

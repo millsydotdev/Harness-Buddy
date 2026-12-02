@@ -13,30 +13,24 @@
 
 On a 15-task, hand-labeled relevance set using actual package candidates, resolver top-1 was 13/15 and top-5 was 15/15. The candidate set was the 25 currently trusted packages from the personal library, not the other 1,585 untrusted packages. This small manually authored set is a routing check, not an independent held-out quality evaluation.
 
-## Pending owner decision
+## Runtime activation decision
 
-A fresh exact-hash report was generated from the current 1,610-package registry. It contains three low-risk documentation-only batches of 966, 8, and 439 packages. Its content digest is `f51e2728121e6513e5805026398b2e7d8c13a5283309a5cf4db0c33986de11a5`.
+The approved runtime report was regenerated after excluding Canva packages and any package that failed verification. Of the 1,413 candidates in the earlier plan, 1,409 unchanged eligible packages were activated transactionally. The final library has 1,434 runtime-trusted packages out of 1,610. Runtime approval did not grant executable-resource permission or private GitHub backup permission. The private report and transaction backup remain outside this repository; rollback is available by transaction ID through `skill-manager policy restore <transaction-id>`.
 
-No batch is trusted until the owner approves the exact digest. The private report with exact IDs, hashes, source paths, Git metadata, plugin manifests, installation records, and license evidence is stored outside this repository. Those records do not independently prove an author or publisher owns an associated repository.
+## Installed-harness library expansion
 
-After approval, apply the consolidated runtime decision with:
-
-```sh
-skill-manager policy apply-plan <private-plan.json> --digest f51e2728121e6513e5805026398b2e7d8c13a5283309a5cf4db0c33986de11a5 --apply
-```
-
-The command does not grant private GitHub backup permission. Restore a transaction with `skill-manager policy restore <transaction-id>`.
+The follow-up import covered 4,614 skill package instances across the installed harness roots and plugin package roots, excluding Canva-named subtrees before package files were read. It added 141 unique packages and recorded matching provenance for existing content. Fifty-three invalid or credential-like packages were excluded. The library now contains 1,753 hash-verified packages, with 1,435 runtime-trusted and 318 untrusted. All imported content remains subject to the existing hash-bound permissions; the import granted no new trust, executable-resource, or backup permissions. A user-authored `skill-manager-personal` gateway is trusted by its current hash and exposed through supported native skill roots.
 
 ## Current operational state
 
-- Library: 1,610 packages; 25 hash-bound runtime-trusted packages; 0 quarantined; 0 private GitHub backup approvals.
+- Library: 1,753 packages; 1,435 hash-bound runtime-trusted packages; 0 quarantined; 0 private GitHub backup approvals.
 - The existing Codex hook is installed and reviewed through Codex's ordinary hook trust flow. Six post-change hook invocations are recorded: four delivered context (18 skill entries total), two delivered none, and none recorded errors. Total estimated context was 6,289 tokens; the largest invocation used 1,993 of the 2,000-token budget. Prompts are not retained, so this small sample cannot distinguish short prompts from relevant tasks that missed. Phase 4's earlier manual session sample measured 9/10 targeted initial tasks and 3/3 post-consolidation tasks; those events predate telemetry.
-- The previous pilot consolidation left 1,226 enabled native skills and did not clear Codex's native skill-description overflow. A new exact-hash consolidation plan is deferred until the runtime batch decision is made. Plugin, system, and project skills remain protected by the existing planner.
+- Codex consolidation disabled 984 exact-hash user skill duplicates. The enabled native count is 242 (1,226 before consolidation); plugin, system, and project skills remain protected. Native skill-description overflow is still present and needs a supported Codex control.
 - Current GitHub sync approval remains 0. Unknown-license packages remain local-only. The separate backup candidate set is limited to packages with observed license text granting redistribution.
-- A separate exact-hash backup review found 8 documentation-only packages with a complete Apache-2.0 license marker set. Backup-plan digest: `cee42047af22345b7216e11fae7462b8c364ae0c481c9482a35220fc02f76885`. This does not grant sync approval or authorize a push; the private report records package IDs, hashes, and license-file hashes.
+- A separate exact-hash backup review found 8 documentation-only packages with a complete Apache-2.0 license marker set. Backup-plan digest: `cee42047af22345b7216e11fae7462b8c364ae0c481c9482a35220fc02f76885`. Upload remains pending package-integrity, licensing, and security verification, then separate owner approval; no sync approval or push is authorized.
 - Codex `--profile` layers a named config file over the base user config. The installed CLI exposes no profile switch that isolates skill discovery; a profile alone is not a supported way to remove the native catalogue. The normal profile remains the fallback.
-- The previous environment findings remain separate from manager behavior: `vibeue`, `vgpu`, and Canva authentication failures; unrecognized Ponytail `trusted_content_hash` settings; missing `legacy_notify` command. They were observed before this phase and were not changed.
+- The latest automated review for `c33a7277` had no findings. Dedicated security review remains unconfirmed. Canva and its integration were excluded from the current work.
 
 ## Release status
 
-The v0.1 package metadata, build-on-pack, documentation, tests, and CI definition are present. Merge readiness still depends on review of the final commit, a security review for that commit, live telemetry records, evaluation of resolver top-1/top-5 on a labeled set of actual library skills, a post-expansion consolidation dry run, and the owner decision above. No merge, tag, publish, or GitHub library upload was performed.
+The v0.1 package metadata, build-on-pack, documentation, tests, and CI definition are present. Phase 6 remains in development: client adapters beyond Codex are not yet connected or live-verified. The stable global runtime remains separate from this development checkout.

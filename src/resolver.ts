@@ -1,5 +1,5 @@
-import { readRegistry, searchIndex, dataHome, readTrustPolicy, skillPermissions } from './store.js';
-import { skillDependencies, trustedSkill } from './skills.js';
+import { dataHome, findIndexedTrustedSkill, searchTrustedSkills } from './store.js';
+import { skillDependenciesFromContent, trustedIndexedSkill } from './skills.js';
 import { performance } from 'node:perf_hooks';
 
 export type ResolveOptions = { harness?: string; budget?: number; maxCandidates?: number; home?: string; preferredIds?: string[] };
@@ -15,7 +15,7 @@ const taskTerms = (task: string): string[] => {
   return [...new Set(terms)];
 };
 const negativeTerms = (task: string): Set<string> => new Set([...(task.matchAll(/\b(?:not\s+(?:(?:use|using|choose|select|apply|perform)\s+){0,2}|without\s+|except\s+|avoid\s+|exclude\s+|instead of\s+)(?:the\s+)?([\p{L}\p{N}-]+)/giu))].flatMap(match => tokens(match[1] ?? '')));
-const contextCost = (skill: ReturnType<typeof trustedSkill>): number => Math.max(1, Math.ceil(skill.skill.files.reduce((sum, file) => sum + (file.path === 'SKILL.md' ? file.size : 0), 0) / 4));
+const contextCost = (skill: ReturnType<typeof trustedIndexedSkill>): number => Math.max(1, Math.ceil(skill.skill.files.reduce((sum, file) => sum + (file.path === 'SKILL.md' ? file.size : 0), 0) / 4));
 
 export function resolveSkills(task: string, options: ResolveOptions = {}): { task: string; harness: string; budget: number; estimatedTokens: number; latencyMs: number; skills: ResolvedSkill[] } {
   if (!task.trim()) throw new Error('Task description cannot be empty.');
@@ -29,12 +29,14 @@ export function resolveSkills(task: string, options: ResolveOptions = {}): { tas
   const preferredIds = new Set((options.preferredIds ?? []).filter(id => /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id)));
   const negatives = negativeTerms(task);
   const terms = taskTerms(task).filter(term => !negatives.has(term));
-  const indexed = new Set(terms.length ? searchIndex(terms.join(' '), 100, home).map(hit => hit.id) : []);
-  const records = readRegistry(home).skills;
-  const policy = readTrustPolicy(home);
-  const preferredSkills = new Set([...(policy.preferredSkills ?? []), ...Object.values(policy.preferredPacks ?? {}).flat()]);
-  const scored = records.filter(skill => skill.name !== 'skill-manager' && skill.runtimeTrust === 'trusted' && skill.trustHash === skill.sha256 && skillPermissions(skill, home, policy).instructionLoading)
-    .map(skill => {
+  const candidates = new Map((terms.length ? searchTrustedSkills(terms.join(' '), 100, home) : []).map(hit => [hit.skill.id, hit]));
+  for (const id of preferredIds) {
+    const skill = findIndexedTrustedSkill(id, home);
+    if (skill) candidates.set(id, { ...skill, score: 0, preferred: true, skill });
+  }
+  const scored = [...candidates.values()].filter(hit => hit.skill.name !== 'skill-manager')
+    .map(hit => {
+      const skill = hit.skill;
       const nameTokens = tokens(skill.name);
       const descriptionTokens = tokens(skill.description);
       const overlapName = terms.filter(term => nameTokens.some(value => matches(value, term)));
@@ -43,9 +45,9 @@ export function resolveSkills(task: string, options: ResolveOptions = {}): { tas
       const exact = mentioned && !nameTokens.every(term => negatives.has(term));
       const relevance = (exact ? 100 : 0) + overlapName.length * 12 + overlapDescription.length * 10;
       const continued = preferredIds.has(skill.id);
-      const preferred = preferredSkills.has(skill.id) && relevance > 0;
-      const score = relevance + (continued ? 100 : 0) + (preferred ? 20 : 0) + (indexed.has(skill.id) ? 3 : 0) + (relevance > 0 && skill.sources.some(source => source.harness.toLowerCase().includes(harness.toLowerCase())) ? 2 : 0);
-      const reasons = [...(exact ? ['Exact skill name match.'] : []), ...(overlapName.length ? [`Name matches: ${overlapName.join(', ')}.`] : []), ...(overlapDescription.length ? [`Description matches: ${overlapDescription.join(', ')}.`] : []), ...(indexed.has(skill.id) ? ['Full package text matches the task.'] : []), ...(continued ? ['Carried forward from the active session for a short follow-up.'] : []), ...(preferred ? ['Preferred skill or pack member.'] : [])];
+      const preferred = hit.preferred && relevance > 0;
+      const score = relevance + (continued ? 100 : 0) + (preferred ? 20 : 0) + 3 + (relevance > 0 && skill.sources.some(source => source.harness.toLowerCase().includes(harness.toLowerCase())) ? 2 : 0);
+      const reasons = [...(exact ? ['Exact skill name match.'] : []), ...(overlapName.length ? [`Name matches: ${overlapName.join(', ')}.`] : []), ...(overlapDescription.length ? [`Description matches: ${overlapDescription.join(', ')}.`] : []), 'Full package text matches the task.', ...(continued ? ['Carried forward from the active session for a short follow-up.'] : []), ...(preferred ? ['Preferred skill or pack member.'] : [])];
       return { skill, score, relevance, reasons };
     }).filter(item => item.relevance >= 10 || preferredIds.has(item.skill.id)).sort((a, b) => b.score - a.score || a.skill.name.localeCompare(b.skill.name) || a.skill.id.localeCompare(b.skill.id));
   // shortcut: candidates below 30% of the strongest match are dropped; change this only if measured false negatives justify it.
@@ -57,8 +59,11 @@ export function resolveSkills(task: string, options: ResolveOptions = {}): { tas
   const visiting = new Set<string>();
   const visitingNames = new Set<string>();
   let estimatedTokens = 0;
+  const loaded = new Map<string, ReturnType<typeof trustedIndexedSkill>>();
   const add = (id: string, score: number, reasons: string[], required = false): boolean => {
-    const skill = trustedSkill(id, home);
+    const skill = loaded.has(id) ? loaded.get(id) : trustedIndexedSkill(id, home);
+    if (!skill) throw new Error(`Skill is not trusted for runtime use: ${id}`);
+    loaded.set(id, skill);
     const sameName = selected.find(item => item.name === skill.skill.name);
     if (sameName) return sameName.id === id;
     if (visiting.has(id) || visitingNames.has(skill.skill.name) || selected.length >= maxCandidates) return false;
@@ -67,11 +72,10 @@ export function resolveSkills(task: string, options: ResolveOptions = {}): { tas
     const rollback = (): void => { selected.length = selectedBefore; estimatedTokens = costBefore; };
     visiting.add(id);
     visitingNames.add(skill.skill.name);
-    const dependencies = skillDependencies(id, home);
+    const dependencies = skillDependenciesFromContent(skill.content);
     const dependencyIds: string[] = [];
     for (const dependency of dependencies) {
-      const trusted = (record: typeof records[number]): boolean => record.runtimeTrust === 'trusted' && record.trustHash === record.sha256 && skillPermissions(record, home, policy).instructionLoading;
-      const target = records.find(record => record.id === dependency && trusted(record)) ?? bestByName.get(dependency)?.skill ?? records.find(record => record.name === dependency && trusted(record));
+      const target = findIndexedTrustedSkill(dependency, home) ?? bestByName.get(dependency)?.skill;
       if (!target || !add(target.id, 0, [`Declared dependency of ${skill.skill.name}.`], true)) { visiting.delete(id); visitingNames.delete(skill.skill.name); rollback(); return false; }
       dependencyIds.push(selected.find(item => item.name === target.name)?.id ?? target.id);
     }

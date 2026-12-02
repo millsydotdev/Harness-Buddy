@@ -1,11 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { Codex, type ApprovalMode, type SandboxMode } from '@openai/codex-sdk';
 import { resolveSkills } from './resolver.js';
-import { trustedSkill } from './skills.js';
-import { dataHome, readTrustPolicy, skillPermissions, isExecutableResource } from './store.js';
-import { readFileSync } from 'node:fs';
-import { resolve, sep } from 'node:path';
+import { readTrustedSkillResource, trustedSkill } from './skills.js';
+import { dataHome, searchIndex, skillPermissions, isExecutableResource } from './store.js';
+import { resolve } from 'node:path';
 
 type RpcMessage = { id?: string | number; method?: string; params?: Record<string, unknown>; result?: unknown; error?: { message?: string } };
 type ServerCall = (method: string, params: Record<string, unknown>, timeoutMs?: number) => Promise<unknown>;
@@ -122,10 +120,7 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
       return { contentItems: [{ type: 'inputText', text }], success: true };
     };
     if (params.tool === 'skill_search') {
-      const { searchIndex, readRegistry } = await import('./store.js');
-      const policy = readTrustPolicy();
-      const trusted = new Set(readRegistry().skills.filter(skill => skill.runtimeTrust === 'trusted' && skill.trustHash === skill.sha256 && skillPermissions(skill, undefined, policy).instructionLoading).map(skill => skill.id));
-      return respond(JSON.stringify(searchIndex(query, 10).filter(hit => trusted.has(hit.id))));
+      return respond(JSON.stringify(searchIndex(query, 10, dataHome(), true)));
     }
     if (params.tool === 'skill_resolve') return respond(JSON.stringify(resolveSkills(query, { budget: toolLimits?.budget ?? 6000 })));
     const id = typeof args.id === 'string' ? args.id : '';
@@ -134,17 +129,8 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
       return respond(skill.content);
     }
     if (params.tool === 'skill_read_resource') {
-      const skill = trustedSkill(id);
-      const permissions = skillPermissions(skill.skill);
-      if (!permissions.supportingResources || (isExecutableResource(String(args.path ?? ''), skill.path) && !permissions.executableResources)) throw new Error('Resource access is not approved for this package.');
       const path = typeof args.path === 'string' ? args.path : '';
-      if (!skill.resources.includes(path) || path.includes('\\') || path.split('/').some(part => part === '.' || part === '..')) throw new Error('Resource path is not declared by the skill package.');
-      const target = resolve(skill.path, path);
-      if (!target.startsWith(`${resolve(skill.path)}${sep}`)) throw new Error('Resource path escapes the package.');
-      const bytes = readFileSync(target);
-      const metadata = skill.skill.files.find(file => file.path === path);
-      if (!metadata || bytes.byteLength !== metadata.size || createHash('sha256').update(bytes).digest('hex') !== metadata.sha256) throw new Error('Resource integrity check failed.');
-      return respond(bytes.toString('utf8'));
+      return respond(readTrustedSkillResource(id, path, dataHome()));
     }
     throw new Error(`Unsupported Skill-Manager dynamic tool: ${String(params.tool)}`);
   }
