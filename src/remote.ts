@@ -282,7 +282,7 @@ export function syncPull(): { repository: string; restored: number; skipped: num
     if (registerPortablePackage(registry, portable)) restored++;
     else skipped++;
   }
-  registry.version = 2;
+  registry.version = 3;
   registry.skills.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
   writeRegistry(registry, dataHome()); rebuildIndex(dataHome());
   return { repository: remote.name, restored, skipped };

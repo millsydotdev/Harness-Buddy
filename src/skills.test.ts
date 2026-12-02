@@ -552,10 +552,10 @@ test('registry v1 migrates without granting runtime trust and retains old sync a
   delete legacy.runtimeTrust; delete legacy.trustHash; delete legacy.syncApprovalHash;
   writeFileSync(join(home, 'registry.json'), `${JSON.stringify({ version: 1, skills: [legacy] })}\n`);
   const migrated = readRegistry(home);
-  assert.equal(migrated.version, 2);
+  assert.equal(migrated.version, 3);
   assert.equal(migrated.skills[0]?.runtimeTrust, 'untrusted');
   assert.equal(migrated.skills[0]?.syncApprovalHash, imported.sha256);
-  assert.equal(JSON.parse(readFileSync(join(home, 'registry.json'), 'utf8')).version, 2);
+  assert.equal(JSON.parse(readFileSync(join(home, 'registry.json'), 'utf8')).version, 3);
 });
 
 test('static review groups recommend but do not approve, and group approval is content-hash bound', () => {
