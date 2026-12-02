@@ -6,7 +6,7 @@ import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync,
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, test } from 'node:test';
-import { getSkill, importSkills, parseManifest, quarantineSkill, scanSkills, setPreferredPack, setPreferredSkill, setSkillPermission, skillDependencies, trustSkill, trustedSkill } from './skills.js';
+import { approveSkill, getSkill, importSkills, parseManifest, quarantineSkill, scanSkills, setPreferredPack, setPreferredSkill, setSkillPermission, skillDependencies, trustSkill, trustedSkill } from './skills.js';
 import { readRegistry, searchIndex, recentHookActivity, skillPermissions } from './store.js';
 import { resolveSkills } from './resolver.js';
 import { approveReviewGroup, applyRuntimeTrustPlan, restoreRuntimeTrustPlan, reviewReport } from './review.js';
@@ -117,7 +117,7 @@ test('CLI JSON output stays machine-readable', () => {
 
 test('CLI get refuses untrusted instructions while inspect remains administrative', () => {
   const root = temp();
-  createSkill(root, 'untrusted-notes', 'untrusted-notes', 'Notes for an untrusted package.');
+  createSkill(root, 'untrusted-notes', 'untrusted-notes', 'Notes for an untrusted package.', { 'references/notes.md': 'Supporting notes.', 'scripts/run.sh': '#!/bin/sh\ntrue\n' });
   const home = join(temp(), 'data');
   const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
   const env = { ...process.env, SKILL_MANAGER_HOME: home };
@@ -128,6 +128,20 @@ test('CLI get refuses untrusted instructions while inspect remains administrativ
   assert.equal(inspect.status, 0, inspect.stderr);
   assert.equal(JSON.parse(inspect.stdout).runtimeTrust, 'untrusted');
   assert.match(JSON.parse(inspect.stdout).warning, /do not follow/);
+  trustSkill(skill.id, home);
+  const denied = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'get', skill.id, '--json'], { encoding: 'utf8', env });
+  assert.equal(denied.status, 0, denied.stderr);
+  const deniedResult = JSON.parse(denied.stdout);
+  assert.equal('path' in deniedResult, false);
+  assert.equal('sources' in deniedResult.skill, false);
+  assert.deepEqual(deniedResult.skill.files.map((file: { path: string }) => file.path), ['SKILL.md']);
+  setSkillPermission(skill.id, 'supportingResources', true, home);
+  const restricted = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'get', skill.id, '--json'], { encoding: 'utf8', env });
+  assert.equal(restricted.status, 0, restricted.stderr);
+  const restrictedResult = JSON.parse(restricted.stdout);
+  assert.equal('path' in restrictedResult, false);
+  assert.deepEqual(restrictedResult.resources, ['references/notes.md']);
+  assert.deepEqual(restrictedResult.skill.files.map((file: { path: string }) => file.path), ['references/notes.md', 'SKILL.md']);
 });
 
 test('Codex workspace-write mode keeps on-request approvals and read-only remains the default', () => {
@@ -618,6 +632,26 @@ test('runtime approval plan applies as one hash-bound registry transaction and r
   assert.throws(() => applyRuntimeTrustPlan(planPath, '0'.repeat(64), home), /digest/);
   restoreRuntimeTrustPlan(applied.transaction, home);
   assert.equal(readRegistry(home).skills[0]!.runtimeTrust, 'untrusted');
+});
+
+test('runtime plan rollback refuses to overwrite a later quarantine or backup revocation', () => {
+  const root = temp();
+  createSkill(root, 'existing-synced', 'existing-synced', 'An existing approved documentation workflow.');
+  createSkill(root, 'migration-candidate', 'migration-candidate', 'A low-risk documentation workflow.');
+  const home = join(temp(), 'rollback-conflict-data');
+  const [existing, candidate] = importSkills(scanSkills(root, [{ path: root, harness: 'Claude Code' }]), home).skills;
+  trustSkill(existing!.id, home);
+  approveSkill(existing!.id, home);
+  const digest = createHash('sha256').update(`${candidate!.id}:${candidate!.sha256}`).digest('hex');
+  const planPath = join(temp(), 'rollback-plan.json');
+  writeFileSync(planPath, JSON.stringify({ batches: { docs: { packages: [{ id: candidate!.id, sha256: candidate!.sha256 }] } }, approval: { decisionDigest: digest } }));
+  const applied = applyRuntimeTrustPlan(planPath, digest, home);
+  quarantineSkill(existing!.id, home);
+  assert.throws(() => restoreRuntimeTrustPlan(applied.transaction, home), /registry changed.*preserve later decisions/i);
+  const after = readRegistry(home).skills.find(skill => skill.id === existing!.id)!;
+  assert.equal(after.runtimeTrust, 'quarantined');
+  assert.equal(after.syncApprovalHash, undefined);
+  assert.equal(trustedSkill(candidate!.id, home).skill.trustHash, candidate!.sha256);
 });
 
 test('hook CLI fails open when registry data is corrupt', () => {

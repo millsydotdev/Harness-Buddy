@@ -219,7 +219,11 @@ async function main(): Promise<void> {
       const result = trustedSkill(rest[0] ?? '');
       const permissions = skillPermissions(result.skill, home);
       const resources = permissions.supportingResources ? result.resources.filter(path => permissions.executableResources || !isExecutableResource(path, result.path)) : [];
-      output(json ? { ...result, resources } : `${result.content}\n\nSupporting resources:\n${resources.map(path => `- ${path}`).join('\n') || 'Access denied by local trust policy.'}`);
+      const packagePathAllowed = permissions.supportingResources && (permissions.executableResources || !result.resources.some(path => isExecutableResource(path, result.path)));
+      const { path, ...metadata } = result;
+      const { sources, ...skillMetadata } = metadata.skill;
+      const skill = { ...skillMetadata, files: metadata.skill.files.filter(file => file.path === 'SKILL.md' || resources.includes(file.path)) };
+      output(json ? { ...metadata, skill, ...(packagePathAllowed ? { path } : {}), resources } : `${result.content}\n\nSupporting resources:\n${resources.map(path => `- ${path}`).join('\n') || 'Access denied by local trust policy.'}`);
       return;
     }
     case 'hook': {
