@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import type { Registry, SkillPermissions, SkillRecord, TrustPolicy } from './types.js';
 
@@ -138,7 +138,7 @@ export function isExecutableResource(path: string, packagePath?: string): boolea
 
 export function recordHookActivity(activity: HookActivity, home = dataHome()): void {
   mkdirSync(home, { recursive: true, mode: 0o700 });
-  const db = new DatabaseSync(join(home, 'index.sqlite'));
+  const db = new DatabaseSync(join(home, 'hook-activity.sqlite'));
   try {
     db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS hook_activity (id INTEGER PRIMARY KEY, invoked_at TEXT NOT NULL, session_hash TEXT, selected TEXT NOT NULL, delivered TEXT NOT NULL, skipped TEXT NOT NULL, estimated_tokens INTEGER NOT NULL, latency_ms REAL NOT NULL, error TEXT, fallback TEXT); CREATE INDEX IF NOT EXISTS hook_activity_session_id ON hook_activity(session_hash, id)');
     db.prepare('INSERT INTO hook_activity (invoked_at, session_hash, selected, delivered, skipped, estimated_tokens, latency_ms, error, fallback) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(activity.invokedAt, activity.sessionHash ?? null, JSON.stringify(activity.selected), JSON.stringify(activity.delivered), JSON.stringify(activity.skipped), activity.estimatedTokens, activity.latencyMs, activity.error ?? null, activity.fallback ?? null);
@@ -150,7 +150,7 @@ export function recordHookActivity(activity: HookActivity, home = dataHome()): v
 }
 
 export function recentHookActivity(limit = 20, home = dataHome()): HookActivity[] {
-  const db = new DatabaseSync(join(home, 'index.sqlite'), { readOnly: true });
+  const db = new DatabaseSync(join(home, 'hook-activity.sqlite'), { readOnly: true });
   try {
     if (!(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hook_activity'").get())) return [];
     const boundedLimit = Number.isSafeInteger(limit) ? Math.max(1, Math.min(limit, 200)) : 20;
@@ -161,7 +161,9 @@ export function recentHookActivity(limit = 20, home = dataHome()): HookActivity[
 
 export function lastHookActivityForSession(sessionHash: string, home = dataHome()): HookActivity | undefined {
   if (!/^[a-f0-9]{64}$/.test(sessionHash)) return undefined;
-  const db = new DatabaseSync(join(home, 'index.sqlite'), { readOnly: true });
+  const path = join(home, 'hook-activity.sqlite');
+  if (!existsSync(path)) return undefined;
+  const db = new DatabaseSync(path, { readOnly: true });
   try {
     if (!(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hook_activity'").get())) return undefined;
     const row = db.prepare('SELECT invoked_at, session_hash, selected, delivered, skipped, estimated_tokens, latency_ms, error, fallback FROM hook_activity WHERE session_hash = ? ORDER BY id DESC LIMIT 1').get(sessionHash) as HookActivityRow | undefined;

@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { approveSkill, getSkill, importSkills, parseManifest, quarantineSkill, scanSkills, setPreferredPack, setPreferredSkill, setSkillPermission, skillDependencies, trustSkill, trustedSkill } from './skills.js';
-import { readRegistry, searchIndex, recentHookActivity, skillPermissions } from './store.js';
+import { readRegistry, searchIndex, recentHookActivity, lastHookActivityForSession, skillPermissions } from './store.js';
 import { resolveSkills } from './resolver.js';
 import { approveReviewGroup, applyRuntimeTrustPlan, restoreRuntimeTrustPlan, reviewReport } from './review.js';
 import { codexConsolidationPlan, codexHome, codexPromptHookConnected, HOOK_CONTEXT_BUDGET, isSubstantialPrompt, resolvePromptContext, runPromptHook } from './harness.js';
@@ -547,13 +547,14 @@ test('hook telemetry stores hashes and actual delivered IDs without retaining pr
   const home = join(temp(), 'telemetry-data');
   const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
   trustSkill(skill.id, home);
+  assert.equal(lastHookActivityForSession('a'.repeat(64), home), undefined);
   const { result, activity } = runPromptHook('Draft a checklist for accessible settings panels with keyboard navigation.', 'secret-session-id', home);
   assert.deepEqual(result?.delivered, [{ id: skill.id, mode: 'instructions' }]);
   assert.equal(activity.selected[0]?.sha256, skill.sha256);
   assert.equal(activity.sessionHash?.includes('secret-session-id'), false);
   assert.deepEqual(recentHookActivity(5, home), [activity]);
   assert.equal(JSON.stringify(activity).includes('Draft a checklist'), false);
-  const db = new DatabaseSync(join(home, 'index.sqlite'));
+  const db = new DatabaseSync(join(home, 'hook-activity.sqlite'));
   db.prepare('UPDATE hook_activity SET delivered = ? WHERE id = (SELECT MAX(id) FROM hook_activity)').run(JSON.stringify([skill.id]));
   db.close();
   assert.deepEqual(recentHookActivity(5, home)[0]?.delivered, [{ id: skill.id, mode: 'instructions' }]);
@@ -576,8 +577,9 @@ test('concurrent prompt-hook processes all deliver and record telemetry safely',
     child.once('close', code => code === 0 ? resolve(stdout) : reject(new Error(stderr)));
     child.stdin.end(prompt);
   })));
-  assert.equal(outputs.filter(value => value.includes('## api-design')).length, 4);
-  assert.equal(recentHookActivity(20, home).length, 4);
+  const activity = recentHookActivity(20, home);
+  assert.equal(outputs.filter(value => value.includes('## api-design')).length, 4, JSON.stringify(activity));
+  assert.equal(activity.length, 4, JSON.stringify(activity));
 });
 
 test('short follow-ups reload the most recently delivered trusted skill for that session', () => {
