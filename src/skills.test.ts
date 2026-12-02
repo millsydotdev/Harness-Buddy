@@ -548,11 +548,17 @@ test('hook telemetry stores hashes and actual delivered IDs without retaining pr
   const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
   trustSkill(skill.id, home);
   assert.equal(lastHookActivityForSession('a'.repeat(64), home), undefined);
+  const legacySession = 'a'.repeat(64);
+  const legacyDb = new DatabaseSync(join(home, 'index.sqlite'));
+  legacyDb.exec('CREATE TABLE hook_activity (id INTEGER PRIMARY KEY, invoked_at TEXT NOT NULL, session_hash TEXT, selected TEXT NOT NULL, delivered TEXT NOT NULL, skipped TEXT NOT NULL, estimated_tokens INTEGER NOT NULL, latency_ms REAL NOT NULL, error TEXT, fallback TEXT)');
+  legacyDb.prepare('INSERT INTO hook_activity VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(1, '2026-01-01T00:00:00.000Z', legacySession, JSON.stringify([{ id: skill.id, sha256: skill.sha256 }]), JSON.stringify([skill.id]), '[]', 10, 1, null, null);
+  legacyDb.close();
+  assert.deepEqual(lastHookActivityForSession(legacySession, home)?.delivered, [{ id: skill.id, mode: 'instructions' }]);
   const { result, activity } = runPromptHook('Draft a checklist for accessible settings panels with keyboard navigation.', 'secret-session-id', home);
   assert.deepEqual(result?.delivered, [{ id: skill.id, mode: 'instructions' }]);
   assert.equal(activity.selected[0]?.sha256, skill.sha256);
   assert.equal(activity.sessionHash?.includes('secret-session-id'), false);
-  assert.deepEqual(recentHookActivity(5, home), [activity]);
+  assert.deepEqual(recentHookActivity(5, home), [activity, { invokedAt: '2026-01-01T00:00:00.000Z', sessionHash: legacySession, selected: [{ id: skill.id, sha256: skill.sha256 }], delivered: [{ id: skill.id, mode: 'instructions' }], skipped: [], estimatedTokens: 10, latencyMs: 1 }]);
   assert.equal(JSON.stringify(activity).includes('Draft a checklist'), false);
   const db = new DatabaseSync(join(home, 'hook-activity.sqlite'));
   db.prepare('UPDATE hook_activity SET delivered = ? WHERE id = (SELECT MAX(id) FROM hook_activity)').run(JSON.stringify([skill.id]));

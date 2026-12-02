@@ -131,6 +131,22 @@ function parseHookActivity(row: HookActivityRow): HookActivity | undefined {
   } catch { return undefined; }
 }
 
+function hookActivity(home: string, limit: number, sessionHash?: string): HookActivity[] {
+  const rows: HookActivityRow[] = [];
+  for (const path of [join(home, 'hook-activity.sqlite'), join(home, 'index.sqlite')]) {
+    if (!existsSync(path)) continue;
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hook_activity'").get()) continue;
+      const query = sessionHash
+        ? 'SELECT invoked_at, session_hash, selected, delivered, skipped, estimated_tokens, latency_ms, error, fallback FROM hook_activity WHERE session_hash = ? ORDER BY id DESC LIMIT ?'
+        : 'SELECT invoked_at, session_hash, selected, delivered, skipped, estimated_tokens, latency_ms, error, fallback FROM hook_activity ORDER BY id DESC LIMIT ?';
+      rows.push(...(sessionHash ? db.prepare(query).all(sessionHash, limit) : db.prepare(query).all(limit)) as HookActivityRow[]);
+    } finally { db.close(); }
+  }
+  return rows.flatMap(row => { const activity = parseHookActivity(row); return activity ? [activity] : []; }).sort((a, b) => b.invokedAt.localeCompare(a.invokedAt));
+}
+
 export function isExecutableResource(path: string, packagePath?: string): boolean {
   if (/\.(?:sh|bash|zsh|fish|py|pyw|js|mjs|cjs|ts|tsx|jsx|rb|pl|php|ps1|bat|cmd|exe|bin|jar)$/i.test(path)) return true;
   try { return Boolean(packagePath && (statSync(join(packagePath, path)).mode & 0o111)); } catch { return false; }
@@ -150,25 +166,13 @@ export function recordHookActivity(activity: HookActivity, home = dataHome()): v
 }
 
 export function recentHookActivity(limit = 20, home = dataHome()): HookActivity[] {
-  const db = new DatabaseSync(join(home, 'hook-activity.sqlite'), { readOnly: true });
-  try {
-    if (!(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hook_activity'").get())) return [];
-    const boundedLimit = Number.isSafeInteger(limit) ? Math.max(1, Math.min(limit, 200)) : 20;
-    const rows = db.prepare('SELECT invoked_at, session_hash, selected, delivered, skipped, estimated_tokens, latency_ms, error, fallback FROM hook_activity ORDER BY id DESC LIMIT ?').all(boundedLimit) as HookActivityRow[];
-    return rows.flatMap(row => { const activity = parseHookActivity(row); return activity ? [activity] : []; });
-  } finally { db.close(); }
+  const boundedLimit = Number.isSafeInteger(limit) ? Math.max(1, Math.min(limit, 200)) : 20;
+  return hookActivity(home, boundedLimit).slice(0, boundedLimit);
 }
 
 export function lastHookActivityForSession(sessionHash: string, home = dataHome()): HookActivity | undefined {
   if (!/^[a-f0-9]{64}$/.test(sessionHash)) return undefined;
-  const path = join(home, 'hook-activity.sqlite');
-  if (!existsSync(path)) return undefined;
-  const db = new DatabaseSync(path, { readOnly: true });
-  try {
-    if (!(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hook_activity'").get())) return undefined;
-    const row = db.prepare('SELECT invoked_at, session_hash, selected, delivered, skipped, estimated_tokens, latency_ms, error, fallback FROM hook_activity WHERE session_hash = ? ORDER BY id DESC LIMIT 1').get(sessionHash) as HookActivityRow | undefined;
-    return row ? parseHookActivity(row) : undefined;
-  } finally { db.close(); }
+  return hookActivity(home, 1, sessionHash)[0];
 }
 
 export type SearchHit = Pick<SkillRecord, 'id' | 'name' | 'description' | 'sha256'> & { score: number };
