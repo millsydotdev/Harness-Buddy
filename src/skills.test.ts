@@ -13,7 +13,7 @@ import { approveReviewGroup, applyRuntimeTrustPlan, restoreRuntimeTrustPlan, rev
 import { codexConsolidationPlan, codexHome, codexPromptHookConnected, HOOK_CONTEXT_BUDGET, isSubstantialPrompt, resolvePromptContext, runPromptHook } from './harness.js';
 import { connectCodex, disconnectCodex, codexGatewayConnected } from './harness.js';
 import { mergePortablePackages, porcelainPaths, pushDestinationsMatch, registerPortablePackage, restorePortablePackage, unpublishedCommitCount } from './remote.js';
-import { codexSandboxOptions, DynamicToolBudget } from './codex.js';
+import { codexSandboxOptions, DynamicToolBudget, permittedResourcePaths } from './codex.js';
 
 const temporaryDirectories: string[] = [];
 const temp = (): string => {
@@ -539,6 +539,7 @@ test('supporting-resource access omits executable files unless separately approv
   assert.match(result.context, /references\/guide\.md/);
   assert.doesNotMatch(result.context, /scripts\/check\.py/);
   assert.doesNotMatch(result.context, /Verified package directory/);
+  assert.deepEqual(permittedResourcePaths(trustedSkill(skill.id, home), home), [join(home, 'library', skill.id, skill.name, 'references/guide.md')]);
 });
 
 test('hook telemetry stores hashes and actual delivered IDs without retaining prompt text', () => {
