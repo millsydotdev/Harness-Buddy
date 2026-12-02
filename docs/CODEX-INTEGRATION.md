@@ -1,26 +1,27 @@
 # Codex integration
 
-## Verified native capabilities
+## Ordinary Codex sessions
 
-The adapter uses the official [`@openai/codex-sdk`](https://github.com/openai/codex/tree/main/sdk/typescript) for a read-only, non-interactive Codex task. Its public TypeScript interface starts or resumes threads and runs turns; it does not expose skill discovery or skill configuration methods.
+`skill-manager harness connect codex` adds a concise managed block to `$CODEX_HOME/AGENTS.md` and a `UserPromptSubmit` command hook to `$CODEX_HOME/hooks.json` (default `$HOME/.codex`). The supported hook passes the prompt to `skill-manager hook prompt`. For substantial prompts, the hook resolves only hash-verified, runtime-trusted packages and returns their instructions as `additionalContext`; for trivial prompts or no match it returns nothing. Hook commands are native Codex integration, not an unsupported shell workaround.
 
-The local Codex App Server exposes `skills/list` (with `forceReload`), `skills/config/write`, and a `skills/changed` notification when watched skill files change. The adapter uses `skills/list` to refresh and inspect discovery, and `skills/config/write` to enable or disable a skill by path. A fresh `skills/list` request with `forceReload: true` refreshes metadata.
+Codex requires the user to review and trust a newly installed or changed hook before it runs in normal sessions. The hook command must also be discoverable on the user's PATH. `CODEX_HOME` overrides are honored. This change was tested using a temporary Codex home; the real user's gateway and hook are not installed.
 
-Codex invokes a skill explicitly with `$skill-name`; it may also select a skill when its description matches a request. Native skill files are installed at `~/.agents/skills/skill-manager`, matching the current Agent Skills user-level discovery path. The gateway asks Codex to search the local index, retrieve one complete package, and read supporting resources only when needed.
+## SDK and App Server
 
-## Lifecycle, tools, and limits
+`skill-manager codex run` and `resume` use the official TypeScript SDK. Read-only is the default with `approvalPolicy: never`; `--sandbox workspace-write` enables workspace editing with `approvalPolicy: on-request`. Dynamic App Server turns remain read-only and network-disabled.
 
-The SDK provides thread start/resume and turn execution. The App Server provides thread lifecycle RPCs and skill RPCs separately. Its experimental `thread/start.dynamicTools` field can register client-owned tools for a thread; Codex calls the client through `item/tool/call`, and the client returns content items. Dynamic tool names and namespaces must follow Responses API naming constraints and avoid Codex's reserved names. This interface is not exposed as a direct helper by the TypeScript SDK, and this phase does not wire it into the adapter or register one tool per skill.
+The installed App Server exposes `skills/list`, `skills/config/write`, native skill input and dynamic client tools. A synthetic trusted skill was discovered through `skills/list` at the native user skill path and used in a successful `turn/start` with a native skill input. The SDK-managed run path instead resolves trusted skills before the turn and includes only those instructions and resource directories.
 
-Implicit selection is supported by Codex's skill description matching, but it is not guaranteed in every normal session: the host may omit skills when the catalog exceeds its context budget. Explicit `$skill-manager` invocation is the reliable route when the gateway must run.
+## Verification and limits
 
-## Smoke tests
+The Phase 3 isolated replay verified hook selection in 15/15 substantial tasks and no selection for five trivial tasks. Both ordinary hook sessions and SDK sessions used eight synthetic trusted skills because the real personal library has no runtime approvals. See [the benchmark](ACTIVATION-BENCHMARK.md).
 
-The build records whether the Codex SDK completed an authenticated read-only task and whether the App Server returned the skill catalog. Test results and the actual imported-skill retrieval demonstration are recorded in `docs/PROGRESS.md` after verification. The adapter never claims successful access when the SDK or App Server request fails.
+The real machine currently has 1,249 enabled native skills, and the Skill-Manager gateway is not installed. The reduced-catalogue result therefore measures the isolated configuration; it does not prove the real machine has stopped native skill-catalogue overflow. Enabling the real hook or disabling native skills requires review of the private owner approval report and a fresh dry run.
 
 ## References
 
+- [Codex hooks](https://learn.chatgpt.com/docs/hooks)
+- [Codex prompting guide](https://developers.openai.com/cookbook/examples/gpt-5/codex_prompting_guide)
 - [Codex TypeScript SDK](https://github.com/openai/codex/tree/main/sdk/typescript)
 - [Codex App Server README](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md)
-- [Codex build skills documentation](https://learn.chatgpt.com/docs/build-skills)
 - [Agent Skills specification](https://agentskills.io/specification)

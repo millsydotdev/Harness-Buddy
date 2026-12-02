@@ -1,4 +1,4 @@
-# Phase 1 progress
+# Phase 2 progress
 
 ## Environment
 
@@ -31,34 +31,36 @@
 - Distinct packages preserved in the local library: 1,610
 - Current import pass: 0 new packages, 2,209 duplicate valid source copies, 41 excluded, 0 failures
 - Seven packages have project-specific provenance and a review flag
-- All 1,610 canonical packages pass library validation and remain pending review before sync
+- All 1,610 packages pass integrity validation; registry v2 starts them runtime-untrusted unless explicitly approved
 - Original skill directories were left untouched
 
 ## CLI and storage
 
-Implemented `init`, `scan`, `import --all`, `list`, `search`, `get`, `install`, `validate`, `doctor`, `sync`, and `review <id> --approve`. The CLI is linked as `skill-manager` for this user.
+Implemented `setup`, `resolve`, Codex `run`/`resume`/`doctor`, harness controls, grouped review and trust management, `sync --dry-run|--push|--pull`, portable restore, and `index rebuild` in addition to the Phase 1 commands. The CLI is linked as `skill-manager` for this user.
 
 The filesystem package library is canonical, with per-file SHA-256 hashes and source provenance in a local registry. SQLite FTS5 indexes `SKILL.md` and text resources. Search works without network access. Imported scripts are never executed. Git sync stages only explicitly approved, hash-verified package files and checks that the GitHub remote is private.
 
 ## Codex integration
 
-- Master skill installed at `~/.agents/skills/skill-manager/SKILL.md`; verified enabled in Codex App Server discovery
+- Master skill installed at `~/.agents/skills/skill-manager/SKILL.md`; discovery verified in Codex App Server
 - Codex App Server returned 1,251 skills with no discovery errors
-- App Server also documents experimental `thread/start.dynamicTools` with a client `item/tool/call` request/response lifecycle; this phase does not implement that experimental adapter path
-- Official `@openai/codex-sdk` 0.172.0 completed a read-only authenticated task with the exact response `CODEX_SDK_SMOKE_OK`
+- Installed schema verified with `codex app-server generate-ts --experimental`: native skill inputs, `thread/start.dynamicTools`, and `item/tool/call`; dynamic tools implemented as an opt-in path
+- Official `@openai/codex-sdk` 0.172.0 completed a read-only authenticated task; the App Server dynamic-tool path invoked `skill_search` four times in a live task
 - Explicit `$skill-manager` retrieval succeeded: Codex searched the library, retrieved `antislop-copywriting--9bbe59db94cd9d05` plus its core guidance, and used it in its response
-- Implicit skill selection is supported by description matching, but the large catalog can exceed Codex's context budget. Explicit `$skill-manager` invocation is the reliable gateway path.
-- Dynamic tool registration is experimental in App Server and is not a public SDK helper; this adapter uses App Server skill listing/configuration and SDK thread execution only
+- User-level Codex gateway block is installed reversibly; ordinary-session activation was 2/15 substantial prompts and 0/5 trivial prompts
+- All imported skills still require runtime trust review and separate sync approval; no package has been automatically approved
 
 ## Verification
 
-- `npm test`: 6 passed, 0 failed
+- `npm test`: 17 passed, 0 failed
 - `npm audit --audit-level=high`: 0 vulnerabilities
 - Full machine import: 1,610 canonical packages; 0 copy/index failures
 - `skill-manager validate --json`: 1,610 valid, 0 invalid
-- `skill-manager doctor --json`: App Server available, no skill discovery errors
+- `skill-manager codex doctor --json`: SDK start/resume available, App Server dynamic tools and native skill inputs available, 1,251 skills, no discovery errors
 - Idempotency verified by repeating the full import; no new packages were copied
 
 ## Remaining work
 
-All imported packages still need a human review before any of them are synchronized to Git. No imported skill packages were included in this repository commit. Additional harness adapters and desktop UI remain out of scope for Phase 1.
+Other harnesses remain detected but unsupported. The Phase 4 pilot now connects only Codex. Its exact local trust approvals and reversible consolidation are recorded in [Phase 4 results](PHASE-4.md). Desktop UI verification and all other harness integrations remain deferred.
+
+The current static review analyzes 1,610 packages in 33 groups: 0 critical, 22 high, 11 medium, and 1,577 low. The live machine has 25 hash-bound runtime approvals, 0 sync approvals, and 1,226 enabled native skills after disabling 23 exact shared copies. See [trust review](TRUST-REVIEW.md) and [Phase 4 results](PHASE-4.md) for limits and proposed batches.
