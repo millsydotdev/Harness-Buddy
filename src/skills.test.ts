@@ -370,13 +370,23 @@ test('MCP stdio tools use runtime trust and keep supporting-resource access sepa
   const modernMeta = { 'io.modelcontextprotocol/protocolVersion': '2026-07-28', 'io.modelcontextprotocol/clientCapabilities': {} };
   const modern = run([
     { jsonrpc: '2.0', id: 6, method: 'server/discover', params: { _meta: modernMeta } },
-    { jsonrpc: '2.0', id: 7, method: 'tools/list', params: { _meta: modernMeta } }
+    { jsonrpc: '2.0', id: 7, method: 'tools/list', params: { _meta: modernMeta } },
+    { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'skill_resolve', arguments: { query: 'A local MCP test capability.' }, _meta: modernMeta } },
+    { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'skill_load_v1', arguments: { id: skill.id }, _meta: modernMeta } }
   ]);
   assert.equal(modern.status, 0, modern.stderr);
-  const modernReplies = modern.stdout.trim().split('\n').map(line => JSON.parse(line) as { id: number; result?: { supportedVersions?: string[]; tools?: { name: string }[]; instructions?: string; resultType?: string } });
+  const modernReplies = modern.stdout.trim().split('\n').map(line => JSON.parse(line) as { id: number; result?: { supportedVersions?: string[]; tools?: { name: string }[]; instructions?: string; resultType?: string; isError?: boolean; content?: { text?: string }[] } });
   assert.ok(modernReplies.find(reply => reply.id === 6)?.result?.supportedVersions?.includes('2026-07-28'));
   assert.equal(modernReplies.find(reply => reply.id === 6)?.result?.instructions, legacyInstructions);
   assert.equal(modernReplies.find(reply => reply.id === 7)?.result?.resultType, 'complete');
+  const modernResolve = modernReplies.find(reply => reply.id === 8)?.result;
+  assert.equal(modernResolve?.resultType, 'complete');
+  assert.equal(modernResolve?.isError, false);
+  assert.match(modernResolve?.content?.[0]?.text ?? '', new RegExp(skill.id));
+  const modernLoad = modernReplies.find(reply => reply.id === 9)?.result;
+  assert.equal(modernLoad?.resultType, 'complete');
+  assert.equal(modernLoad?.isError, false);
+  assert.equal(JSON.parse(modernLoad?.content?.[0]?.text ?? '{}').id, skill.id);
 });
 
 test('MCP tool traces persist a case label and metadata without task or tool output text', () => {
