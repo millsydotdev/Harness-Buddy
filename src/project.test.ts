@@ -1,0 +1,100 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, test } from 'node:test';
+import { initializeProject } from './project.js';
+
+const temporaryDirectories: string[] = [];
+const temp = (): string => {
+  const path = mkdtempSync(join(tmpdir(), 'skill-manager-project-test-'));
+  temporaryDirectories.push(path);
+  return path;
+};
+afterEach(() => { for (const path of temporaryDirectories.splice(0)) rmSync(path, { recursive: true, force: true }); });
+
+test('project init preserves AGENTS.md, supports dry-run, and updates idempotently', () => {
+  const root = temp();
+  const file = join(root, 'AGENTS.md');
+  const original = '# Existing project guidance\n\nKeep this text.\n';
+  writeFileSync(file, original);
+
+  assert.equal(initializeProject(root, true).action, 'update');
+  assert.equal(readFileSync(file, 'utf8'), original);
+  assert.equal(initializeProject(root).action, 'update');
+  const configured = readFileSync(file, 'utf8');
+  assert.ok(configured.startsWith(original));
+  assert.equal(configured.split('<!-- skill-manager:begin -->').length - 1, 1);
+  assert.match(configured, /skill_resolve/);
+  assert.match(configured, /skill_search.*20 trusted candidates/);
+  assert.match(configured, /skill_load.*selected exact IDs/);
+  assert.match(configured, /memory_propose/);
+  assert.match(configured, /never include raw prompts, transcripts, secrets, or credentials/);
+  assert.equal(initializeProject(root).action, 'unchanged');
+  assert.equal(readFileSync(file, 'utf8'), configured);
+});
+
+test('project init creates AGENTS.md and rejects malformed managed markers', () => {
+  const root = temp();
+  assert.equal(initializeProject(root).action, 'create');
+  assert.equal(existsSync(join(root, 'AGENTS.md')), true);
+  const broken = temp();
+  writeFileSync(join(broken, 'AGENTS.md'), '<!-- skill-manager:begin -->\n');
+  assert.throws(() => initializeProject(broken), /incomplete or duplicated/);
+  const outOfOrder = temp();
+  writeFileSync(join(outOfOrder, 'AGENTS.md'), '<!-- skill-manager:end -->\n<!-- skill-manager:begin -->\n');
+  assert.throws(() => initializeProject(outOfOrder), /incomplete or duplicated/);
+});
+
+test('project init initializes the shared library on first use and dry-run leaves both untouched', () => {
+  const root = temp();
+  const home = join(temp(), 'library');
+  const codexHome = temp();
+  const harnessHome = temp();
+  mkdirSync(join(harnessHome, '.claude'));
+  const sourceRoot = join(temp(), 'skills');
+  const sourceSkill = join(sourceRoot, 'example-skill');
+  mkdirSync(sourceSkill, { recursive: true });
+  writeFileSync(join(sourceSkill, 'SKILL.md'), '---\nname: example-skill\ndescription: A test package for first-time setup.\n---\n\n# Example\n');
+  const cli = join(process.cwd(), 'dist/cli.js');
+  const run = (...args: string[]) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', cli, 'init', '--project', ...args, '--json'], {
+    cwd: root,
+    encoding: 'utf8',
+    env: { ...process.env, HOME: harnessHome, SKILL_MANAGER_HOME: home, SKILL_MANAGER_SKILL_ROOTS: sourceRoot, CODEX_HOME: codexHome }
+  });
+
+  const preview = run('--dry-run');
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.equal(JSON.parse(preview.stdout).action, 'create');
+  assert.equal(JSON.parse(preview.stdout).skills.discovered, 1);
+  assert.equal(JSON.parse(preview.stdout).harnessMcp.find((item: {harness:string}) => item.harness === 'claude').action, 'added');
+  assert.equal(existsSync(join(harnessHome, '.claude.json')), false);
+  assert.equal(existsSync(home), false);
+  assert.equal(existsSync(join(codexHome, 'config.toml')), false);
+  assert.equal(existsSync(join(root, 'AGENTS.md')), false);
+
+  const applied = run();
+  assert.equal(applied.status, 0, applied.stderr);
+  assert.equal(JSON.parse(applied.stdout).libraryInitialized, true);
+  assert.equal(JSON.parse(applied.stdout).imported, 1);
+  assert.equal(typeof JSON.parse(applied.stdout).codexGateway.connected, 'boolean');
+  const codexMcp = JSON.parse(applied.stdout).codexMcp;
+  assert.equal(typeof codexMcp.connected, 'boolean');
+  const claudeMcp = JSON.parse(applied.stdout).harnessMcp.find((item: {harness:string}) => item.harness === 'claude');
+  assert.equal(claudeMcp.action, 'added');
+  assert.deepEqual(JSON.parse(readFileSync(join(harnessHome, '.claude.json'), 'utf8')).mcpServers['skill-manager'].args, ['mcp', 'serve']);
+  const mcp = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', cli, 'mcp', 'serve'], {
+    cwd: root, encoding: 'utf8',
+    input: `${JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18'}})}\n${JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})}\n${JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/list'})}\n`,
+    env: { ...process.env, HOME: harnessHome, SKILL_MANAGER_HOME: home }
+  });
+  const mcpReply = JSON.parse(mcp.stdout.trim().split('\n').at(-1)!) as {result:{tools:{name:string}[]}};
+  assert.ok(mcpReply.result.tools.some(tool => tool.name === 'skill_create'));
+  assert.ok(mcpReply.result.tools.some(tool => tool.name === 'skill_review'));
+  assert.equal(JSON.parse(readFileSync(join(home, 'registry.json'), 'utf8')).version, 3);
+  assert.match(readFileSync(join(root, 'AGENTS.md'), 'utf8'), /Skill-Manager/);
+  const rerun = JSON.parse(run().stdout);
+  assert.equal(rerun.action, 'unchanged');
+  if (codexMcp.connected) assert.equal(rerun.codexMcp.alreadyConfigured, true);
+});

@@ -2,18 +2,23 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { afterEach, test } from 'node:test';
-import { approveSkill, getSkill, importSkills, parseManifest, quarantineSkill, scanSkills, setPreferredPack, setPreferredSkill, setSkillPermission, skillDependencies, trustSkill, trustedSkill } from './skills.js';
-import { readRegistry, searchIndex, searchTrustedSkills, recentHookActivity, lastHookActivityForSession, rebuildIndex, registryRevision, skillPermissions, writeRegistry } from './store.js';
+import { parse as parseYaml } from 'yaml';
+import { approveSkill, applySourceUpdates, checkSourceUpdates, getSkill, importSkills, installSource, loadTrustedSkill, parseGitSource, parseManifest, previewSource, quarantineSkill, scanSkills, setPreferredPack, setPreferredSkill, setSkillPermission, skillDependencies, trustSkill, trustedSkill } from './skills.js';
+import { estimateTokens, readRegistry, searchIndex, searchTrustedSkills, recentHookActivity, recentSkillToolTraces, recordSkillToolTrace, lastHookActivityForSession, rebuildIndex, registryRevision, skillPermissions, writeRegistry } from './store.js';
 import { resolveSkills } from './resolver.js';
 import { approveReviewGroup, applyRuntimeTrustPlan, restoreRuntimeTrustPlan, reviewReport } from './review.js';
 import { codexConsolidationPlan, codexHome, codexPromptHookConnected, HOOK_CONTEXT_BUDGET, isSubstantialPrompt, resolvePromptContext, runPromptHook } from './harness.js';
-import { connectCodex, disconnectCodex, codexGatewayConnected } from './harness.js';
+import { connectCodex, connectCodexMcp, connectHarnessMcpAll, connectPromptHooksAll, connectUserGateways, disconnectCodex, disconnectCodexMcp, codexGatewayConnected, harnessStatus, recordHarnessVerification } from './harness.js';
 import { mergePortablePackages, porcelainPaths, pushDestinationsMatch, registerPortablePackage, restorePortablePackage, unpublishedCommitCount } from './remote.js';
-import { codexSandboxOptions, DynamicToolBudget, permittedResourcePaths } from './codex.js';
+import { agentWorkflowInstruction, codexSandboxOptions, DynamicToolBudget, permittedResourcePaths } from './codex.js';
+import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, discoverPlugins, importCapability, inspectCapability, nativeCapabilityTarget, nativeSkillLinked, pluginStatus, restoreWiring, setPluginEnabled, trustCapability, wireCapability } from './capabilities.js';
+import { evaluateResolver, evaluateSkillUse, runSkillUseEvaluation } from './evaluation.js';
+import { routeSkillTask, searchSkillBatch } from './routing.js';
 
 const temporaryDirectories: string[] = [];
 const temp = (): string => {
@@ -34,6 +39,17 @@ function createSkill(root: string, directory: string, name: string, description:
   return target;
 }
 
+function tarFile(name: string, content: string): Buffer {
+  const header = Buffer.alloc(512);
+  header.write(name, 0, 100); header.write('0000644\0', 100, 8); header.write('0000000\0', 108, 8); header.write('0000000\0', 116, 8);
+  header.write(`${content.length.toString(8).padStart(11, '0')}\0`, 124, 12); header.write('00000000000\0', 136, 12); header.fill(32, 148, 156);
+  header[156] = 48; header.write('ustar\0', 257, 6); header.write('00', 263, 2);
+  let checksum = 0; for (const byte of header) checksum += byte;
+  header.write(`${checksum.toString(8).padStart(6, '0')}\0 `, 148, 8);
+  const bytes = Buffer.from(content); const padded = Buffer.alloc(Math.ceil(bytes.length / 512) * 512); bytes.copy(padded);
+  return gzipSync(Buffer.concat([header, padded, Buffer.alloc(1024)]));
+}
+
 test('parses Agent Skills metadata and rejects invalid folder names', () => {
   const root = temp();
   const skill = createSkill(root, 'pdf-analysis', 'pdf-analysis', 'Extract tables from PDF documents.');
@@ -48,6 +64,63 @@ test('does not traverse explicitly excluded skill subtrees', () => {
   createSkill(root, 'canva/private-skill', 'private-skill', 'Must not be inspected.');
   const scan = scanSkills(root, [{ path: root, harness: 'fixture' }], [join(root, 'canva')]);
   assert.deepEqual(scan.skills.map(skill => skill.name), ['keep']);
+});
+
+test('does not inspect skill roots excluded by local environment policy', () => {
+  const home = temp();
+  const root = join(home, 'plugins');
+  createSkill(root, 'keep/keep', 'keep', 'A package to import.');
+  createSkill(root, 'excluded/excluded', 'excluded', 'Must not be inspected.');
+  const oldExclusions = process.env.SKILL_MANAGER_EXCLUDED_ROOTS;
+  process.env.SKILL_MANAGER_EXCLUDED_ROOTS = join(root, 'excluded');
+  try {
+    const scan = scanSkills(temp(), [{ path: root, harness: 'fixture' }]);
+    assert.deepEqual(scan.skills.map(skill => skill.name), ['keep']);
+  } finally {
+    if (oldExclusions === undefined) delete process.env.SKILL_MANAGER_EXCLUDED_ROOTS;
+    else process.env.SKILL_MANAGER_EXCLUDED_ROOTS = oldExclusions;
+  }
+});
+
+test('loads persistent excluded roots from the private library data home', () => {
+  const home = temp();
+  const data = join(temp(), 'data');
+  const root = join(home, 'plugins');
+  createSkill(root, 'keep/keep', 'keep', 'A package to import.');
+  createSkill(root, 'excluded/excluded', 'excluded', 'Must not be inspected.');
+  mkdirSync(data, { recursive: true });
+  writeFileSync(join(data, 'excluded-roots.txt'), `${join(root, 'excluded')}\n`);
+  const oldHome = process.env.HOME;
+  const oldDataHome = process.env.SKILL_MANAGER_HOME;
+  process.env.HOME = home;
+  process.env.SKILL_MANAGER_HOME = data;
+  try {
+    const scan = scanSkills(temp(), [{ path: root, harness: 'fixture' }]);
+    assert.deepEqual(scan.skills.map(skill => skill.name), ['keep']);
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
+    if (oldDataHome === undefined) delete process.env.SKILL_MANAGER_HOME; else process.env.SKILL_MANAGER_HOME = oldDataHome;
+  }
+});
+
+test('discovers Gemini plugin skill roots without treating them as project-local', () => {
+  const home = temp();
+  const project = temp();
+  const pluginRoot = join(home, '.gemini/config/plugins/example/skills');
+  createSkill(pluginRoot, 'plugin-skill', 'plugin-skill', 'A skill supplied by a Gemini plugin.');
+  const oldHome = process.env.HOME;
+  const oldDataHome = process.env.SKILL_MANAGER_HOME;
+  process.env.HOME = home;
+  process.env.SKILL_MANAGER_HOME = join(home, '.local/share/skill-manager');
+  try {
+    const scan = scanSkills(project);
+    const plugin = scan.skills.find(skill => skill.name === 'plugin-skill');
+    assert.equal(plugin?.harness, 'Gemini plugins');
+    assert.equal(plugin?.reviewReasons.includes('Project-specific source location.'), false);
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
+    if (oldDataHome === undefined) delete process.env.SKILL_MANAGER_HOME; else process.env.SKILL_MANAGER_HOME = oldDataHome;
+  }
 });
 
 test('imports complete packages, deduplicates identical content, rebuilds FTS, and stays idempotent', () => {
@@ -115,12 +188,69 @@ test('marks skills from project Git repositories for review before sync', () => 
 
 test('CLI JSON output stays machine-readable', () => {
   const home = join(temp(), 'data');
-  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'init', '--json'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home } });
+  const codexHome = temp();
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'init', '--json'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home, CODEX_HOME: codexHome } });
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(JSON.parse(result.stdout), { initialized: true, dataHome: home });
+  const initialized = JSON.parse(result.stdout);
+  assert.equal(initialized.initialized, true);
+  assert.equal(initialized.scope, 'user');
+  assert.equal(initialized.dataHome, home);
+  assert.equal(typeof initialized.codexMcp.connected, 'boolean');
   const error = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'unknown', '--json'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home } });
   assert.equal(error.status, 1);
   assert.deepEqual(JSON.parse(error.stderr), { error: 'Unknown command: unknown' });
+});
+
+test('explain reports an actionable resolver gap without granting trust', () => {
+  const root = temp();
+  createSkill(root, 'security-review', 'security-review', 'Review code for security vulnerabilities.');
+  const home = join(temp(), 'explain-gap-data');
+  importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home);
+  const env = { ...process.env, SKILL_MANAGER_HOME: home };
+  const explain = (task: string) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'explain', task, '--json'], { encoding: 'utf8', env });
+
+  const candidate = explain('Review code for security vulnerabilities');
+  assert.equal(candidate.status, 0, candidate.stderr);
+  const candidateGap = JSON.parse(candidate.stdout).gap;
+  assert.equal(candidateGap.status, 'possible-untrusted-candidates');
+  assert.equal(candidateGap.candidateIds.length, 1);
+  trustSkill(candidateGap.candidateIds[0], home);
+  const constrained = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'explain', 'Review code for security vulnerabilities', '--budget', '1', '--json'], { encoding: 'utf8', env });
+  assert.equal(constrained.status, 0, constrained.stderr);
+  assert.equal(JSON.parse(constrained.stdout).gap.status, 'candidates-not-selected');
+
+  const absent = explain('Compose a sonnet about Saturn');
+  assert.equal(absent.status, 0, absent.stderr);
+  assert.equal(JSON.parse(absent.stdout).gap.status, 'no-trusted-match');
+});
+
+test('migrate command rejects unsupported directions with usage', () => {
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'migrate', 'unsupported', '--json'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: temp() } });
+  assert.equal(result.status, 1);
+  assert.match(JSON.parse(result.stderr).error, /Usage: skill-manager migrate in/);
+});
+
+test('migrate imports from configured roots and exports with a reversible transaction', () => {
+  const sourceRoot = temp();
+  createSkill(sourceRoot, 'round-trip', 'round-trip', 'A portable round-trip skill.');
+  const data = temp();
+  const harnessHome = temp();
+  const env = { ...process.env, SKILL_MANAGER_HOME: data, SKILL_MANAGER_SKILL_ROOTS: sourceRoot, HOME: harnessHome };
+  const run = (...args: string[]) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'migrate', ...args, '--json'], { encoding: 'utf8', env });
+  const imported = run('in', 'all', '--apply');
+  assert.equal(imported.status, 0, imported.stderr);
+  assert.equal(JSON.parse(imported.stdout).imported, 1);
+  const skill = readRegistry(data).skills[0]!;
+  trustSkill(skill.id, data);
+  const exported = run('out', 'pi', skill.id, '--apply');
+  assert.equal(exported.status, 0, exported.stderr);
+  const transaction = JSON.parse(exported.stdout).transaction as string;
+  const native = join(harnessHome, '.pi/agent/skills', 'round-trip', 'SKILL.md');
+  assert.equal(existsSync(native), true);
+  const restored = run('restore', transaction);
+  assert.equal(restored.status, 0, restored.stderr);
+  assert.equal(existsSync(native), false);
+  assert.equal(existsSync(join(sourceRoot, 'round-trip', 'SKILL.md')), true);
 });
 
 test('CLI get refuses untrusted instructions while inspect remains administrative', () => {
@@ -158,12 +288,31 @@ test('Codex workspace-write mode keeps on-request approvals and read-only remain
   assert.throws(() => codexSandboxOptions('danger-full-access'), /read-only or workspace-write/);
 });
 
+test('Codex groups multi-skill work for configured specialist agents and preserves stage order', () => {
+  assert.equal(agentWorkflowInstruction(1, []), '');
+  assert.match(agentWorkflowInstruction(3, ['plan', 'implement', 'verify']), /delegate independent read-only research.*parallel/i);
+  assert.match(agentWorkflowInstruction(3, ['plan', 'implement', 'verify']), /plan → implement → verify/);
+  assert.match(agentWorkflowInstruction(3, []), /if specialist agents are unavailable, do this directly/i);
+});
+
 test('dynamic skill tool outputs share one per-turn call and context budget', () => {
   const budget = new DynamicToolBudget(2, 2, 1);
   budget.beginCall(); budget.consume('abcd');
   assert.throws(() => budget.consume('x'), /context budget reached/);
   budget.beginCall();
   assert.throws(() => budget.beginCall(), /tool call limit reached/);
+});
+
+test('token estimates include Unicode conservatively and reflect full rendered hook context', () => {
+  assert.equal(estimateTokens('🙂🙂'), 2);
+  assert.ok(estimateTokens('é'.repeat(40)) >= 40);
+  const root = temp(); createSkill(root, 'unicode', 'unicode', 'unicode task handling');
+  writeFileSync(join(root, 'unicode', 'SKILL.md'), `---\nname: unicode\ndescription: unicode task handling\n---\n# Unicode\n${'漢字🙂 '.repeat(90)}`);
+  const home = join(temp(), 'unicode-home');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!; trustSkill(skill.id, home);
+  const result = resolvePromptContext('Please implement the unicode task handling workflow with detailed instructions.', home);
+  assert.ok(result);
+  assert.equal(result.estimatedTokens, estimateTokens(result.context));
 });
 
 test('MCP stdio tools use runtime trust and keep supporting-resource access separate', () => {
@@ -175,24 +324,40 @@ test('MCP stdio tools use runtime trust and keep supporting-resource access sepa
     { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } } },
     { jsonrpc: '2.0', method: 'notifications/initialized' },
     { jsonrpc: '2.0', id: 2, method: 'tools/list' },
-    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'skill_load', arguments: { id: skill.id } } },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'skill_load_v1', arguments: { id: skill.id } } },
   ];
   const run = (input: Record<string, unknown>[]) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], { encoding: 'utf8', input: `${input.map(message => JSON.stringify(message)).join('\n')}\n`, env: { ...process.env, SKILL_MANAGER_HOME: home } });
   const untrusted = run(messages);
   assert.equal(untrusted.status, 0, untrusted.stderr);
-  const firstReplies = untrusted.stdout.trim().split('\n').map(line => JSON.parse(line) as { id: number; result?: { tools?: { name: string }[]; isError?: boolean } });
-  assert.ok(firstReplies.find(reply => reply.id === 2)?.result?.tools?.some(tool => tool.name === 'skill_read_resource'));
+  const firstReplies = untrusted.stdout.trim().split('\n').map(line => JSON.parse(line) as { id: number; result?: { tools?: { name: string }[]; instructions?: string; isError?: boolean } });
+  const listedTools = firstReplies.find(reply => reply.id === 2)?.result?.tools ?? [];
+  assert.ok(listedTools.some(tool => tool.name === 'skill_read_resource'));
+  assert.ok(listedTools.some(tool => tool.name === 'skill_load'));
+  assert.ok(listedTools.some(tool => tool.name === 'skill_load_v1'));
+  assert.deepEqual(['memory_search', 'memory_propose'].map(name => listedTools.some(tool => tool.name === name)), [true, true]);
+  const legacyInstructions = firstReplies.find(reply => reply.id === 1)?.result?.instructions ?? '';
+  assert.match(legacyInstructions, /skill_resolve first.*skill_search.*skill_load/);
+  assert.match(legacyInstructions, /memory_search.*approved user or project memories/);
+  assert.match(legacyInstructions, /never submit raw prompts, transcripts, secrets, or credentials/);
+  assert.match(legacyInstructions, /pending until approved in the local CLI/);
   assert.equal(firstReplies.find(reply => reply.id === 3)?.result?.isError, true);
   trustSkill(skill.id, home);
   const trusted = run([
     { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
     { jsonrpc: '2.0', method: 'notifications/initialized' },
     { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'skill_load', arguments: { id: skill.id } } },
+    { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'skill_load_v1', arguments: { id: skill.id } } },
     { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'skill_read_resource', arguments: { id: skill.id, path: 'references/guide.md' } } }
   ]);
   assert.equal(trusted.status, 0, trusted.stderr);
   const secondReplies = trusted.stdout.trim().split('\n').map(line => JSON.parse(line) as { id: number; result?: { content?: { text?: string }[]; isError?: boolean } });
-  assert.match(secondReplies.find(reply => reply.id === 4)?.result?.content?.[0]?.text ?? '', /local MCP test capability/);
+  assert.match(secondReplies.find(reply => reply.id === 4)?.result?.content?.[0]?.text ?? '', /A local MCP test capability/);
+  const loaded = JSON.parse(secondReplies.find(reply => reply.id === 6)?.result?.content?.[0]?.text ?? '{}') as { formatVersion?: number; id?: string; name?: string; instructions?: string; resourcePaths?: string[] };
+  assert.equal(loaded.formatVersion, 1);
+  assert.equal(loaded.id, skill.id);
+  assert.equal(loaded.name, 'mcp-skill');
+  assert.match(loaded.instructions ?? '', /local MCP test capability/);
+  assert.deepEqual(loaded.resourcePaths, []);
   assert.equal(secondReplies.find(reply => reply.id === 5)?.result?.isError, true);
   const traversal = run([
     { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
@@ -208,9 +373,133 @@ test('MCP stdio tools use runtime trust and keep supporting-resource access sepa
     { jsonrpc: '2.0', id: 7, method: 'tools/list', params: { _meta: modernMeta } }
   ]);
   assert.equal(modern.status, 0, modern.stderr);
-  const modernReplies = modern.stdout.trim().split('\n').map(line => JSON.parse(line) as { id: number; result?: { supportedVersions?: string[]; tools?: { name: string }[]; resultType?: string } });
+  const modernReplies = modern.stdout.trim().split('\n').map(line => JSON.parse(line) as { id: number; result?: { supportedVersions?: string[]; tools?: { name: string }[]; instructions?: string; resultType?: string } });
   assert.ok(modernReplies.find(reply => reply.id === 6)?.result?.supportedVersions?.includes('2026-07-28'));
+  assert.equal(modernReplies.find(reply => reply.id === 6)?.result?.instructions, legacyInstructions);
   assert.equal(modernReplies.find(reply => reply.id === 7)?.result?.resultType, 'complete');
+});
+
+test('MCP tool traces persist a case label and metadata without task or tool output text', () => {
+  const root = temp();
+  createSkill(root, 'trace-skill', 'trace-skill', 'Sensitive task text must not enter traces.', { 'references/guide.md': 'Sensitive resource text must not enter traces.' });
+  const home = join(temp(), 'mcp-trace-data');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(skill.id, home);
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], {
+    encoding: 'utf8',
+    input: [
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+      { jsonrpc: '2.0', method: 'notifications/initialized' },
+      { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'skill_load', arguments: { id: skill.id } } }
+    ].map(message => JSON.stringify(message)).join('\n') + '\n',
+    env: { ...process.env, SKILL_MANAGER_HOME: home, SKILL_MANAGER_TRACE_CASE_ID: 'trace-case-1' }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const traces = recentSkillToolTraces(10, home);
+  assert.equal(traces.length, 1);
+  assert.equal(traces[0]?.caseId, 'trace-case-1');
+  assert.equal(traces[0]?.harness, 'mcp');
+  assert.equal(traces[0]?.tool, 'skill_load');
+  assert.deepEqual(traces[0]?.skillIds, [skill.id]);
+  assert.equal(traces[0]?.success, true);
+  assert.ok((traces[0]?.budgetUsedTokens ?? 0) > 0);
+  assert.ok(!JSON.stringify(traces).includes('Sensitive task text'));
+  assert.ok(!JSON.stringify(traces).includes('Sensitive resource text'));
+});
+
+test('MCP search exposes bounded trusted candidates for harness-side semantic selection', () => {
+  const root = temp();
+  for (let index = 0; index < 25; index++) createSkill(root, `candidate-${index}`, `candidate-${index}`, `MCP metadata candidate ${index}`);
+  const home = join(temp(), 'candidate-home');
+  const imported = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills;
+  imported.forEach(skill => trustSkill(skill.id, home));
+  const messages = [
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'skill_search', arguments: { query: 'metadata candidate' } } },
+    { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'skill_search', arguments: { queries: ['metadata candidate', 'candidate 24'] } } }
+  ];
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], { encoding: 'utf8', input: `${messages.map(message => JSON.stringify(message)).join('\n')}\n`, env: { ...process.env, SKILL_MANAGER_HOME: home } });
+  assert.equal(result.status, 0, result.stderr);
+  const replies = result.stdout.trim().split('\n').map(line => JSON.parse(line) as {id:number;result?:{tools?:{name:string;description:string}[];content?:{text:string}[]}});
+  const description = replies.find(reply => reply.id === 2)?.result?.tools?.find(tool => tool.name === 'skill_search')?.description ?? '';
+  assert.match(description, /compare candidates by meaning, domain, and intended outcome/i);
+  const candidates = JSON.parse(replies.find(reply => reply.id === 3)?.result?.content?.[0]?.text ?? '[]') as unknown[];
+  assert.equal(candidates.length, 20);
+  const batch = JSON.parse(replies.find(reply => reply.id === 4)?.result?.content?.[0]?.text ?? '{}') as { results: { query: string; candidates: { id: string }[] }[] };
+  assert.deepEqual(batch.results.map(item => item.query), ['metadata candidate', 'candidate 24']);
+  assert.ok(batch.results.every(item => item.candidates.length <= 5));
+  assert.equal(searchSkillBatch(['metadata candidate'], home)[0]?.candidates.length, 5);
+  assert.throws(() => searchSkillBatch(['a', 'b', 'c', 'd', 'e'], home), /one to four/);
+});
+
+test('MCP memory proposals stay pending and invisible to search', () => {
+  const home = join(temp(), 'mcp-memory-home');
+  const call = (name: string, args: Record<string, string>, id: number) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], {
+    encoding: 'utf8', input: `${JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18'}})}\n${JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})}\n${JSON.stringify({jsonrpc:'2.0',id,method:'tools/call',params:{name,arguments:args}})}\n`, env: { ...process.env, SKILL_MANAGER_HOME: home }
+  });
+  const proposal = call('memory_propose', {scope:'user',title:'Timezone preference',body:'The user prefers UTC.'}, 2);
+  assert.equal(proposal.status, 0, proposal.stderr);
+  const search = call('memory_search', {query:'UTC'}, 3);
+  assert.equal(search.status, 0, search.stderr);
+  const reply = JSON.parse(search.stdout.trim().split('\n').at(-1)!) as {result:{content:{text:string}[]}};
+  assert.deepEqual(JSON.parse(reply.result.content[0]!.text), []);
+});
+
+test('MCP lets the harness create and review a skill without granting runtime trust', () => {
+  const home = join(temp(), 'mcp-authored-skill-home');
+  const run = (calls: Record<string, unknown>[]) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], {
+    encoding: 'utf8', input: `${JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18'}})}\n${JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})}\n${calls.map(call => JSON.stringify(call)).join('\n')}\n`, env: { ...process.env, SKILL_MANAGER_HOME: home }
+  });
+  const created = run([
+    { jsonrpc:'2.0', id:2, method:'tools/list' },
+    { jsonrpc:'2.0', id:3, method:'tools/call', params:{ name:'skill_create', arguments:{ name:'meeting-notes', description:'Turn a meeting into concise notes.', instructions:'# Meeting notes\n\nCapture decisions, owners, and dates.', resources:{ 'references/checklist.md':'Record decisions, owners, and dates.' } } } }
+  ]);
+  assert.equal(created.status, 0, created.stderr);
+  const replies = created.stdout.trim().split('\n').map(line => JSON.parse(line) as { id:number; result?:{tools?:{name:string}[];content?:{text:string}[];isError?:boolean} });
+  const listed = replies.find(reply => reply.id === 2)?.result?.tools ?? [];
+  assert.ok(listed.some(tool => tool.name === 'skill_create'));
+  assert.ok(listed.some(tool => tool.name === 'skill_review'));
+  const skill = JSON.parse(replies.find(reply => reply.id === 3)?.result?.content?.[0]?.text ?? '{}') as {id:string;runtimeTrust:string;sha256:string;source?:string};
+  assert.equal(skill.runtimeTrust, 'untrusted');
+  assert.equal(skill.source, undefined);
+  assert.match(skill.id, new RegExp(`^meeting-notes--${skill.sha256.slice(0,16)}$`));
+  assert.deepEqual(getSkill(skill.id, home).resources, ['references/checklist.md']);
+  assert.match(readFileSync(join(getSkill(skill.id, home).path, 'references/checklist.md'), 'utf8'), /Record decisions/);
+
+  const checked = run([
+    { jsonrpc:'2.0', id:4, method:'tools/call', params:{ name:'skill_review', arguments:{ id:skill.id } } },
+    { jsonrpc:'2.0', id:5, method:'tools/call', params:{ name:'skill_load', arguments:{ id:skill.id } } }
+  ]);
+  const checks = checked.stdout.trim().split('\n').map(line => JSON.parse(line) as {id:number;result?:{content?:{text:string}[];isError?:boolean}});
+  const assessment = JSON.parse(checks.find(reply => reply.id === 4)?.result?.content?.[0]?.text ?? '{}') as {runtimePermission:string;findings:{code:string}[]};
+  assert.equal(assessment.runtimePermission, 'untrusted');
+  assert.ok(assessment.findings.some(finding => finding.code === 'license-unknown'));
+  assert.equal(checks.find(reply => reply.id === 5)?.result?.isError, true);
+
+  trustSkill(skill.id, home);
+  setSkillPermission(skill.id, 'supportingResources', true, home);
+  const resourceReply = run([{ jsonrpc:'2.0', id:7, method:'tools/call', params:{ name:'skill_read_resource', arguments:{ id:skill.id, path:'references/checklist.md' } } }]);
+  const resource = JSON.parse(resourceReply.stdout.trim().split('\n').at(-1)!) as {result?:{content?:{text?:string}[];isError?:boolean}};
+  assert.equal(resource.result?.isError, false);
+  assert.match(resource.result?.content?.[0]?.text ?? '', /Record decisions/);
+
+  const unsafe = run([
+    { jsonrpc:'2.0', id:8, method:'tools/call', params:{ name:'skill_create', arguments:{ name:'unsafe-resource', description:'Reject traversal paths.', instructions:'Keep paths relative.', resources:{ '../outside.md':'must not be written' } } } },
+    { jsonrpc:'2.0', id:10, method:'tools/call', params:{ name:'skill_create', arguments:{ name:'unsafe-resource', description:'Reject protected paths.', instructions:'Keep package metadata separate.', resources:{ 'references/.GIT/config':'must not be written' } } } },
+    { jsonrpc:'2.0', id:11, method:'tools/call', params:{ name:'skill_create', arguments:{ name:'unsafe-resource', description:'Bound resource size.', instructions:'Keep resources small.', resources:{ 'references/large.md':'x'.repeat(50_001) } } } },
+    { jsonrpc:'2.0', id:12, method:'tools/call', params:{ name:'skill_create', arguments:{ name:'unsafe-resource', description:'Bound resource count.', instructions:'Keep resource count small.', resources:Object.fromEntries(Array.from({ length: 33 }, (_, index) => [`references/${index}.md`, 'text'])) } } },
+    { jsonrpc:'2.0', id:13, method:'tools/call', params:{ name:'skill_create', arguments:{ name:'unsafe-resource', description:'Bound total resource size.', instructions:'Keep total resource size small.', resources:{ 'references/a.md':'x'.repeat(40_000), 'references/b.md':'x'.repeat(40_000), 'references/c.md':'x'.repeat(40_000) } } } }
+  ]);
+  const unsafeReplies = unsafe.stdout.trim().split('\n').map(line => JSON.parse(line) as {id:number;result?:{isError?:boolean}});
+  for (const id of [8, 10, 11, 12, 13]) assert.equal(unsafeReplies.find(reply => reply.id === id)?.result?.isError, true, `request ${id} must be rejected`);
+  assert.equal(readdirSync(join(home, 'authored')).length, 1);
+
+  const rejected = run([{ jsonrpc:'2.0', id:9, method:'tools/call', params:{ name:'skill_create', arguments:{ name:'secret-skill', description:'Must be rejected.', instructions:'-----BEGIN PRIVATE KEY-----' } } }]);
+  const rejection = JSON.parse(rejected.stdout.trim().split('\n').at(-1)!) as {result?:{isError?:boolean}};
+  assert.equal(rejection.result?.isError, true);
+  assert.equal(readdirSync(join(home, 'authored')).length, 1);
 });
 
 test('MCP caps instruction and resource output to a bounded per-call context size', () => {
@@ -238,7 +527,7 @@ test('MCP caps instruction and resource output to a bounded per-call context siz
   }
 });
 
-test('MCP applies one cumulative output budget per stdio session and honors cancellation', () => {
+test('MCP enforces per-call output budgets without exhausting long sessions and honors cancellation', () => {
   const root = temp();
   createSkill(root, 'mcp-session-budget', 'mcp-session-budget', 'A session budget fixture.');
   const manifest = join(root, 'mcp-session-budget', 'SKILL.md');
@@ -255,15 +544,16 @@ test('MCP applies one cumulative output budget per stdio session and honors canc
       { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'skill_load', arguments: { id: skill.id } } },
       { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'skill_search', arguments: { query: 'session budget fixture' } } },
       { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 4, reason: 'test cancellation' } },
-      { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'skill_search', arguments: { query: 'session budget fixture' } } }
+      { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'skill_search', arguments: { query: 'session budget fixture' } } },
+      { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'skill_search', arguments: { query: 'session budget fixture' } } }
     ].map(message => JSON.stringify(message)).join('\n') + '\n',
     env: { ...process.env, SKILL_MANAGER_HOME: home }
   });
   assert.equal(result.status, 0, result.stderr);
   const replies = result.stdout.trim().split('\n').map(line => JSON.parse(line) as { id: number; result?: { isError?: boolean; content?: { text?: string }[] } });
-  assert.equal([2, 3].filter(id => !replies.find(reply => reply.id === id)?.result?.isError).length, 1);
-  assert.equal([2, 3].filter(id => replies.find(reply => reply.id === id)?.result?.isError).length, 1);
+  assert.ok([2, 3].every(id => !replies.find(reply => reply.id === id)?.result?.isError));
   assert.equal(replies.filter(reply => reply.id === 4).length, 1);
+  assert.equal(replies.find(reply => reply.id === 5)?.result?.isError, false);
 });
 
 test('MCP rejects duplicate request IDs and caps concurrent workers', () => {
@@ -345,18 +635,43 @@ test('indexed resolver honors stale permission hashes and same-count registry re
   assert.deepEqual(searchTrustedSkills('removed-search-record', 10, home), []);
 });
 
+test('trusted resolver search keeps partial matches when an all-term match exists', () => {
+  const root = temp();
+  createSkill(root, 'mcp-general', 'mcp-general', 'RAG system MCP tool AI select skills.');
+  createSkill(root, 'rag-retrieval', 'rag-retrieval', 'RAG retrieval hybrid search and semantic chunks.');
+  const home = join(temp(), 'partial-search-data');
+  importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills.forEach(skill => trustSkill(skill.id, home));
+
+  const results = searchTrustedSkills('RAG system MCP tool AI select skills', 10, home);
+  assert.ok(results.some(hit => hit.name === 'mcp-general'));
+  assert.ok(results.some(hit => hit.name === 'rag-retrieval'));
+});
+
 test('stale registry snapshots cannot overwrite a later instruction revocation', () => {
   const root = temp();
   createSkill(root, 'concurrent-revocation', 'concurrent-revocation', 'Preserve current trust decisions on concurrent updates.');
   const home = join(temp(), 'concurrent-revocation-data');
   const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
   trustSkill(skill.id, home);
-  const revision = registryRevision(home);
   const stale = readRegistry(home);
   setSkillPermission(skill.id, 'instructionLoading', false, home);
-  assert.throws(() => writeRegistry(stale, home, revision), /Registry changed/);
+  assert.throws(() => writeRegistry(stale, home), /Registry changed/);
   assert.equal(skillPermissions(readRegistry(home).skills[0]!, home).instructionLoading, false);
   assert.deepEqual(searchTrustedSkills('concurrent revocation', 10, home), []);
+});
+
+test('simultaneous registry writers serialize and reject one stale snapshot', async () => {
+  const home = join(temp(), 'registry-concurrent'); mkdirSync(home);
+  writeRegistry({ version: 3, skills: [], capabilities: [] }, home);
+  const script = `import {readRegistry,writeRegistry} from ${JSON.stringify(new URL('./store.js', import.meta.url).href)}; const home=process.env.REGISTRY_HOME; const id=process.argv[1]; const registry=readRegistry(home); registry.trustPolicy={version:1,skills:{},preferredSkills:[id]}; await new Promise(r=>setTimeout(r,40)); writeRegistry(registry,home);`;
+  const run = (id: string) => new Promise<{code:number|null;output:string}>(resolvePromise => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script, id], { env: { ...process.env, REGISTRY_HOME: home }, stdio: ['ignore','pipe','pipe'] });
+    let output = ''; child.stdout.on('data', chunk => output += chunk); child.stderr.on('data', chunk => output += chunk); child.on('close', code => resolvePromise({code,output}));
+  });
+  const results = await Promise.all([run('first--1111111111111111'), run('second--2222222222222222')]);
+  assert.deepEqual(results.map(result => result.code).sort(), [0, 1]);
+  assert.match(results.find(result => result.code !== 0)?.output ?? '', /Registry changed during this operation/);
+  assert.equal(readRegistry(home).trustPolicy?.preferredSkills?.length, 1);
 });
 
 test('trusted search stays bounded against a 10,000-entry indexed catalogue', () => {
@@ -383,6 +698,235 @@ test('trusted search stays bounded against a 10,000-entry indexed catalogue', ()
     throw error;
   } finally { db.close(); }
   assert.equal(searchTrustedSkills('bounded catalogue search regression', 25, home).length, 25);
+});
+
+test('source update checks report new hashes without changing package trust or registry state', async () => {
+  const root = temp();
+  const skillDir = createSkill(root, 'update-candidate', 'update-candidate', 'Existing source package for update comparison.');
+  const home = join(temp(), 'updates-data');
+  const initial = await checkSourceUpdates(root, home);
+  assert.equal(initial.new.length, 1);
+  assert.equal(initial.updates.length, 0);
+  const imported = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(imported.id, home);
+  writeFileSync(join(skillDir, 'SKILL.md'), '---\nname: update-candidate\ndescription: Revised source package with better instructions.\n---\n\nUse the revised workflow.\n');
+  const proposal = await checkSourceUpdates(root, home);
+  assert.equal(proposal.updates.length, 1);
+  assert.equal(proposal.updates[0]?.currentId, imported.id);
+  assert.equal(proposal.updates[0]?.candidateId, `update-candidate--${proposal.updates[0]?.candidateSha256.slice(0, 16)}`);
+  assert.equal(proposal.updates[0]?.trustChanges, false);
+  assert.equal(readRegistry(home).skills[0]?.id, imported.id);
+  assert.equal(readRegistry(home).skills[0]?.runtimeTrust, 'trusted');
+});
+
+test('GitHub and nested GitLab tree URLs resolve to repository subpaths', () => {
+  assert.deepEqual(parseGitSource('https://github.com/owner/repo/tree/main/skills/review'), { repository: 'https://github.com/owner/repo.git', branch: 'main', path: 'skills/review' });
+  assert.deepEqual(parseGitSource('https://gitlab.com/group/nested/repo/-/tree/v1/skills/review'), { repository: 'https://gitlab.com/group/nested/repo.git', branch: 'v1', path: 'skills/review' });
+  assert.deepEqual(parseGitSource('https://gitlab.com/group/repo.git'), { repository: 'https://gitlab.com/group/repo.git' });
+  assert.equal(parseGitSource('https://example.com/repo'), undefined);
+});
+
+test('applying source updates imports only changed versions without inheriting trust', async () => {
+  const root = temp();
+  const skillDir = createSkill(root, 'update-candidate', 'update-candidate', 'Existing source package for update comparison.');
+  const home = join(temp(), 'updates-data');
+  const imported = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills.find(skill => skill.name === 'update-candidate')!;
+  trustSkill(imported.id, home);
+  writeFileSync(join(skillDir, 'SKILL.md'), '---\nname: update-candidate\ndescription: Revised source package with better instructions.\n---\n\nUse the revised workflow.\n');
+  createSkill(root, 'new-skill', 'new-skill', 'New packages are not included in an update apply.');
+
+  const result = await applySourceUpdates(root, home);
+  const registry = readRegistry(home);
+  const updated = registry.skills.find(skill => skill.id === result.updates[0]?.candidateId);
+  assert.equal(result.imported, 1);
+  assert.equal(result.new.length, 1);
+  assert.equal(registry.skills.find(skill => skill.id === imported.id)?.runtimeTrust, 'trusted');
+  assert.equal(updated?.runtimeTrust, 'untrusted');
+  assert.equal(updated?.trustHash, undefined);
+  assert.equal(registry.skills.some(skill => skill.name === 'new-skill'), false);
+});
+
+test('install imports a local archive before temporary extraction is cleaned up', async () => {
+  const root = temp();
+  const archivePath = join(root, 'skill.tgz');
+  writeFileSync(archivePath, tarFile('package/archive-skill/SKILL.md', '---\nname: archive-skill\ndescription: Imported from a checked archive.\n---\n\nArchive content.\n'));
+  const home = join(temp(), 'archive-install-data');
+  const result = await installSource(archivePath, home);
+  assert.equal(result.imported, 1);
+  assert.match(getSkill(result.skills[0]!.id, home).content, /Archive content/);
+});
+
+test('source preview returns hashes without importing or changing trust', async () => {
+  const root = temp();
+  createSkill(root, 'preview-only', 'preview-only', 'A candidate shown before import.');
+  const preview = await previewSource(root);
+  assert.equal(preview.discovered, 1);
+  assert.equal(preview.valid[0]?.id, `preview-only--${preview.valid[0]?.sha256.slice(0, 16)}`);
+  assert.deepEqual(readdirSync(root), ['preview-only']);
+});
+
+test('create CLI imports authored instructions as runtime-untrusted and refuses overwrite', () => {
+  const root = temp();
+  const instructions = join(root, 'instructions.md');
+  const output = join(root, 'my-notes');
+  const home = join(root, 'library');
+  writeFileSync(instructions, '# Instructions\n\nWrite concise notes.');
+  const run = () => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'create', 'my-notes', '--description', 'Capture useful notes.', '--instructions', instructions, '--output', output, '--json'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home } });
+  const created = run();
+  assert.equal(created.status, 0, created.stderr);
+  assert.equal(JSON.parse(created.stdout).skill.runtimeTrust, 'untrusted');
+  assert.match(readFileSync(join(output, 'SKILL.md'), 'utf8'), /Write concise notes\./);
+  assert.notEqual(run().status, 0);
+  assert.match(readFileSync(join(output, 'SKILL.md'), 'utf8'), /Write concise notes\./);
+});
+
+test('resolver evaluation separates hits, misses, no-skill false positives, and missing trusted cases', () => {
+  const root = temp();
+  createSkill(root, 'code-review', 'code-review', 'Review TypeScript code for defects and edge cases.');
+  createSkill(root, 'missing-tool', 'missing-tool', 'A capability not trusted in this evaluation.');
+  const home = join(temp(), 'evaluation-data');
+  const skills = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills;
+  trustSkill(skills.find(skill => skill.name === 'code-review')!.id, home);
+  const result = evaluateResolver([
+    { task: 'Use code-review to review TypeScript edge cases.', expected: 'code-review' },
+    { task: 'How many days are in a week?', expected: null },
+    { task: 'Use missing-tool for a capability.', expected: 'missing-tool' }
+  ], { home });
+  assert.equal(result.top1, 1);
+  assert.equal(result.topK, 1);
+  assert.equal(result.precisionAtK, 0.2);
+  assert.equal(result.recallAtK, 1);
+  assert.equal(result.negativeFalsePositives, 0);
+  assert.equal(result.skippedMissing, 1);
+  assert.deepEqual(result.cases.map(item => item.result), ['top-1', 'correct-none', 'skipped-missing']);
+});
+
+test('resolver evaluation can shadow-test an untrusted draft without granting or loading runtime trust', () => {
+  const root = temp();
+  createSkill(root, 'draft-checklist', 'draft-checklist', 'Review release readiness and deployment checklists.');
+  const home = join(temp(), 'draft-eval-data');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  const result = evaluateResolver([
+    { task: 'Review deployment release readiness and rollback plans.', expected: 'draft-checklist' }
+  ], { home, candidateIds: [skill.id] });
+  assert.equal(result.top1, 1);
+  assert.equal(result.cases[0]?.selected[0], skill.name);
+  assert.equal(readRegistry(home).skills[0]?.runtimeTrust, 'untrusted');
+  assert.throws(() => trustedSkill(skill.id, home), /not trusted/);
+});
+
+test('MCP skill evaluation dry-runs an untrusted draft without changing its trust', () => {
+  const root = temp();
+  createSkill(root, 'release-readiness', 'release-readiness', 'Review release readiness and deployments.');
+  const home = join(temp(), 'mcp-draft-eval');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], {
+    encoding: 'utf8',
+    input: `${JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18'}})}\n${JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})}\n${JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/call',params:{name:'skill_evaluate',arguments:{candidateId:skill.id,cases:[{task:'Check release readiness and deployment rollback plans.',expected:'release-readiness'}]}}})}\n`,
+    env: { ...process.env, SKILL_MANAGER_HOME: home }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const reply = JSON.parse(result.stdout.trim().split('\n').at(-1)!) as {result:{content:{text:string}[]}};
+  assert.equal(JSON.parse(reply.result.content[0]!.text).top1, 1);
+  assert.equal(readRegistry(home).skills[0]?.runtimeTrust, 'untrusted');
+});
+
+test('resolver evaluation measures precision and recall for multiple trusted labels', () => {
+  const root = temp();
+  createSkill(root, 'code-review', 'code-review', 'Review TypeScript code for defects and edge cases.');
+  createSkill(root, 'security-review', 'security-review', 'Review code for security vulnerabilities and threat risks.');
+  createSkill(root, 'missing-tool', 'missing-tool', 'An unavailable capability.');
+  const home = join(temp(), 'multi-label-evaluation-data');
+  const skills = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills;
+  trustSkill(skills.find(skill => skill.name === 'code-review')!.id, home);
+  trustSkill(skills.find(skill => skill.name === 'security-review')!.id, home);
+
+  const result = evaluateResolver([
+    { task: 'Use code-review for edge cases and security-review for vulnerabilities.', expected: ['code-review', 'security-review', 'missing-tool'] }
+  ], { home, top: 1 });
+  assert.equal(result.top1, 1);
+  assert.equal(result.topK, 1);
+  assert.equal(result.precisionAtK, 1);
+  assert.equal(result.recallAtK, 0.5);
+  assert.equal(result.missingExpected, 1);
+  assert.equal(result.skippedMissing, 0);
+  assert.deepEqual(result.cases[0]?.missingExpected, ['missing-tool']);
+  assert.equal(result.cases[0]?.precisionAtK, 1);
+  assert.equal(result.cases[0]?.recallAtK, 0.5);
+  assert.throws(() => evaluateResolver([{ task: 'test', expected: [] }], { home }), /Invalid resolver evaluation case/);
+});
+
+test('skill load exposes a versioned contract and only permitted resource paths', () => {
+  const root = temp();
+  createSkill(root, 'load-contract', 'load-contract', 'Instructions for contract testing.', { 'references/guide.md': 'Supporting guidance.' });
+  const home = join(temp(), 'load-contract-home');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(skill.id, home);
+  setSkillPermission(skill.id, 'supportingResources', true, home);
+  const loaded = loadTrustedSkill(skill.id, home);
+  assert.deepEqual(Object.keys(loaded), ['formatVersion', 'id', 'name', 'instructions', 'resourcePaths']);
+  assert.equal(loaded.formatVersion, 1);
+  assert.equal(loaded.id, skill.id);
+  assert.deepEqual(loaded.resourcePaths, ['references/guide.md']);
+  setSkillPermission(skill.id, 'supportingResources', false, home);
+  assert.deepEqual(loadTrustedSkill(skill.id, home).resourcePaths, []);
+});
+
+test('harness-neutral skill-use evaluation checks loads, resource reads, and abstention from local traces', () => {
+  const home = join(temp(), 'skill-use-trace-home');
+  const runId = '123e4567-e89b-12d3-a456-426614174000';
+  recordSkillToolTrace({ runId, caseId: 'claude-review-01', harness: 'claude', tool: 'skill_load_v1', skillIds: ['code-review--1111111111111111'], budgetUsedTokens: 150, budgetLimitTokens: 6000, success: true }, home);
+  recordSkillToolTrace({ runId, caseId: 'claude-review-01', harness: 'claude', tool: 'skill_read_resource', skillIds: ['code-review--1111111111111111'], resourcePath: 'references/checklist.md', budgetUsedTokens: 330, budgetLimitTokens: 6000, success: true }, home);
+  recordSkillToolTrace({ runId: '223e4567-e89b-12d3-a456-426614174000', caseId: 'claude-no-skill-01', harness: 'claude', tool: 'skill_resolve', skillIds: [], budgetUsedTokens: 45, budgetLimitTokens: 6000, success: true }, home);
+  recordSkillToolTrace({ runId: '323e4567-e89b-12d3-a456-426614174000', caseId: 'codex-review-01', harness: 'codex', tool: 'skill_inject', skillIds: ['code-review--1111111111111111'], budgetUsedTokens: 220, budgetLimitTokens: 6000, success: true }, home);
+  const traces = recentSkillToolTraces(20, home);
+  assert.equal(traces.length, 4);
+  assert.ok(traces.every(trace => !('task' in trace) && !('query' in trace) && !('content' in trace)));
+  const result = evaluateSkillUse([
+    { caseId: 'claude-review-01', task: 'Review code for defects.', expectedSkills: ['code-review'], expectedResources: [{ skill: 'code-review', path: 'references/checklist.md' }], outcome: 'pass' },
+    { caseId: 'claude-no-skill-01', task: 'Tell me a joke.', expectedSkills: [], outcome: 'fail' },
+    { caseId: 'codex-review-01', task: 'Review code for defects.', expectedSkills: ['code-review'] }
+  ], traces);
+  assert.equal(result.passed, 3);
+  assert.deepEqual(result.outcomes, { evaluated: 2, passed: 1, passRate: 0.5 });
+  assert.deepEqual(result.cases.map(item => item.status), ['pass', 'pass', 'pass']);
+  assert.deepEqual(result.cases[0]?.budget, { usedTokens: 330, limitTokens: 6000 });
+});
+
+test('shared skill-use runner checks answer criteria without persisting answer text', async () => {
+  const cases = [{ caseId: 'answer-case-01', task: 'Explain this change.', expectedSkills: [], answerChecks: { mustContain: ['verified'], mustNotContain: ['guaranteed'] } }];
+  let invoked = 0;
+  const result = await runSkillUseEvaluation(cases, async ({ caseId, task }) => {
+    invoked++;
+    assert.equal(caseId, 'answer-case-01');
+    assert.equal(task, 'Explain this change.');
+    return {
+      answer: 'The behavior was verified from the available evidence.',
+      traces: [{ id: '123e4567-e89b-12d3-a456-426614174000', runId: '223e4567-e89b-12d3-a456-426614174000', caseId, occurredAt: new Date().toISOString(), harness: 'sample-harness', tool: 'skill_resolve', skillIds: [], budgetUsedTokens: 12, budgetLimitTokens: 6000, success: true }]
+    };
+  });
+  assert.equal(invoked, 1);
+  assert.equal(result.passed, 1);
+  assert.equal(result.fullyPassed, 1);
+  assert.deepEqual(result.cases[0]?.answerChecks, { status: 'pass', failedMustContain: [], matchedMustNotContain: [] });
+  assert.equal(JSON.stringify(result).includes('The behavior was verified'), false);
+});
+
+test('skill-use evaluator reports answer checks as not evaluated when no answer is supplied', () => {
+  const result = evaluateSkillUse([{ caseId: 'offline-case-01', task: 'Task.', expectedSkills: [], answerChecks: { mustContain: ['answer'] } }], []);
+  assert.equal(result.cases[0]?.answerChecks?.status, 'not-evaluated');
+  assert.equal(result.fullyPassed, 0);
+});
+
+test('eval-use CLI reads a shared case file and trace export', () => {
+  const root = temp();
+  const casesPath = join(root, 'cases.json');
+  const tracesPath = join(root, 'traces.json');
+  writeFileSync(casesPath, JSON.stringify([{ caseId: 'gemini-case-01', task: 'Review code.', expectedSkills: ['code-review'] }]));
+  writeFileSync(tracesPath, JSON.stringify([{ id: '323e4567-e89b-12d3-a456-426614174000', runId: '423e4567-e89b-12d3-a456-426614174000', caseId: 'gemini-case-01', occurredAt: new Date().toISOString(), harness: 'gemini', tool: 'skill_load', skillIds: ['code-review--1111111111111111'], budgetUsedTokens: 90, budgetLimitTokens: 6000, success: true }]));
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'eval-use', casesPath, tracesPath, '--json'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: join(root, 'library') } });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).passed, 1);
 });
 
 test('resolver ranks exact task matches, excludes untrusted skills, and respects token budgets', () => {
@@ -419,6 +963,27 @@ test('resolver ignores common prompt filler and generic action words', () => {
   assert.deepEqual(result.skills.map(skill => skill.name), ['code-review']);
 });
 
+test('resolver ignores generic Codex skill-resolver wording instead of matching incidental package text', () => {
+  const root = temp();
+  createSkill(root, 'workspace-surface-audit', 'workspace-surface-audit', 'Audit Codex skill resolver workflows and local workspaces.');
+  createSkill(root, 'cloudflare-email-service', 'cloudflare-email-service', 'Build email services that work with local Codex skill workflows.');
+  const home = join(temp(), 'generic-resolver-query');
+  importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills.forEach(skill => trustSkill(skill.id, home));
+
+  assert.deepEqual(resolveSkills('Update my local Codex skill resolver to work.', { home }).skills, []);
+});
+
+test('resolver drops a one-term distractor below half the strongest match', () => {
+  const root = temp();
+  createSkill(root, 'typescript-review', 'typescript-review', 'Review TypeScript changes carefully.');
+  createSkill(root, 'history-index', 'history-index', 'Track change history for records.');
+  const home = join(temp(), 'data');
+  importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills.forEach(skill => trustSkill(skill.id, home));
+
+  const result = resolveSkills('Review the TypeScript change and mention defects.', { home });
+  assert.deepEqual(result.skills.map(skill => skill.name), ['typescript-review']);
+});
+
 test('resolver selects the matching domain fixture without indexed single-word spillover', () => {
   const root = temp();
   const skills: [string, string][] = [
@@ -448,6 +1013,20 @@ test('resolver selects the matching domain fixture without indexed single-word s
   assert.deepEqual(resolveSkills('Tell me one brief, family-friendly joke.', { home }).skills, []);
 });
 
+test('resolver uses multiple package-text matches without selecting on one shared word', () => {
+  const root = temp();
+  const directory = createSkill(root, 'data-notes', 'data-notes', 'A general capability guide.');
+  writeFileSync(join(directory, 'SKILL.md'), '---\nname: data-notes\ndescription: A general capability guide.\n---\n\nUse SQLite WAL checkpoints to manage database files for concurrent writers.\n');
+  const home = join(temp(), 'package-text-search');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(skill.id, home);
+
+  const result = resolveSkills('Checkpoint a WAL database for concurrent writers.', { home });
+  assert.equal(result.skills[0]?.name, 'data-notes');
+  assert.ok(result.skills[0]?.reasons.some(reason => reason.startsWith('Package text matches:')));
+  assert.deepEqual(resolveSkills('Use one WAL.', { home }).skills, []);
+});
+
 test('resolver maps accessibility language and downranks explicitly negated domains', () => {
   const root = temp();
   createSkill(root, 'accessibility', 'accessibility', 'Design inclusive UI with WCAG keyboard and screen reader support.');
@@ -461,6 +1040,41 @@ test('resolver maps accessibility language and downranks explicitly negated doma
   assert.equal(result.skills[0]?.name, 'accessibility');
   assert.equal(result.skills.some(skill => skill.name === 'research'), false);
   assert.equal(resolveSkills('Create a polished responsive landing page with strong visual hierarchy.', { home }).skills[0]?.name, 'frontend-design');
+});
+
+test('resolver keeps RAG guidance alongside MCP skills in mixed-domain prompts', () => {
+  const root = temp();
+  createSkill(root, 'vector-db-rag-expert', 'vector-db-rag-expert', 'Design RAG systems, vector search, semantic retrieval, and embeddings.');
+  createSkill(root, 'mcp-server-architect', 'mcp-server-architect', 'Design MCP servers, tools, and agent integrations.');
+  const home = join(temp(), 'mixed-rag-data');
+  importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills.forEach(skill => trustSkill(skill.id, home));
+
+  const result = resolveSkills('Improve the RAG system and MCP tool set to help an AI retrieve the right skill workflows.', { home });
+  assert.ok(result.skills.some(skill => skill.name === 'vector-db-rag-expert'));
+  assert.ok(result.skills.some(skill => skill.name === 'mcp-server-architect'));
+  const route = routeSkillTask('Improve the RAG system and MCP tool set to help an AI retrieve the right skill workflows.', { home });
+  assert.equal(route.mode, 'semantic');
+  assert.ok(route.candidates.some(skill => skill.name === 'vector-db-rag-expert'));
+  assert.ok(route.candidates.some(skill => skill.name === 'mcp-server-architect'));
+});
+
+test('shared routing uses direct injection only for one clear match and keeps semantic candidates trusted', () => {
+  const root = temp();
+  createSkill(root, 'api-design', 'api-design', 'Design API schemas, pagination, and versioning.');
+  createSkill(root, 'api-security', 'api-security', 'Review API authentication and authorization security.');
+  createSkill(root, 'untrusted-rag', 'untrusted-rag', 'Design RAG semantic retrieval and vector search.');
+  const home = join(temp(), 'routing-data');
+  const skills = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills;
+  trustSkill(skills.find(skill => skill.name === 'api-design')!.id, home);
+  trustSkill(skills.find(skill => skill.name === 'api-security')!.id, home);
+  const direct = routeSkillTask('Design an API schema with pagination, response codes, and stable versioning.', { home });
+  assert.equal(direct.mode, 'direct');
+  if (direct.mode === 'direct') assert.equal(direct.skill.name, 'api-design');
+  const ambiguous = routeSkillTask('Review the API design and API security approach, including authentication and versioning.', { home });
+  assert.equal(ambiguous.mode, 'semantic');
+  assert.ok(ambiguous.candidates.every(candidate => candidate.id !== skills.find(skill => skill.name === 'untrusted-rag')!.id));
+  const noMatch = routeSkillTask('Compose a short birthday greeting for my neighbor.', { home });
+  assert.equal(noMatch.mode, 'semantic');
 });
 
 test('preferred skills and packs bias only relevant trusted matches', () => {
@@ -478,6 +1092,30 @@ test('preferred skills and packs bias only relevant trusted matches', () => {
   assert.equal(result.skills[0]?.id, api.id);
   assert.ok(result.skills[0]?.reasons.includes('Preferred skill or pack member.'));
   assert.equal(result.skills.some(skill => skill.id === python.id), false);
+});
+
+test('explicit packs route by frontmatter tags, avoid conflicts, and return workflow stages', () => {
+  const root = temp();
+  const researchDir = createSkill(root, 'release-research', 'release-research', 'A general research guide.');
+  writeFileSync(join(researchDir, 'SKILL.md'), '---\nname: release-research\ndescription: A general research guide.\nmetadata:\n  tags: ["database migrations"]\n  stage: investigate\n---\n\nCheck migration compatibility.\n');
+  const planDir = createSkill(root, 'migration-plan', 'migration-plan', 'A general planning guide.');
+  writeFileSync(join(planDir, 'SKILL.md'), '---\nname: migration-plan\ndescription: A general planning guide.\nmetadata:\n  tags: ["database migration"]\n  stage: plan\n  conflicts: [migration-implementation]\n---\n\nPlan a safe migration.\n');
+  const implementDir = createSkill(root, 'migration-implementation', 'migration-implementation', 'A general implementation guide.');
+  writeFileSync(join(implementDir, 'SKILL.md'), '---\nname: migration-implementation\ndescription: A general implementation guide.\nmetadata:\n  tags: ["database migrations"]\n  stage: implement\n---\n\nImplement the migration.\n');
+  createSkill(root, 'copywriting', 'copywriting', 'Write product copy and headlines.');
+  const home = join(temp(), 'pack-router-data');
+  const skills = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills;
+  skills.forEach(skill => trustSkill(skill.id, home));
+  setPreferredPack('release-engineering', skills.map(skill => skill.id), home);
+
+  const result = resolveSkills('Database migrations implementation', { home, pack: 'release-engineering' });
+  const selected = result.skills.map(skill => skill.name);
+  assert.ok(selected.includes('release-research'));
+  assert.equal(selected.includes('copywriting'), false);
+  assert.equal(selected.includes('migration-plan') && selected.includes('migration-implementation'), false);
+  assert.deepEqual(result.stages.map(stage => stage.stage), result.stages.map(stage => stage.stage).slice().sort((a, b) => ['plan', 'investigate', 'implement', 'verify'].indexOf(a) - ['plan', 'investigate', 'implement', 'verify'].indexOf(b)));
+  assert.ok(result.skills.some(skill => skill.stage === 'investigate'));
+  assert.throws(() => resolveSkills('Database migrations', { home, pack: 'missing-pack' }), /Unknown preferred pack/);
 });
 
 test('resolver loads declared dependencies, detects cycles, and deduplicates same-name variants', () => {
@@ -509,8 +1147,8 @@ test('named dependencies use the best same-name variant and never add a duplicat
   createSkill(root, 'amber-workflow', 'amber-workflow', 'Run amber orchestration workflows.');
   const parent = join(root, 'amber-workflow');
   writeFileSync(join(parent, 'SKILL.md'), '---\nname: amber-workflow\ndescription: Run amber orchestration workflows.\ndependencies:\n  - notes\n---\n\n# Amber workflow\n');
-  createSkill(root, 'notes-a/notes', 'notes', 'General reference notes for unrelated topics.');
-  createSkill(root, 'notes-z/notes', 'notes', 'Amber workflow reference notes for deployment procedures.');
+  createSkill(root, 'notes-a/notes', 'notes', 'General reference notes for unrelated topics variant 0');
+  createSkill(root, 'notes-z/notes', 'notes', 'Amber workflow reference notes for deployment procedures variant 0');
   const home = join(temp(), 'data');
   const imported = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills;
   imported.forEach(skill => trustSkill(skill.id, home));
@@ -553,9 +1191,308 @@ test('registry v1 migrates without granting runtime trust and retains old sync a
   writeFileSync(join(home, 'registry.json'), `${JSON.stringify({ version: 1, skills: [legacy] })}\n`);
   const migrated = readRegistry(home);
   assert.equal(migrated.version, 3);
+  assert.deepEqual(migrated.capabilities, []);
   assert.equal(migrated.skills[0]?.runtimeTrust, 'untrusted');
   assert.equal(migrated.skills[0]?.syncApprovalHash, imported.sha256);
   assert.equal(JSON.parse(readFileSync(join(home, 'registry.json'), 'utf8')).version, 3);
+});
+
+test('registry v2 migrates to typed v3 without changing existing skill approvals', () => {
+  const root = temp();
+  const source = createSkill(root, 'typed-migration', 'typed-migration', 'Keep exact trust and sync hashes.');
+  const home = join(temp(), 'typed-migration-data');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(skill.id, home);
+  const before = readRegistry(home).skills[0]!;
+  writeFileSync(join(home, 'registry.json'), `${JSON.stringify({ version: 2, skills: [before] })}\n`);
+  const after = readRegistry(home);
+  assert.equal(after.version, 3);
+  assert.deepEqual(after.skills[0], before);
+  assert.deepEqual(after.capabilities, []);
+  assert.equal(JSON.parse(readFileSync(join(home, 'registry.json'), 'utf8')).version, 3);
+  assert.ok(source.endsWith('typed-migration'));
+});
+
+test('capability import rejects credential-like content and wires trusted agents with guarded rollback', () => {
+  const source = temp();
+  mkdirSync(join(source, 'role'), { recursive: true });
+  writeFileSync(join(source, 'role', 'reviewer.md'), 'Review code and report concrete findings.');
+  const home = join(temp(), 'capability-data');
+  const imported = importCapability('agent', join(source, 'role'), { home, name: 'reviewer', description: 'Review changes.' });
+  assert.equal(imported.runtimeTrust, 'untrusted');
+  assert.throws(() => wireCapability(imported.id, 'claude', temp(), home), /exact-hash trust/);
+  trustCapability(imported.id, home);
+  assert.throws(() => wireCapability(imported.id, 'claude', temp(), home), /activation approval/);
+  approveCapabilityActivation(imported.id, home);
+  const harnessHome = temp();
+  const wired = wireCapability(imported.id, 'claude', harnessHome, home);
+  const native = join(wired.target, 'reviewer.md');
+  assert.equal(readFileSync(native, 'utf8'), 'Review code and report concrete findings.');
+  assert.equal(capabilityStatus(readRegistry(home))[0]?.targets.claude, 'native');
+  restoreWiring(wired.transaction, home, harnessHome);
+  assert.equal(existsSync(native), false);
+  mkdirSync(dirname(native), { recursive: true });
+  writeFileSync(native, 'previous native agent');
+  const overwrite = wireCapability(imported.id, 'claude', harnessHome, home);
+  assert.equal(readFileSync(native, 'utf8'), 'Review code and report concrete findings.');
+  restoreWiring(overwrite.transaction, home, harnessHome);
+  assert.equal(readFileSync(native, 'utf8'), 'previous native agent');
+  rmSync(native);
+  const removal = wireCapability(imported.id, 'claude', harnessHome, home);
+  restoreWiring(removal.transaction, home, harnessHome);
+  assert.equal(existsSync(native), false);
+  assert.equal(inspectCapability(imported.id, home).capability.sha256, imported.sha256);
+
+  const secret = join(source, 'secret-agent');
+  mkdirSync(secret);
+  writeFileSync(join(secret, 'agent.md'), 'token: ghp_012345678901234567890123456789012345');
+  assert.throws(() => importCapability('subagent', secret, { home }), /Credential-like content/);
+});
+
+test('trusted skills wire and restore across every native skill harness', () => {
+  const root = temp();
+  createSkill(root, 'portable-skill', 'portable-skill', 'A portable skill.');
+  const library = join(temp(), 'library');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), library).skills[0]!;
+  trustSkill(skill.id, library);
+  const harnessHome = temp();
+  assert.equal(nativeCapabilityTarget('skill', 'gemini', harnessHome), join(harnessHome, '.agents/skills'));
+  assert.equal(nativeCapabilityTarget('skill', 'goose', harnessHome), join(harnessHome, '.agents/skills'));
+  for (const harness of ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose'] as const) {
+    const wired = wireCapability(skill.id, harness, harnessHome, library);
+    const nativeSkill = join(wired.target, 'portable-skill', 'SKILL.md');
+    assert.equal(existsSync(nativeSkill), true, `${harness} destination`);
+    assert.equal(nativeSkillLinked(skill.id, harness, harnessHome, library), true, `${harness} exact hash`);
+    writeFileSync(nativeSkill, 'tampered');
+    assert.equal(nativeSkillLinked(skill.id, harness, harnessHome, library), false, `${harness} tampered hash`);
+    writeFileSync(nativeSkill, getSkill(skill.id, library).content);
+    restoreWiring(wired.transaction, library, harnessHome);
+    assert.equal(existsSync(nativeSkill), false, `${harness} rollback`);
+  }
+});
+
+test('legacy Gemini skill wiring backups still restore from the old Gemini-only root', () => {
+  const root = temp();
+  createSkill(root, 'portable-skill', 'portable-skill', 'A portable skill.');
+  const library = join(temp(), 'library');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), library).skills[0]!;
+  trustSkill(skill.id, library);
+  const harnessHome = temp();
+  const legacyTarget = join(harnessHome, '.gemini/skills');
+  const destination = join(legacyTarget, skill.name, 'SKILL.md');
+  mkdirSync(dirname(destination), { recursive: true });
+  writeFileSync(destination, getSkill(skill.id, library).content);
+  const transaction = '123e4567-e89b-12d3-a456-426614174000';
+  const backupDir = join(library, 'backups');
+  mkdirSync(backupDir, { recursive: true });
+  writeFileSync(join(backupDir, `capability-wire-${transaction}.json`), JSON.stringify({
+    version: 1, id: skill.id, kind: 'skill', harness: 'gemini', homeDir: harnessHome, target: legacyTarget,
+    createdAt: new Date().toISOString(), files: [{ path: `${skill.name}/SKILL.md`, existed: false, afterSha256: createHash('sha256').update(getSkill(skill.id, library).content).digest('hex') }]
+  }));
+  restoreWiring(transaction, library, harnessHome);
+  assert.equal(existsSync(destination), false);
+});
+
+test('MCP and hook wiring merges harness JSON and rollback preserves existing configuration', () => {
+  const source = temp();
+  const mcpDir = join(source, 'docs-server');
+  mkdirSync(mcpDir);
+  writeFileSync(join(mcpDir, 'mcp.json'), JSON.stringify({ mcpServers: { docs: { command: 'node', args: ['server.js'], env: { API_KEY: '${API_KEY}' } } } }));
+  const hookDir = join(source, 'session-hook');
+  mkdirSync(hookDir);
+  writeFileSync(join(hookDir, 'hooks.json'), JSON.stringify({ hooks: { SessionStart: [{ matcher: '', hooks: [{ type: 'command', command: 'skill-manager hook prompt' }] }] } }));
+  const data = join(temp(), 'config-wire-data');
+  const home = temp();
+
+  const mcp = importCapability('mcp', mcpDir, { home: data });
+  trustCapability(mcp.id, data); approveCapabilityActivation(mcp.id, data);
+  const claudeConfig = join(home, '.claude.json');
+  const originalClaude = JSON.stringify({ unrelated: { keep: true }, mcpServers: { existing: { url: 'https://example.test/mcp' } } }, null, 2) + '\n';
+  writeFileSync(claudeConfig, originalClaude);
+  const mcpTransaction = wireCapability(mcp.id, 'claude', home, data);
+  const changedClaude = JSON.parse(readFileSync(claudeConfig, 'utf8'));
+  assert.equal(changedClaude.unrelated.keep, true);
+  assert.equal(changedClaude.mcpServers.existing.url, 'https://example.test/mcp');
+  assert.deepEqual(changedClaude.mcpServers.docs.env, { API_KEY: '${API_KEY}' });
+  restoreWiring(mcpTransaction.transaction, data, home);
+  assert.equal(readFileSync(claudeConfig, 'utf8'), originalClaude);
+
+  const hook = importCapability('hook', hookDir, { home: data });
+  trustCapability(hook.id, data); approveCapabilityActivation(hook.id, data);
+  const geminiConfig = join(home, '.gemini', 'settings.json');
+  mkdirSync(dirname(geminiConfig), { recursive: true });
+  const originalGemini = JSON.stringify({ feature: 'preserved' }, null, 2) + '\n';
+  writeFileSync(geminiConfig, originalGemini);
+  const hookTransaction = wireCapability(hook.id, 'gemini', home, data);
+  const changedGemini = JSON.parse(readFileSync(geminiConfig, 'utf8'));
+  assert.equal(changedGemini.feature, 'preserved');
+  assert.equal(changedGemini.hooks.SessionStart.length, 1);
+  restoreWiring(hookTransaction.transaction, data, home);
+  assert.equal(readFileSync(geminiConfig, 'utf8'), originalGemini);
+
+  const pluginDir = join(source, 'opencode-plugin');
+  mkdirSync(pluginDir);
+  writeFileSync(join(pluginDir, 'index.ts'), 'export const plugin = () => ({})');
+  const plugin = importCapability('plugin', pluginDir, { name: 'review-tools', home: data });
+  trustCapability(plugin.id, data); approveCapabilityActivation(plugin.id, data);
+  const pluginWiring = wireCapability(plugin.id, 'opencode', home, data);
+  const pluginFile = join(pluginWiring.target, 'review-tools', 'index.ts');
+  assert.equal(readFileSync(pluginFile, 'utf8'), 'export const plugin = () => ({})');
+  assert.equal(pluginStatus(data, home)[0]?.integrity, 'valid');
+  restoreWiring(pluginWiring.transaction, data, home);
+  assert.equal(existsSync(pluginFile), false);
+  assert.equal(pluginStatus(data, home)[0]?.integrity, 'not-installed');
+
+  const geminiPluginDir = join(source, 'gemini-extension');
+  mkdirSync(geminiPluginDir);
+  writeFileSync(join(geminiPluginDir, 'gemini-extension.json'), JSON.stringify({ name: 'gemini-ext', version: '1.0.0' }));
+  writeFileSync(join(geminiPluginDir, 'GEMINI.md'), 'Extension instructions.');
+  const geminiPlugin = importCapability('plugin', geminiPluginDir, { name: 'gemini-ext', home: data });
+  trustCapability(geminiPlugin.id, data); approveCapabilityActivation(geminiPlugin.id, data);
+  const geminiInstall = wireCapability(geminiPlugin.id, 'gemini', home, data);
+  assert.equal(pluginStatus(data, home).find(item => item.id === geminiPlugin.id)?.integrity, 'valid');
+  assert.equal(readFileSync(join(geminiInstall.target, 'gemini-ext', 'gemini-extension.json'), 'utf8').includes('gemini-ext'), true);
+  restoreWiring(geminiInstall.transaction, data, home);
+});
+
+test('Gemini and OpenCode subagent wiring validates native definition metadata', () => {
+  const source = temp();
+  const home = join(temp(), 'agent-format-data');
+  const harnessHome = temp();
+  writeFileSync(join(source, 'agent.md'), '---\nname: researcher\ndescription: Research focused tasks\n---\nResearch carefully.');
+  const gemini = importCapability('subagent', source, { home, name: 'researcher' });
+  trustCapability(gemini.id, home); approveCapabilityActivation(gemini.id, home);
+  const geminiWire = wireCapability(gemini.id, 'gemini', harnessHome, home);
+  assert.equal(readFileSync(join(geminiWire.target, 'researcher.md'), 'utf8').includes('name: researcher'), true);
+  restoreWiring(geminiWire.transaction, home, harnessHome);
+
+  const opencodeSource = temp();
+  writeFileSync(join(opencodeSource, 'agent.md'), '---\ndescription: Research focused tasks\nmode: primary\n---\nResearch carefully.');
+  const opencode = importCapability('subagent', opencodeSource, { home, name: 'researcher' });
+  trustCapability(opencode.id, home); approveCapabilityActivation(opencode.id, home);
+  assert.throws(() => wireCapability(opencode.id, 'opencode', harnessHome, home), /mode: subagent/);
+  writeFileSync(join(opencodeSource, 'agent.md'), '---\ndescription: Research focused tasks\nmode: subagent\n---\nResearch carefully.');
+  const valid = importCapability('subagent', opencodeSource, { home, name: 'researcher' });
+  trustCapability(valid.id, home); approveCapabilityActivation(valid.id, home);
+  const opencodeWire = wireCapability(valid.id, 'opencode', harnessHome, home);
+  assert.equal(readFileSync(join(opencodeWire.target, 'researcher.md'), 'utf8').includes('mode: subagent'), true);
+  restoreWiring(opencodeWire.transaction, home, harnessHome);
+});
+
+test('OpenCode tool modules and shell commands wire as harness-launched definitions with rollback', () => {
+  const home = join(temp(), 'tool-data');
+  const harnessHome = temp();
+  const toolSource = temp();
+  writeFileSync(join(toolSource, 'search.ts'), 'export default async () => "search result";');
+  const tool = importCapability('tool', toolSource, { home, name: 'search' });
+  trustCapability(tool.id, home); approveCapabilityActivation(tool.id, home);
+  const toolWire = wireCapability(tool.id, 'opencode', harnessHome, home);
+  const toolFile = join(toolWire.target, 'search.ts');
+  assert.equal(readFileSync(toolFile, 'utf8'), 'export default async () => "search result";');
+  restoreWiring(toolWire.transaction, home, harnessHome);
+  assert.equal(existsSync(toolFile), false);
+
+  const shellSource = temp();
+  writeFileSync(join(shellSource, 'status.md'), 'Show repository status: !`git status --short`');
+  const command = importCapability('shell-command', shellSource, { home, name: 'status' });
+  trustCapability(command.id, home); approveCapabilityActivation(command.id, home);
+  const commandWire = wireCapability(command.id, 'opencode', harnessHome, home);
+  const commandFile = join(commandWire.target, 'status.md');
+  assert.equal(readFileSync(commandFile, 'utf8').includes('!`git status --short`'), true);
+  restoreWiring(commandWire.transaction, home, harnessHome);
+  assert.equal(existsSync(commandFile), false);
+});
+
+test('Claude plugins are discovered, wired, and toggled only after hash approval through its CLI', () => {
+  const source = temp();
+  mkdirSync(join(source, '.claude-plugin'));
+  writeFileSync(join(source, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'helper' }));
+  writeFileSync(join(source, 'README.md'), 'Local plugin package.');
+  const data = join(temp(), 'claude-plugin-data');
+  const harnessHome = temp();
+  const plugin = importCapability('plugin', source, { name: 'helper', home: data });
+  trustCapability(plugin.id, data);
+  approveCapabilityActivation(plugin.id, data);
+  const transaction = wireCapability(plugin.id, 'claude', harnessHome, data);
+  assert.equal(discoverPlugins(data, harnessHome).some(item => item.harness === 'claude' && item.name === 'helper' && item.registered), true);
+
+  const bin = join(temp(), 'bin');
+  mkdirSync(bin);
+  const capture = join(temp(), 'args.txt');
+  const cli = join(bin, 'claude');
+  writeFileSync(cli, '#!/bin/sh\nprintf "%s\\n" "$*" > "$PLUGIN_ARGS_CAPTURE"\n');
+  chmodSync(cli, 0o700);
+  const env = { ...process.env, HOME: harnessHome, PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`, PLUGIN_ARGS_CAPTURE: capture };
+  assert.equal(setPluginEnabled(plugin.id, 'claude', false, data, harnessHome, env, cli).enabled, false);
+  assert.equal(readFileSync(capture, 'utf8').trim(), 'plugin disable helper@skills-dir --scope user');
+  assert.equal(setPluginEnabled(plugin.id, 'claude', true, data, harnessHome, env, cli).enabled, true);
+  assert.equal(readFileSync(capture, 'utf8').trim(), 'plugin enable helper@skills-dir --scope user');
+  restoreWiring(transaction.transaction, data, harnessHome);
+});
+
+test('OpenCode plugin toggles preserve config and roll back exact prior contents', () => {
+  const source = temp();
+  writeFileSync(join(source, 'index.ts'), 'export const plugin = () => ({})');
+  const data = join(temp(), 'opencode-plugin-data');
+  const harnessHome = temp();
+  const plugin = importCapability('plugin', source, { name: 'review-tools', home: data });
+  trustCapability(plugin.id, data); approveCapabilityActivation(plugin.id, data);
+  wireCapability(plugin.id, 'opencode', harnessHome, data);
+
+  const configPath = join(harnessHome, '.config/opencode/opencode.json');
+  mkdirSync(dirname(configPath), { recursive: true });
+  const original = '{\n  "model": "keep-me",\n  "plugins": ["*", {"package":"other","options":{"keep":true}}]\n}\n';
+  writeFileSync(configPath, original);
+  const disabled = setPluginEnabled(plugin.id, 'opencode', false, data, harnessHome);
+  let config = JSON.parse(readFileSync(configPath, 'utf8'));
+  assert.equal(config.model, 'keep-me');
+  assert.deepEqual(config.plugins, ['*', { package: 'other', options: { keep: true } }, '-review-tools']);
+
+  const enabled = setPluginEnabled(plugin.id, 'opencode', true, data, harnessHome);
+  config = JSON.parse(readFileSync(configPath, 'utf8'));
+  assert.deepEqual(config.plugins, ['*', { package: 'other', options: { keep: true } }, 'review-tools']);
+  restoreWiring(enabled.transaction!, data, harnessHome);
+  assert.deepEqual(JSON.parse(readFileSync(configPath, 'utf8')).plugins.at(-1), '-review-tools');
+  restoreWiring(disabled.transaction!, data, harnessHome);
+  assert.equal(readFileSync(configPath, 'utf8'), original);
+});
+
+test('generic capability sync approval is separate from runtime trust and survives portable restoration', () => {
+  const source = temp();
+  const bytes = Buffer.from(JSON.stringify({ mcpServers: { docs: { command: 'node', args: ['server.js'] } } }));
+  writeFileSync(join(source, 'mcp.json'), bytes);
+  const sourceHome = join(temp(), 'source-data');
+  const capability = importCapability('mcp', source, { home: sourceHome, name: 'docs' });
+  const approved = approveCapabilitySync(capability.id, sourceHome);
+  assert.equal(approved.syncApprovalHash, capability.sha256);
+  assert.equal(approved.runtimeTrust, 'untrusted');
+  assert.equal(approved.trustHash, undefined);
+  const portable = { id: capability.id, kind: 'mcp' as const, name: capability.name, description: capability.description, sha256: capability.sha256, files: capability.files };
+  const repository = temp();
+  const target = join(repository, 'library', 'capabilities', capability.id, capability.name, 'mcp.json');
+  mkdirSync(dirname(target), { recursive: true });
+  writeFileSync(target, bytes);
+  const localHome = join(temp(), 'pulled-data');
+  assert.equal(restorePortablePackage(portable, repository, localHome), true);
+  const registry = readRegistry(localHome);
+  assert.equal(registerPortablePackage(registry, portable), true);
+  assert.equal(registry.capabilities[0]?.runtimeTrust, 'untrusted');
+  assert.equal(registry.capabilities[0]?.syncApprovalHash, capability.sha256);
+  assert.deepEqual(registry.capabilities[0]?.sources, []);
+  assert.equal(restorePortablePackage(portable, repository, localHome), false);
+});
+
+test('capability CLI imports and lists typed records as JSON', () => {
+  const source = temp();
+  writeFileSync(join(source, 'auditor.md'), 'Review the requested change.');
+  const home = join(temp(), 'capability-cli-data');
+  const env = { ...process.env, SKILL_MANAGER_HOME: home };
+  const imported = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'capability', 'import', 'subagent', source, '--name', 'auditor', '--description', 'Review code', '--json'], { encoding: 'utf8', env });
+  assert.equal(imported.status, 0, imported.stderr);
+  assert.equal(JSON.parse(imported.stdout).kind, 'subagent');
+  const listed = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'capability', 'search', 'review', '--json'], { encoding: 'utf8', env });
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.equal(JSON.parse(listed.stdout)[0]?.name, 'auditor');
 });
 
 test('static review groups recommend but do not approve, and group approval is content-hash bound', () => {
@@ -575,6 +1512,22 @@ test('static review groups recommend but do not approve, and group approval is c
   const unknownSkill = importSkills(scanSkills(unknown, [{ path: unknown, harness: 'fixture' }]), home).skills.at(-1)!;
   const unknownGroup = reviewReport(home).groups.find(row => row.skills.some(skill => skill.id === unknownSkill.id))!;
   assert.throws(() => approveReviewGroup(unknownGroup.id, 'runtime', home), /not eligible for batch runtime trust/);
+});
+
+test('static review orders higher-risk groups first', () => {
+  const root = temp();
+  const low = createSkill(root, 'low-risk', 'low-risk', 'A low-risk package.');
+  const medium = createSkill(root, 'medium-risk', 'medium-risk', 'A medium-risk package.');
+  writeFileSync(join(medium, 'LICENSE'), 'GPL-3.0');
+  const project = join(root, 'project');
+  mkdirSync(join(project, '.git'), { recursive: true });
+  createSkill(project, 'high-risk', 'high-risk', 'A high-risk package.');
+  const home = join(temp(), 'review-order-data');
+  importSkills(scanSkills(root, [{ path: low, harness: 'fixture' }, { path: medium, harness: 'fixture' }, { path: project, harness: 'fixture' }]), home);
+  const ranks = { low: 0, medium: 1, high: 2, critical: 3 } as const;
+  const risks = reviewReport(home).groups.map(group => group.risk);
+  assert.deepEqual(risks, [...risks].sort((a, b) => ranks[b] - ranks[a]));
+  assert.deepEqual(risks.slice(0, 3), ['high', 'medium', 'low']);
 });
 
 test('Codex consolidation proposes only verified user copies and preserves plugin and project skills', () => {
@@ -656,6 +1609,10 @@ test('gateway installation is idempotent and disconnect removes only its managed
   assert.equal(codexGatewayConnected(path), true);
   assert.equal(codexPromptHookConnected(hooksPath), true);
   assert.equal((readFileSync(path, 'utf8').match(/skill-manager:begin/g) ?? []).length, 1);
+  assert.match(readFileSync(path, 'utf8'), /skill_resolve first\. Treat its lexical ranking as a shortlist/);
+  assert.match(readFileSync(path, 'utf8'), /memory_search/);
+  assert.match(readFileSync(path, 'utf8'), /memory_search.*approved memory/);
+  assert.match(readFileSync(path, 'utf8'), /never raw prompts, transcripts, secrets, or credentials/);
   assert.equal(JSON.parse(readFileSync(hooksPath, 'utf8')).hooks.UserPromptSubmit.length, 2);
   assert.ok(JSON.parse(readFileSync(hooksPath, 'utf8')).hooks.UserPromptSubmit[0].hooks.some((hook: { command: string }) => hook.command === 'personal-prompt-hook'));
   disconnectCodex(path);
@@ -663,6 +1620,158 @@ test('gateway installation is idempotent and disconnect removes only its managed
   assert.deepEqual(JSON.parse(readFileSync(hooksPath, 'utf8')).hooks, { SessionStart: [{ hooks: [{ type: 'command', command: 'personal-hook' }] }], UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'personal-prompt-hook' }] }] });
   assert.equal(codexGatewayConnected(path), false);
   assert.equal(codexPromptHookConnected(hooksPath), false);
+});
+
+test('Codex MCP setup is preflighted and disconnect removes only the exact manager-owned server', () => {
+  const root = temp(); const bin = join(root, 'bin'); mkdirSync(bin);
+  const state = join(root, 'servers.json'); writeFileSync(state, '[]');
+  const fake = join(bin, 'codex');
+  writeFileSync(fake, `#!/usr/bin/env node\nconst fs=require('node:fs'); const p=process.env.CODEX_TEST_STATE; const a=process.argv.slice(2); let rows=JSON.parse(fs.readFileSync(p,'utf8')); if(a[0]==='mcp'&&a[1]==='list') process.stdout.write(JSON.stringify(rows)); else if(a[0]==='mcp'&&a[1]==='add') { const i=a.indexOf('--'); rows.push({name:a[2],enabled:true,transport:{type:'stdio',command:a[i+1],args:a.slice(i+2)}}); fs.writeFileSync(p,JSON.stringify(rows)); if(process.env.CODEX_FAIL_ADD) process.exit(9); } else if(a[0]==='mcp'&&a[1]==='remove') { rows=rows.filter(row=>row.name!==a[2]); fs.writeFileSync(p,JSON.stringify(rows)); } else process.exit(2);\n`);
+  chmodSync(fake, 0o755);
+  const oldPath = process.env.PATH; const oldState = process.env.CODEX_TEST_STATE; const oldFailure = process.env.CODEX_FAIL_ADD;
+  process.env.PATH = `${bin}:${oldPath ?? ''}`; process.env.CODEX_TEST_STATE = state;
+  try {
+    process.env.CODEX_FAIL_ADD = '1';
+    assert.throws(() => connectCodexMcp());
+    assert.deepEqual(JSON.parse(readFileSync(state, 'utf8')), []);
+    delete process.env.CODEX_FAIL_ADD;
+    const installedCli = execFileSync('which', ['skill-manager'], { encoding: 'utf8' }).trim();
+    writeFileSync(state, JSON.stringify([{name:'skill-manager',enabled:true,transport:{type:'stdio',command:installedCli,args:['mcp','serve']}}]));
+    assert.equal(connectCodexMcp().alreadyConfigured, true);
+    writeFileSync(state, '[]');
+    assert.equal(connectCodexMcp().alreadyConfigured, false);
+    assert.equal(connectCodexMcp().alreadyConfigured, true);
+    assert.equal(disconnectCodexMcp().disconnected, true);
+    assert.deepEqual(JSON.parse(readFileSync(state, 'utf8')), []);
+    writeFileSync(state, JSON.stringify([{name:'skill-manager',enabled:true,transport:{type:'stdio',command:'/other',args:['mcp','serve']}}]));
+    assert.throws(() => connectCodexMcp(), /different configuration/);
+    assert.throws(() => disconnectCodexMcp(), /different configuration/);
+    assert.equal((JSON.parse(readFileSync(state, 'utf8')) as {transport:{command:string}}[])[0]?.transport.command, '/other');
+  } finally {
+    if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;
+    if (oldState === undefined) delete process.env.CODEX_TEST_STATE; else process.env.CODEX_TEST_STATE = oldState;
+    if (oldFailure === undefined) delete process.env.CODEX_FAIL_ADD; else process.env.CODEX_FAIL_ADD = oldFailure;
+  }
+});
+
+test('harness inventory separates native detection, unknown MCP connections, and live verification', () => {
+  const root = temp();
+  const rows = harnessStatus(root, process.cwd(), join(root, 'library'));
+  for (const id of ['codex','claude','gemini','opencode','antigravity','melvu','pi','cursor','goose','aider','openai-agents-sdk']) {
+    const row = rows.find(item => item.id === id);
+    assert.ok(row, `missing ${id}`);
+    assert.equal(typeof row.installed, 'boolean');
+    assert.equal(typeof row.detected, 'boolean');
+    assert.ok(typeof row.connected === 'boolean' || row.connected === null);
+    assert.equal(row.verified, false);
+  }
+  const sharedSkill = join(root, '.agents/skills/skill-manager-personal');
+  mkdirSync(sharedSkill, { recursive: true });
+  writeFileSync(join(sharedSkill, 'SKILL.md'), '---\nname: skill-manager-personal\ndescription: Shared native skill route.\n---\n');
+  assert.equal(harnessStatus(root, process.cwd(), join(root, 'library')).find(item => item.id === 'goose')?.connected, true);
+});
+
+test('harness live verification is explicit, hash-bound, private, and requires its route to remain configured', () => {
+  const root = temp(); const library = join(root, 'library'); const home = join(root, 'home'); const project = join(root, 'project');
+  mkdirSync(home); mkdirSync(project);
+  const sha256 = 'a'.repeat(64); const skillId = `test-probe--${sha256.slice(0, 16)}`;
+  const input = { harness: 'claude', route: 'native-skills', version: '2.1.311', skillId, sha256, observed: true };
+  assert.throws(() => recordHarnessVerification({ ...input, observed: false }, library), /--observed/);
+  assert.throws(() => recordHarnessVerification({ ...input, sha256: 'b'.repeat(64) }, library), /matching SHA-256/);
+  const record = recordHarnessVerification(input, library);
+  assert.equal(record.permissionsVerified, false);
+  const rowsBefore = harnessStatus(home, project, library);
+  assert.equal(rowsBefore.find(item => item.id === 'claude')?.verified, false);
+  const native = join(home, '.claude/skills/test-probe');
+  mkdirSync(native, { recursive: true });
+  writeFileSync(join(native, 'SKILL.md'), '---\nname: test-probe\ndescription: Test native route status.\n---\n');
+  const row = harnessStatus(home, project, library).find(item => item.id === 'claude')!;
+  assert.equal(row.verified, true);
+  assert.equal(row.verification?.skillId, skillId);
+  assert.equal(row.verification?.active, true);
+  assert.equal(statSync(join(library, 'harness-verifications.json')).mode & 0o777, 0o600);
+  rmSync(native, { recursive: true, force: true });
+  assert.equal(harnessStatus(home, project, library).find(item => item.id === 'claude')?.verified, false);
+});
+
+test('harness connect --all links the trusted gateway everywhere and is idempotent', () => {
+  const home = temp(); const bin = join(home, 'bin'); mkdirSync(bin);
+  const harnessHome = join(home, 'user-home'); mkdirSync(harnessHome);
+  const codexHome = join(harnessHome, '.codex'); mkdirSync(codexHome);
+  writeFileSync(join(codexHome, 'AGENTS.md'), 'Personal guidance.\n\n<!-- skill-manager:begin -->\nOld stale gateway prompt.\n<!-- skill-manager:end -->\n');
+  writeFileSync(join(codexHome, 'hooks.json'), JSON.stringify({ hooks: { UserPromptSubmit: [{ hooks: [{ type: 'command', command: '/some/path/skill-manager hook prompt' }] }] } }));
+  const state = join(home, 'mcp.json'); writeFileSync(state, '[]');
+  const fakeCodex = join(bin, 'codex');
+  writeFileSync(fakeCodex, `#!/usr/bin/env node\nconst fs=require('node:fs'); const p=process.env.CODEX_TEST_STATE; const a=process.argv.slice(2); let rows=JSON.parse(fs.readFileSync(p,'utf8')); if(a[0]==='mcp'&&a[1]==='list') process.stdout.write(JSON.stringify(rows)); else if(a[0]==='mcp'&&a[1]==='add') { const i=a.indexOf('--'); rows.push({name:a[2],enabled:true,transport:{type:'stdio',command:a[i+1],args:a.slice(i+2)}}); fs.writeFileSync(p,JSON.stringify(rows)); } else if(a[0]==='mcp'&&a[1]==='remove') { rows=rows.filter(row=>row.name!==a[2]); fs.writeFileSync(p,JSON.stringify(rows)); } else process.exit(2);\n`);
+  chmodSync(fakeCodex, 0o755);
+  const source = temp(); createSkill(source, 'skill-manager-personal', 'skill-manager-personal', 'Use the shared Skill-Manager library.');
+  const library = join(home, 'library');
+  const skill = importSkills(scanSkills(source, [{ path: source, harness: 'fixture' }]), library).skills[0]!;
+  trustSkill(skill.id, library);
+  const env = { ...process.env, HOME: harnessHome, CODEX_HOME: join(harnessHome, '.codex'), SKILL_MANAGER_HOME: library, CODEX_TEST_STATE: state, PATH: `${bin}:${process.env.PATH ?? ''}` };
+  const run = () => spawnSync(process.execPath, ['dist/cli.js', 'harness', 'connect', '--all', '--json'], { encoding: 'utf8', env });
+  const first = run(); assert.equal(first.status, 0, first.stderr);
+  const firstResult = JSON.parse(first.stdout) as {nativeLinks:{id:string;links:{harness:string;state:string}[]}};
+  assert.equal(firstResult.nativeLinks.links.length, 9);
+  assert.equal(firstResult.nativeLinks.links.filter(link => link.state === 'linked').length, 7);
+  assert.equal(firstResult.nativeLinks.links.filter(link => link.state === 'already-linked').length, 2);
+  assert.match(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8'), /skill_resolve first\. Treat its lexical ranking as a shortlist/);
+  assert.match(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8'), /memory_search/);
+  const second = run(); assert.equal(second.status, 0, second.stderr);
+  const secondResult = JSON.parse(second.stdout) as {nativeLinks:{links:{state:string}[]}};
+  assert.ok(secondResult.nativeLinks.links.every(link => link.state === 'already-linked'));
+  assert.equal((JSON.parse(readFileSync(state, 'utf8')) as unknown[]).length, 1);
+});
+
+test('harness inventory reports only Skill-Manager MCP config presence for Claude and Gemini', () => {
+  const root = temp(); const home = join(root, 'home'); const project = join(root, 'project');
+  mkdirSync(home); mkdirSync(project);
+  const oldConfigDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = home;
+  try {
+    let rows = harnessStatus(home, project);
+    assert.equal(rows.find(item => item.id === 'claude')?.mcpConfigured, false);
+    assert.equal(rows.find(item => item.id === 'gemini')?.mcpConfigured, false);
+    writeFileSync(join(home, '.claude.json'), JSON.stringify({ mcpServers: { 'personal-tools': { command: '/tools/skill-manager', args: ['mcp', 'serve'], env: { API_KEY: 'hidden' } }, other: { command: 'other' } } }));
+    mkdirSync(join(project, '.gemini'), { recursive: true });
+    writeFileSync(join(project, '.gemini/settings.json'), JSON.stringify({ mcpServers: { 'skill-manager': { command: 'skill-manager' } } }));
+    rows = harnessStatus(home, project);
+    assert.equal(rows.find(item => item.id === 'claude')?.mcpConfigured, true);
+    assert.equal(rows.find(item => item.id === 'gemini')?.mcpConfigured, true);
+    assert.equal(rows.find(item => item.id === 'claude')?.connected, null);
+    assert.equal(rows.find(item => item.id === 'claude')?.verified, false);
+    writeFileSync(join(project, '.mcp.json'), '{');
+    assert.equal(harnessStatus(home, project).find(item => item.id === 'claude')?.mcpConfigured, true);
+    rmSync(join(home, '.claude.json'));
+    assert.equal(harnessStatus(home, project).find(item => item.id === 'claude')?.mcpConfigured, null);
+  } finally { if (oldConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = oldConfigDir; }
+});
+
+test('harness inventory reads OpenCode, Pi, Cursor, Antigravity, and Goose configs without exposing values', () => {
+  const root = temp(); const home = join(root, 'home'); const project = join(root, 'project');
+  mkdirSync(home); mkdirSync(project);
+  const oldPiDir = process.env.PI_CODING_AGENT_DIR; const oldOpenCodeConfig = process.env.OPENCODE_CONFIG;
+  process.env.PI_CODING_AGENT_DIR = join(home, '.pi/agent');
+  delete process.env.OPENCODE_CONFIG;
+  try {
+    mkdirSync(join(home, '.config/opencode'), { recursive: true });
+    writeFileSync(join(home, '.config/opencode/opencode.jsonc'), '{\n  // comment should be ignored\n  "mcp": { "servers": { "personal-tools": { "command": ["skill-manager", "mcp", "serve"], "url": "https://example.test/mcp" } } },\n}\n');
+    mkdirSync(join(home, '.pi/agent'), { recursive: true });
+    writeFileSync(join(home, '.pi/agent/mcp.json'), JSON.stringify({ mcpServers: { personal: { command: 'node', args: ['/tools/skill-manager', 'mcp', 'serve'] } } }));
+    mkdirSync(join(project, '.cursor'), { recursive: true });
+    writeFileSync(join(project, '.cursor/mcp.json'), JSON.stringify({ mcpServers: { 'skill-manager': { command: 'skill-manager', args: ['mcp', 'serve'] } } }));
+    mkdirSync(join(home, '.gemini/config'), { recursive: true });
+    writeFileSync(join(home, '.gemini/config/mcp_config.json'), JSON.stringify({ mcpServers: { personal: { command: 'skill-manager', args: ['mcp', 'serve'] } } }));
+    mkdirSync(join(home, '.config/goose'), { recursive: true });
+    writeFileSync(join(home, '.config/goose/config.yaml'), 'extensions:\n  personal:\n    name: Skill-Manager\n    cmd: skill-manager\n    args: [mcp, serve]\n    type: stdio\n    enabled: true\n');
+    const rows = harnessStatus(home, project);
+    for (const id of ['opencode', 'pi', 'cursor', 'antigravity', 'goose']) assert.equal(rows.find(item => item.id === id)?.mcpConfigured, true, id);
+    assert.equal(rows.find(item => item.id === 'aider')?.mcpConfigured, null);
+    assert.equal(rows.find(item => item.id === 'melvu')?.mcpConfigured, null);
+  } finally {
+    if (oldPiDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = oldPiDir;
+    if (oldOpenCodeConfig === undefined) delete process.env.OPENCODE_CONFIG; else process.env.OPENCODE_CONFIG = oldOpenCodeConfig;
+  }
 });
 
 test('Codex home override is used for the native user configuration root', () => {
@@ -684,7 +1793,9 @@ test('prompt hook skips short conversation and returns only trusted relevant ins
   const home = join(temp(), 'data');
   const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
   const packagePath = join(home, 'library', skill.id, skill.name);
-  assert.equal(resolvePromptContext('Draft a checklist for accessible settings panels with keyboard navigation.', home), null);
+  const untrustedRoute = resolvePromptContext('Draft a checklist for accessible settings panels with keyboard navigation.', home);
+  assert.match(untrustedRoute?.context ?? '', /skill_search/);
+  assert.equal(untrustedRoute?.delivered.length, 0);
   trustSkill(skill.id, home);
   setSkillPermission(skill.id, 'supportingResources', true, home);
   const result = resolvePromptContext('Draft a checklist for accessible settings panels with keyboard navigation.', home);
@@ -772,12 +1883,49 @@ test('hook telemetry stores hashes and actual delivered IDs without retaining pr
   assert.deepEqual(result?.delivered, [{ id: skill.id, mode: 'instructions' }]);
   assert.equal(activity.selected[0]?.sha256, skill.sha256);
   assert.equal(activity.sessionHash?.includes('secret-session-id'), false);
+  const useTraces = recentSkillToolTraces(10, home);
+  assert.deepEqual(useTraces.map(trace => trace.tool).sort(), ['skill_inject', 'skill_resolve']);
+  assert.ok(useTraces.every(trace => trace.harness === 'codex' && trace.runId === useTraces[0]?.runId));
+  assert.ok(useTraces.every(trace => !('prompt' in trace) && !('query' in trace)));
   assert.deepEqual(recentHookActivity(5, home), [activity, { invokedAt: '2026-01-01T00:00:00.000Z', sessionHash: legacySession, selected: [{ id: skill.id, sha256: skill.sha256 }], delivered: [{ id: skill.id, mode: 'instructions' }], skipped: [], estimatedTokens: 10, latencyMs: 1 }]);
   assert.equal(JSON.stringify(activity).includes('Draft a checklist'), false);
   const db = new DatabaseSync(join(home, 'hook-activity.sqlite'));
   db.prepare('UPDATE hook_activity SET delivered = ? WHERE id = (SELECT MAX(id) FROM hook_activity)').run(JSON.stringify([skill.id]));
   db.close();
   assert.deepEqual(recentHookActivity(5, home)[0]?.delivered, [{ id: skill.id, mode: 'instructions' }]);
+});
+
+test('dynamic Codex turns can skip duplicate prompt-hook injection', () => {
+  const home = join(temp(), 'dynamic-hook-data');
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'hook', 'prompt'], {
+    input: JSON.stringify({ prompt: 'Implement a secure account recovery feature with tests and review.' }),
+    encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home, SKILL_MANAGER_SKIP_PROMPT_HOOK: '1' }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '');
+  assert.deepEqual(recentHookActivity(5, home), []);
+});
+
+test('prompt hook emits the native event name for each configured harness and records its identity', () => {
+  const home = join(temp(), 'hook-events');
+  const root = temp();
+  createSkill(root, 'project-plan', 'project-plan', 'Draft practical project plans with steps, risks, and review checklists.');
+  const input = JSON.stringify({ prompt: 'Draft a practical project plan with clear steps, relevant risks, and a review checklist.' });
+  for (const [harness, event] of [['codex', 'UserPromptSubmit'], ['claude', 'UserPromptSubmit'], ['gemini', 'BeforeAgent']] as const) {
+    const harnessHome = join(home, harness);
+    mkdirSync(harnessHome, { recursive: true });
+    const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), harnessHome).skills[0]!;
+    trustSkill(skill.id, harnessHome);
+    const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'hook', 'prompt', '--harness', harness], {
+      input, encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: harnessHome }
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const payload = JSON.parse(result.stdout) as { hookSpecificOutput: { hookEventName: string; additionalContext: string } };
+    assert.equal(payload.hookSpecificOutput.hookEventName, event);
+    assert.match(payload.hookSpecificOutput.additionalContext, /project-plan/);
+    const traces = recentSkillToolTraces(5, harnessHome);
+    assert.ok(traces.every(trace => trace.harness === harness));
+  }
 });
 
 test('concurrent prompt-hook processes all deliver and record telemetry safely', async () => {
@@ -812,7 +1960,7 @@ test('short follow-ups reload the most recently delivered trusted skill for that
   assert.deepEqual(first.result?.delivered.map(item => item.id), [skill.id]);
   const followup = runPromptHook('Continue', 'followup-session', home);
   assert.deepEqual(followup.result?.delivered.map(item => item.id), [skill.id]);
-  assert.match(followup.result?.context ?? '', /full instructions available|# python-testing/);
+  assert.match(followup.result?.context ?? '', /python-testing/);
 });
 
 test('local permissions are independent, hash-bound, and revocable', () => {
@@ -962,7 +2110,7 @@ test('portable restoration verifies hashes, is idempotent, and preserves a damag
   }
   const portable = { id: skill.id, name: skill.name, description: skill.description, sha256: skill.sha256, files: skill.files };
   const home = join(temp(), 'restored-data');
-  assert.throws(() => restorePortablePackage({ ...portable, description: '' }, repository, home), /Invalid portable skill entry/);
+  assert.throws(() => restorePortablePackage({ ...portable, description: '' }, repository, home), /Invalid portable capability entry/);
   assert.equal(restorePortablePackage(portable, repository, home), true);
   assert.equal(restorePortablePackage(portable, repository, home), false);
   const restoredFile = join(home, 'library', skill.id, skill.name, 'SKILL.md');
@@ -1043,4 +2191,89 @@ test('sync refuses a push URL that differs from the verified private repository'
   assert.equal(pushDestinationsMatch(checkout, 'millsydotdev/Skill-Manager'), false);
   execFileSync('git', ['-C', checkout, 'remote', 'set-url', '--push', 'origin', 'git@github.com:millsydotdev/Skill-Manager.git']);
   assert.equal(pushDestinationsMatch(checkout, 'millsydotdev/Skill-Manager'), true);
+});
+
+test('prompt hook setup preserves existing harness settings and is idempotent', () => {
+  const home = temp();
+  const claude = join(home, '.claude'); const gemini = join(home, '.gemini');
+  mkdirSync(claude); mkdirSync(gemini);
+  const oldClaudeDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = claude;
+  try {
+  writeFileSync(join(claude, 'settings.json'), JSON.stringify({ enabled: true, hooks: { UserPromptSubmit: [{ matcher: 'x', hooks: [{ type: 'command', command: 'other-hook' }, { type: 'command', command: '/home/bin/skill-manager hook prompt' }] }] } }));
+  writeFileSync(join(gemini, 'settings.json'), JSON.stringify({ model: { name: 'test' }, hooks: { BeforeAgent: [{ hooks: [{ type: 'command', command: 'other-hook' }, { type: 'command', command: '/home/bin/skill-manager hook prompt' }] }] } }));
+  const preview = connectPromptHooksAll(home, true);
+  assert.ok(preview.every(item => item.action === 'would-add'));
+  const claudePreview = JSON.parse(readFileSync(join(claude, 'settings.json'), 'utf8')) as { hooks: { UserPromptSubmit: unknown[] } };
+  assert.equal(claudePreview.hooks.UserPromptSubmit.length, 1);
+  assert.ok(connectPromptHooksAll(home).every(item => item.action === 'added'));
+  const claudeSettings = JSON.parse(readFileSync(join(claude, 'settings.json'), 'utf8')) as { enabled: boolean; hooks: { UserPromptSubmit: { hooks: { command: string }[] }[] } };
+  const geminiSettings = JSON.parse(readFileSync(join(gemini, 'settings.json'), 'utf8')) as { model: { name: string }; hooks: { BeforeAgent: { hooks: { command: string }[] }[] } };
+  assert.equal(claudeSettings.enabled, true);
+  assert.equal(geminiSettings.model.name, 'test');
+  assert.equal(claudeSettings.hooks.UserPromptSubmit[0]?.hooks[0]?.command, 'other-hook');
+  assert.equal(geminiSettings.hooks.BeforeAgent[0]?.hooks[0]?.command, 'other-hook');
+  assert.match(claudeSettings.hooks.UserPromptSubmit[1]?.hooks[0]?.command ?? '', /hook prompt --harness claude$/);
+  assert.match(geminiSettings.hooks.BeforeAgent[1]?.hooks[0]?.command ?? '', /hook prompt --harness gemini$/);
+  assert.ok(connectPromptHooksAll(home).every(item => item.action === 'already-configured'));
+  } finally {
+    if (oldClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = oldClaudeDir;
+  }
+});
+
+test('connectUserGateways and connectHarnessMcpAll wire Antigravity, Gemini, Claude, Cursor, and OpenCode safely and idempotently', () => {
+  const root = temp();
+  const userHome = join(root, 'home');
+  mkdirSync(join(userHome, '.gemini/config'), { recursive: true });
+  mkdirSync(join(userHome, '.claude'), { recursive: true });
+  mkdirSync(join(userHome, '.cursor'), { recursive: true });
+  mkdirSync(join(userHome, '.config/opencode'), { recursive: true });
+  mkdirSync(join(userHome, '.config/goose'), { recursive: true });
+  writeFileSync(join(userHome, '.gemini/GEMINI.md'), '# Existing global rules\n');
+  writeFileSync(join(userHome, '.gemini/config/mcp_config.json'), JSON.stringify({ mcpServers: { memory: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-memory'] } } }, null, 2));
+  writeFileSync(join(userHome, '.config/opencode/opencode.json'), JSON.stringify({ mcp: { servers: { 'skill-manager': { command: ['/previous/skill-manager', 'mcp', 'serve'] } } } }, null, 2));
+  writeFileSync(join(userHome, '.config/goose/config.yaml'), '# keep this comment\nextensions:\n  memory:\n    type: stdio\n    name: memory\n    cmd: memory-server\n    args: []\n');
+
+  const oldClaudeDir = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = userHome;
+  try {
+    const gwFirst = connectUserGateways(userHome);
+    assert.equal(gwFirst.find(g => g.harness === 'gemini-antigravity')?.action, 'update');
+    assert.equal(gwFirst.find(g => g.harness === 'claude')?.action, 'create');
+    const geminiMd = readFileSync(join(userHome, '.gemini/GEMINI.md'), 'utf8');
+    assert.ok(geminiMd.startsWith('# Existing global rules\n'));
+    assert.match(geminiMd, /MANDATORY:/);
+    assert.match(geminiMd, /skill_resolve first/);
+    const gwSecond = connectUserGateways(userHome);
+    assert.ok(gwSecond.every(g => g.action === 'unchanged'));
+
+    assert.equal(connectHarnessMcpAll(userHome, true).find(m => m.harness === 'opencode')?.action, 'would-update');
+    assert.equal((JSON.parse(readFileSync(join(userHome, '.config/opencode/opencode.json'), 'utf8')) as { mcp: { servers: { 'skill-manager': { type?: string } } } }).mcp.servers['skill-manager']?.type, undefined);
+    const mcpFirst = connectHarnessMcpAll(userHome);
+    for (const h of ['antigravity', 'gemini', 'claude', 'cursor', 'opencode', 'goose']) {
+      assert.equal(mcpFirst.find(m => m.harness === h)?.action, h === 'opencode' ? 'updated' : 'added', h);
+    }
+    const openCodeConfig = JSON.parse(readFileSync(join(userHome, '.config/opencode/opencode.json'), 'utf8')) as { mcp: { servers: { 'skill-manager': { type: string; command: string[] } } } };
+    assert.equal(openCodeConfig.mcp.servers['skill-manager']?.type, 'local');
+    assert.deepEqual(openCodeConfig.mcp.servers['skill-manager']?.command, ['/previous/skill-manager', 'mcp', 'serve']);
+    const agConfig = JSON.parse(readFileSync(join(userHome, '.gemini/config/mcp_config.json'), 'utf8')) as { mcpServers: Record<string, { command: string; args: string[] }> };
+    assert.ok(agConfig.mcpServers.memory, 'preserves unrelated MCP servers');
+    assert.ok(agConfig.mcpServers['skill-manager'], 'registers skill-manager MCP server');
+    assert.deepEqual(agConfig.mcpServers['skill-manager']?.args, ['mcp', 'serve']);
+    const gooseConfigText = readFileSync(join(userHome, '.config/goose/config.yaml'), 'utf8');
+    const gooseConfig = parseYaml(gooseConfigText) as { extensions: Record<string, { type: string; cmd?: string; args?: string[] }> };
+    assert.match(gooseConfigText, /# keep this comment/);
+    assert.equal(gooseConfig.extensions.memory?.cmd, 'memory-server');
+    assert.deepEqual(gooseConfig.extensions['skill-manager']?.args, ['mcp', 'serve']);
+    assert.equal(gooseConfig.extensions['skill-manager']?.type, 'stdio');
+
+    const mcpSecond = connectHarnessMcpAll(userHome);
+    for (const h of ['antigravity', 'gemini', 'claude', 'cursor', 'opencode', 'goose']) {
+      assert.equal(mcpSecond.find(m => m.harness === h)?.action, 'already-configured', h);
+    }
+  } finally {
+    if (oldClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+    else process.env.CLAUDE_CONFIG_DIR = oldClaudeDir;
+  }
 });

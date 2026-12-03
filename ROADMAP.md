@@ -30,47 +30,54 @@ The system will discover, acquire, validate, version, compose, evaluate, back up
 
 ### Phase 3 — Harness foundation
 
-- [ ] Keep one central package store, index, memory, context engine, and trust policy
-- [ ] Define shared adapter contracts for discovery, bounded context, resource permissions, and telemetry
-- [ ] Keep harness-owned and project-local capabilities intact; avoid duplicating package contents
+- [x] Keep one central package store, index, memory, context engine, and trust policy
+- [x] Define shared adapter contracts for discovery, bounded context, resource permissions, and telemetry
+- [x] Keep harness-owned and project-local capabilities intact; avoid duplicating package contents
 
 ### Phase 4 — Scale and acquisition
 
-- [ ] Incrementally index local packages and remote metadata records
-- [ ] Store package versions by content hash; fetch full contents only on install or activation
-- [ ] Bound database search, ranking, dependency expansion, caches, and context output
-- [ ] Benchmark synthetic catalogues at 10,000, 100,000, and 1,000,000 entries
-- [ ] Discover and install from GitHub, GitLab, registries, websites, archives, and local sources
-- [ ] Detect missing capabilities and propose acquisition from approved sources
-- [ ] Create and evaluate a custom skill when approved sources have no suitable capability
+- [x] Incrementally index imported local packages
+- [x] Cache and incrementally refresh approved-source metadata records
+- [x] Store package versions by content hash; fetch full contents only on install or activation
+- [x] Bound database search, ranking, dependency expansion, caches, and context output
+- [x] Benchmark synthetic catalogues at 10,000, 100,000, and 1,000,000 entries
+- [x] Discover and install from GitHub, GitLab, npm registry, HTTPS archives, and local sources
+- [x] Detect missing capabilities and propose acquisition from user-approved sources
+- [x] Let the harness create, statically review, and resolver-test an untrusted custom skill when approved sources have no suitable capability
 
 ### Phase 5 — Memory and continuous improvement
 
-- [ ] Add persistent, scoped memory and reusable knowledge with explicit privacy boundaries
-- [ ] Compose skills into packs, dependency graphs, and reusable workflows
-- [ ] Evaluate capabilities against task suites; capture user feedback and successful outcomes
-- [ ] Recommend version updates and improvements without changing trust or permissions
-- [ ] Automate maintenance, backup, and restoration with auditable reversible operations
+- [x] Add persistent, scoped memory and reusable knowledge with explicit privacy boundaries
+- [x] Compose skills into packs, dependency graphs, and reusable workflows
+- [x] Evaluate capabilities against task suites; capture owner-labeled outcomes and answer-check results
+- [x] Recommend and stage source version updates without changing trust or permissions
+- [x] Provide local maintenance checks, hash-verified backup snapshots, and restore with a rollback point
 
 ### Phase 6 — Universal harness integration
 
-- [x] Build a read-only stdio MCP surface for bounded search, resolution, trusted instruction loading, and permission-checked resources
-- [ ] Implement Claude Code native skills and hooks, with MCP for shared library operations
-- [ ] Implement Gemini CLI skills and hooks; package an Antigravity-native plugin where required
-- [ ] Verify Melvu's native skills and MCP support against its installed app
-- [ ] Add OpenAI Agents SDK integration through its supported local skills and MCP interfaces
-- [ ] Check detected compatible harnesses (OpenCode, Pi, Goose, and Aider) and use native skills or MCP/CLI as supported
-- [ ] Run real-session delivery and permission checks for each adapter before marking it verified
-- [ ] Keep one content-addressed package library, scoped memory, context engine, and trust policy across adapters
+- [x] Build a stdio MCP surface for bounded trusted search, resolution, instruction loading and resources, harness-authored skill creation and review, and approved-source discovery/import
+- [x] Implement Claude Code native skills and prompt hooks, with MCP for shared library operations
+- [x] Implement Gemini CLI native skills and prompt hooks
+- [x] Use Antigravity native skills and stdio MCP for Skill-Manager; a plugin is optional packaging, not required for these routes
+- [ ] Verify Melvu's native skills and MCP support in a live installed-app session
+- [x] Provide an OpenAI Agents SDK host example using local stdio MCP, a tool allowlist, and untrusted draft authoring
+- [x] Verify local MCP handshakes/tool discovery in Claude Code, OpenCode, Pi, and the OpenAI Agents SDK example without model calls
+- [x] Check detected compatible harnesses (OpenCode, Pi, Goose, and Aider) and use native skills or MCP/CLI as supported
+- [x] Verify Goose MCP delivery and undeclared-resource denial in a live local-model session
+- [x] Verify OpenCode MCP skill loading plus allowed and denied resource reads in a live local-model session
+- [x] Verify Pi MCP skill loading plus allowed and denied resource reads in a live local-model session
+- [ ] Run real-session delivery and permission checks for each remaining adapter with an available authenticated session
+- [x] Keep one content-addressed package library, scoped memory, context engine, and trust policy across adapters
 
 See [Phase 6 harness findings and adapter sequence](docs/PHASE6-HARNESSES.md).
 
 ### Final deployment — Safe self-hosting
 
-- [ ] Install a completed, tested stable runtime globally, separate from the development checkout
-- [ ] Configure supported Codex-native discovery and hooks, then restart Codex
-- [ ] Use Skill-Manager's own trusted capabilities to identify gaps, acquire or create skills, and improve the project
-- [ ] Keep stable runtime and development builds isolated; never self-grant permissions or replace stable with untested changes
+- [x] Install the tested 0.1.0 runtime globally as a package separate from the development checkout
+- [x] Run idempotent user setup; native links, Codex gateway/MCP, Claude/Gemini hooks, and seven supported MCP entries were already configured
+- [ ] Restart already-running host applications and verify each route refreshes in a live session
+- [x] Use Skill-Manager's own trusted resolver and personal guide to operate the library without self-granting permissions
+- [x] Keep stable runtime and development builds isolated; never self-grant permissions or replace stable with untested changes
 
 ## Constraints
 

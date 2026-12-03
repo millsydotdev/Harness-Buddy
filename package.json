@@ -9,9 +9,10 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "npm run build && node --test dist/*.test.js",
+    "benchmark": "node scripts/benchmark-catalogue.mjs",
     "prepack": "npm run build"
   },
-  "files": ["dist/cli.js", "dist/codex.js", "dist/harness.js", "dist/mcp.js", "dist/remote.js", "dist/resolver.js", "dist/review.js", "dist/skills.js", "dist/store.js", "dist/types.js", "README.md", "ARCHITECTURE.md", "docs"],
+  "files": ["dist/approved_sources.js", "dist/archive.js", "dist/capabilities.js", "dist/cli.js", "dist/codex.js", "dist/evaluation.js", "dist/feedback.js", "dist/harness.js", "dist/maintenance.js", "dist/mcp.js", "dist/memory.js", "dist/project.js", "dist/remote.js", "dist/resolver.js", "dist/review.js", "dist/routing.js", "dist/skills.js", "dist/sources.js", "dist/store.js", "dist/types.js", "README.md", "ARCHITECTURE.md", "docs", "examples"],
   "engines": {
     "node": ">=22.23.1"
   },

@@ -90,8 +90,12 @@ export function reviewReport(home = dataHome()): { analyzed: number; groups: { i
     const [source, risk, sourceClass, license, packageKind] = key.split('\0') as [string, Risk, string, License, 'documentation-only' | 'executable-resources'];
     const id = createHash('sha256').update(`${key}\n${skills.map(skill => `${skill.id}:${skill.sha256}`).sort().join('\n')}`).digest('hex').slice(0, 16);
     return { id, source, risk, provenance: sourceClass, license, packageKind, count: skills.length, runtimeTrusted: skills.filter(skill => skill.runtimePermission === 'trusted').length, syncApproved: skills.filter(skill => skill.syncPermission === 'approved').length, skills };
-  }).sort((a, b) => a.risk.localeCompare(b.risk) || a.source.localeCompare(b.source));
+  }).sort((a, b) => riskOrder.indexOf(b.risk) - riskOrder.indexOf(a.risk) || a.source.localeCompare(b.source));
   return { analyzed: rows.length, groups };
+}
+
+export function reviewSkill(id: string, home = dataHome()): Assessment {
+  return assess(id, home);
 }
 
 export function approveReviewGroup(id: string, target: 'runtime' | 'sync', home = dataHome()): { group: string; approved: number } {
@@ -162,12 +166,20 @@ export function restoreRuntimeTrustPlan(transaction: string, home = dataHome()):
   if (!/^[\w.-]+$/.test(transaction)) throw new Error('Invalid trust-policy transaction identifier.');
   const backup = join(home, 'backups', `trust-policy-${transaction}.json`);
   if (!existsSync(backup)) throw new Error('No matching trust-policy rollback manifest exists.');
-  const snapshot = JSON.parse(readFileSync(backup, 'utf8')) as { version?: number; before?: Registry; after?: Registry };
-  const valid = (registry?: Registry): registry is Registry => registry?.version === 3 && Array.isArray(registry.skills) && Array.isArray(registry.capabilities);
-  if (snapshot.version !== 1 || !valid(snapshot.before) || !valid(snapshot.after)) throw new Error('Invalid or legacy rollback manifest; registry left unchanged.');
+  const snapshot = JSON.parse(readFileSync(backup, 'utf8')) as { version?: number; before?: { version?: number; skills?: Registry['skills']; capabilities?: Registry['capabilities']; trustPolicy?: Registry['trustPolicy'] }; after?: { version?: number; skills?: Registry['skills']; capabilities?: Registry['capabilities']; trustPolicy?: Registry['trustPolicy'] } };
+  const migrateSnapshot = (value?: typeof snapshot.before): Registry | undefined => {
+    if (!value || !Array.isArray(value.skills) || ![2, 3].includes(value.version ?? 0)) return undefined;
+    const capabilities = value.version === 3 && Array.isArray(value.capabilities) ? value.capabilities : [];
+    return value.trustPolicy
+      ? { version: 3, skills: value.skills, capabilities, trustPolicy: value.trustPolicy }
+      : { version: 3, skills: value.skills, capabilities };
+  };
+  const before = migrateSnapshot(snapshot.before);
+  const after = migrateSnapshot(snapshot.after);
+  if (snapshot.version !== 1 || !before || !after) throw new Error('Invalid or legacy rollback manifest; registry left unchanged.');
   const startingRevision = registryRevision(home);
   const current = readRegistry(home);
-  if (JSON.stringify(current) !== JSON.stringify(snapshot.after)) throw new Error('The registry changed after this transaction; rollback stopped to preserve later decisions.');
-  writeRegistry(snapshot.before, home, startingRevision);
-  return { transaction, restored: snapshot.before.skills.length };
+  if (JSON.stringify(current) !== JSON.stringify(after)) throw new Error('The registry changed after this transaction; rollback stopped to preserve later decisions.');
+  writeRegistry(before, home, startingRevision);
+  return { transaction, restored: before.skills.length };
 }

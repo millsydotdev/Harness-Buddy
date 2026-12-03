@@ -24,7 +24,7 @@ local package library ──► versioned registry + SQLite FTS5 index
                                      bounded task-specific context
 ```
 
-`SKILL.md` and copied supporting files are canonical. Registry v2 records stable IDs, per-file hashes, source evidence, harness labels, and distinct runtime and private-sync approvals. IDs include the package-tree hash prefix; identical package trees share an ID and accumulate provenance, while distinct trees remain separate. Registry v1 migrates without granting runtime trust.
+`SKILL.md` and copied supporting files are canonical. Registry v3 keeps the existing skill records and adds typed capability packages for agents, tools, MCP definitions, commands, plugins, and hooks. Package file hashes, source evidence, runtime trust, activation approval, and private-sync approval stay separate. Registry v1 and v2 migrate while retaining existing skill trust and sync hashes.
 
 The SQLite database is a rebuildable search index. Resolution filters for exact-hash runtime trust, ranks relevant candidates, follows bounded dependencies, and enforces context budgets. Package loading verifies the complete registered file set before returning instructions or permitted supporting resources. Executable resources require their own permission and are never run by import, static review, resolution, or synchronization.
 
@@ -38,6 +38,10 @@ Current modules:
 - `src/remote.ts`: canonical private repository checks, dry run, approved portable push, and verified restore.
 - `src/codex.ts`: Codex SDK start/resume and optional App Server dynamic-tool execution.
 - `src/mcp.ts`: shared stdio MCP tools backed by the same resolver, package store, and hash-bound permissions.
+- `src/capabilities.ts`: typed capability imports, integrity checks, harness support reporting, explicit activation approvals, and reversible native wiring.
+- `src/archive.ts` and `src/sources.ts`: public HTTPS/npm retrieval and bounded extraction of ZIP and tar archives; archive members are never executed.
+- `src/evaluation.ts`: deterministic resolver evaluation against owner-labeled cases; it records no prompts and changes no trust decisions.
+- `src/memory.ts` and `src/project.ts`: approval-gated scoped memory and reversible project guidance initialization.
 - `src/cli.ts`: commands, JSON output, reports, and private-repository sync.
 
 ## Scale architecture target
@@ -50,7 +54,7 @@ The initial 1,610-package library was a local prototype, not the scale limit. Th
 - Use indexed database queries, bounded result counts, and bounded ranking/dependency expansion. No resolver or harness adapter may enumerate the entire catalogue to answer a task.
 - Cache metadata and verified package reads with hash-keyed invalidation.
 - Apply explicit context budgets after ranking; only selected instructions and permission-checked resources enter the active session.
-- Benchmark 10,000, 100,000, and 1,000,000 synthetic metadata entries in later development phases. Measure index update, query latency, memory, cache behavior, and emitted context separately.
+- `npm run benchmark` measures 10,000, 100,000, and 1,000,000 synthetic entries with 20 warmed trusted FTS5 searches and a 25-result cap. The result is a search stress check; full registry ingestion, memory, cache, and context measurements remain future work. See [catalogue benchmark](CATALOGUE-BENCHMARK.md).
 
 The catalogue can grow without growing agent context: discovery returns bounded metadata candidates, and activation loads only the selected, verified package content.
 
@@ -71,7 +75,7 @@ Stable deployment is a separate installation from the development checkout. Deve
 ## Current limits
 
 - Search currently uses local SQLite FTS5 lexical retrieval; remote metadata catalogues, semantic ranking, and incremental large-scale ingestion remain future work.
-- Current integrations are Codex-focused. Claude Code, Antigravity, Melvu, Gemini CLI, OpenAI Agents SDK, and other harnesses require per-harness verification before support is claimed.
+- Native skill and MCP wiring is implemented for multiple harnesses, but live delivery is only recorded when a real session loads a trusted marker skill. The current machine's verification results are in [harness verification](HARNESS-VERIFICATION.md).
 - Codex's persistent gateway is instruction-based; selection in an ordinary session is measured, not guaranteed.
 - App Server dynamic tools are experimental and opt-in. SDK start/resume uses supported SDK types and supplies selected instructions in the prompt.
 - Desktop GUI and web dashboard work are out of scope.

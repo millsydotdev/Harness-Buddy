@@ -7,8 +7,11 @@
 - `src/resolver.ts`: deterministic ranking and bounded dependency selection.
 - `src/review.ts`: static assessment and content-hash-bound review groups.
 - `src/codex.ts`: official SDK and App Server protocols.
-- `src/harness.ts`: harness state, persistent gateway block and reversible consolidation.
+- `src/harness.ts`: harness state, private live-verification records, persistent gateway block and reversible consolidation.
 - `src/remote.ts`: canonical private repository, portable manifest and sync.
+- `src/archive.ts` and `src/sources.ts`: bounded inert archive extraction and public HTTPS/npm source retrieval.
+- `src/evaluation.ts`: local resolver evaluation against owner-labeled JSON cases.
+- `src/capabilities.ts`, `src/memory.ts`, and `src/project.ts`: typed capability wiring, scoped memory, and project guidance.
 - `src/cli.ts`: CLI entry points and JSON output.
 
 ## Review packet

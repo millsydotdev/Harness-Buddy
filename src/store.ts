@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 import type { CapabilityKind, Registry, SkillPermissions, SkillRecord, TrustPolicy } from './types.js';
 
 const capabilityKinds: CapabilityKind[] = ['tool', 'mcp', 'prompt-command', 'shell-command', 'agent', 'subagent', 'plugin', 'hook'];
+const registrySnapshots = new WeakMap<Registry, { home: string; revision: string | null }>();
 
 function validTrustPreferences(policy: TrustPolicy): boolean {
   const validId = (id: unknown): boolean => typeof id === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id);
@@ -14,9 +15,23 @@ function validTrustPreferences(policy: TrustPolicy): boolean {
 
 export const dataHome = (): string => process.env.SKILL_MANAGER_HOME ?? join(process.env.HOME ?? '.', '.local', 'share', 'skill-manager');
 
+export function estimateTokens(text: string): number {
+  // shortcut: UTF-8/code-point ratio is approximate, use a host tokenizer if one is later made available locally.
+  let unicode = 0;
+  let codePoints = 0;
+  for (const character of text) {
+    codePoints++;
+    if (character.codePointAt(0)! > 0x7f) unicode++;
+  }
+  const ascii = codePoints - unicode;
+  return Math.ceil(Math.max(Buffer.byteLength(text, 'utf8') / 4, unicode + ascii / 4));
+}
+
 export function readRegistry(home = dataHome()): Registry {
+  const revisionBefore = currentRegistryRevision(home);
   try {
     const value: unknown = JSON.parse(readFileSync(join(home, 'registry.json'), 'utf8'));
+    if (currentRegistryRevision(home) !== revisionBefore) throw new Error('Registry changed while it was being read; retry the operation.');
     if (typeof value === 'object' && value !== null && 'version' in value && 'skills' in value && Array.isArray(value.skills)) {
       const version = value.version;
       if (version !== 1 && version !== 2 && version !== 3) throw new Error('Unsupported skill registry version.');
@@ -51,31 +66,55 @@ export function readRegistry(home = dataHome()): Registry {
         }
         if (!capability.files.length || !capability.sources.every(source => typeof source.path === 'string' && typeof source.harness === 'string' && typeof source.firstSeen === 'string')) throw new Error('Invalid capability package files or provenance.');
       }
-      if (version !== 3) writeRegistry(registry, home);
+      if (version !== 3) writeRegistry(registry, home, revisionBefore);
+      else registrySnapshots.set(registry, { home, revision: revisionBefore });
       return registry;
     }
     throw new Error('Invalid skill registry format.');
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
-  return { version: 3, skills: [], capabilities: [] };
+  const empty: Registry = { version: 3, skills: [], capabilities: [] };
+  registrySnapshots.set(empty, { home, revision: revisionBefore });
+  return empty;
 }
 
-export function writeRegistry(registry: Registry, home = dataHome(), expectedRevision?: string): void {
+export function writeRegistry(registry: Registry, home = dataHome(), expectedRevision?: string | null): void {
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const target = join(home, 'registry.json');
+  const expected = expectedRevision === undefined
+    ? registrySnapshots.get(registry)?.home === home ? registrySnapshots.get(registry)!.revision : null
+    : expectedRevision;
+  const lock = new DatabaseSync(join(home, 'registry-lock.sqlite'));
+  let transaction = false;
   const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
   try {
+    lock.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE;');
+    transaction = true;
+    if (currentRegistryRevision(home) !== expected) throw new Error('Registry changed during this operation; retry against the latest revision.');
     writeFileSync(temporary, `${JSON.stringify(registry, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
-    const signature = fileSignature(temporary);
-    if (expectedRevision !== undefined && registrySignature(home) !== expectedRevision) throw new Error('Registry changed during this operation; retry against the latest revision.');
     renameSync(temporary, target);
+    const signature = fileSignature(target);
+    registrySnapshots.set(registry, { home, revision: signature });
     syncRegistryIndex(registry, home, signature);
-  } finally { rmSync(temporary, { force: true }); }
+    lock.exec('COMMIT;');
+    transaction = false;
+  } catch (error) {
+    if (transaction) { try { lock.exec('ROLLBACK;'); } catch { /* Preserve the original write error. */ } }
+    throw error;
+  } finally {
+    rmSync(temporary, { force: true });
+    lock.close();
+  }
 }
 
 function ensureIndexSchema(db: DatabaseSync): void {
   db.exec('CREATE TABLE IF NOT EXISTS skills (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL, body TEXT NOT NULL, sha256 TEXT NOT NULL); CREATE VIRTUAL TABLE IF NOT EXISTS skill_search USING fts5(id UNINDEXED, name, description, body, tokenize="unicode61 remove_diacritics 2"); CREATE TABLE IF NOT EXISTS index_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);');
+  const rank = db.prepare("SELECT value FROM index_state WHERE key = 'fts_rank'").get() as { value: string } | undefined;
+  if (rank?.value !== 'bm25(0,4,2,1)') {
+    db.prepare("INSERT INTO skill_search(skill_search, rank) VALUES ('rank', 'bm25(0,4,2,1)')").run();
+    db.prepare("INSERT INTO index_state (key, value) VALUES ('fts_rank', 'bm25(0,4,2,1)') ON CONFLICT(key) DO UPDATE SET value = excluded.value").run();
+  }
   const columns = new Set((db.prepare('PRAGMA table_info(skills)').all() as { name: string }[]).map(column => column.name));
   if (!columns.has('record_json')) db.exec("ALTER TABLE skills ADD COLUMN record_json TEXT NOT NULL DEFAULT '{}'");
   if (!columns.has('runtime_trusted')) db.exec('ALTER TABLE skills ADD COLUMN runtime_trusted INTEGER NOT NULL DEFAULT 0');
@@ -86,6 +125,10 @@ function ensureIndexSchema(db: DatabaseSync): void {
 function fileSignature(path: string): string {
   const file = statSync(path, { bigint: true });
   return `${file.dev}:${file.ino}:${file.size}:${file.mtimeNs}`;
+}
+function currentRegistryRevision(home: string): string | null {
+  const path = join(home, 'registry.json');
+  return existsSync(path) ? fileSignature(path) : null;
 }
 const registrySignature = (home: string): string => fileSignature(join(home, 'registry.json'));
 export const registryRevision = (home = dataHome()): string => registrySignature(home);
@@ -193,12 +236,12 @@ export function skillPermissions(skill: SkillRecord, home = dataHome(), policy =
 
 function searchableContent(skill: SkillRecord, home: string): { body: string; searchable: string } {
   const packagePath = join(home, 'library', skill.id, skill.name);
-  const body = readFileSync(join(packagePath, 'SKILL.md'), 'utf8');
+  const body = readFileSync(join(packagePath, 'SKILL.md'));
   const searchable = skill.files.filter(file => /\.(?:md|txt|json|ya?ml|toml|html?|xml|[cm]?[jt]s|py|sh)$/i.test(file.path)).map(file => {
-    const content = readFileSync(join(packagePath, file.path));
+    const content = file.path === 'SKILL.md' ? body : readFileSync(join(packagePath, file.path));
     return content.includes(0) ? '' : `${file.path}\n${content.toString('utf8')}`;
   }).join('\n').slice(0, 100_000);
-  return { body, searchable };
+  return { body: body.toString('utf8'), searchable };
 }
 
 function insertIndexedSkill(db: DatabaseSync, skill: SkillRecord, registry: Registry, home: string): void {
@@ -277,6 +320,69 @@ export type HookActivity = {
   fallback?: string;
 };
 
+export type SkillToolTrace = {
+  id: string;
+  runId: string;
+  caseId?: string;
+  occurredAt: string;
+  harness: string;
+  tool: string;
+  skillIds: string[];
+  resourcePath?: string;
+  budgetUsedTokens: number;
+  budgetLimitTokens: number;
+  success: boolean;
+};
+
+export function skillToolTraceDetails(tool: string, args: Record<string, unknown>, output = ''): Pick<SkillToolTrace, 'skillIds' | 'resourcePath'> {
+  const skillIds = new Set<string>();
+  if (typeof args.id === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(args.id)) skillIds.add(args.id);
+  if (tool === 'skill_resolve') {
+    try {
+      const value = JSON.parse(output) as { skills?: { id?: unknown }[] };
+      for (const skill of value.skills ?? []) if (typeof skill.id === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(skill.id)) skillIds.add(skill.id);
+    } catch { /* Failed and non-JSON tool output contains no skill IDs to record. */ }
+  }
+  const resourcePath = tool === 'skill_read_resource' && typeof args.path === 'string' && args.path.length <= 240 && !args.path.includes('\\') && !args.path.startsWith('/') && !args.path.split('/').some(part => !part || part === '.' || part === '..') ? args.path : undefined;
+  return { skillIds: [...skillIds].slice(0, 20), ...(resourcePath ? { resourcePath } : {}) };
+}
+
+export function recordSkillToolTrace(trace: Omit<SkillToolTrace, 'id' | 'occurredAt'> & { id?: string; occurredAt?: string }, home = dataHome()): SkillToolTrace {
+  const validSkillId = (id: string): boolean => /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id);
+  const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+  if (!uuid.test(trace.runId) || (trace.id !== undefined && !uuid.test(trace.id)) || (trace.caseId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(trace.caseId)) || (trace.occurredAt !== undefined && !Number.isFinite(Date.parse(trace.occurredAt))) || !/^[a-z][a-z0-9-]{0,31}$/.test(trace.harness) || !/^[a-z][a-z0-9_]{0,63}$/.test(trace.tool) || !Array.isArray(trace.skillIds) || trace.skillIds.length > 20 || trace.skillIds.some(id => !validSkillId(id)) || (trace.resourcePath !== undefined && (!trace.resourcePath || trace.resourcePath.length > 240 || /[\u0000-\u001f]/.test(trace.resourcePath) || trace.resourcePath.includes('\\') || trace.resourcePath.split('/').some(part => !part || part === '.' || part === '..') || trace.resourcePath.startsWith('/'))) || !Number.isSafeInteger(trace.budgetUsedTokens) || trace.budgetUsedTokens < 0 || !Number.isSafeInteger(trace.budgetLimitTokens) || trace.budgetLimitTokens < 1 || trace.budgetUsedTokens > trace.budgetLimitTokens || typeof trace.success !== 'boolean') throw new Error('Invalid skill tool trace.');
+  const record: SkillToolTrace = { ...trace, id: trace.id ?? randomUUID(), occurredAt: trace.occurredAt ?? new Date().toISOString() };
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(join(home, 'hook-activity.sqlite'));
+  try {
+    db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS skill_tool_activity (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, case_id TEXT, occurred_at TEXT NOT NULL, harness TEXT NOT NULL, tool TEXT NOT NULL, skill_ids TEXT NOT NULL, resource_path TEXT, budget_used_tokens INTEGER NOT NULL, budget_limit_tokens INTEGER NOT NULL, success INTEGER NOT NULL CHECK(success IN (0,1))); CREATE INDEX IF NOT EXISTS skill_tool_activity_run_id ON skill_tool_activity(run_id, occurred_at); CREATE INDEX IF NOT EXISTS skill_tool_activity_case_id ON skill_tool_activity(case_id, occurred_at);');
+    db.prepare('INSERT INTO skill_tool_activity VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(record.id, record.runId, record.caseId ?? null, record.occurredAt, record.harness, record.tool, JSON.stringify(record.skillIds), record.resourcePath ?? null, record.budgetUsedTokens, record.budgetLimitTokens, record.success ? 1 : 0);
+    db.exec('DELETE FROM skill_tool_activity WHERE id NOT IN (SELECT id FROM skill_tool_activity ORDER BY occurred_at DESC LIMIT 5000); COMMIT;');
+  } catch (error) { try { db.exec('ROLLBACK;'); } catch {} throw error; }
+  finally { db.close(); }
+  return record;
+}
+
+export function recentSkillToolTraces(limit = 100, home = dataHome(), caseId?: string): SkillToolTrace[] {
+  const path = join(home, 'hook-activity.sqlite');
+  if (!existsSync(path)) return [];
+  const boundedLimit = Number.isSafeInteger(limit) ? Math.max(1, Math.min(limit, 2000)) : 100;
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_tool_activity'").get()) return [];
+    const rows = caseId
+      ? db.prepare('SELECT * FROM skill_tool_activity WHERE case_id = ? ORDER BY occurred_at DESC LIMIT ?').all(caseId, boundedLimit)
+      : db.prepare('SELECT * FROM skill_tool_activity ORDER BY occurred_at DESC LIMIT ?').all(boundedLimit);
+    return (rows as { id:string;run_id:string;case_id:string|null;occurred_at:string;harness:string;tool:string;skill_ids:string;resource_path:string|null;budget_used_tokens:number;budget_limit_tokens:number;success:number }[]).flatMap(row => {
+      try {
+        const skillIds = JSON.parse(row.skill_ids) as string[];
+        if (!Array.isArray(skillIds) || skillIds.some(id => typeof id !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id))) return [];
+        return [{ id: row.id, runId: row.run_id, ...(row.case_id ? { caseId: row.case_id } : {}), occurredAt: row.occurred_at, harness: row.harness, tool: row.tool, skillIds, ...(row.resource_path ? { resourcePath: row.resource_path } : {}), budgetUsedTokens: row.budget_used_tokens, budgetLimitTokens: row.budget_limit_tokens, success: row.success === 1 }];
+      } catch { return []; }
+    });
+  } finally { db.close(); }
+}
+
 type HookActivityRow = { invoked_at: string; session_hash: string | null; selected: string; delivered: string; skipped: string; estimated_tokens: number; latency_ms: number; error: string | null; fallback: string | null };
 
 function parseHookActivity(row: HookActivityRow): HookActivity | undefined {
@@ -337,9 +443,9 @@ export function lastHookActivityForSession(sessionHash: string, home = dataHome(
 
 export type SearchHit = Pick<SkillRecord, 'id' | 'name' | 'description' | 'sha256'> & { score: number };
 
-type IndexedSearchRow = SearchHit & { record_json: string; preferred: number };
+type IndexedSearchRow = SearchHit & { record_json: string; preferred: number; search_body: string };
 
-function searchRows(query: string, limit: number, home: string, trustedOnly: boolean): IndexedSearchRow[] {
+function searchRows(query: string, limit: number, home: string, trustedOnly: boolean, includePartialMatches = false): IndexedSearchRow[] {
   if (!query.trim()) throw new Error('Search query cannot be empty.');
   syncIndexIfStale(home);
   const db = new DatabaseSync(join(home, 'index.sqlite'), { readOnly: true });
@@ -349,11 +455,16 @@ function searchRows(query: string, limit: number, home: string, trustedOnly: boo
       if (!terms.length) return [];
       const phrases = terms.map(term => `"${term.replaceAll('"', '""')}"*`);
       const trusted = trustedOnly ? ' AND s.runtime_trusted = 1 AND s.instruction_loading = 1' : '';
-      const select = `SELECT s.id, s.name, s.description, s.sha256, s.record_json, s.preferred, bm25(skill_search, 0, 4, 2, 1) AS score FROM skill_search JOIN skills s USING (id) WHERE skill_search MATCH ?${trusted} ORDER BY score, s.name, s.id LIMIT ?`;
+      const select = `SELECT s.id, s.name, s.description, s.sha256, s.record_json, s.preferred, skill_search.body AS search_body, rank AS score FROM skill_search JOIN skills s USING (id) WHERE skill_search MATCH ?${trusted} ORDER BY rank LIMIT ?`;
       const cap = Math.max(1, Math.min(limit, 100));
       if (phrases.length > 1) {
         const exact = db.prepare(select).all(phrases.join(' AND '), cap) as IndexedSearchRow[];
-        if (exact.length) return exact;
+        if (exact.length) {
+          if (!includePartialMatches || exact.length >= cap) return exact;
+          const ids = new Set(exact.map(row => row.id));
+          const partial = db.prepare(select).all(phrases.join(' OR '), cap) as IndexedSearchRow[];
+          return [...exact, ...partial.filter(row => !ids.has(row.id))].slice(0, cap);
+        }
       }
       return db.prepare(select).all(phrases.join(' OR '), cap) as IndexedSearchRow[];
     });
@@ -377,11 +488,16 @@ function withCurrentIndex<T>(db: DatabaseSync, home: string, query: () => T): T 
 }
 
 export function searchIndex(query: string, limit = 20, home = dataHome(), trustedOnly = false): SearchHit[] {
-  return searchRows(query, limit, home, trustedOnly).map(({ record_json: _record, preferred: _preferred, ...hit }) => hit);
+  return searchRows(query, limit, home, trustedOnly).map(({ record_json: _record, preferred: _preferred, search_body: _body, ...hit }) => hit);
 }
 
-export function searchTrustedSkills(query: string, limit = 100, home = dataHome()): (SearchHit & { preferred: boolean; skill: SkillRecord })[] {
-  return searchRows(query, limit, home, true).map(({ record_json, preferred, ...hit }) => ({ ...hit, preferred: preferred === 1, skill: JSON.parse(record_json) as SkillRecord }));
+export function searchTrustedSkills(query: string, limit = 100, home = dataHome()): (SearchHit & { preferred: boolean; skill: SkillRecord; textMatches: string[]; searchText: string })[] {
+  const terms = [...new Set(query.match(/[\p{L}\p{N}_-]+/gu) ?? [])].map(term => term.toLowerCase());
+  return searchRows(query, limit, home, true, true).map(({ record_json, preferred, search_body, ...hit }) => {
+    const words = search_body.toLowerCase().match(/[\p{L}\p{N}_-]+/gu) ?? [];
+    const textMatches = terms.filter(term => words.some(word => word === term || (term.length >= 4 && word.startsWith(term))));
+    return { ...hit, preferred: preferred === 1, skill: JSON.parse(record_json) as SkillRecord, textMatches, searchText: search_body };
+  });
 }
 
 export function indexedTrustedSkill(id: string, home = dataHome()): SkillRecord | undefined {

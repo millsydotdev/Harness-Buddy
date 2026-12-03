@@ -3,14 +3,21 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathS
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { approveSkill, getSkill, importSkills, installSource, parseManifest, quarantineSkill, registryCounts, scanSkills, setPreferredPack, setPreferredSkill, removePreferredPack, setSkillPermission, trustSkill, trustedSkill } from './skills.js';
-import { dataHome, readRegistry, rebuildIndex, searchIndex, writeRegistry, recentHookActivity, skillPermissions, isExecutableResource } from './store.js';
+import { approveSkill, applySourceUpdates, checkSourceUpdates, createSkillSource, getSkill, importSkills, installSource, parseManifest, previewSource, quarantineSkill, registryCounts, scanSkills, setPreferredPack, setPreferredSkill, removePreferredPack, setSkillPermission, trustSkill, trustedSkill } from './skills.js';
+import { dataHome, readRegistry, rebuildIndex, searchIndex, writeRegistry, recentHookActivity, recentSkillToolTraces, skillPermissions, isExecutableResource } from './store.js';
 import { CodexAdapter, codexSandboxOptions } from './codex.js';
 import { resolveSkills } from './resolver.js';
 import { approveReviewGroup, applyRuntimeTrustPlan, restoreRuntimeTrustPlan, reviewReport } from './review.js';
-import { codexConsolidateApply, codexConsolidationDryRun, codexGatewayConnected, codexPromptHookConnected, codexHome, connectCodex, disconnectCodex, harnessStatus, runPromptHook, restoreCodex, writeReviewSummary } from './harness.js';
+import { codexConsolidateApply, codexConsolidationDryRun, codexGatewayConnected, codexPromptHookConnected, codexHome, connectCodex, connectCodexMcp, connectHarnessMcpAll, connectPromptHooksAll, connectUserGateways, disconnectCodex, disconnectCodexMcp, harnessStatus, preflightCodexMcp, recordHarnessVerification, runPromptHook, restoreCodex, writeReviewSummary } from './harness.js';
 import { syncDryRun, syncPull, syncPush } from './remote.js';
 import { runMcpServer } from './mcp.js';
+import { initializeProject } from './project.js';
+import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, discoverPlugins, importCapability, inspectCapability, nativeCapabilityTarget, nativeSkillLinked, pluginStatus, restoreWiring, searchCapabilities, setPluginEnabled, trustCapability, wireCapability, type NativeHarness } from './capabilities.js';
+import { approveMemory, deleteMemory, listMemories, proposeMemory, rejectMemory, searchMemories, type MemoryScope } from './memory.js';
+import { evaluateResolverFile, evaluateSkillUseFiles } from './evaluation.js';
+import { approveSource, approvedSources, installApprovedSkill, revokeSource, searchApprovedSources } from './approved_sources.js';
+import { createLocalBackup, listLocalBackups, restoreLocalBackup, runMaintenance } from './maintenance.js';
+import { deleteSkillFeedback, recentSkillFeedback } from './feedback.js';
 
 const args = process.argv.slice(2);
 const json = args.includes('--json');
@@ -29,6 +36,16 @@ function output(value: unknown): void { console.log(json ? JSON.stringify(value,
 function flagValue(name: string, fallback: string): string {
   const index = positional.indexOf(name);
   return index >= 0 ? positional[index + 1] ?? fallback : fallback;
+}
+
+function initializeLibrary(): void {
+  mkdirSync(join(home, 'library'), { recursive: true, mode: 0o700 });
+  if (!existsSync(join(home, 'registry.json'))) writeRegistry({ version: 3, skills: [], capabilities: [] });
+  if (!existsSync(join(home, 'index.sqlite'))) rebuildIndex();
+}
+
+function skillImportSummary(scan: ReturnType<typeof scanSkills>): { discovered: number; valid: number; excluded: number; duplicates: number } {
+  return { discovered: scan.skills.length, valid: scan.skills.length - scan.invalid, excluded: scan.invalid, duplicates: scan.duplicates };
 }
 
 function taskText(values: string[], valueFlags: string[] = [], booleanFlags: string[] = []): string {
@@ -80,22 +97,138 @@ function validateLibrary(packageIds?: Set<string>): { valid: number; invalid: { 
   return { valid: skills.length - invalid.length, invalid };
 }
 
+const nativeHarnesses: NativeHarness[] = ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose'];
+function linkPersonalGateway(targets: NativeHarness[] = nativeHarnesses, dryRun = false): { id?: string; links: { harness: NativeHarness; state: 'already-linked' | 'would-link' | 'linked'; transaction?: string }[]; reason?: string } {
+  const skill = readRegistry(home).skills
+    .filter(item => item.name === 'skill-manager-personal' && item.runtimeTrust === 'trusted' && item.trustHash === item.sha256 && skillPermissions(item, home).instructionLoading)
+    .sort((a, b) => b.importedAt.localeCompare(a.importedAt))[0];
+  if (!skill) return { links: [], reason: 'No runtime-trusted skill-manager-personal package is available.' };
+  const links = targets.map(harness => {
+    if (nativeSkillLinked(skill.id, harness, process.env.HOME ?? process.cwd(), home)) return { harness, state: 'already-linked' as const };
+    if (dryRun) return { harness, state: 'would-link' as const };
+    const result = wireCapability(skill.id, harness, process.env.HOME ?? process.cwd(), home);
+    return { harness, state: 'linked' as const, transaction: result.transaction };
+  });
+  return { id: skill.id, links };
+}
+
 async function main(): Promise<void> {
   if (!command || ['help', '--help', '-h'].includes(command)) {
-    output('skill-manager setup|init|scan|import --all|list|search <query>|resolve <task>|explain <task>|activity [limit]|policy|prefer|install <source>|validate|health|mcp serve|codex run|resume|doctor|harness list|detect|status|connect|disconnect|consolidate|review|sync|restore|index rebuild');
+    output('skill-manager init [--project [path]] [--dry-run]|scan|import --all|sources approve|list|revoke|search|install ...|memory ...|feedback list|delete <id>|maintenance run|backup|backups|restore <id>|capability ...|plugin ...|create <name> --description <text> --instructions <file>|install <source> [--dry-run]|updates <source> [--apply]|eval <cases.json>|eval-use <cases.json> <traces.json>|activity [tools] [limit]|migrate ...|sync ...');
     return;
   }
   switch (command) {
+    case 'sources': {
+      const [action, source, candidate] = rest;
+      if (action === 'list') { output(approvedSources(home)); return; }
+      if (action === 'approve' && source) { output(approveSource(source, home)); return; }
+      if (action === 'revoke' && source) { output({ revoked: revokeSource(source, home) }); return; }
+      if (action === 'search') { output(await searchApprovedSources(taskText(rest.slice(1)), { home })); return; }
+      if (action === 'install' && source && candidate) { output(await installApprovedSkill(source, candidate, home)); return; }
+      throw new Error('Usage: skill-manager sources approve <local-directory|public-https-source>|list|revoke <source-id>|search <query>|install <source-id> <candidate-id>');
+    }
+    case 'memory': {
+      const [action, first] = rest;
+      const scopeArg = flagValue('--scope', 'user');
+      if (!['user', 'project'].includes(scopeArg)) throw new Error('Memory scope must be user or project.');
+      const scope = scopeArg as MemoryScope;
+      const projectPath = flagValue('--project', '');
+      const options = { scope, ...(scope === 'project' ? { projectPath } : {}), home };
+      if (action === 'list' || action === 'proposals') { output(listMemories({ ...options, pending: action === 'proposals' })); return; }
+      if (action === 'search') { output(searchMemories(taskText(rest.slice(1), ['--scope', '--project']), options)); return; }
+      if (action === 'approve' && first) { output(approveMemory(first, home)); return; }
+      if (action === 'reject' && first) { output({ rejected: rejectMemory(first, home) }); return; }
+      if (action === 'delete' && first) { output({ deleted: deleteMemory(first, home) }); return; }
+      if (action === 'propose') {
+        const body = flagValue('--body', '');
+        const title = taskText(rest.slice(1), ['--body', '--scope', '--project']);
+        output({ id: proposeMemory({ scope, title, body, ...(scope === 'project' ? { projectPath } : {}), home }), status: 'pending' }); return;
+      }
+      throw new Error('Usage: skill-manager memory list|proposals [--scope user|project] [--project path] | search <query> | propose <title> --body <summary> | approve|reject|delete <id>');
+    }
+    case 'capability': {
+      const [action, first, second] = rest;
+      if (action === 'list' || action === 'status') { output(capabilityStatus(readRegistry())); return; }
+      if (action === 'search') { output(searchCapabilities(rest.slice(1).join(' '), readRegistry())); return; }
+      if (action === 'inspect' && first) { output(inspectCapability(first, home)); return; }
+      if (action === 'import') {
+        const kind = first as import('./types.js').CapabilityKind;
+        const source = second ?? '';
+        if (!kind || !source) throw new Error('Usage: skill-manager capability import <kind> <directory> [--name <name>] [--description <text>]');
+        const name = flagValue('--name', '');
+        const description = flagValue('--description', '');
+        output(importCapability(kind, source, { ...(name ? { name } : {}), ...(description ? { description } : {}), home }));
+        return;
+      }
+      if (action === 'trust' && first) { output(trustCapability(first, home)); return; }
+      if (action === 'approve-activation' && first) { output(approveCapabilityActivation(first, home)); return; }
+      if (action === 'approve-sync' && first) { output(approveCapabilitySync(first, home)); return; }
+      if (action === 'wire' && first && second) {
+        if (!['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose'].includes(second)) throw new Error('Supported harnesses: codex, claude, gemini, opencode, antigravity, melvu, pi, cursor, goose.');
+        output(wireCapability(first, second as NativeHarness, process.env.HOME ?? process.cwd(), home));
+        return;
+      }
+      if (action === 'restore' && first) { output(restoreWiring(first, home)); return; }
+      throw new Error('Usage: skill-manager capability list | import <kind> <directory> | trust <id> | approve-activation <id> | wire <id> <harness> | restore <transaction>');
+    }
+    case 'plugin': {
+      const [action, first, second] = rest;
+      if (action === 'discover' && first === 'claude') {
+        const result = execFileSync('claude', ['plugin', 'list', '--json', '--available'], { encoding: 'utf8' });
+        try { output(JSON.parse(result)); } catch { output(result.trim()); }
+        return;
+      }
+      if (action === 'discover') { output(discoverPlugins(home, process.env.HOME ?? process.cwd())); return; }
+      if (action === 'marketplace' && first === 'list') {
+        const result = execFileSync('claude', ['plugin', 'marketplace', 'list', '--json'], { encoding: 'utf8' });
+        try { output(JSON.parse(result)); } catch { output(result.trim()); }
+        return;
+      }
+      if (['list', 'status'].includes(action ?? '')) { output(pluginStatus(home, process.env.HOME ?? process.cwd())); return; }
+      if (action === 'review' && first) { output(inspectCapability(first, home)); return; }
+      if (action === 'install' && first && second) {
+        if (!['codex', 'claude', 'gemini', 'opencode'].includes(second)) throw new Error('Supported plugin harnesses: codex, claude, gemini, opencode.');
+        const record = readRegistry(home).capabilities.find(item => item.id === first && item.kind === 'plugin');
+        if (!record) throw new Error(`Unknown plugin capability: ${first}`);
+        output(wireCapability(first, second as NativeHarness, process.env.HOME ?? process.cwd(), home));
+        return;
+      }
+      if (['enable', 'disable'].includes(action ?? '') && first && second) {
+        if (!['claude', 'gemini', 'opencode', 'codex', 'antigravity', 'melvu', 'pi', 'cursor'].includes(second)) throw new Error('Unknown plugin harness.');
+        output(setPluginEnabled(first, second as NativeHarness, action === 'enable', home, process.env.HOME ?? process.cwd()));
+        return;
+      }
+      if (action === 'rollback' && first) { output(restoreWiring(first, home)); return; }
+      throw new Error('Usage: skill-manager plugin discover [claude] | marketplace list | list|status | review <id> | install <id> <harness> | enable|disable <id> <harness> | rollback <transaction>');
+    }
     case 'mcp': {
       if (rest[0] !== 'serve') throw new Error('Usage: skill-manager mcp serve');
       await runMcpServer(home);
       return;
     }
-    case 'init': {
-      mkdirSync(join(home, 'library'), { recursive: true, mode: 0o700 });
-      if (!existsSync(join(home, 'registry.json'))) writeRegistry({ version: 3, skills: [], capabilities: [] });
-      rebuildIndex();
-      output({ initialized: true, dataHome: home });
+    case 'init':
+    case 'setup': {
+      const projectFlag = rest.indexOf('--project');
+      const requestedPath = projectFlag >= 0 ? rest[projectFlag + 1] : undefined;
+      const projectPath = projectFlag >= 0 ? resolve(requestedPath && !requestedPath.startsWith('--') ? requestedPath : process.cwd()) : undefined;
+      const dryRun = rest.includes('--dry-run');
+      const projectPreview = projectPath ? initializeProject(projectPath, true) : undefined;
+      const scan = scanSkills(projectPath ?? process.cwd());
+      if (dryRun) {
+        output({ initialized: false, libraryInitialized: false, scope: 'user', dryRun: true, ...projectPreview, dataHome: home, project: projectPreview, skills: skillImportSummary(scan), nativeLinks: linkPersonalGateway(nativeHarnesses, true), promptHooks: connectPromptHooksAll(undefined, true), harnessMcp: connectHarnessMcpAll(undefined, true), imported: 0 });
+        return;
+      }
+      preflightCodexMcp();
+      initializeLibrary();
+      const imported = importSkills(scan);
+      const nativeLinks = linkPersonalGateway();
+      const codexGateway = connectCodex();
+      const codexMcp = connectCodexMcp();
+      const userGateways = connectUserGateways();
+      const promptHooks = connectPromptHooksAll();
+      const harnessMcp = connectHarnessMcpAll();
+      const project = projectPath ? initializeProject(projectPath) : undefined;
+      output({ initialized: true, libraryInitialized: true, scope: 'user', ...project, dataHome: home, project, skills: skillImportSummary(scan), imported: imported.imported, duplicated: imported.duplicated, excluded: imported.excluded, failed: imported.failed, registry: registryCounts(), nativeLinks, codexGateway, codexMcp, userGateways, promptHooks, harnessMcp });
       return;
     }
     case 'scan': {
@@ -127,13 +260,13 @@ async function main(): Promise<void> {
       return;
     }
     case 'resolve': {
-      const task = taskText(rest, ['--harness', '--budget', '--max']);
-      output(resolveSkills(task, { harness: flagValue('--harness', 'codex'), budget: Number(flagValue('--budget', '6000')), maxCandidates: Number(flagValue('--max', '5')) }));
+      const task = taskText(rest, ['--harness', '--budget', '--max', '--pack']);
+      output(resolveSkills(task, { harness: flagValue('--harness', 'codex'), budget: Number(flagValue('--budget', '6000')), maxCandidates: Number(flagValue('--max', '5')), ...(positional.includes('--pack') ? { pack: flagValue('--pack', '') } : {}) }));
       return;
     }
     case 'explain': {
-      const task = rest.join(' ').replace(/^-/, '');
-      const result = resolveSkills(task, { harness: flagValue('--harness', 'codex'), budget: Number(flagValue('--budget', '6000')), maxCandidates: Number(flagValue('--max', '5')) });
+      const task = taskText(rest, ['--harness', '--budget', '--max', '--pack']);
+      const result = resolveSkills(task, { harness: flagValue('--harness', 'codex'), budget: Number(flagValue('--budget', '6000')), maxCandidates: Number(flagValue('--max', '5')), ...(positional.includes('--pack') ? { pack: flagValue('--pack', '') } : {}) });
       const registry = readRegistry(home);
       const policy = registry.trustPolicy ?? { version: 1 as const, skills: {} };
       const selectedIds = new Set(result.skills.map(skill => skill.id));
@@ -142,7 +275,13 @@ async function main(): Promise<void> {
         const reason = skill.runtimeTrust === 'quarantined' ? 'Package is quarantined.' : skill.runtimeTrust !== 'trusted' || skill.trustHash !== skill.sha256 ? 'Package is not trusted for automatic instruction loading.' : !skillPermissions(skill, home, policy).instructionLoading ? 'Instruction loading is denied by local trust policy.' : 'Candidate did not fit the resolver rank, dependency, or context-budget limits.';
         return { id: hit.id, name: hit.name, reason };
       });
-      output({ task: result.task, selected: result.skills.map(skill => ({ id: skill.id, name: skill.name, score: skill.score, reasons: skill.reasons, dependencies: skill.dependencies, estimatedTokens: skill.estimatedTokens })), notSelected });
+      const reviewCandidates = notSelected.filter(item => item.reason !== 'Candidate did not fit the resolver rank, dependency, or context-budget limits.');
+      const gap = result.skills.length ? undefined : reviewCandidates.length
+        ? { status: 'possible-untrusted-candidates', candidateIds: reviewCandidates.map(item => item.id), next: 'Check whether a candidate fits before reviewing it; runtime trust is granted only after review.' }
+        : notSelected.length
+          ? { status: 'candidates-not-selected', candidateIds: notSelected.map(item => item.id), next: 'Inspect the candidate reasons; consider a larger context budget or resolving a missing dependency.' }
+          : { status: 'no-trusted-match', candidateIds: [], next: 'Search an approved source, preview it with `skill-manager install <source> --dry-run`, then install only a candidate you choose.' };
+      output({ task: result.task, selected: result.skills.map(skill => ({ id: skill.id, name: skill.name, score: skill.score, reasons: skill.reasons, dependencies: skill.dependencies, estimatedTokens: skill.estimatedTokens, ...(skill.stage ? { stage: skill.stage } : {}) })), stages: result.stages, notSelected, ...(gap ? { gap } : {}) });
       return;
     }
     case 'policy': {
@@ -200,11 +339,21 @@ async function main(): Promise<void> {
       throw new Error('Usage: skill-manager prefer skill <id> --add|--remove | prefer pack <name> --add <trusted-id>... | prefer pack <name> --remove');
     }
     case 'activity': {
+      if (rest[0] === 'tools') {
+        const caseId = flagValue('--case-id', '');
+        output(recentSkillToolTraces(Number(rest[1] ?? 100), home, caseId || undefined));
+        return;
+      }
       let records: ReturnType<typeof recentHookActivity>;
       try { records = recentHookActivity(Number(rest[0] ?? 20), home); }
       catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; records = []; }
       output(records);
       return;
+    }
+    case 'feedback': {
+      if (rest[0] === 'list') { output(recentSkillFeedback(Number(rest[1] ?? 100), home)); return; }
+      if (rest[0] === 'delete' && rest[1]) { output({ deleted: deleteSkillFeedback(rest[1], home) }); return; }
+      throw new Error('Usage: skill-manager feedback list [limit] | feedback delete <id>');
     }
     case 'health': {
       const registry = readRegistry(home);
@@ -234,12 +383,15 @@ async function main(): Promise<void> {
       return;
     }
     case 'hook': {
-      if (rest[0] !== 'prompt') throw new Error('Usage: skill-manager hook prompt');
+      if (process.env.SKILL_MANAGER_SKIP_PROMPT_HOOK === '1') return;
+      if (rest[0] !== 'prompt') throw new Error('Usage: skill-manager hook prompt [--harness codex|claude|gemini]');
       try {
         const payload = JSON.parse(await readStdin()) as { prompt?: unknown; session_id?: unknown };
         if (typeof payload.prompt === 'string') {
-          const { result } = runPromptHook(payload.prompt, typeof payload.session_id === 'string' ? payload.session_id : undefined);
-          if (result?.context) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: result.context } }));
+          const harness = flagValue('--harness', 'codex');
+          if (!['codex', 'claude', 'gemini'].includes(harness)) throw new Error('Unsupported prompt hook harness.');
+          const { result } = runPromptHook(payload.prompt, typeof payload.session_id === 'string' ? payload.session_id : undefined, home, harness);
+          if (result?.context) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: harness === 'gemini' ? 'BeforeAgent' : 'UserPromptSubmit', additionalContext: result.context } }));
         }
       } catch (error) {
         if (process.env.SKILL_MANAGER_HOOK_DEBUG) console.error(error);
@@ -252,9 +404,40 @@ async function main(): Promise<void> {
       return;
     }
     case 'install': {
-      if (!rest[0]) throw new Error('Usage: skill-manager install <local-directory|git-url|GitHub-skill-url>');
-      const result = installSource(rest[0]);
+      if (!rest[0]) throw new Error('Usage: skill-manager install <source> [--dry-run]');
+      if (rest.includes('--dry-run')) { output(await previewSource(rest[0])); return; }
+      const result = await installSource(rest[0]);
       output(json ? { ...result, skills: result.skills.map(skill => ({ id: skill.id, name: skill.name })) } : { discovered: result.discovered, imported: result.imported, duplicated: result.duplicated, excluded: result.excluded, failed: result.failed });
+      return;
+    }
+    case 'create': {
+      const name = rest[0] ?? '';
+      const description = flagValue('--description', '');
+      const instructionsPath = flagValue('--instructions', '');
+      if (!name || !description || !instructionsPath) throw new Error('Usage: skill-manager create <name> --description <text> --instructions <markdown-file> [--output <directory>]');
+      const instructionsInfo = lstatSync(resolve(instructionsPath));
+      if (!instructionsInfo.isFile() || instructionsInfo.isSymbolicLink() || instructionsInfo.size > 100_000) throw new Error('Instructions must be a regular, non-symlink file no larger than 100 KB.');
+      const source = createSkillSource(name, description, readFileSync(instructionsPath, 'utf8'), flagValue('--output', join(process.cwd(), name)));
+      const result = await installSource(source);
+      const skill = result.skills.find(item => item.name === name && item.sources.some(sourceRecord => sourceRecord.path === source));
+      output({ source, imported: result.imported, skill: skill ? { id: skill.id, name: skill.name, sha256: skill.sha256, runtimeTrust: skill.runtimeTrust } : undefined, next: 'Review and explicitly approve the new content hash before runtime use.' });
+      return;
+    }
+    case 'updates': {
+      if (!rest[0]) throw new Error('Usage: skill-manager updates <source> [--apply]');
+      output(rest.includes('--apply') ? await applySourceUpdates(rest[0]) : await checkSourceUpdates(rest[0]));
+      return;
+    }
+    case 'eval': {
+      if (!rest[0]) throw new Error('Usage: skill-manager eval <cases.json> [--top 1-5]');
+      const top = Number(flagValue('--top', '5'));
+      if (!Number.isSafeInteger(top) || top < 1 || top > 5) throw new Error('Evaluation top-k must be an integer from 1 to 5.');
+      output(evaluateResolverFile(rest[0], { home, top }));
+      return;
+    }
+    case 'eval-use': {
+      if (!rest[0] || !rest[1]) throw new Error('Usage: skill-manager eval-use <cases.json> <tool-traces.json>');
+      output(evaluateSkillUseFiles(rest[0], rest[1]));
       return;
     }
     case 'validate': {
@@ -300,6 +483,14 @@ async function main(): Promise<void> {
       output(rest.includes('--push') ? syncPush() : rest.includes('--pull') ? syncPull() : syncDryRun());
       return;
     }
+    case 'maintenance': {
+      const [action, id] = rest;
+      if (action === 'run') { output(runMaintenance(home)); return; }
+      if (action === 'backup') { output(createLocalBackup(home)); return; }
+      if (action === 'backups') { output(listLocalBackups(home)); return; }
+      if (action === 'restore' && id) { output(restoreLocalBackup(id, home)); return; }
+      throw new Error('Usage: skill-manager maintenance run|backup|backups|restore <backup-id>');
+    }
     case 'restore': {
       output(syncPull());
       return;
@@ -326,11 +517,11 @@ async function main(): Promise<void> {
       const sandbox = flagValue('--sandbox', 'read-only');
       codexSandboxOptions(sandbox);
       if (dynamic && sandbox !== 'read-only') throw new Error('Dynamic App Server turns currently support read-only sandbox only.');
-      const body = taskText(rest.slice(rest[0] === 'resume' ? 2 : 1), ['--budget', '--sandbox'], ['--dynamic-tools']);
+      const body = taskText(rest.slice(rest[0] === 'resume' ? 2 : 1), ['--budget', '--sandbox', '--case-id'], ['--dynamic-tools']);
       const budget = Number(flagValue('--budget', '6000'));
       if (dynamic) {
         if (rest[0] === 'resume') throw new Error('Dynamic tools are only available when starting a new thread.');
-        output(await adapter.runWithDynamicTools(body, process.cwd(), controller.signal, budget));
+        output(await adapter.runWithDynamicTools(body, process.cwd(), controller.signal, budget, flagValue('--case-id', '')));
       } else if (rest[0] === 'resume') {
         output(await adapter.resumeTask(rest[1] ?? '', body, process.cwd(), controller.signal, budget, sandbox));
       } else output(await adapter.runTask(body, process.cwd(), controller.signal, budget, sandbox));
@@ -338,28 +529,34 @@ async function main(): Promise<void> {
     }
     case 'harness': {
       const [action, target] = rest;
+      if (action === 'record-verification') {
+        output(recordHarnessVerification({ harness: target ?? '', route: flagValue('--route', ''), version: flagValue('--version', ''), skillId: flagValue('--skill-id', ''), sha256: flagValue('--sha256', ''), observed: rest.includes('--observed'), permissionsVerified: rest.includes('--permissions-verified') }, home));
+        return;
+      }
       if (action === 'list' || action === 'detect' || action === 'status') {
         const rows = harnessStatus();
-        const codex = rows.find(item => item.id === 'codex');
-        if (codex?.detected && codex.connected) {
-          try {
-            const data = await new CodexAdapter().listSkills() as { data?: { errors?: unknown[] }[] };
-            codex.verified = !data.data?.some(row => (row.errors?.length ?? 0) > 0);
-          } catch { codex.verified = false; }
-        }
         if (action === 'detect') output(rows.filter(item => item.detected));
-        else if (action === 'list') output(rows.map(item => ({ ...item, state: item.verified ? 'verified' : item.connected ? 'connected' : item.detected ? 'detected' : item.installed ? 'installed' : 'unsupported' })));
+        else if (action === 'list') output(rows.map(item => ({ ...item, state: item.verified ? 'live-verified' : item.connected === true ? 'connected' : item.mcpConfigured === true ? 'mcp-configured' : item.connected === null && item.detected ? 'connection-unknown' : item.detected ? 'detected' : item.installed ? 'installed' : 'unsupported' })));
         else output(rows);
         return;
       }
       if (action === 'connect') {
         if (!['codex', '--all'].includes(target ?? '')) throw new Error('Usage: skill-manager harness connect codex|--all');
-        output({ codex: connectCodex(), adapters: target === '--all' ? harnessStatus().filter(item => item.id !== 'codex' && item.detected).map(item => ({ id: item.id, connected: false, reason: 'No verified adapter.' })) : [] });
+        preflightCodexMcp();
+        const nativeLinks = linkPersonalGateway(target === '--all' ? nativeHarnesses : ['codex']);
+        const codexGateway = connectCodex();
+        const codexMcp = connectCodexMcp();
+        const userGateways = target === '--all' ? connectUserGateways() : [];
+        const promptHooks = target === '--all' ? connectPromptHooksAll() : [];
+        const harnessMcp = target === '--all' ? connectHarnessMcpAll() : [];
+        const mcpOnly = target === '--all' ? harnessStatus().filter(item => ['aider', 'openai-agents-sdk'].includes(item.id)).map(item => ({ id: item.id, configured: item.mcpConfigured, connection: item.connected, reason: 'No client-specific MCP auto-link is implemented.' })) : [];
+        output({ codex: { gateway: codexGateway, mcp: codexMcp }, nativeLinks, userGateways, promptHooks, harnessMcp, mcpOnly });
         return;
       }
       if (action === 'disconnect') {
         if (target !== 'codex') throw new Error('Usage: skill-manager harness disconnect codex');
-        output(disconnectCodex());
+        const mcp = disconnectCodexMcp();
+        output({ mcp, gateway: disconnectCodex() });
         return;
       }
       if (action === 'restore') {
@@ -373,15 +570,46 @@ async function main(): Promise<void> {
         output(rest.includes('--apply') ? await codexConsolidateApply(plan) : plan);
         return;
       }
-      throw new Error('Usage: skill-manager harness list|detect|status|connect codex|--all|disconnect codex|consolidate codex --dry-run|--apply');
+      throw new Error('Usage: skill-manager harness list|detect|status|connect codex|--all|record-verification <harness> --route native-skills|mcp --version <version> --skill-id <id> --sha256 <hash> --observed [--permissions-verified]|disconnect codex|consolidate codex --dry-run|--apply');
     }
-    case 'setup': {
-      mkdirSync(join(home, 'library'), { recursive: true, mode: 0o700 });
-      if (!existsSync(join(home, 'registry.json'))) writeRegistry({ version: 3, skills: [], capabilities: [] });
-      const scan = scanSkills();
-      const imported = importSkills(scan);
-      output({ initialized: true, discovered: scan.skills.length, imported: imported.imported, registry: registryCounts(), harnesses: harnessStatus(), codexGateway: connectCodex() });
-      return;
+    case 'migrate': {
+      if (rest[0] === 'restore') {
+        const transaction = rest[1] ?? '';
+        output(/^[0-9a-f-]{36}$/.test(transaction)
+          ? restoreWiring(transaction, home, process.env.HOME ?? process.cwd())
+          : await restoreCodex(transaction || undefined));
+        return;
+      }
+      if (rest[0] === 'in') {
+        const target = rest[1] && !rest[1].startsWith('--') ? rest[1] : 'all';
+        if (!['all', 'codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor'].includes(target) || !['--dry-run', '--apply'].some(item => rest.includes(item))) throw new Error('Usage: skill-manager migrate in [all|codex|claude|gemini|opencode|antigravity|melvu|pi|cursor] --dry-run|--apply');
+        const scan = scanSkills();
+        const skills = target === 'all' ? scan.skills : scan.skills.filter(skill => skill.harness.toLowerCase().includes(target));
+        if (rest.includes('--apply')) {
+          const result = importSkills({ ...scan, skills });
+          output({ discovered: result.discovered, imported: result.imported, duplicated: result.duplicated, excluded: result.excluded, failed: result.failed, pendingReview: registryCounts().pendingReview });
+        } else output({ harness: target, discovered: skills.length, valid: skills.filter(skill => skill.valid).length, excluded: skills.filter(skill => !skill.valid).length, skills: skills.map(({ name, description, harness, valid, errors }) => ({ name, description, harness, valid, ...(errors.length ? { errors } : {}) })) });
+        return;
+      }
+      if (rest[0] === 'out') {
+        const target = rest[1] as NativeHarness | undefined;
+        const id = rest[2] ?? '';
+        if (!target || !['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose'].includes(target) || !id || !['--dry-run', '--apply'].some(item => rest.includes(item))) throw new Error('Usage: skill-manager migrate out <codex|claude|gemini|opencode|antigravity|melvu|pi|cursor|goose> <skill-id> --dry-run|--apply');
+        if (rest.includes('--apply')) output(wireCapability(id, target, process.env.HOME ?? process.cwd(), home));
+        else {
+          const { skill, resources, path: packagePath } = getSkill(id, home);
+          const permissions = skillPermissions(skill, home);
+          const trusted = skill.runtimeTrust === 'trusted' && skill.trustHash === skill.sha256;
+          output({ harness: target, id, name: skill.name, target: nativeCapabilityTarget('skill', target, process.env.HOME ?? process.cwd()), trusted, eligible: trusted && permissions.instructionLoading && (permissions.executableResources || !resources.some(path => isExecutableResource(path, packagePath))), action: 'copy' });
+        }
+        return;
+      }
+      if (rest[0] === 'codex' && ['--dry-run', '--apply'].some(item => rest.includes(item))) {
+        const plan = await codexConsolidationDryRun();
+        output(rest.includes('--apply') ? await codexConsolidateApply(plan) : plan);
+        return;
+      }
+      throw new Error('Usage: skill-manager migrate in [harness|all] --dry-run|--apply | migrate out <harness> <skill-id> --dry-run|--apply | migrate codex --dry-run|--apply | migrate restore <transaction>');
     }
     default: throw new Error(`Unknown command: ${command}`);
   }
