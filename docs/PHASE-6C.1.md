@@ -38,5 +38,6 @@ See [Package Identity and Versions](PACKAGE-IDENTITY-AND-VERSIONS.md) for the fo
 - `npm pack --dry-run --json`: passed; 66 files included, including the package identity module and its documentation.
 - Installed the generated package in an isolated prefix; the installed CLI help and runtime/admin MCP tool-list smoke checks passed. Runtime tools exclude management operations, and admin tools include them.
 - `git diff --check` passed before commit.
-
-Detached-checkout and hosted CI results will be recorded after those checks complete.
+- Repeated `npm ci`, `npm test` (180/180), `npm audit --audit-level=high`, and package dry run from a clean detached checkout at implementation commit `1f078c4`.
+- Packed that checkout and installed its tarball in an isolated prefix; CLI help passed and MCP exposed 11 runtime tools and 21 admin tools, with `skill_create` hidden from runtime.
+- Hosted PR CI status is pending push and will be recorded after it runs.
