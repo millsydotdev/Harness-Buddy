@@ -56,7 +56,9 @@ The benchmark includes varied manifest lengths, reference text, 1–5 KiB PNG-cl
 - `npm pack --dry-run --json`: passed, 62 files. A separate tarball installed in an isolated temporary prefix; its CLI launched and printed usage with `--help`.
 - Runtime/admin stdio MCP smoke: passed without an AI model; runtime exposed 11 tools and omitted `skill_create`, admin exposed 21 and included it.
 - Discovery benchmark: Node v22.23.1 Linux x64; 100/1,000/2,000/5,000 package scans complete in 108/687/1,210/2,790 ms (single runs; details above).
-- `git diff --check`: passed before final documentation-only edits; will rerun before commit.
-- Clean detached checkout, remote push/SHA, hosted CI: pending.
+- Clean detached checkout at the implementation commit: passed `npm ci`, build, 159/159 tests, audit, 62-file pack dry run, isolated package install, and CLI `--help` launch.
+- `git diff --check`: passed before commits.
+- Pushed to `https://github.com/millsydotdev/Skill-Manager/tree/codex/phase-6-universal-harnesses`; remote SHA matched `8e9ad353800509991a48fbd6a71d1677e06e3a35`.
+- Hosted CI [run 47424964095](https://github.com/millsydotdev/Skill-Manager/actions/runs/47424964095) completed successfully: install, tests, audit, and pack passed.
 
 Skills workflow: no trusted task-specific skill matched; Skill-Manager `project_status` and session-start methods were unavailable in the configured tools.
