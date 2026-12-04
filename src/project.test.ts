@@ -95,7 +95,7 @@ test('project init initializes the shared library on first use and dry-run leave
   const mcpReply = JSON.parse(mcp.stdout.trim().split('\n').at(-1)!) as {result:{tools:{name:string}[]}};
   assert.ok(mcpReply.result.tools.some(tool => tool.name === 'skill_create'));
   assert.ok(mcpReply.result.tools.some(tool => tool.name === 'skill_review'));
-  assert.equal(JSON.parse(readFileSync(join(home, 'registry.json'), 'utf8')).version, 3);
+  assert.equal(JSON.parse(readFileSync(join(home, 'registry.json'), 'utf8')).version, 4);
   assert.match(readFileSync(join(root, 'AGENTS.md'), 'utf8'), /Skill-Manager/);
   const rerun = JSON.parse(run().stdout);
   assert.equal(rerun.action, 'unchanged');

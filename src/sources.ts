@@ -2,6 +2,7 @@ import { lookup as lookupDns } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { request, Agent } from 'node:https';
 import { verifyNpmIntegrity } from './archive.js';
+import semver from 'semver';
 
 const maxCatalogBytes = 2_000_000;
 const maxArchiveBytes = 25_000_000;
@@ -86,7 +87,7 @@ export async function fetchNpmArchive(spec: string): Promise<Buffer> {
   const versionSeparator = requested.lastIndexOf('@');
   const name = requested.slice(0, versionSeparator);
   const version = requested.slice(versionSeparator + 1);
-  if (versionSeparator < 1 || !/^(?:@[a-z0-9._-]+\/)?[a-z0-9][a-z0-9._-]*$/i.test(name) || !/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version)) throw new Error('Npm sources require an exact package version, for example npm:@scope/name@1.2.3.');
+  if (versionSeparator < 1 || !/^(?:@[a-z0-9._-]+\/)?[a-z0-9][a-z0-9._-]*$/i.test(name) || !semver.valid(version)) throw new Error('Npm sources require an exact package version using SemVer, for example npm:@scope/name@1.2.3.');
   const metadataUrl = `https://registry.npmjs.org/${encodeURIComponent(name)}/${encodeURIComponent(version)}`;
   const metadataBytes = await fetchPublicHttps(metadataUrl, maxCatalogBytes);
   let metadata: { dist?: { tarball?: string; integrity?: string } };

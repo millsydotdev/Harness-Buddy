@@ -9,7 +9,8 @@ import { extname } from 'node:path';
 import { unpackSkillArchive } from './archive.js';
 import { fetchNpmArchive, fetchPublicHttps } from './sources.js';
 import { dataHome, readRegistry, indexedTrustedSkill, writeRegistry, rebuildIndex, readTrustPolicy, skillPermissions, isExecutableResource } from './store.js';
-import type { DiscoveredSkill, Registry, ScanResult, SkillFile, SkillRecord } from './types.js';
+import type { DiscoveredSkill, PackageProvenance, Registry, ScanResult, SkillFile, SkillRecord } from './types.js';
+import { mergePackageVersion, packageVersionFor } from './packages.js';
 
 const hash = (value: Buffer | string): string => createHash('sha256').update(value).digest('hex');
 const packageHash = (files: SkillFile[], version: 1 | 2 = files.some(file => file.mode !== undefined) ? 2 : 1): string => hash(files.map(file => version === 2 ? `${file.path}\0${file.sha256}\0${file.size}\0${file.mode}\0${file.classification}` : `${file.path}\0${file.sha256}\0${file.size}`).join('\n'));
@@ -272,8 +273,8 @@ export function packageMatches(path: string, expected: SkillFile[], sha256: stri
   } catch { return false; }
 }
 
-export function scanSkills(cwd = process.cwd(), rootOverrides?: { path: string; harness: string }[], excludedPaths: string[] = []): ScanResult {
-  const roots = rootOverrides ?? rootsForScan(cwd);
+export function scanSkills(cwd = process.cwd(), rootOverrides?: { path: string; harness: string; provenance?: PackageProvenance }[], excludedPaths: string[] = []): ScanResult {
+  const roots: { path: string; harness: string; provenance?: PackageProvenance }[] = rootOverrides ?? rootsForScan(cwd);
   const exclusionFile = join(dataHome(), 'excluded-roots.txt');
   const savedExclusions = existsSync(exclusionFile) ? readFileSync(exclusionFile, 'utf8').split(/\r?\n/).map(path => path.trim()).filter(Boolean) : [];
   const exclusions = [...excludedPaths, ...savedExclusions, ...(process.env.SKILL_MANAGER_EXCLUDED_ROOTS ?? '').split(delimiter).filter(Boolean)].map(path => resolve(path));
@@ -320,7 +321,8 @@ export function scanSkills(cwd = process.cwd(), rootOverrides?: { path: string; 
         files: packageInfo.files,
         valid: errors.length === 0,
         errors,
-        reviewReasons
+        reviewReasons,
+        provenance: { ...(root.provenance ?? { sourceType: 'local' as const, canonicalSource: `local:${hash(resolve(root.path))}`, acquiredAt: new Date().toISOString(), verification: 'content-hash' as const }), contentHash: packageInfo.files.length ? packageHash(packageInfo.files, 2) : '' }
       });
     }, exclusions, scanBudget);
     inaccessible.push(...traversal.inaccessible);
@@ -357,10 +359,13 @@ export function importSkills(scan = scanSkills(), home = dataHome()): { discover
     try {
       const existing = byHash.get(item.sha256);
       if (existing) {
+        const versionRecord = packageVersionFor(existing, item.provenance ?? { sourceType: 'unknown', canonicalSource: `unknown:${existing.id}`, contentHash: existing.sha256, acquiredAt: new Date().toISOString(), verification: 'content-hash' });
+        mergePackageVersion([...registry.packageVersions], versionRecord);
         if (!existing.sources.some(source => source.path === item.path)) existing.sources.push({ path: item.path, ...(item.harness === 'Git install' ? {} : { rootPath: item.rootPath }), harness: item.harness, firstSeen: new Date().toISOString() });
         for (const reason of item.reviewReasons) if (!existing.reviewReasons.includes(reason)) existing.reviewReasons.push(reason);
         const projectSpecific = existing.sources.some(source => isProjectSpecificSource(source.path));
         existing.reviewReasons = projectSpecific ? [...new Set([...existing.reviewReasons, 'Project-specific source location.'])] : existing.reviewReasons.filter(reason => reason !== 'Project-specific source location.');
+        mergePackageVersion(registry.packageVersions, versionRecord);
         continue;
       }
       const id = `${item.name}--${item.sha256.slice(0, 16)}`;
@@ -369,6 +374,8 @@ export function importSkills(scan = scanSkills(), home = dataHome()): { discover
         sources: [{ path: item.path, ...(item.harness === 'Git install' ? {} : { rootPath: item.rootPath }), harness: item.harness, firstSeen: new Date().toISOString() }],
         reviewRequired: true, reviewReasons: item.reviewReasons, runtimeTrust: 'untrusted', importedAt: new Date().toISOString()
       };
+      const versionRecord = packageVersionFor(record, item.provenance ?? { sourceType: 'unknown', canonicalSource: `unknown:${record.id}`, contentHash: record.sha256, acquiredAt: record.importedAt, verification: 'content-hash' });
+      mergePackageVersion([...registry.packageVersions], versionRecord);
       const destination = join(home, 'transactions', transactionId, id, item.name);
       mkdirSync(destination, { recursive: true, mode: 0o700 });
       const sourceRoot = realpathSync(item.path);
@@ -384,6 +391,7 @@ export function importSkills(scan = scanSkills(), home = dataHome()): { discover
       if (packageHash(packageFiles(destination).files, 2) !== item.sha256) throw new Error('Copied skill package hash does not match source.');
       packageMoves.push({ staged: `transactions/${transactionId}/${id}/${item.name}`, target: `library/${id}/${item.name}` });
       registry.skills.push(record);
+      mergePackageVersion(registry.packageVersions, versionRecord);
       byHash.set(item.sha256, record);
       imported++;
     } catch {
@@ -409,6 +417,7 @@ export function importSkills(scan = scanSkills(), home = dataHome()): { discover
           for (const source of planned.sources) if (!existing.sources.some(item => item.path === source.path)) existing.sources.push(source);
           existing.reviewReasons = [...new Set([...existing.reviewReasons, ...planned.reviewReasons])];
         } else if (!originalIds.has(planned.id)) latest.skills.push(planned);
+        for (const version of publishRegistry.packageVersions) if (version.contentId === planned.id) mergePackageVersion(latest.packageVersions, version);
       }
       const keptMoves: typeof packageMoves = [];
       for (const move of packageMoves) {
@@ -620,11 +629,12 @@ export function registryCounts(registry = readRegistry(), home = dataHome()): Re
   return { total: registry.skills.length, pendingReview: registry.skills.filter(skill => skill.reviewRequired || skill.syncApprovalHash !== skill.sha256).length, approvedForSync: registry.skills.filter(skill => skill.syncApprovalHash === skill.sha256 && skillPermissions(skill, home, policy).privateGithubBackup).length, runtimeTrusted: registry.skills.filter(skill => skill.runtimeTrust === 'trusted' && skill.trustHash === skill.sha256 && skillPermissions(skill, home, policy).instructionLoading).length, quarantined: registry.skills.filter(skill => skill.runtimeTrust === 'quarantined').length };
 }
 
-async function withScannedSource<T>(source: string, consume: (scan: ScanResult) => T): Promise<T> {
+async function withScannedSource<T>(source: string, consume: (scan: ScanResult) => T, authored = false): Promise<T> {
   let root = resolve(source);
   try { if (statSync(root).isFile() && basename(root) === 'SKILL.md') root = dirname(root); } catch { /* Git URLs are resolved below. */ }
   let temporary: string | undefined;
   let harness = 'Local install';
+  let provenance: PackageProvenance | undefined;
   try {
     if (source.startsWith('npm:')) {
       temporary = mkdtempSync(join(tmpdir(), 'skill-manager-'));
@@ -632,12 +642,16 @@ async function withScannedSource<T>(source: string, consume: (scan: ScanResult) 
       root = join(temporary, 'package');
       unpackSkillArchive(archive, root);
       harness = 'Npm registry';
+      const spec = source.slice(4); const separator = spec.lastIndexOf('@');
+      provenance = { sourceType: 'npm', canonicalSource: `npm:${spec.slice(0, separator).toLowerCase()}`, declaredVersion: spec.slice(separator + 1), contentHash: '', acquiredAt: new Date().toISOString(), verification: 'npm-integrity' };
     } else if (/^https:\/\//i.test(source) && /\.(?:tgz|tar|tar\.gz|zip)(?:[?#].*)?$/i.test(source)) {
       temporary = mkdtempSync(join(tmpdir(), 'skill-manager-'));
       const archive = await fetchPublicHttps(source);
       root = join(temporary, 'archive');
       unpackSkillArchive(archive, root);
       harness = 'HTTPS archive';
+      const archiveUrl = new URL(source); archiveUrl.search = ''; archiveUrl.hash = '';
+      provenance = { sourceType: 'archive', canonicalSource: archiveUrl.toString(), contentHash: '', acquiredAt: new Date().toISOString(), verification: 'content-hash' };
     } else if (/^(https:\/\/|ssh:\/\/|git@)/i.test(source)) {
       if (/^(https:\/\/|ssh:\/\/)/i.test(source)) {
         const url = new URL(source);
@@ -658,6 +672,10 @@ async function withScannedSource<T>(source: string, consume: (scan: ScanResult) 
         if (relativeRoot === '..' || relativeRoot.startsWith(`..${sep}`)) throw new Error('GitHub skill subdirectory escapes the temporary clone.');
       } else root = temporary;
       harness = 'Git install';
+      const revision = execFileSync('git', ['-C', temporary, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+      const repository = parsed.repository.replace(/\.git$/i, '');
+      const repoUrl = repository.startsWith('git@github.com:') ? `https://github.com/${repository.slice('git@github.com:'.length)}` : repository.startsWith('git@') ? `https://${repository.split('@').at(-1)!.replace(':', '/')}` : repository.replace(/^ssh:\/\//i, 'https://');
+      provenance = { sourceType: 'git', canonicalSource: `${repoUrl}${packagePath ? `/${packagePath}` : ''}`, repository: repoUrl, ...(packagePath ? { subdirectory: packagePath } : {}), ...(branch ? { branchOrTag: branch } : {}), sourceRevision: revision, contentHash: '', acquiredAt: new Date().toISOString(), verification: 'git-revision' };
     }
     const extension = extname(source.replace(/[?#].*$/, '')).toLowerCase();
     if (!temporary && ['.tgz', '.gz', '.tar', '.zip'].includes(extension)) {
@@ -668,8 +686,12 @@ async function withScannedSource<T>(source: string, consume: (scan: ScanResult) 
       root = join(temporary, 'archive');
       unpackSkillArchive(bytes, root);
       harness = 'Local archive';
+      provenance = { sourceType: 'archive', canonicalSource: `local:${hash(bytes)}`, contentHash: '', acquiredAt: new Date().toISOString(), verification: 'content-hash' };
     }
-    return consume(scanSkills(process.cwd(), [{ path: root, harness }]));
+    if (!provenance) provenance = { sourceType: authored ? 'authored' : 'local', canonicalSource: `${authored ? 'authored' : 'local'}:${hash(resolve(root))}`, contentHash: '', acquiredAt: new Date().toISOString(), verification: 'content-hash' };
+    const scan = scanSkills(process.cwd(), [{ path: root, harness, provenance }]);
+    for (const skill of scan.skills) if (skill.provenance) skill.provenance = { ...skill.provenance, contentHash: skill.sha256 };
+    return consume(scan);
   } finally { if (temporary) removeTree(temporary, { recursive: true, force: true }); }
 }
 
@@ -710,12 +732,12 @@ export async function applySourceUpdates(source: string, home = dataHome()): Pro
   });
 }
 
-export async function installSource(source: string, home = dataHome()): Promise<ReturnType<typeof importSkills>> {
+export async function installSource(source: string, home = dataHome(), authored = false): Promise<ReturnType<typeof importSkills>> {
   return withScannedSource(source, scan => {
     if (!scan.complete) throw new Error(`Source scan is incomplete: ${scan.incompleteReasons.join('; ')}`);
     if (!scan.skills.length) throw new Error('Source contains no Agent Skills package with a SKILL.md.');
     return importSkills(scan, home);
-  });
+  }, authored);
 }
 
 export async function installSourceSkill(source: string, candidateId: string, home = dataHome()): Promise<SkillRecord> {
@@ -781,7 +803,7 @@ export function createAuthoredSkill(name: string, description: string, instructi
   mkdirSync(parent, { recursive: true, mode: 0o700 });
   try {
     const source = createSkillSource(name, description, instructions, join(parent, name), resources);
-    const scan = scanSkills(parent, [{ path: parent, harness: 'Harness-authored' }]);
+    const scan = scanSkills(parent, [{ path: parent, harness: 'Harness-authored', provenance: { sourceType: 'authored', canonicalSource: `authored:${hash(parent)}`, contentHash: '', acquiredAt: new Date().toISOString(), verification: 'content-hash' } }]);
     const candidate = scan.skills.find(skill => skill.path === source);
     if (!candidate?.valid) throw new Error(candidate?.errors.join(' ') || 'Created skill package failed validation.');
     const result = importSkills(scan, home);

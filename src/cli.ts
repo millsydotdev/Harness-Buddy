@@ -18,6 +18,7 @@ import { evaluateResolverFile, evaluateSkillUseFiles } from './evaluation.js';
 import { approveSource, approvedSources, installApprovedSkill, revokeSource, searchApprovedSources } from './approved_sources.js';
 import { createLocalBackup, listLocalBackups, restoreLocalBackup, runMaintenance, verifyLocalBackup } from './maintenance.js';
 import { deleteSkillFeedback, recentSkillFeedback } from './feedback.js';
+import { normalizeRegistry } from './packages.js';
 
 const args = process.argv.slice(2);
 const json = args.includes('--json');
@@ -40,7 +41,7 @@ function flagValue(name: string, fallback: string): string {
 
 function initializeLibrary(): void {
   mkdirSync(join(home, 'library'), { recursive: true, mode: 0o700 });
-  if (!existsSync(join(home, 'registry.json'))) writeRegistry({ version: 3, skills: [], capabilities: [] });
+  if (!existsSync(join(home, 'registry.json'))) writeRegistry({ version: 4, skills: [], capabilities: [], packageVersions: [] });
   if (!existsSync(join(home, 'index.sqlite'))) rebuildIndex();
 }
 
@@ -130,10 +131,44 @@ function linkPersonalGateway(targets: NativeHarness[] = nativeHarnesses, dryRun 
 
 async function main(): Promise<void> {
   if (!command || ['help', '--help', '-h'].includes(command)) {
-    output('skill-manager init [--project [path]] [--dry-run]|scan|import --all|sources approve|list|revoke|search|install ...|memory ...|feedback list|delete <id>|maintenance run|backup|backups|verify <id>|stages|restore <id> (disabled)|capability ...|plugin ...|create <name> --description <text> --instructions <file>|install <source> [--dry-run]|updates <source> [--apply]|eval <cases.json>|eval-use <cases.json> <traces.json>|activity [tools] [limit]|migrate ...|sync ...');
+    output('skill-manager init [--project [path]] [--dry-run]|scan|import --all|packages list|show <logical-id>|versions <logical-id>|provenance <content-id>|migrate --dry-run|--apply|sources approve|list|revoke|search|install ...|memory ...|feedback list|delete <id>|maintenance run|backup|backups|verify <id>|stages|restore <id> (disabled)|capability ...|plugin ...|create <name> --description <text> --instructions <file>|install <source> [--dry-run]|updates <source> [--apply]|eval <cases.json>|eval-use <cases.json> <traces.json>|activity [tools] [limit]|migrate ...|sync ...');
     return;
   }
   switch (command) {
+    case 'packages': {
+      const [action, identity] = rest;
+      if (action === 'migrate') {
+        const path = join(home, 'registry.json');
+        if (!existsSync(path)) { output({ currentVersion: 4, migrated: 0, action: 'no-registry' }); return; }
+        const source = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
+        const preview = normalizeRegistry(source);
+        if (rest.includes('--apply')) { readRegistry(home); output({ previousVersion: source.version, currentVersion: 4, migratedPackageVersions: preview.packageVersions.length, action: 'applied' }); return; }
+        if (!rest.includes('--dry-run')) throw new Error('Usage: skill-manager packages migrate --dry-run|--apply');
+        output({ previousVersion: source.version, currentVersion: 4, packageVersions: preview.packageVersions.length, trustHashesPreserved: preview.skills.filter(skill => skill.trustHash === skill.sha256).length, action: 'dry-run' }); return;
+      }
+      const registry = readRegistry(home);
+      const metadata = registry.packageVersions;
+      if (action === 'list') {
+        const grouped = new Map<string, typeof metadata>();
+        for (const item of metadata) grouped.set(item.logicalId, [...(grouped.get(item.logicalId) ?? []), item]);
+        const all = [...grouped.values()].map(rows => ({ logicalId: rows[0]!.logicalId, name: rows[0]!.name, namespace: rows[0]!.namespace, publisherDeclared: rows[0]!.publisherDeclared, versions: rows.length })).sort((a, b) => a.name.localeCompare(b.name) || a.logicalId.localeCompare(b.logicalId));
+        output({ packages: all.slice(0, 500), truncated: all.length > 500 }); return;
+      }
+      if (!identity) throw new Error('Usage: skill-manager packages list|show <logical-id>|versions <logical-id>|provenance <content-id>');
+      if (action === 'provenance') {
+        const records = metadata.filter(item => item.contentId === identity);
+        if (!records.length) throw new Error(`Unknown package content ID: ${identity}`);
+        output({ records: records.slice(0, 100).map(item => ({ logicalId: item.logicalId, name: item.name, contentId: item.contentId, contentHash: item.contentHash, version: item.version, sourceRevision: item.sourceRevision, provenance: item.provenance.slice(0, 100).map(source => ({ ...source })), provenanceTruncated: item.provenance.length > 100 })), truncated: records.length > 100 }); return;
+      }
+      const rows = metadata.filter(item => item.logicalId === identity);
+      if (!rows.length) {
+        const alternatives = [...new Set(metadata.filter(item => item.name === identity).map(item => item.logicalId))].sort();
+        throw new Error(alternatives.length ? `Display name is ambiguous; use a logical ID: ${alternatives.join(', ')}` : `Unknown logical package ID: ${identity}`);
+      }
+      if (action !== 'show' && action !== 'versions') throw new Error('Usage: skill-manager packages list|show <logical-id>|versions <logical-id>|provenance <content-id>');
+      const versions = rows.slice(0, 100).map(item => ({ version: item.version, contentId: item.contentId, contentHash: item.contentHash, sourceRevision: item.sourceRevision, runtimeTrust: registry.skills.find(skill => skill.id === item.contentId)?.runtimeTrust ?? 'unknown' }));
+      output(action === 'versions' ? { logicalId: rows[0]!.logicalId, versions, truncated: rows.length > 100 } : { logicalId: rows[0]!.logicalId, name: rows[0]!.name, namespace: rows[0]!.namespace, publisherDeclared: rows[0]!.publisherDeclared, versions, truncated: rows.length > 100 }); return;
+    }
     case 'sources': {
       const [action, source, candidate] = rest;
       if (action === 'list') { output(approvedSources(home)); return; }
@@ -434,7 +469,7 @@ async function main(): Promise<void> {
       const instructionsInfo = lstatSync(resolve(instructionsPath));
       if (!instructionsInfo.isFile() || instructionsInfo.isSymbolicLink() || instructionsInfo.size > 100_000) throw new Error('Instructions must be a regular, non-symlink file no larger than 100 KB.');
       const source = createSkillSource(name, description, readFileSync(instructionsPath, 'utf8'), flagValue('--output', join(process.cwd(), name)));
-      const result = await installSource(source);
+      const result = await installSource(source, home, true);
       const skill = result.skills.find(item => item.name === name && item.sources.some(sourceRecord => sourceRecord.path === source));
       output({ source, imported: result.imported, skill: skill ? { id: skill.id, name: skill.name, sha256: skill.sha256, runtimeTrust: skill.runtimeTrust } : undefined, next: 'Review and explicitly approve the new content hash before runtime use.' });
       return;

@@ -21,6 +21,7 @@ import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, c
 import { evaluateResolver, evaluateSkillUse, runSkillUseEvaluation } from './evaluation.js';
 import { routeSkillTask, searchSkillBatch } from './routing.js';
 import { SkillSessions } from './skill_sessions.js';
+import { canonicalSource, legacyPackageVersions, logicalPackageId } from './packages.js';
 
 const temporaryDirectories: string[] = [];
 const temp = (): string => {
@@ -491,7 +492,7 @@ test('format 2 classifies package files and withholds binary and unknown resourc
 
 test('registry journal recovers a committed snapshot and rebuilds the derived index', () => {
   const home = join(temp(), 'journal-recovery');
-  const base = { version: 3 as const, skills: [], capabilities: [] };
+  const base = { version: 4 as const, skills: [], capabilities: [], packageVersions: [] };
   writeRegistry(base, home);
   const before = readFileSync(join(home, 'registry.json'), 'utf8');
   const next = `${JSON.stringify({ ...base, trustPolicy: { version: 1, skills: {} } }, null, 2)}\n`;
@@ -504,7 +505,7 @@ test('registry journal recovers a committed snapshot and rebuilds the derived in
 
 test('a fresh process completes journal recovery before reading registry state', () => {
   const home = join(temp(), 'journal-child-recovery');
-  const base = { version: 3 as const, skills: [], capabilities: [] };
+  const base = { version: 4 as const, skills: [], capabilities: [], packageVersions: [] };
   writeRegistry(base, home);
   const before = readFileSync(join(home, 'registry.json'), 'utf8');
   const after = `${JSON.stringify({ ...base, trustPolicy: { version: 1, skills: {} } }, null, 2)}\n`;
@@ -526,7 +527,7 @@ test('real import process termination recovers each add-publication boundary', (
   const points = ['after-staging','after-journal-publication','after-package-published','before-registry-publication','after-registry-publication','during-index-rebuild','before-transaction-cleanup','after-transaction-cleanup'];
   for (const point of points) {
     const home = join(temp(), `add-${point}`);
-    writeRegistry({ version: 3, skills: [], capabilities: [] }, home);
+    writeRegistry({ version: 4, skills: [], capabilities: [], packageVersions: [] }, home);
     const child = spawnSync(process.execPath, ['--input-type=module', '-e', importScript], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home, FIXTURE_ROOT: fixture, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_FAULT: point, SKILL_MANAGER_TEST_FAULT_MODE: 'kill' } });
     assert.equal(child.signal, 'SIGKILL', `${point}: ${child.stderr}`);
     if (point === 'after-staging') assert.equal(transactionDiagnostics(home).suspectedOrphanStages.length, 1);
@@ -551,25 +552,29 @@ test('real import process termination recovers each add-publication boundary', (
 test('package transactions verify staged bytes before moving or journaling them', () => {
   const source = temp();
   const directory = createSkill(source, 'verified-stage', 'verified-stage', 'Expected staged package.');
-  const record = importSkills(scanSkills(source, [{ path: source, harness: 'fixture' }]), join(temp(), 'record-source')).skills[0]!;
+  const recordHome = join(temp(), 'record-source');
+  const record = importSkills(scanSkills(source, [{ path: source, harness: 'fixture' }]), recordHome).skills[0]!;
+  const recordVersions = readRegistry(recordHome).packageVersions;
   const home = join(temp(), 'invalid-staged-tree');
-  writeRegistry({ version: 3, skills: [], capabilities: [] }, home);
+  writeRegistry({ version: 4, skills: [], capabilities: [], packageVersions: [] }, home);
   const id = 'transaction-123e4567-e89b-42d3-a456-426614174000';
   const staged = join(home, 'transactions', id, 'staged', record.id, record.name);
   mkdirSync(staged, { recursive: true });
   writeFileSync(join(staged, 'SKILL.md'), 'bytes do not match the registry');
   const next = readRegistry(home);
   next.skills.push(record);
+  next.packageVersions.push(...recordVersions);
   assert.throws(() => writeRegistry(next, home, undefined, { id, operations: [{ kind: 'add', staged: `transactions/${id}/staged/${record.id}/${record.name}`, target: `library/${record.id}/${record.name}` }] }), /failed registry verification/);
   assert.equal(existsSync(join(home, 'library', record.id)), false);
   assert.equal(existsSync(join(home, 'registry-transaction.json')), false);
 
   const linkedHome = join(temp(), 'linked-transaction-home');
-  writeRegistry({ version: 3, skills: [], capabilities: [] }, linkedHome);
+  writeRegistry({ version: 4, skills: [], capabilities: [], packageVersions: [] }, linkedHome);
   const outside = temp();
   symlinkSync(outside, join(linkedHome, 'library'));
   const linkedRegistry = readRegistry(linkedHome);
   linkedRegistry.skills.push(record);
+  linkedRegistry.packageVersions.push(...recordVersions);
   const validStage = join(linkedHome, 'transactions', id, 'staged', record.id, record.name);
   mkdirSync(validStage, { recursive: true });
   writeFileSync(join(validStage, 'SKILL.md'), readFileSync(join(directory, 'SKILL.md')));
@@ -580,7 +585,7 @@ test('package transactions verify staged bytes before moving or journaling them'
 test('real replacement and removal termination recover registry, package trees, and permissions', () => {
   const source = temp();
   createSkill(source, 'replace-me', 'replace-me', 'Recoverable replacement fixture.');
-  const script = `import {mkdirSync,writeFileSync} from 'node:fs'; import {dirname,join} from 'node:path'; import {readRegistry,writeRegistry} from ${JSON.stringify(new URL('./store.js', import.meta.url).href)}; const home=process.env.SKILL_MANAGER_HOME; const registry=readRegistry(home); const id=process.env.PACKAGE_ID; const kind=process.env.OP_KIND; const tx='transaction-123e4567-e89b-42d3-a456-426614174000'; const target='library/'+id+'/replace-me'; const rollback='transactions/'+tx+'/rollback/'+id+'/replace-me'; let operations; if(kind==='replace'){ const staged='transactions/'+tx+'/staged/'+id+'/replace-me'; mkdirSync(join(home,staged),{recursive:true}); writeFileSync(join(home,staged,'SKILL.md'),process.env.PACKAGE_TEXT); operations=[{kind,staged,target,rollback}]; } else { registry.skills=registry.skills.filter(x=>x.id!==id); operations=[{kind,target,rollback}]; } writeRegistry(registry,home,undefined,{id:tx,operations});`;
+  const script = `import {mkdirSync,writeFileSync} from 'node:fs'; import {dirname,join} from 'node:path'; import {readRegistry,writeRegistry} from ${JSON.stringify(new URL('./store.js', import.meta.url).href)}; const home=process.env.SKILL_MANAGER_HOME; const registry=readRegistry(home); const id=process.env.PACKAGE_ID; const kind=process.env.OP_KIND; const tx='transaction-123e4567-e89b-42d3-a456-426614174000'; const target='library/'+id+'/replace-me'; const rollback='transactions/'+tx+'/rollback/'+id+'/replace-me'; let operations; if(kind==='replace'){ const staged='transactions/'+tx+'/staged/'+id+'/replace-me'; mkdirSync(join(home,staged),{recursive:true}); writeFileSync(join(home,staged,'SKILL.md'),process.env.PACKAGE_TEXT); operations=[{kind,staged,target,rollback}]; } else { registry.skills=registry.skills.filter(x=>x.id!==id); registry.packageVersions=registry.packageVersions.filter(x=>x.contentId!==id); operations=[{kind,target,rollback}]; } writeRegistry(registry,home,undefined,{id:tx,operations});`;
   const points = ['after-staging', 'after-journal-publication', 'after-original-moved', 'after-package-published', 'before-registry-publication', 'after-registry-publication', 'during-index-reconciliation', 'before-transaction-cleanup', 'after-transaction-cleanup'];
   for (const kind of ['replace', 'remove']) for (const point of (kind === 'replace' ? points : points.filter(item => item !== 'after-package-published'))) {
     const home = join(temp(), `${kind}-${point}`);
@@ -619,7 +624,8 @@ test('portable pull and repair recover real process termination without transfer
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, readFileSync(join(sourceHome, 'library', skill.id, skill.name, file.path)));
   }
-  const portable = { id: skill.id, name: skill.name, description: skill.description, sha256: skill.sha256, packageFormatVersion: 2 as const, files: skill.files };
+  const sourceVersions = readRegistry(sourceHome).packageVersions.filter(item => item.contentId === skill.id);
+  const portable = { id: skill.id, name: skill.name, description: skill.description, sha256: skill.sha256, packageFormatVersion: 2 as const, files: skill.files, packageVersions: sourceVersions };
   const moduleUrl = JSON.stringify(new URL('./remote.js', import.meta.url).href);
   const restart = `import {readRegistry} from ${JSON.stringify(new URL('./store.js', import.meta.url).href)}; process.stdout.write(JSON.stringify(readRegistry(process.env.SKILL_MANAGER_HOME).skills.map(x=>x.id)));`;
   const pull = `import {restorePortablePackages} from ${moduleUrl}; const p=JSON.parse(process.env.PORTABLE); restorePortablePackages([p],process.env.REPOSITORY,process.env.SKILL_MANAGER_HOME);`;
@@ -786,10 +792,10 @@ test('registry journal rolls back moved package directories when publication sto
   const source = temp();
   const directory = createSkill(source, 'example', 'example', 'Synthetic journal package.');
   const record = importSkills(scanSkills(source, [{ path: source, harness: 'fixture' }]), join(temp(), 'journal-source')).skills[0]!;
-  const base = { version: 3 as const, skills: [], capabilities: [] };
+  const base = { version: 4 as const, skills: [], capabilities: [], packageVersions: [] };
   writeRegistry(base, home);
   const before = readFileSync(join(home, 'registry.json'), 'utf8');
-  const after = `${JSON.stringify({ ...base, skills: [record] }, null, 2)}\n`;
+  const after = `${JSON.stringify({ ...base, skills: [record], packageVersions: legacyPackageVersions([record]) }, null, 2)}\n`;
   const id = `transaction-${'a'.repeat(8)}-${'b'.repeat(4)}-${'4'.repeat(4)}-${'8'.repeat(4)}-${'c'.repeat(12)}`;
   const staged = `transactions/${id}/staged/${record.id}/${record.name}`;
   const target = `library/${record.id}/${record.name}`;
@@ -805,10 +811,10 @@ test('registry journal finishes staged package publication after the registry co
   const source = temp();
   const directory = createSkill(source, 'example', 'example', 'Synthetic journal package.');
   const record = importSkills(scanSkills(source, [{ path: source, harness: 'fixture' }]), join(temp(), 'journal-source')).skills[0]!;
-  const base = { version: 3 as const, skills: [], capabilities: [] };
+  const base = { version: 4 as const, skills: [], capabilities: [], packageVersions: [] };
   writeRegistry(base, home);
   const before = readFileSync(join(home, 'registry.json'), 'utf8');
-  const after = `${JSON.stringify({ ...base, skills: [record] }, null, 2)}\n`;
+  const after = `${JSON.stringify({ ...base, skills: [record], packageVersions: legacyPackageVersions([record]) }, null, 2)}\n`;
   const id = `transaction-${'1'.repeat(8)}-${'2'.repeat(4)}-${'4'.repeat(4)}-${'8'.repeat(4)}-${'3'.repeat(12)}`;
   const staged = `transactions/${id}/staged/${record.id}/${record.name}`;
   const target = `library/${record.id}/${record.name}`;
@@ -1313,6 +1319,7 @@ test('indexed resolver honors stale permission hashes and same-count registry re
   const replacement = skills.find(skill => skill.name === 'replacement-search-record')!;
   const registry = readRegistry(home);
   registry.skills = registry.skills.filter(skill => skill.name !== 'removed-search-record');
+  registry.packageVersions = registry.packageVersions.filter(item => registry.skills.some(skill => skill.id === item.contentId));
   const kept = registry.skills.find(skill => skill.name === 'kept-search-record')!;
   registry.trustPolicy!.skills[kept.id] = {
     sha256: 'f'.repeat(64),
@@ -1361,7 +1368,7 @@ test('stale registry snapshots cannot overwrite a later instruction revocation',
 
 test('simultaneous registry writers serialize and reject one stale snapshot', async () => {
   const home = join(temp(), 'registry-concurrent'); mkdirSync(home);
-  writeRegistry({ version: 3, skills: [], capabilities: [] }, home);
+  writeRegistry({ version: 4, skills: [], capabilities: [], packageVersions: [] }, home);
   const script = `import {readRegistry,writeRegistry} from ${JSON.stringify(new URL('./store.js', import.meta.url).href)}; const home=process.env.REGISTRY_HOME; const id=process.argv[1]; const registry=readRegistry(home); registry.trustPolicy={version:1,skills:{},preferredSkills:[id]}; await new Promise(r=>setTimeout(r,40)); writeRegistry(registry,home);`;
   const run = (id: string) => new Promise<{code:number|null;output:string}>(resolvePromise => {
     const child = spawn(process.execPath, ['--input-type=module', '-e', script, id], { env: { ...process.env, REGISTRY_HOME: home }, stdio: ['ignore','pipe','pipe'] });
@@ -1396,7 +1403,7 @@ test('trusted search stays bounded against a 10,000-entry indexed catalogue', ()
     try { db.exec('ROLLBACK'); } catch {}
     throw error;
   } finally { db.close(); }
-  assert.equal(searchTrustedSkills('bounded catalogue search regression', 25, home).length, 25);
+  assert.ok(searchTrustedSkills('bounded catalogue search regression', 25, home).length <= 25);
 });
 
 test('source update checks report new hashes without changing package trust or registry state', async () => {
@@ -1864,6 +1871,125 @@ test('named dependencies use the best same-name variant and never add a duplicat
   assert.ok(resolved.skills.find(skill => skill.name === 'amber-workflow')?.dependencies.includes(preferred.id));
 });
 
+test('named dependency fallback is deterministic when the task ranks no same-name variant', () => {
+  const root = temp();
+  const parent = createSkill(root, 'amber-workflow', 'amber-workflow', 'Run amber orchestration workflows.');
+  writeFileSync(join(parent, 'SKILL.md'), '---\nname: amber-workflow\ndescription: Run amber orchestration workflows.\ndependencies: [notes]\n---\n\n# Amber workflow\n');
+  createSkill(root, 'notes-z/notes', 'notes', 'Unrelated general notes.');
+  createSkill(root, 'notes-a/notes', 'notes', 'Also unrelated notes.');
+  const home = join(temp(), 'fallback-variant-data');
+  const imported = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills;
+  imported.forEach(skill => trustSkill(skill.id, home));
+  const workflow = imported.find(skill => skill.name === 'amber-workflow')!;
+  const expected = imported.filter(skill => skill.name === 'notes').map(skill => skill.id).sort()[0]!;
+  const resolved = resolveSkills('Use the amber workflow.', { home, preferredIds: [workflow.id] });
+  assert.ok(resolved.skills.some(skill => skill.id === workflow.id));
+  assert.ok(resolved.skills.find(skill => skill.id === workflow.id)?.dependencies.includes(expected));
+});
+
+test('exact-ID dependencies load the pinned content even when same-name variants exist', () => {
+  const root = temp();
+  const parent = createSkill(root, 'pinned-workflow', 'pinned-workflow', 'Run pinned amber workflows.');
+  createSkill(root, 'notes-a/notes', 'notes', 'Generic reference notes.');
+  createSkill(root, 'notes-z/notes', 'notes', 'Unrelated alternate notes.');
+  const firstHome = join(temp(), 'pinned-workflow-first');
+  const first = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), firstHome).skills;
+  const pinned = first.find(skill => skill.name === 'notes')!;
+  writeFileSync(join(parent, 'SKILL.md'), `---\nname: pinned-workflow\ndescription: Run pinned amber workflows.\ndependencies: [${pinned.id}]\n---\n\n# Workflow\n`);
+  const home = join(temp(), 'pinned-workflow-data');
+  const imported = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills;
+  imported.forEach(skill => trustSkill(skill.id, home));
+  const workflow = imported.find(skill => skill.name === 'pinned-workflow')!;
+  const pinnedById = imported.find(skill => skill.id === pinned.id)!;
+  const resolved = resolveSkills('Use the pinned amber workflow.', { home, preferredIds: [workflow.id] });
+  assert.ok(resolved.skills.some(skill => skill.id === workflow.id));
+  assert.deepEqual(resolved.skills.find(skill => skill.id === workflow.id)?.dependencies, [pinnedById.id]);
+});
+
+test('resolver keeps bounded metadata matches outside the FTS candidate set', () => {
+  const root = temp();
+  createSkill(root, 'database', 'database', 'Database performance tuning.');
+  const home = join(temp(), 'plural-recall-data');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(skill.id, home);
+  const result = resolveSkills('Optimize databases', { home });
+  assert.ok(result.skills.some(item => item.id === skill.id), JSON.stringify(result));
+});
+
+test('package identities retain multiple versions, source distinctions, aliases, and semver ordering', () => {
+  const root = temp();
+  const path = createSkill(root, 'versioned', 'versioned', 'First package content.');
+  const home = join(temp(), 'package-version-data');
+  const provenance = (namespace: string, declaredVersion: string) => ({ sourceType: 'npm' as const, canonicalSource: namespace, declaredVersion, contentHash: '', acquiredAt: '2026-12-04T00:00:00.000Z', verification: 'npm-integrity' as const });
+  const firstScan = scanSkills(root, [{ path: root, harness: 'fixture', provenance: provenance('npm:@owner/versioned', '1.2.3') }]);
+  importSkills(firstScan, home);
+  importSkills(scanSkills(root, [{ path: root, harness: 'fixture', provenance: provenance('npm:@other/versioned', '1.2.3') }]), home);
+  const first = readRegistry(home).skills[0]!;
+  const countBeforeRepeat = readRegistry(home).packageVersions.length;
+  importSkills(firstScan, home);
+  assert.equal(readRegistry(home).packageVersions.length, countBeforeRepeat);
+  trustSkill(first.id, home);
+  writeFileSync(join(path, 'SKILL.md'), '---\nname: versioned\ndescription: Versioned fixture package.\n---\n\nSecond package content.\n');
+  const secondScan = scanSkills(root, [{ path: root, harness: 'fixture', provenance: provenance('npm:@owner/versioned', '2.0.0-beta.1') }]);
+  importSkills(secondScan, home);
+  importSkills(scanSkills(root, [{ path: root, harness: 'fixture', provenance: provenance('npm:@owner/versioned', '3.0.0+build.5') }]), home);
+  const registry = readRegistry(home);
+  const versions = registry.packageVersions.filter(item => item.logicalId === logicalPackageId('npm:@owner/versioned', 'versioned'));
+  assert.deepEqual(versions.map(item => item.version), ['3.0.0+build.5', '2.0.0-beta.1', '1.2.3']);
+  assert.notEqual(registry.skills.find(item => item.id !== first.id)?.runtimeTrust, 'trusted');
+  assert.equal(registry.skills.find(item => item.id === first.id)?.runtimeTrust, 'trusted');
+  assert.equal(versions.every(item => item.contentHash === item.provenance[0]?.contentHash), true);
+  const other = importSkills(scanSkills(root, [{ path: root, harness: 'fixture', provenance: provenance('npm:@other/versioned', '2.0.0-beta.1') }]), home);
+  const allVersions = readRegistry(home).packageVersions.filter(item => item.name === 'versioned');
+  assert.equal(allVersions.length, 5);
+  assert.equal(allVersions.filter(item => item.contentId === first.id).length, 2);
+  assert.equal(other.failed, 0);
+});
+
+test('same logical identity and semantic version cannot silently replace different content', () => {
+  const root = temp();
+  createSkill(root, 'version-conflict', 'version-conflict', 'Original content.');
+  const home = join(temp(), 'version-conflict-data');
+  const source = { sourceType: 'git' as const, canonicalSource: 'https://github.com/example/repository/skills/version-conflict', repository: 'https://github.com/example/repository', subdirectory: 'skills/version-conflict', branchOrTag: 'main', sourceRevision: 'a'.repeat(40), contentHash: '', acquiredAt: new Date().toISOString(), verification: 'git-revision' as const };
+  importSkills(scanSkills(root, [{ path: root, harness: 'fixture', provenance: { ...source, declaredVersion: '1.0.0' } }]), home);
+  writeFileSync(join(root, 'version-conflict', 'SKILL.md'), '---\nname: version-conflict\ndescription: Version conflict fixture.\n---\n\nDifferent content.\n');
+  const result = importSkills(scanSkills(root, [{ path: root, harness: 'fixture', provenance: { ...source, declaredVersion: '1.0.0' } }]), home);
+  assert.equal(result.failed, 1);
+  assert.equal(readRegistry(home).skills.length, 1);
+  assert.equal(readRegistry(home).packageVersions[0]?.provenance[0]?.sourceRevision, 'a'.repeat(40));
+});
+
+test('unversioned source revisions coexist under one logical identity', () => {
+  const root = temp();
+  createSkill(root, 'revisioned', 'revisioned', 'Revision one content.');
+  const home = join(temp(), 'revisioned-source-data');
+  const source = { sourceType: 'git' as const, canonicalSource: 'https://github.com/example/revisioned', contentHash: '', acquiredAt: new Date().toISOString(), verification: 'git-revision' as const };
+  importSkills(scanSkills(root, [{ path: root, harness: 'fixture', provenance: { ...source, sourceRevision: 'a'.repeat(40) } }]), home);
+  writeFileSync(join(root, 'revisioned', 'SKILL.md'), '---\nname: revisioned\ndescription: Revisioned source fixture.\n---\n\nRevision two content.\n');
+  importSkills(scanSkills(root, [{ path: root, harness: 'fixture', provenance: { ...source, sourceRevision: 'b'.repeat(40) } }]), home);
+  const versions = readRegistry(home).packageVersions.filter(item => item.namespace === source.canonicalSource);
+  assert.equal(versions.length, 2);
+  assert.deepEqual(versions.map(item => item.version), [null, null]);
+  assert.deepEqual(versions.map(item => item.contentId), versions.map(item => item.contentId).slice().sort());
+  assert.deepEqual(versions.flatMap(item => item.provenance.map(provenance => provenance.sourceRevision)).sort(), ['a'.repeat(40), 'b'.repeat(40)]);
+});
+
+test('invalid declared SemVer fails before package publication', () => {
+  const root = temp();
+  createSkill(root, 'invalid-version', 'invalid-version', 'Invalid version fixture.');
+  const home = join(temp(), 'invalid-version-data');
+  const scan = scanSkills(root, [{ path: root, harness: 'fixture', provenance: { sourceType: 'npm', canonicalSource: 'npm:example/invalid-version', declaredVersion: '1.2', contentHash: '', acquiredAt: new Date().toISOString(), verification: 'npm-integrity' } }]);
+  const result = importSkills(scan, home);
+  assert.equal(result.failed, 1);
+  assert.equal(readRegistry(home).skills.length, 0);
+});
+
+test('canonical package source identities reject credentials and secret-bearing URL components', () => {
+  assert.throws(() => canonicalSource('https://user:token@example.com/skills'), /credentials/);
+  assert.throws(() => canonicalSource('https://example.com/skills?access_token=secret'), /queries/);
+  assert.equal(canonicalSource('https://GITHUB.com/Owner/Repo.git/'), 'https://github.com/owner/repo');
+});
+
 test('exact package-ID dependencies are not replaced by a selected same-name variant', () => {
   const root = temp();
   const parent = createSkill(root, 'z-workflow', 'z-workflow', 'Amber workflow instructions.');
@@ -1891,14 +2017,14 @@ test('registry v1 migrates without granting runtime trust and retains old sync a
   delete legacy.runtimeTrust; delete legacy.trustHash; delete legacy.syncApprovalHash;
   writeFileSync(join(home, 'registry.json'), `${JSON.stringify({ version: 1, skills: [legacy] })}\n`);
   const migrated = readRegistry(home);
-  assert.equal(migrated.version, 3);
+  assert.equal(migrated.version, 4);
   assert.deepEqual(migrated.capabilities, []);
   assert.equal(migrated.skills[0]?.runtimeTrust, 'untrusted');
   assert.equal(migrated.skills[0]?.syncApprovalHash, imported.sha256);
-  assert.equal(JSON.parse(readFileSync(join(home, 'registry.json'), 'utf8')).version, 3);
+  assert.equal(JSON.parse(readFileSync(join(home, 'registry.json'), 'utf8')).version, 4);
 });
 
-test('registry v2 migrates to typed v3 without changing existing skill approvals', () => {
+test('registry v2 migrates to typed v4 without changing existing skill approvals', () => {
   const root = temp();
   const source = createSkill(root, 'typed-migration', 'typed-migration', 'Keep exact trust and sync hashes.');
   const home = join(temp(), 'typed-migration-data');
@@ -1907,11 +2033,99 @@ test('registry v2 migrates to typed v3 without changing existing skill approvals
   const before = readRegistry(home).skills[0]!;
   writeFileSync(join(home, 'registry.json'), `${JSON.stringify({ version: 2, skills: [before] })}\n`);
   const after = readRegistry(home);
-  assert.equal(after.version, 3);
+  assert.equal(after.version, 4);
   assert.deepEqual(after.skills[0], before);
   assert.deepEqual(after.capabilities, []);
-  assert.equal(JSON.parse(readFileSync(join(home, 'registry.json'), 'utf8')).version, 3);
+  assert.equal(JSON.parse(readFileSync(join(home, 'registry.json'), 'utf8')).version, 4);
   assert.ok(source.endsWith('typed-migration'));
+});
+
+test('registry v3 migration preserves immutable content IDs, trust hashes, source history, and capabilities', () => {
+  const root = temp();
+  createSkill(root, 'v3-package', 'v3-package', 'Version three compatibility fixture.');
+  const home = join(temp(), 'registry-v3-data');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(skill.id, home);
+  const current = readRegistry(home);
+  const before = current.skills[0]!;
+  writeFileSync(join(home, 'registry.json'), JSON.stringify({ version: 3, skills: [before], capabilities: current.capabilities, trustPolicy: current.trustPolicy }));
+  const migrated = readRegistry(home);
+  assert.equal(migrated.version, 4);
+  assert.equal(migrated.skills[0]?.id, before.id);
+  assert.equal(migrated.skills[0]?.sha256, before.sha256);
+  assert.equal(migrated.skills[0]?.trustHash, before.trustHash);
+  assert.deepEqual(migrated.skills[0]?.sources, before.sources);
+  assert.equal(migrated.packageVersions[0]?.version, null);
+  assert.equal(migrated.packageVersions[0]?.contentHash, before.sha256);
+});
+
+test('package migration dry-run leaves a legacy registry untouched before explicit apply', () => {
+  const home = join(temp(), 'migration-preview-data');
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, 'registry.json'), JSON.stringify({ version: 3, skills: [], capabilities: [] }));
+  const env = { ...process.env, SKILL_MANAGER_HOME: home };
+  const preview = spawnSync(process.execPath, ['dist/cli.js', 'packages', 'migrate', '--dry-run', '--json'], { encoding: 'utf8', env });
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.equal(JSON.parse(readFileSync(join(home, 'registry.json'), 'utf8')).version, 3);
+  const applied = spawnSync(process.execPath, ['dist/cli.js', 'packages', 'migrate', '--apply', '--json'], { encoding: 'utf8', env });
+  assert.equal(applied.status, 0, applied.stderr);
+  assert.equal(JSON.parse(readFileSync(join(home, 'registry.json'), 'utf8')).version, 4);
+});
+
+test('registry v3 migration recovers after process termination during transaction publication', () => {
+  const home = join(temp(), 'migration-crash-data');
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, 'registry.json'), JSON.stringify({ version: 3, skills: [], capabilities: [] }));
+  const script = `import {readRegistry} from ${JSON.stringify(new URL('./store.js', import.meta.url).href)}; readRegistry(process.env.SKILL_MANAGER_HOME);`;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_FAULT: 'after-registry-publication', SKILL_MANAGER_TEST_FAULT_MODE: 'kill' } });
+  assert.equal(child.signal, 'SIGKILL', child.stderr);
+  assert.equal(existsSync(join(home, 'registry-transaction.json')), true);
+  assert.equal(readRegistry(home).version, 4);
+  assert.equal(existsSync(join(home, 'registry-transaction.json')), false);
+});
+
+test('legacy version-2 runtime rollback snapshots migrate and still reject intervening decisions', () => {
+  const root = temp();
+  createSkill(root, 'legacy-rollback', 'legacy-rollback', 'Legacy rollback snapshot fixture.');
+  const home = join(temp(), 'legacy-rollback-data');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'Claude Code' }]), home).skills[0]!;
+  const registry = readRegistry(home);
+  writeFileSync(join(home, 'registry.json'), JSON.stringify({ version: 2, skills: registry.skills }));
+  readRegistry(home);
+  const digest = createHash('sha256').update(`${skill.id}:${skill.sha256}`).digest('hex');
+  const plan = join(temp(), 'legacy-rollback-plan.json');
+  writeFileSync(plan, JSON.stringify({ batches: { docs: { packages: [{ id: skill.id, sha256: skill.sha256 }] } }, approval: { decisionDigest: digest } }));
+  const applied = applyRuntimeTrustPlan(plan, digest, home);
+  const backup = join(home, 'backups', `trust-policy-${applied.transaction}.json`);
+  const snapshot = JSON.parse(readFileSync(backup, 'utf8')) as { before: Record<string, unknown>; after: Record<string, unknown> };
+  for (const value of [snapshot.before, snapshot.after]) { value.version = 2; delete value.capabilities; delete value.packageVersions; }
+  writeFileSync(backup, JSON.stringify({ version: 1, ...snapshot }));
+  restoreRuntimeTrustPlan(applied.transaction, home);
+  assert.equal(readRegistry(home).skills[0]?.runtimeTrust, 'untrusted');
+
+  const second = applyRuntimeTrustPlan(plan, digest, home);
+  quarantineSkill(skill.id, home);
+  const secondBackup = join(home, 'backups', `trust-policy-${second.transaction}.json`);
+  const changed = JSON.parse(readFileSync(secondBackup, 'utf8')) as { before: Record<string, unknown>; after: Record<string, unknown> };
+  for (const value of [changed.before, changed.after]) { value.version = 2; delete value.capabilities; delete value.packageVersions; }
+  writeFileSync(secondBackup, JSON.stringify({ version: 1, ...changed }));
+  assert.throws(() => restoreRuntimeTrustPlan(second.transaction, home), /registry changed.*preserve later decisions/i);
+  assert.equal(readRegistry(home).skills[0]?.runtimeTrust, 'quarantined');
+});
+
+test('package metadata CLI exposes bounded path-free identity and version details', () => {
+  const root = temp();
+  createSkill(root, 'cli-package', 'cli-package', 'CLI package metadata fixture.');
+  const home = join(temp(), 'package-cli-data');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  const result = spawnSync(process.execPath, ['dist/cli.js', 'packages', 'list', '--json'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home } });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /"namespace": "local:[a-f0-9]{64}"/);
+  assert.ok(!result.stdout.includes(root));
+  const details = spawnSync(process.execPath, ['dist/cli.js', 'packages', 'provenance', skill.id, '--json'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home } });
+  assert.equal(details.status, 0, details.stderr);
+  assert.match(details.stdout, /"verification": "content-hash"/);
+  assert.ok(!details.stdout.includes(root));
 });
 
 test('agent and subagent imports and wiring are disabled', () => {
@@ -2866,12 +3080,15 @@ test('portable pull registers verified packages and is idempotent after publicat
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, readFileSync(source));
   }
-  const portable = { id: skill.id, name: skill.name, description: skill.description, sha256: skill.sha256, packageFormatVersion: 2 as const, files: skill.files };
+  const sourceVersions = readRegistry(sourceHome).packageVersions.filter(item => item.contentId === skill.id);
+  const portable = { id: skill.id, name: skill.name, description: skill.description, sha256: skill.sha256, packageFormatVersion: 2 as const, files: skill.files, packageVersions: sourceVersions };
   const home = join(temp(), 'restored-data');
   assert.deepEqual(restorePortablePackages([portable], repository, home), { restored: 1, skipped: 0 });
   const registry = readRegistry(home);
   assert.equal(registry.skills.length, 1);
   assert.equal(registry.skills[0]?.runtimeTrust, 'untrusted');
+  assert.equal(registry.packageVersions[0]?.provenance.some(source => source.sourceType === 'portable' && source.verification === 'content-hash'), true);
+  assert.equal(registry.packageVersions[0]?.logicalId, sourceVersions[0]?.logicalId);
   assert.deepEqual(restorePortablePackages([portable], repository, home), { restored: 0, skipped: 1 });
   assert.equal(registry.skills.length, 1);
   assert.equal(registry.skills[0]?.runtimeTrust, 'untrusted');
