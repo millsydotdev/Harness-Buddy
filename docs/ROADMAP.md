@@ -1,6 +1,6 @@
 # Roadmap
 
-The canonical implementation ledger is the [Feature Matrix](FEATURE-MATRIX.md); current status and evidence are in [Phase 6B.2](PHASE-6B.2.md). Earlier phase reports are historical.
+The canonical implementation ledger is the [Feature Matrix](FEATURE-MATRIX.md); current status and evidence are in [Phase 6C.1](PHASE-6C.1.md). Earlier phase reports are historical.
 
 ## Phase 6B — Integrity, bounds, and recovery (P0)
 
@@ -16,11 +16,16 @@ Dependencies: reconciled 6A.1 baseline.
 
 Acceptance: adversarial and injected-failure fixtures prove no package content executes, no denied resource is disclosed/read, no unbounded input is accepted, and every interrupted update is either rolled back or recoverable without losing approved state.
 
-## Phase 6C — Package lifecycle and catalogue semantics (P1)
+## Phase 6C.1 — Package identities and provenance (complete implementation; validation in report)
 
-Dependencies: Phase 6B transaction and identity design.
+Dependencies: Phase 6B transaction and recovery foundation.
 
-- Define publisher-qualified immutable package identities and version records without breaking existing IDs.
+- Additive source-qualified logical identities, immutable SemVer/unversioned records, structured provenance, registry v4 compatibility, and bounded read-only CLI inspection are implemented. See [Phase 6C.1](PHASE-6C.1.md).
+
+## Phase 6C.2 — Package lifecycle and catalogue semantics (planned)
+
+Dependencies: Phase 6C.1 identity and version model.
+
 - Add lock data, dependency constraints, conflict reports, and closure limits based on bytes/count with explicit incomplete outcomes.
 - Complete pin/update/replace/archive/remove/rollback lifecycle operations, preserving approval separation.
 - Add safe offline bundles and orphan cleanup after transaction semantics are established.
@@ -55,7 +60,7 @@ Acceptance: reproducible benchmarks and documented resource budgets guide change
 
 ## Decisions requiring an explicit product choice
 
-- Publisher and version identity model; registry schema migration policy.
+- Whether registered local source handles should survive root moves, and what independent publisher-authentication model (if any) is required.
 - Project/profile configuration format and preference precedence.
 - Whether to publish a library SDK and its compatibility window.
 - Local backup retention and portable bundle format.

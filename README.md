@@ -4,6 +4,8 @@ Local-first infrastructure for managing Agent Skills packages. Skill-Manager han
 
 The current reconciled baseline and next-phase scope are in [Phase 6A.1](docs/PHASE-6A.1.md), with actionable subfeatures in the [Feature Matrix](docs/FEATURE-MATRIX.md), current findings in the [Full Project Audit](docs/FULL-PROJECT-AUDIT.md), and dependency-ordered work in the [Roadmap](docs/ROADMAP.md). [Phase 6A](docs/PHASE-6A.md) is the historical initial assessment.
 
+Registry v4 adds source-qualified logical package identities and immutable declared-version/unversioned metadata while preserving existing hash-derived IDs and trust decisions. Inspect it with `skill-manager packages list|show|versions|provenance`; see [package identity and version details](docs/PACKAGE-IDENTITY-AND-VERSIONS.md) and the [Phase 6C.1 report](docs/PHASE-6C.1.md). Version metadata does not activate or trust content.
+
 ## Requirements
 
 - Node.js 22.23.1 or newer (uses the built-in `node:sqlite` module with FTS5)

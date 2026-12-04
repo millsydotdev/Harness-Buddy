@@ -32,10 +32,11 @@ Skill-Manager is local-first package infrastructure. The primary assets are the 
 
 1. Imported package files are data and are never executed by scan, review, resolve, sync, or validation.
 2. New or changed package hashes have no inherited runtime, resource, activation, or sync approval.
-3. Every instruction/resource response is checked against current exact-hash policy; resource path listing is never authorization.
-4. Source paths, credentials, and machine-specific provenance remain outside portable manifests and generated repo documentation.
-5. External writes require explicit user intent and the configured destination is verified before staging or pushing.
-6. Administrative tools cannot silently grant trust or execute package content.
+3. Logical package IDs, declared versions, publisher claims, and transported provenance are descriptive metadata; they do not establish authenticity or grant permissions. Trust remains bound to the immutable content hash.
+4. Every instruction/resource response is checked against current exact-hash policy; resource path listing is never authorization.
+5. Source paths, credentials, and machine-specific provenance remain outside portable manifests and generated repo documentation.
+6. External writes require explicit user intent and the configured destination is verified before staging or pushing.
+7. Administrative tools cannot silently grant trust or execute package content.
 
 ## Current controls
 

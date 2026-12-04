@@ -28,6 +28,7 @@ The current session receipt implementation is in-memory and is lost when the ser
 - Every response must be bounded and machine-readable where the transport supports structured data.
 - Every public payload needs a version field and stable error code before it is treated as a supported contract. Existing MCP methods are not all versioned yet.
 - IDs and SHA-256 values bind package versions; never address a package by display name alone for trust or retrieval.
+- Registry logical IDs and version/provenance fields are optional management metadata. Existing clients continue to retrieve the exact immutable content ID; runtime MCP does not expose package mutation or treat provenance as authorization.
 - Resource names are descriptive. Only a successful broker read authorizes that read.
 - Unsupported features and compatibility must be explicit. Do not silently translate an unsupported operation into a shell command or remote call.
 - Cancellation must stop work where possible; long-running imports need progress and resource-limit outcomes.
