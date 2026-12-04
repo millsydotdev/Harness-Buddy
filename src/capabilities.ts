@@ -67,20 +67,16 @@ export function importCapability(kind: CapabilityKind, source: string, options: 
     reviewRequired: true, reviewReasons: ['New capability package requires explicit review.'],
     runtimeTrust: 'untrusted', importedAt: new Date().toISOString()
   };
-  const packageRoot = join(home, 'library', 'capabilities', id, name);
+  const transactionId = `transaction-${randomUUID()}`;
+  const packageRoot = join(home, 'transactions', transactionId, 'capabilities', id, name);
   mkdirSync(packageRoot, { recursive: true, mode: 0o700 });
-  try {
-    for (const file of tree.files) {
-      const target = join(packageRoot, file.path);
-      mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
-      writeFileSync(target, tree.contents.get(file.path)!, { mode: 0o600, flag: 'wx' });
-    }
-    registry.capabilities.push(record);
-    writeRegistry(registry, home);
-  } catch (error) {
-    rmSync(join(home, 'library', 'capabilities', id), { recursive: true, force: true });
-    throw error;
+  for (const file of tree.files) {
+    const target = join(packageRoot, file.path);
+    mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+    writeFileSync(target, tree.contents.get(file.path)!, { mode: file.mode ? 0o700 : 0o600, flag: 'wx' });
   }
+  registry.capabilities.push(record);
+  writeRegistry(registry, home, undefined, { id: transactionId, moves: [{ staged: `transactions/${transactionId}/capabilities/${id}/${name}`, target: `library/capabilities/${id}/${name}` }] });
   return record;
 }
 

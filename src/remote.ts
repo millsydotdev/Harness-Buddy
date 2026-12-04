@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -287,6 +287,43 @@ export function restorePortablePackage(portable: PortablePackage, root: string, 
   return true;
 }
 
+export function restorePortablePackages(packages: PortablePackage[], root: string, home = dataHome()): { restored: number; skipped: number } {
+  const registry = readRegistry(home);
+  let restored = 0;
+  let skipped = 0;
+  const transactionId = `transaction-${randomUUID()}`;
+  const moves: { staged: string; target: string }[] = [];
+  for (const portable of packages) {
+    validatePortablePackage(portable);
+    const sourceRoot = join(root, 'library', ...(portable.kind ? ['capabilities'] : ['skills']), portable.id, portable.name);
+    const stagedRoot = join(home, 'transactions', transactionId, portable.kind ? 'capabilities' : 'skills', portable.id, portable.name);
+    const rows = [...portable.files].sort((a, b) => a.path.localeCompare(b.path));
+    const alreadyRegistered = portable.kind ? registry.capabilities.some(item => item.id === portable.id) : registry.skills.some(item => item.id === portable.id);
+    if (alreadyRegistered) { skipped++; continue; }
+    try {
+      for (const file of rows) {
+        const source = join(sourceRoot, file.path);
+        safePath(root, source);
+        const bytes = readFileSync(source);
+        if (bytes.byteLength !== file.size || createHash('sha256').update(bytes).digest('hex') !== file.sha256) throw new Error(`Remote package failed hash verification: ${portable.id}/${file.path}`);
+        const target = join(stagedRoot, file.path);
+        mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+        writeFileSync(target, bytes, { mode: file.mode ? 0o700 : 0o600, flag: 'wx' });
+      }
+      if (portableHash(rows, portable.packageFormatVersion) !== portable.sha256) throw new Error(`Remote package tree hash failed: ${portable.id}`);
+      if (registerPortablePackage(registry, portable)) {
+        moves.push({ staged: relative(home, stagedRoot).split(sep).join('/'), target: `library/${portable.kind ? 'capabilities/' : ''}${portable.id}/${portable.name}` });
+        restored++;
+      }
+    } catch (error) { rmSync(join(home, 'transactions', transactionId), { recursive: true, force: true }); throw error; }
+  }
+  registry.version = 3;
+  registry.skills.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  registry.capabilities.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  writeRegistry(registry, home, undefined, moves.length ? { id: transactionId, moves } : undefined);
+  return { restored, skipped };
+}
+
 export function syncPull(): { repository: string; restored: number; skipped: number } {
   const remote = verifyRepository();
   const root = repositoryRoot(remote);
@@ -297,18 +334,5 @@ export function syncPull(): { repository: string; restored: number; skipped: num
   if (!existsSync(manifestPath)) throw new Error('Private repository has no portable skill manifest.');
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { version: number; repository: string; packages: PortablePackage[] };
   if (manifest.version !== 1 || manifest.repository.toLowerCase() !== remote.name.toLowerCase() || !Array.isArray(manifest.packages)) throw new Error('Invalid portable library manifest.');
-  const registry = readRegistry();
-  let restored = 0;
-  let skipped = 0;
-  for (const portable of manifest.packages) {
-    validatePortablePackage(portable);
-    restorePortablePackage(portable, root, dataHome());
-    if (registerPortablePackage(registry, portable)) restored++;
-    else skipped++;
-  }
-  registry.version = 3;
-  registry.skills.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
-  registry.capabilities.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
-  writeRegistry(registry, dataHome()); rebuildIndex(dataHome());
-  return { repository: remote.name, restored, skipped };
+  return { repository: remote.name, ...restorePortablePackages(manifest.packages, root, dataHome()) };
 }

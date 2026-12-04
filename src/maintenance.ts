@@ -161,11 +161,11 @@ function applySnapshot(payload: string, home: string): void {
   const staged = join(home, `.maintenance-restore-${randomUUID()}`);
   const liveLibrary = join(home, 'library');
   const oldLibrary = `${liveLibrary}.restore-${randomUUID()}`;
-  const oldRegistry = readRegistry(home);
   const oldMemory = exportMemoryStore(home);
   const oldRevision = registryRevision(home);
   let movedLibrary = false;
   let installedLibrary = false;
+  let registryPublished = false;
   try {
     mkdirSync(staged, { recursive: true, mode: 0o700 });
     copyTree(join(payload, 'library'), join(staged, 'library'));
@@ -173,6 +173,7 @@ function applySnapshot(payload: string, home: string): void {
     if (existsSync(liveLibrary)) { renameSync(liveLibrary, oldLibrary); movedLibrary = true; }
     renameSync(join(staged, 'library'), liveLibrary); installedLibrary = true;
     writeRegistry(newRegistry, home, oldRevision);
+    registryPublished = true;
     const memory = JSON.parse(readFileSync(join(payload, 'memory-snapshot.json'), 'utf8')) as MemorySnapshot;
     replaceMemoryStore(memory, home);
     for (const name of sidecars) {
@@ -187,10 +188,10 @@ function applySnapshot(payload: string, home: string): void {
     }
     if (movedLibrary) rmSync(oldLibrary, { recursive: true, force: true });
   } catch (error) {
-    try {
+    // Roll back only before registry publication; after that point preserve later state for explicit recovery.
+    if (!registryPublished && registryRevision(home) === oldRevision) try {
       if (installedLibrary) rmSync(liveLibrary, { recursive: true, force: true });
       if (movedLibrary && existsSync(oldLibrary)) renameSync(oldLibrary, liveLibrary);
-      writeRegistry(oldRegistry, home, registryRevision(home));
       replaceMemoryStore(oldMemory, home);
     } catch { /* The pre-restore backup remains available for manual recovery. */ }
     throw error;
@@ -203,9 +204,7 @@ export function restoreLocalBackup(id: string, home = dataHome()): { restored: {
   const rollback = createLocalBackup(home);
   try { applySnapshot(selected.payload, home); rebuildIndex(home); }
   catch (error) {
-    try { applySnapshot(join(rollback.path, 'payload'), home); rebuildIndex(home); }
-    catch { throw new Error(`Restore failed and automatic rollback also failed; recovery backup ${rollback.id} is available.`); }
-    throw new Error(`Restore failed and was rolled back; recovery backup ${rollback.id} is available: ${error instanceof Error ? error.message : 'unknown error'}`);
+    throw new Error(`Restore failed or needs reconciliation; no broad rollback was applied. Recovery backup ${rollback.id} is available: ${error instanceof Error ? error.message : 'unknown error'}`);
   }
   const registry = readRegistry(home);
   const memory = exportMemoryStore(home);

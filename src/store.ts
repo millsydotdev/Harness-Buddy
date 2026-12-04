@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import type { CapabilityKind, Registry, SkillPermissions, SkillRecord, TrustPolicy } from './types.js';
@@ -8,6 +8,20 @@ const capabilityKinds: CapabilityKind[] = ['tool', 'mcp', 'prompt-command', 'she
 const registrySnapshots = new WeakMap<Registry, { home: string; revision: string | null }>();
 const transactionFile = (home: string): string => join(home, 'registry-transaction.json');
 const publishingHomes = new Set<string>();
+
+function syncFile(path: string): void { const fd = openSync(path, 'r'); try { fsyncSync(fd); } finally { closeSync(fd); } }
+function syncDirectory(path: string): void { try { const fd = openSync(path, 'r'); try { fsyncSync(fd); } finally { closeSync(fd); } } catch { /* Directory fsync is not supported on every platform. */ } }
+function syncAncestors(path: string, stop: string): void { let current = path; while (current === stop || !relative(stop, current).startsWith(`..${sep}`)) { syncDirectory(current); if (current === stop) break; current = dirname(current); } }
+function syncTree(path: string, budget = { entries: 0 }): void {
+  const stat = lstatSync(path);
+  if (stat.isSymbolicLink()) throw new Error('Staged package contains a symbolic link.');
+  if (stat.isDirectory()) {
+    if (++budget.entries > 50_000) throw new Error('Staged package transaction exceeds its directory-entry limit.');
+    for (const name of readdirSync(path)) syncTree(join(path, name), budget);
+    syncDirectory(path);
+  } else if (stat.isFile()) { if (++budget.entries > 50_000) throw new Error('Staged package transaction exceeds its directory-entry limit.'); syncFile(path); }
+  else throw new Error('Staged package transaction contains a special file.');
+}
 
 function recoverRegistryTransaction(home: string): void {
   if (publishingHomes.has(home)) return;
@@ -18,8 +32,9 @@ function recoverRegistryTransaction(home: string): void {
   try {
     lock.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE;');
     if (!existsSync(journal)) { lock.exec('COMMIT;'); committed = true; return; }
+    if (statSync(journal).size > 34 * 1024 * 1024) throw new Error('Registry transaction journal exceeds its 34 MiB limit.');
     const entry = JSON.parse(readFileSync(journal, 'utf8')) as { id: string; before: string | null; after: string; moves?: { staged: string; target: string }[] };
-    if (!/^transaction-[a-f0-9-]{36}$/.test(entry.id) || !Array.isArray(entry.moves ?? []) || (entry.moves ?? []).some(move => !move || move.staged.includes('\\') || move.target.includes('\\') || !move.staged.startsWith(`transactions/${entry.id}/`) || !move.target.startsWith('library/') || [...move.staged.split('/'), ...move.target.split('/')].some(part => !part || part === '.' || part === '..'))) throw new Error('Invalid registry transaction journal.');
+    if (!entry || !/^transaction-[a-f0-9-]{36}$/.test(entry.id) || typeof entry.after !== 'string' || (entry.before !== null && typeof entry.before !== 'string') || Buffer.byteLength(entry.after) > 16 * 1024 * 1024 || (entry.before !== null && Buffer.byteLength(entry.before) > 16 * 1024 * 1024) || !Array.isArray(entry.moves ?? []) || (entry.moves ?? []).length > 20_000 || (entry.moves ?? []).some(move => !move || typeof move.staged !== 'string' || typeof move.target !== 'string' || move.staged.length > 2048 || move.target.length > 2048 || move.staged.includes('\\') || move.target.includes('\\') || !move.staged.startsWith(`transactions/${entry.id}/`) || !move.target.startsWith('library/') || [...move.staged.split('/'), ...move.target.split('/')].some(part => !part || part === '.' || part === '..'))) throw new Error('Invalid registry transaction journal.');
     const target = join(home, 'registry.json');
     const current = existsSync(target) ? readFileSync(target, 'utf8') : null;
     if (current !== entry.after && current !== entry.before) throw new Error('Registry transaction encountered an unrelated registry revision; recovery stopped.');
@@ -30,19 +45,21 @@ function recoverRegistryTransaction(home: string): void {
       const destination = join(home, move.target);
       if (relative(home, staged).startsWith(`..${sep}`) || relative(home, destination).startsWith(`..${sep}`)) throw new Error('Registry transaction path escapes the private data home.');
       if (commitDecision) {
-        if (existsSync(staged) && !existsSync(destination)) { mkdirSync(dirname(destination), { recursive: true, mode: 0o700 }); renameSync(staged, destination); }
+        if (existsSync(staged) && !existsSync(destination)) { mkdirSync(dirname(destination), { recursive: true, mode: 0o700 }); renameSync(staged, destination); syncDirectory(dirname(staged)); syncDirectory(dirname(destination)); }
         if (!existsSync(destination)) throw new Error('Committed package transaction is missing a staged package.');
-      } else if (!existsSync(staged) && existsSync(destination)) rmSync(destination, { recursive: true, force: true });
+      } else if (!existsSync(staged) && existsSync(destination)) { rmSync(destination, { recursive: true, force: true }); syncDirectory(dirname(destination)); }
     }
-    const temporary = `${target}.${process.pid}.recovery.tmp`;
+    const temporary = `${target}.${process.pid}.${randomUUID()}.recovery.tmp`;
     if (selected === null) rmSync(target, { force: true });
-    else { writeFileSync(temporary, selected, { mode: 0o600 }); renameSync(temporary, target); }
-    rmSync(journal, { force: true });
+    else { writeFileSync(temporary, selected, { mode: 0o600, flag: 'wx' }); syncFile(temporary); renameSync(temporary, target); syncDirectory(home); }
+    publishingHomes.add(home);
+    try { rebuildIndex(home); } finally { publishingHomes.delete(home); }
     rmSync(join(home, 'transactions', entry.id), { recursive: true, force: true });
-    lock.exec('COMMIT;');
-    committed = true;
+    syncDirectory(join(home, 'transactions'));
+    rmSync(journal, { force: true });
+    syncDirectory(home);
+    lock.exec('COMMIT;'); committed = true;
   } finally { if (!committed) { try { lock.exec('ROLLBACK;'); } catch { /* Preserve recovery failure. */ } } lock.close(); }
-  rebuildIndex(home);
 }
 
 function validTrustPreferences(policy: TrustPolicy): boolean {
@@ -69,7 +86,9 @@ export function readRegistry(home = dataHome()): Registry {
   recoverRegistryTransaction(home);
   const revisionBefore = currentRegistryRevision(home);
   try {
-    const value: unknown = JSON.parse(readFileSync(join(home, 'registry.json'), 'utf8'));
+    const registryPath = join(home, 'registry.json');
+    if (statSync(registryPath).size > 16 * 1024 * 1024) throw new Error('Skill registry exceeds its 16 MiB limit.');
+    const value: unknown = JSON.parse(readFileSync(registryPath, 'utf8'));
     if (currentRegistryRevision(home) !== revisionBefore) throw new Error('Registry changed while it was being read; retry the operation.');
     if (typeof value === 'object' && value !== null && 'version' in value && 'skills' in value && Array.isArray(value.skills)) {
       const version = value.version;
@@ -137,23 +156,36 @@ export function writeRegistry(registry: Registry, home = dataHome(), expectedRev
     if (currentRegistryRevision(home) !== expected) throw new Error('Registry changed during this operation; retry against the latest revision.');
     const before = existsSync(target) ? readFileSync(target, 'utf8') : null;
     const after = `${JSON.stringify(registry, null, 2)}\n`;
+    if (Buffer.byteLength(after) > 16 * 1024 * 1024) throw new Error('Registry exceeds its 16 MiB transaction limit.');
     const transactionId = packageTransaction?.id ?? `transaction-${randomUUID()}`;
     const moves = packageTransaction?.moves ?? [];
     if (!/^transaction-[a-f0-9-]{36}$/.test(transactionId)) throw new Error('Invalid package transaction ID.');
+    if (moves.length > 20_000) throw new Error('Registry transaction exceeds its package-move limit.');
+    const stagedBudget = { entries: 0 };
     for (const move of moves) {
       if (move.staged.includes('\\') || move.target.includes('\\') || !move.staged.startsWith(`transactions/${transactionId}/`) || !move.target.startsWith('library/') || [...move.staged.split('/'), ...move.target.split('/')].some(part => !part || part === '.' || part === '..') || !existsSync(join(home, move.staged)) || existsSync(join(home, move.target))) throw new Error('Invalid or conflicting staged package transaction.');
+      syncTree(join(home, move.staged), stagedBudget);
+      syncAncestors(dirname(join(home, move.staged)), join(home, 'transactions'));
     }
-    writeFileSync(journalTemp, JSON.stringify({ id: transactionId, before, after, moves }), { mode: 0o600, flag: 'wx' });
+    const journalContents = JSON.stringify({ id: transactionId, before, after, moves });
+    if (Buffer.byteLength(journalContents) > 34 * 1024 * 1024) throw new Error('Registry transaction journal exceeds its 34 MiB limit.');
+    writeFileSync(journalTemp, journalContents, { mode: 0o600, flag: 'wx' });
+    syncFile(journalTemp);
     renameSync(journalTemp, journal);
-    for (const move of moves) { const destination = join(home, move.target); mkdirSync(dirname(destination), { recursive: true, mode: 0o700 }); renameSync(join(home, move.staged), destination); }
+    syncDirectory(home);
+    for (const move of moves) { const staged = join(home, move.staged); const destination = join(home, move.target); mkdirSync(dirname(destination), { recursive: true, mode: 0o700 }); renameSync(staged, destination); syncDirectory(dirname(staged)); syncDirectory(dirname(destination)); }
     writeFileSync(temporary, after, { mode: 0o600, flag: 'wx' });
+    syncFile(temporary);
     renameSync(temporary, target);
+    syncDirectory(home);
     const signature = fileSignature(target);
     registrySnapshots.set(registry, { home, revision: signature });
     publishingHomes.add(home);
     try { syncRegistryIndex(registry, home, signature); } finally { publishingHomes.delete(home); }
     rmSync(journal, { force: true });
+    syncDirectory(home);
     rmSync(join(home, 'transactions', transactionId), { recursive: true, force: true });
+    syncDirectory(join(home, 'transactions'));
     lock.exec('COMMIT;');
     transaction = false;
   } catch (error) {
