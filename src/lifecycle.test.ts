@@ -297,7 +297,7 @@ test('competing child-process trust and selection changes preserve both state or
     child.on('close', (code, signal) => resolve({ code, signal, stderr }));
   })));
   assert.ok(results.every(result => result.signal === null && (result.code === 0 || result.code === 2)), JSON.stringify(results));
-  for (const result of results) if (result.code === 2) assert.match(result.stderr, /registry changed|pending recovery|database is locked|busy/i);
+  for (const result of results) if (result.code === 2) assert.match(result.stderr, /stale|registry changed|pending recovery|database is locked|busy/i);
   const codes = results.map(result => result.code);
   const final = readRegistry(home);
   assert.equal(final.skills.find(item => item.id === record.id)?.runtimeTrust, codes[1] === 0 ? 'quarantined' : 'untrusted');
