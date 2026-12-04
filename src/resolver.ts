@@ -1,5 +1,5 @@
 import { dataHome, estimateTokens, findIndexedTrustedSkill, readRegistry, searchTrustedSkills } from './store.js';
-import { getSkill, skillDependenciesFromContent, skillRoutingMetadataFromContent, trustedIndexedSkill } from './skills.js';
+import { getSkill, skillDependenciesFromContent, skillRoutingMetadataFromContent, trustedIndexedSkill, trustedSkillResourcePaths } from './skills.js';
 import { performance } from 'node:perf_hooks';
 
 export type ResolveOptions = { harness?: string; budget?: number; maxCandidates?: number; home?: string; preferredIds?: string[]; pack?: string };
@@ -114,7 +114,7 @@ function resolveSkillsInternal(task: string, options: ResolveOptions = {}, candi
     if (selected.length >= maxCandidates || estimatedTokens + cost > budget) { rollback(); return false; }
     estimatedTokens += cost;
     selectedMetadata.set(id, routing);
-    selected.push({ id, name: skill.skill.name, score, estimatedTokens: cost, reasons: required ? [...reasons, 'Loaded as a declared dependency.'] : reasons, dependencies: dependencyIds, resourcePaths: skill.resources, ...(routing.stage ? { stage: routing.stage } : {}) });
+    selected.push({ id, name: skill.skill.name, score, estimatedTokens: cost, reasons: required ? [...reasons, 'Loaded as a declared dependency.'] : reasons, dependencies: dependencyIds, resourcePaths: trustedSkillResourcePaths(skill, home), ...(routing.stage ? { stage: routing.stage } : {}) });
     return true;
   };
   for (const candidate of bestByName.values()) {

@@ -1,20 +1,44 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readdirSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, delimiter, dirname, join, relative, resolve, sep } from 'node:path';
 import { parseDocument } from 'yaml';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdtempSync, rmSync as removeTree } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { extname } from 'node:path';
 import { unpackSkillArchive } from './archive.js';
 import { fetchNpmArchive, fetchPublicHttps } from './sources.js';
-import { dataHome, readRegistry, indexSkills, indexedTrustedSkill, writeRegistry, readTrustPolicy, skillPermissions, isExecutableResource } from './store.js';
+import { dataHome, readRegistry, indexedTrustedSkill, writeRegistry, rebuildIndex, readTrustPolicy, skillPermissions, isExecutableResource } from './store.js';
 import type { DiscoveredSkill, Registry, ScanResult, SkillFile, SkillRecord } from './types.js';
 
 const hash = (value: Buffer | string): string => createHash('sha256').update(value).digest('hex');
+const packageHash = (files: SkillFile[], version: 1 | 2 = files.some(file => file.mode !== undefined) ? 2 : 1): string => hash(files.map(file => version === 2 ? `${file.path}\0${file.sha256}\0${file.size}\0${file.mode}\0${file.classification}` : `${file.path}\0${file.sha256}\0${file.size}`).join('\n'));
 const omittedDirectory = new Set(['.git', 'node_modules', '.cache', '__pycache__']);
 const sensitivePath = /(^|\/)(\.env(?:\..*)?|credentials?(?:\..*)?|secrets?(?:\..*)?|id_(?:rsa|ed25519)|[^/]*(?:private[-_]?key|token|secret)[^/]*)$/i;
 const sensitiveContent = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{24,}|AKIA[0-9A-Z]{16})\b/;
+export const PACKAGE_LIMITS = { manifestBytes: 512 * 1024, fileBytes: 2 * 1024 * 1024, totalBytes: 8 * 1024 * 1024, aggregateScanBytes: 64 * 1024 * 1024, files: 256, entries: 2048, depth: 24, pathLength: 1024, scanEntries: 50_000, scanMs: 60_000 } as const;
+
+function readBounded(file: string, maximum: number, expected?: { dev: number; ino: number; size: number; mtimeMs: number }): Buffer {
+  const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const before = fstatSync(fd);
+    if (!before.isFile() || before.size > maximum) throw new Error(`File exceeds the ${maximum}-byte ingestion limit.`);
+    if (expected && (before.dev !== expected.dev || before.ino !== expected.ino || before.size !== expected.size || before.mtimeMs !== expected.mtimeMs)) throw new Error('File changed while it was being read.');
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, maximum + 1 - total));
+      const count = readSync(fd, chunk, 0, chunk.length, null);
+      if (!count) break;
+      total += count;
+      if (total > maximum) throw new Error(`File exceeds the ${maximum}-byte ingestion limit.`);
+      chunks.push(chunk.subarray(0, count));
+    }
+    const after = fstatSync(fd);
+    if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || before.mtimeMs !== after.mtimeMs || total !== before.size) throw new Error('File changed while it was being read.');
+    return Buffer.concat(chunks, total);
+  } finally { closeSync(fd); }
+}
 
 function rootsForScan(cwd = process.cwd()): { path: string; harness: string }[] {
   const home = process.env.HOME ?? '.';
@@ -47,7 +71,7 @@ function rootsForScan(cwd = process.cwd()): { path: string; harness: string }[] 
   return [...new Map(candidates.map(([path, harness]) => [resolve(path), { path: resolve(path), harness }])).values()];
 }
 
-function walk(root: string, onFile: (file: string) => void, excludedPaths: string[] = []): { inaccessible: string[]; duplicateDirectories: number; circularLinks: number } {
+function walk(root: string, onFile: (file: string) => void, excludedPaths: string[] = [], budget = { started: Date.now(), entries: 0 }): { inaccessible: string[]; duplicateDirectories: number; circularLinks: number } {
   const inaccessible: string[] = [];
   let duplicateDirectories = 0;
   let circularLinks = 0;
@@ -55,6 +79,7 @@ function walk(root: string, onFile: (file: string) => void, excludedPaths: strin
   try { realRoot = realpathSync(root); } catch { return { inaccessible: [root], duplicateDirectories, circularLinks }; }
   const visited = new Set<string>();
   const visit = (dir: string, active: Set<string>): void => {
+    if (Date.now() - budget.started > PACKAGE_LIMITS.scanMs || active.size > PACKAGE_LIMITS.depth) { inaccessible.push(`${root} (scan limit reached)`); return; }
     const lexical = resolve(dir);
     if (excludedPaths.some(path => lexical === path || lexical.startsWith(`${path}${sep}`))) return;
     let physical: string;
@@ -66,24 +91,27 @@ function walk(root: string, onFile: (file: string) => void, excludedPaths: strin
     if (visited.has(physical)) { duplicateDirectories++; return; }
     visited.add(physical);
     const nextActive = new Set(active).add(physical);
-    let entries;
-    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { inaccessible.push(dir); return; }
-    for (const entry of entries) {
-      if (omittedDirectory.has(entry.name)) continue;
-      const item = join(dir, entry.name);
-      try {
-        if (entry.isSymbolicLink()) {
-          const target = realpathSync(item);
-          const targetStat = statSync(target);
-          if (targetStat.isDirectory()) visit(target, nextActive);
-          else if (targetStat.isFile() && entry.name === 'SKILL.md') {
-            const relTarget = relative(realRoot, target);
-            if (relTarget !== '..' && !relTarget.startsWith(`..${sep}`)) onFile(item);
-          }
-        } else if (entry.isDirectory()) visit(item, nextActive);
-        else if (entry.isFile() && entry.name === 'SKILL.md') onFile(item);
-      } catch { /* inaccessible links are reported through the root/package scan */ }
-    }
+    let directory;
+    try { directory = opendirSync(dir); } catch { inaccessible.push(dir); return; }
+    try {
+      for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
+        if (++budget.entries > PACKAGE_LIMITS.scanEntries) { inaccessible.push(`${root} (scan entry limit reached)`); return; }
+        if (omittedDirectory.has(entry.name)) continue;
+        const item = join(dir, entry.name);
+        try {
+          if (entry.isSymbolicLink()) {
+            const target = realpathSync(item);
+            const targetStat = statSync(target);
+            if (targetStat.isDirectory()) visit(target, nextActive);
+            else if (targetStat.isFile() && entry.name === 'SKILL.md') {
+              const relTarget = relative(realRoot, target);
+              if (relTarget !== '..' && !relTarget.startsWith(`..${sep}`)) onFile(item);
+            }
+          } else if (entry.isDirectory()) visit(item, nextActive);
+          else if (entry.isFile() && entry.name === 'SKILL.md') onFile(item);
+        } catch { /* inaccessible links are reported through the root/package scan */ }
+      }
+    } finally { directory.closeSync(); }
   };
   visit(realRoot, new Set());
   return { inaccessible, duplicateDirectories, circularLinks };
@@ -100,8 +128,12 @@ function isProjectSpecificSource(path: string): boolean {
   return false;
 }
 
-export function parseManifest(file: string): { name: string; description: string } {
-  const text = readFileSync(file, 'utf8');
+export function parseManifest(file: string, scanBudget?: { bytesRead: number }): { name: string; description: string } {
+  const stat = lstatSync(file);
+  if (scanBudget && scanBudget.bytesRead + stat.size > PACKAGE_LIMITS.aggregateScanBytes) throw new Error('Aggregate scan byte limit exceeded.');
+  const bytes = readBounded(file, PACKAGE_LIMITS.manifestBytes, stat);
+  if (scanBudget) scanBudget.bytesRead += bytes.byteLength;
+  const text = bytes.toString('utf8');
   const match = text.match(/^---\s*\r?\n([\s\S]*?)\r?\n---(?:\s*\r?\n|$)/);
   if (!match) throw new Error('SKILL.md must start with YAML frontmatter.');
   const doc = parseDocument(match[1] ?? '', { uniqueKeys: true });
@@ -115,34 +147,57 @@ export function parseManifest(file: string): { name: string; description: string
   return { name, description };
 }
 
-function packageFiles(skillDir: string): { files: SkillFile[]; secret: boolean } {
+function packageFiles(skillDir: string, totalByteLimit = PACKAGE_LIMITS.totalBytes, scanBudget?: { bytesRead: number }): { files: SkillFile[]; secret: boolean } {
   const realRoot = realpathSync(skillDir);
   const found: SkillFile[] = [];
   let secret = false;
+  let bytesRead = 0;
+  let entries = 0;
   const visit = (dir: string, active: Set<string>): void => {
+    if (active.size > PACKAGE_LIMITS.depth) throw new Error('Package directory depth limit exceeded.');
     const physical = realpathSync(dir);
     if (active.has(physical)) return;
     const relDir = relative(realRoot, physical);
     if (relDir === '..' || relDir.startsWith(`..${sep}`)) { secret = true; return; }
     const nextActive = new Set(active).add(physical);
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const item = join(dir, entry.name);
-      const rel = relative(skillDir, item).split(sep).join('/');
-      if (entry.isDirectory() && omittedDirectory.has(entry.name)) continue;
-      if (sensitivePath.test(rel)) { secret = true; continue; }
-      try {
-        const stat = entry.isSymbolicLink() ? statSync(item) : undefined;
-        if (entry.isDirectory() || stat?.isDirectory()) visit(item, nextActive);
-        else if (entry.isFile() || stat?.isFile()) {
-          const physicalFile = realpathSync(item);
-          const fileRel = relative(realRoot, physicalFile);
-          if (fileRel === '..' || fileRel.startsWith(`..${sep}`)) { secret = true; continue; }
-          const content = readFileSync(item);
-          if (sensitiveContent.test(content.toString('utf8'))) { secret = true; continue; }
-          found.push({ path: rel, sha256: hash(content), size: content.byteLength });
+    const directory = opendirSync(dir);
+    try {
+      for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
+        if (++entries > PACKAGE_LIMITS.entries) throw new Error('Package entry count limit exceeded.');
+        const item = join(dir, entry.name);
+        const rel = relative(skillDir, item).split(sep).join('/');
+        if (entry.isDirectory() && omittedDirectory.has(entry.name)) continue;
+        if (rel.length > PACKAGE_LIMITS.pathLength) throw new Error('Package path length limit exceeded.');
+        if (sensitivePath.test(rel)) { secret = true; continue; }
+        if (!entry.isDirectory() && !entry.isFile() && !entry.isSymbolicLink()) throw new Error(`Special file excluded from package: ${rel}`);
+        try {
+          if (entry.isSymbolicLink()) { secret = true; continue; }
+          if (entry.isDirectory()) visit(item, nextActive);
+          else if (entry.isFile()) {
+            const physicalFile = realpathSync(item);
+            const fileRel = relative(realRoot, physicalFile);
+            if (fileRel === '..' || fileRel.startsWith(`..${sep}`)) { secret = true; continue; }
+            const stat = lstatSync(item);
+            if (stat.size > PACKAGE_LIMITS.fileBytes || bytesRead + stat.size > totalByteLimit || (scanBudget && scanBudget.bytesRead + stat.size > PACKAGE_LIMITS.aggregateScanBytes)) throw new Error('Package file or total byte limit exceeded.');
+            if (rel.length > PACKAGE_LIMITS.pathLength) throw new Error('Package path length limit exceeded.');
+            if (found.length >= PACKAGE_LIMITS.files) throw new Error('Package file count limit exceeded.');
+            const content = readBounded(item, PACKAGE_LIMITS.fileBytes, stat);
+            bytesRead += content.byteLength;
+            if (scanBudget) scanBudget.bytesRead += content.byteLength;
+            if (content.includes(0)) throw new Error(`Binary file excluded from package: ${rel}`);
+            let text: string;
+            try { text = new TextDecoder('utf-8', { fatal: true }).decode(content); }
+            catch { throw new Error(`Malformed UTF-8 excluded from package: ${rel}`); }
+            if (sensitiveContent.test(text)) { secret = true; continue; }
+            const mode = stat.mode & 0o111 ? 1 : 0;
+            found.push({ path: rel, sha256: hash(content), size: content.byteLength, mode, classification: /\.(?:sh|bash|zsh|fish|py|pyw|js|mjs|cjs|ts|tsx|jsx|rb|pl|php|ps1|bat|cmd|exe|bin|jar)$/i.test(rel) || Boolean(mode & 0o111) ? 'executable' : 'text' });
+          }
+        } catch (error) {
+          if (error instanceof Error && /limit exceeded|ingestion limit|changed while it was being read|Malformed UTF-8|Special file excluded/.test(error.message)) throw error;
+          secret = true;
         }
-      } catch { secret = true; }
-    }
+      }
+    } finally { directory.closeSync(); }
   };
   visit(skillDir, new Set());
   found.sort((a, b) => a.path.localeCompare(b.path));
@@ -158,10 +213,53 @@ export function parseGitSource(source: string): { repository: string; branch?: s
   return /^(?:https:\/\/|ssh:\/\/|git@)/i.test(source) && source.endsWith('.git') ? { repository: source } : undefined;
 }
 
+function temporaryBytes(root: string, limit: number): number {
+  const pending = [root];
+  let bytes = 0, entries = 0;
+  while (pending.length) {
+    const directory = pending.pop()!;
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (++entries > PACKAGE_LIMITS.scanEntries) return limit + 1;
+      const path = join(directory, entry.name);
+      const stat = lstatSync(path);
+      if (stat.isDirectory()) pending.push(path);
+      else if (stat.isFile()) { bytes += stat.size; if (bytes > limit) return bytes; }
+    }
+  }
+  return bytes;
+}
+
+function boundedGit(args: string[], temporaryRoot: string, timeoutMs: number): Promise<void> {
+  const maxBytes = 25_000_000;
+  return new Promise((resolvePromise, rejectPromise) => {
+    const gitConfig = join(tmpdir(), `skill-manager-git-${randomUUID()}.config`);
+    writeFileSync(gitConfig, '', { mode: 0o600, flag: 'w' });
+    const child = spawn('git', args, { stdio: 'ignore', env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: gitConfig } });
+    let settled = false;
+    const finish = (error?: Error): void => {
+      if (settled) return;
+      settled = true;
+      clearInterval(guard);
+      clearTimeout(timeout);
+      rmSync(gitConfig, { force: true });
+      if (error) rejectPromise(error); else resolvePromise();
+    };
+    const guard = setInterval(() => {
+      try { if (temporaryBytes(temporaryRoot, maxBytes) > maxBytes) { child.kill('SIGKILL'); finish(new Error('Git source exceeds the 25 MB temporary-storage limit.')); } }
+      catch (error) { child.kill('SIGKILL'); finish(error instanceof Error ? error : new Error('Unable to enforce Git temporary-storage limit.')); }
+    }, 100);
+    const timeout = setTimeout(() => { child.kill('SIGKILL'); finish(new Error('Git source operation timed out.')); }, timeoutMs);
+    child.on('error', error => finish(error));
+    child.on('close', code => finish(code === 0 ? undefined : new Error(`Git source operation failed (exit ${code ?? 'unknown'}).`)));
+  });
+}
+
 export function packageMatches(path: string, expected: SkillFile[], sha256: string): boolean {
   try {
     const current = packageFiles(path);
-    return !current.secret && JSON.stringify(current.files) === JSON.stringify(expected) && hash(current.files.map(file => `${file.path}\0${file.sha256}\0${file.size}`).join('\n')) === sha256;
+    const version = expected.some(file => file.mode !== undefined) ? 2 : 1;
+    const matches = version === 2 ? JSON.stringify(current.files) === JSON.stringify(expected) : current.files.length === expected.length && current.files.every((file, index) => file.path === expected[index]?.path && file.sha256 === expected[index]?.sha256 && file.size === expected[index]?.size);
+    return !current.secret && matches && packageHash(current.files, version) === sha256;
   } catch { return false; }
 }
 
@@ -174,6 +272,8 @@ export function scanSkills(cwd = process.cwd(), rootOverrides?: { path: string; 
   const inaccessible: string[] = [];
   let duplicateDirectories = 0;
   let circularLinks = 0;
+  const scanBudget = { started: Date.now(), entries: 0 };
+  const scanReadBudget = { bytesRead: 0 };
   const physicalSkills = new Set<string>();
   for (const root of roots) {
     if (!exists(root.path)) continue;
@@ -185,10 +285,12 @@ export function scanSkills(cwd = process.cwd(), rootOverrides?: { path: string; 
       const skillDir = dirname(file);
       const errors: string[] = [];
       let details = { name: basename(skillDir), description: '' };
-      try { details = parseManifest(file); } catch (error) { errors.push(error instanceof Error ? error.message : 'Invalid manifest.'); }
+      try { details = parseManifest(file, scanReadBudget); } catch (error) { errors.push(error instanceof Error ? error.message : 'Invalid manifest.'); }
       if (details.name === 'skill-manager') return;
-      const packageInfo = packageFiles(skillDir);
-      if (packageInfo.secret) errors.push('Package contains a credential-like file or secret pattern; excluded from import.');
+      let packageInfo = { files: [] as SkillFile[], secret: false };
+      try { packageInfo = packageFiles(skillDir, PACKAGE_LIMITS.totalBytes, scanReadBudget); }
+      catch (error) { errors.push(error instanceof Error ? error.message : 'Package exceeds ingestion limits or contains unsupported files.'); }
+      if (packageInfo.secret) errors.push('Package contains a credential-like file, link, or secret pattern; excluded from import.');
       const reviewReasons = ['Human review required before synchronising this imported package.'];
       if (isProjectSpecificSource(skillDir)) reviewReasons.push('Project-specific source location.');
       skills.push({
@@ -196,13 +298,13 @@ export function scanSkills(cwd = process.cwd(), rootOverrides?: { path: string; 
         rootPath: root.path,
         harness: root.harness,
         ...details,
-        sha256: hash(packageInfo.files.map(file => `${file.path}\0${file.sha256}\0${file.size}`).join('\n')),
+        sha256: packageHash(packageInfo.files, 2),
         files: packageInfo.files,
         valid: errors.length === 0,
         errors,
         reviewReasons
       });
-    }, exclusions);
+    }, exclusions, scanBudget);
     inaccessible.push(...traversal.inaccessible);
     duplicateDirectories += traversal.duplicateDirectories;
     circularLinks += traversal.circularLinks;
@@ -216,13 +318,15 @@ export function scanSkills(cwd = process.cwd(), rootOverrides?: { path: string; 
 function exists(path: string): boolean { try { statSync(path); return true; } catch { return false; } }
 
 export function importSkills(scan = scanSkills(), home = dataHome()): { discovered: number; imported: number; duplicated: number; excluded: number; failed: number; skills: SkillRecord[] } {
+  const indexExisted = existsSync(join(home, 'index.sqlite'));
   const registry = readRegistry(home);
   const byHash = new Map(registry.skills.map(skill => [skill.sha256, skill]));
   let imported = 0;
   let duplicated = 0;
   let excluded = 0;
   let failed = 0;
-  const newlyIndexed: SkillRecord[] = [];
+  const transactionId = `transaction-${randomUUID()}`;
+  const packageMoves: { staged: string; target: string }[] = [];
   const scannedHashes = new Set<string>();
   for (const item of scan.skills) {
     if (!item.valid) { excluded++; continue; }
@@ -240,11 +344,11 @@ export function importSkills(scan = scanSkills(), home = dataHome()): { discover
       }
       const id = `${item.name}--${item.sha256.slice(0, 16)}`;
       const record: SkillRecord = {
-        id, name: item.name, description: item.description, sha256: item.sha256, files: item.files,
+        id, name: item.name, description: item.description, sha256: item.sha256, packageFormatVersion: 2, files: item.files,
         sources: [{ path: item.path, ...(item.harness === 'Git install' ? {} : { rootPath: item.rootPath }), harness: item.harness, firstSeen: new Date().toISOString() }],
         reviewRequired: true, reviewReasons: item.reviewReasons, runtimeTrust: 'untrusted', importedAt: new Date().toISOString()
       };
-      const destination = join(home, 'library', id, item.name);
+      const destination = join(home, 'transactions', transactionId, id, item.name);
       mkdirSync(destination, { recursive: true, mode: 0o700 });
       const sourceRoot = realpathSync(item.path);
       for (const file of item.files) {
@@ -256,19 +360,19 @@ export function importSkills(scan = scanSkills(), home = dataHome()): { discover
         mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
         copyFileSync(sourceFile, target);
       }
-      if (hash(packageFiles(destination).files.map(file => `${file.path}\0${file.sha256}\0${file.size}`).join('\n')) !== item.sha256) throw new Error('Copied skill package hash does not match source.');
+      if (packageHash(packageFiles(destination).files, 2) !== item.sha256) throw new Error('Copied skill package hash does not match source.');
+      packageMoves.push({ staged: `transactions/${transactionId}/${id}/${item.name}`, target: `library/${id}/${item.name}` });
       registry.skills.push(record);
       byHash.set(item.sha256, record);
-      newlyIndexed.push(record);
       imported++;
     } catch {
       failed++;
-      rmSync(join(home, 'library', `${item.name}--${item.sha256.slice(0, 16)}`), { recursive: true, force: true });
+      rmSync(join(home, 'transactions', transactionId, `${item.name}--${item.sha256.slice(0, 16)}`), { recursive: true, force: true });
     }
   }
   registry.skills.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
-  writeRegistry(registry, home);
-  indexSkills(newlyIndexed, home);
+  writeRegistry(registry, home, undefined, packageMoves.length ? { id: transactionId, moves: packageMoves } : undefined);
+  if (!indexExisted) rebuildIndex(home);
   return { discovered: scan.skills.length, imported, duplicated, excluded, failed, skills: registry.skills };
 }
 
@@ -276,9 +380,11 @@ function verifySkillPackage(skill: SkillRecord, home: string): { skill: SkillRec
   const id = skill.id;
   const path = join(home, 'library', skill.id, skill.name);
   const current = packageFiles(path);
-  if (current.secret || JSON.stringify(current.files) !== JSON.stringify(skill.files) || hash(current.files.map(file => `${file.path}\0${file.sha256}\0${file.size}`).join('\n')) !== skill.sha256) throw new Error(`Skill package integrity check failed: ${id}`);
+  const version = skill.packageFormatVersion === 2 ? 2 : 1;
+  const filesMatch = version === 2 ? JSON.stringify(current.files) === JSON.stringify(skill.files) : current.files.length === skill.files.length && current.files.every((file, index) => file.path === skill.files[index]?.path && file.sha256 === skill.files[index]?.sha256 && file.size === skill.files[index]?.size);
+  if (current.secret || !filesMatch || packageHash(current.files, version) !== skill.sha256) throw new Error(`Skill package integrity check failed: ${id}`);
   const manifest = skill.files.find(file => file.path === 'SKILL.md')!;
-  const bytes = readFileSync(join(path, manifest.path));
+  const bytes = readBounded(join(path, manifest.path), PACKAGE_LIMITS.manifestBytes);
   if (bytes.byteLength !== manifest.size || hash(bytes) !== manifest.sha256) throw new Error(`Skill package integrity check failed: ${id}`);
   return { skill, path, content: bytes.toString('utf8'), resources: skill.files.filter(file => file.path !== 'SKILL.md').map(file => file.path) };
 }
@@ -425,7 +531,14 @@ export function trustedSkill(id: string, home = dataHome()): ReturnType<typeof g
 
 export function trustedSkillResourcePaths(skill: ReturnType<typeof trustedSkill>, home = dataHome()): string[] {
   const permissions = skillPermissions(skill.skill, home);
-  return permissions.supportingResources ? skill.resources.filter(path => permissions.executableResources || !isExecutableResource(path, skill.path)) : [];
+  return skill.resources.filter(path => resourceAuthorized(skill, path, permissions.supportingResources, permissions.executableResources));
+}
+
+function resourceAuthorized(skill: ReturnType<typeof trustedSkill>, path: string, supporting: boolean, executable: boolean): boolean {
+  if (!supporting || !skill.resources.includes(path)) return false;
+  const metadata = skill.skill.files.find(file => file.path === path);
+  const isExecutable = metadata?.classification === 'executable' || isExecutableResource(path, skill.path);
+  return !isExecutable || skill.skill.packageFormatVersion === 2 && executable;
 }
 
 export function loadTrustedSkill(id: string, home = dataHome()): { formatVersion: 1; id: string; name: string; instructions: string; resourcePaths: string[] } {
@@ -439,11 +552,14 @@ export function readTrustedSkillResource(id: string, path: string, home = dataHo
   const target = resolve(skill.path, path);
   if (!target.startsWith(`${resolve(skill.path)}${sep}`)) throw new Error('Resource path escapes the package.');
   const permissions = skillPermissions(skill.skill, home);
-  if (!permissions.supportingResources || (isExecutableResource(path, skill.path) && !permissions.executableResources)) throw new Error('Resource access is not approved for this package.');
-  const bytes = readFileSync(target);
   const metadata = skill.skill.files.find(file => file.path === path);
+  if (!resourceAuthorized(skill, path, permissions.supportingResources, permissions.executableResources)) throw new Error('Resource access is not approved for this package.');
+  if (lstatSync(target).isSymbolicLink() || !realpathSync(target).startsWith(`${realpathSync(skill.path)}${sep}`)) throw new Error('Resource path changed or escaped the package.');
+  const resourceStat = lstatSync(target);
+  const bytes = readBounded(target, PACKAGE_LIMITS.fileBytes, resourceStat);
   if (!metadata || bytes.byteLength !== metadata.size || hash(bytes) !== metadata.sha256) throw new Error('Resource integrity check failed.');
-  return bytes.toString('utf8');
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+  catch { throw new Error('Resource is not valid UTF-8 text.'); }
 }
 
 export function registryCounts(registry = readRegistry(), home = dataHome()): Record<string, number> {
@@ -481,9 +597,9 @@ async function withScannedSource<T>(source: string, consume: (scan: ScanResult) 
       const packagePath = parsed.path;
       if (packagePath?.split('/').some(part => !part || part === '.' || part === '..')) throw new Error('Remote skill subdirectory is not a safe relative path.');
       const sparse = Boolean(packagePath);
-      execFileSync('git', ['clone', '--depth', '1', ...(sparse ? ['--filter=blob:none', '--sparse'] : []), ...(branch ? ['--branch', branch] : []), parsed.repository, temporary], { stdio: 'ignore', timeout: 120_000 });
+      await boundedGit(['clone', '--depth', '1', ...(sparse ? ['--filter=blob:none', '--sparse'] : []), ...(branch ? ['--branch', branch] : []), parsed.repository, temporary], temporary, 120_000);
       if (packagePath) {
-        execFileSync('git', ['-C', temporary, 'sparse-checkout', 'set', packagePath], { stdio: 'ignore', timeout: 30_000 });
+        await boundedGit(['-C', temporary, 'sparse-checkout', 'set', packagePath], temporary, 30_000);
         root = join(temporary, packagePath);
         const relativeRoot = relative(temporary, root);
         if (relativeRoot === '..' || relativeRoot.startsWith(`..${sep}`)) throw new Error('GitHub skill subdirectory escapes the temporary clone.');

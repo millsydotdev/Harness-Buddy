@@ -1,11 +1,49 @@
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { dirname, isAbsolute, join } from 'node:path';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import type { CapabilityKind, Registry, SkillPermissions, SkillRecord, TrustPolicy } from './types.js';
 
 const capabilityKinds: CapabilityKind[] = ['tool', 'mcp', 'prompt-command', 'shell-command', 'agent', 'subagent', 'plugin', 'hook'];
 const registrySnapshots = new WeakMap<Registry, { home: string; revision: string | null }>();
+const transactionFile = (home: string): string => join(home, 'registry-transaction.json');
+const publishingHomes = new Set<string>();
+
+function recoverRegistryTransaction(home: string): void {
+  if (publishingHomes.has(home)) return;
+  const journal = transactionFile(home);
+  if (!existsSync(journal)) return;
+  const lock = new DatabaseSync(join(home, 'registry-lock.sqlite'));
+  let committed = false;
+  try {
+    lock.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE;');
+    if (!existsSync(journal)) { lock.exec('COMMIT;'); committed = true; return; }
+    const entry = JSON.parse(readFileSync(journal, 'utf8')) as { id: string; before: string | null; after: string; moves?: { staged: string; target: string }[] };
+    if (!/^transaction-[a-f0-9-]{36}$/.test(entry.id) || !Array.isArray(entry.moves ?? []) || (entry.moves ?? []).some(move => !move || move.staged.includes('\\') || move.target.includes('\\') || !move.staged.startsWith(`transactions/${entry.id}/`) || !move.target.startsWith('library/') || [...move.staged.split('/'), ...move.target.split('/')].some(part => !part || part === '.' || part === '..'))) throw new Error('Invalid registry transaction journal.');
+    const target = join(home, 'registry.json');
+    const current = existsSync(target) ? readFileSync(target, 'utf8') : null;
+    if (current !== entry.after && current !== entry.before) throw new Error('Registry transaction encountered an unrelated registry revision; recovery stopped.');
+    const commitDecision = current === entry.after;
+    const selected = commitDecision ? entry.after : entry.before;
+    for (const move of entry.moves ?? []) {
+      const staged = join(home, move.staged);
+      const destination = join(home, move.target);
+      if (relative(home, staged).startsWith(`..${sep}`) || relative(home, destination).startsWith(`..${sep}`)) throw new Error('Registry transaction path escapes the private data home.');
+      if (commitDecision) {
+        if (existsSync(staged) && !existsSync(destination)) { mkdirSync(dirname(destination), { recursive: true, mode: 0o700 }); renameSync(staged, destination); }
+        if (!existsSync(destination)) throw new Error('Committed package transaction is missing a staged package.');
+      } else if (!existsSync(staged) && existsSync(destination)) rmSync(destination, { recursive: true, force: true });
+    }
+    const temporary = `${target}.${process.pid}.recovery.tmp`;
+    if (selected === null) rmSync(target, { force: true });
+    else { writeFileSync(temporary, selected, { mode: 0o600 }); renameSync(temporary, target); }
+    rmSync(journal, { force: true });
+    rmSync(join(home, 'transactions', entry.id), { recursive: true, force: true });
+    lock.exec('COMMIT;');
+    committed = true;
+  } finally { if (!committed) { try { lock.exec('ROLLBACK;'); } catch { /* Preserve recovery failure. */ } } lock.close(); }
+  rebuildIndex(home);
+}
 
 function validTrustPreferences(policy: TrustPolicy): boolean {
   const validId = (id: unknown): boolean => typeof id === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id);
@@ -28,6 +66,7 @@ export function estimateTokens(text: string): number {
 }
 
 export function readRegistry(home = dataHome()): Registry {
+  recoverRegistryTransaction(home);
   const revisionBefore = currentRegistryRevision(home);
   try {
     const value: unknown = JSON.parse(readFileSync(join(home, 'registry.json'), 'utf8'));
@@ -52,8 +91,10 @@ export function readRegistry(home = dataHome()): Registry {
         const paths = new Set<string>();
         for (const file of skill.files) {
           if (typeof file.path !== 'string' || isAbsolute(file.path) || file.path.includes('\\') || file.path.split('/').some(part => !part || part === '.' || part === '..') || typeof file.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(file.sha256) || !Number.isSafeInteger(file.size) || file.size < 0 || paths.has(file.path)) throw new Error('Unsafe or duplicate skill file path or metadata in registry.');
+          if ((file.mode !== undefined && ![0, 1].includes(file.mode)) || (file.classification !== undefined && !['text', 'executable'].includes(file.classification))) throw new Error('Invalid hash-bound skill file classification.');
           paths.add(file.path);
         }
+        if (skill.packageFormatVersion !== undefined && (skill.packageFormatVersion !== 2 || skill.files.some(file => file.mode === undefined || file.classification === undefined))) throw new Error('Invalid skill package format metadata.');
         if (!skill.files.some(file => file.path === 'SKILL.md')) throw new Error('Registry record has no SKILL.md package file.');
         for (const source of skill.sources) if (typeof source.path !== 'string' || typeof source.harness !== 'string' || typeof source.firstSeen !== 'string' || (source.rootPath !== undefined && (typeof source.rootPath !== 'string' || !isAbsolute(source.rootPath)))) throw new Error('Invalid skill provenance record.');
       }
@@ -79,7 +120,7 @@ export function readRegistry(home = dataHome()): Registry {
   return empty;
 }
 
-export function writeRegistry(registry: Registry, home = dataHome(), expectedRevision?: string | null): void {
+export function writeRegistry(registry: Registry, home = dataHome(), expectedRevision?: string | null, packageTransaction?: { id: string; moves: { staged: string; target: string }[] }): void {
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const target = join(home, 'registry.json');
   const expected = expectedRevision === undefined
@@ -88,22 +129,40 @@ export function writeRegistry(registry: Registry, home = dataHome(), expectedRev
   const lock = new DatabaseSync(join(home, 'registry-lock.sqlite'));
   let transaction = false;
   const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
+  const journal = transactionFile(home);
+  const journalTemp = `${journal}.${process.pid}.${randomUUID()}.tmp`;
   try {
     lock.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE;');
     transaction = true;
     if (currentRegistryRevision(home) !== expected) throw new Error('Registry changed during this operation; retry against the latest revision.');
-    writeFileSync(temporary, `${JSON.stringify(registry, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+    const before = existsSync(target) ? readFileSync(target, 'utf8') : null;
+    const after = `${JSON.stringify(registry, null, 2)}\n`;
+    const transactionId = packageTransaction?.id ?? `transaction-${randomUUID()}`;
+    const moves = packageTransaction?.moves ?? [];
+    if (!/^transaction-[a-f0-9-]{36}$/.test(transactionId)) throw new Error('Invalid package transaction ID.');
+    for (const move of moves) {
+      if (move.staged.includes('\\') || move.target.includes('\\') || !move.staged.startsWith(`transactions/${transactionId}/`) || !move.target.startsWith('library/') || [...move.staged.split('/'), ...move.target.split('/')].some(part => !part || part === '.' || part === '..') || !existsSync(join(home, move.staged)) || existsSync(join(home, move.target))) throw new Error('Invalid or conflicting staged package transaction.');
+    }
+    writeFileSync(journalTemp, JSON.stringify({ id: transactionId, before, after, moves }), { mode: 0o600, flag: 'wx' });
+    renameSync(journalTemp, journal);
+    for (const move of moves) { const destination = join(home, move.target); mkdirSync(dirname(destination), { recursive: true, mode: 0o700 }); renameSync(join(home, move.staged), destination); }
+    writeFileSync(temporary, after, { mode: 0o600, flag: 'wx' });
     renameSync(temporary, target);
     const signature = fileSignature(target);
     registrySnapshots.set(registry, { home, revision: signature });
-    syncRegistryIndex(registry, home, signature);
+    publishingHomes.add(home);
+    try { syncRegistryIndex(registry, home, signature); } finally { publishingHomes.delete(home); }
+    rmSync(journal, { force: true });
+    rmSync(join(home, 'transactions', transactionId), { recursive: true, force: true });
     lock.exec('COMMIT;');
     transaction = false;
   } catch (error) {
     if (transaction) { try { lock.exec('ROLLBACK;'); } catch { /* Preserve the original write error. */ } }
+    // The registry snapshot is authoritative; a stale derived FTS index is rebuilt on the next read.
     throw error;
   } finally {
     rmSync(temporary, { force: true });
+    rmSync(journalTemp, { force: true });
     lock.close();
   }
 }
@@ -165,7 +224,7 @@ function syncRegistryIndex(registry: Registry, home: string, signature: string):
     db.exec('BEGIN IMMEDIATE;');
     if (registrySignature(home) !== signature) { db.exec('ROLLBACK;'); return; }
     const state = updateIndexMetadata(db, registry, signature, home);
-    rebuild = state.updated !== state.indexed || state.indexed > registry.skills.length;
+    rebuild = state.updated !== registry.skills.length || state.indexed !== registry.skills.length;
     if (registrySignature(home) !== signature) { db.exec('ROLLBACK;'); rebuild = false; }
     else if (rebuild) db.exec('ROLLBACK;');
     else db.exec('COMMIT;');

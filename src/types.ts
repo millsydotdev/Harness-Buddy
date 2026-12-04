@@ -1,4 +1,4 @@
-export type SkillFile = { path: string; sha256: string; size: number };
+export type SkillFile = { path: string; sha256: string; size: number; mode?: number; classification?: 'text' | 'executable' };
 
 export type SkillRecord = {
   id: string;
@@ -6,6 +6,7 @@ export type SkillRecord = {
   description: string;
   sha256: string;
   files: SkillFile[];
+  packageFormatVersion?: 2;
   sources: { path: string; rootPath?: string; harness: string; firstSeen: string }[];
   reviewRequired: boolean;
   reviewReasons: string[];

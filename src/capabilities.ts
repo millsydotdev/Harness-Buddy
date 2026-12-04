@@ -13,7 +13,7 @@ const sensitiveContent = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?
 
 type CapabilityOptions = { name?: string; description?: string; home?: string };
 
-function packageFiles(root: string): { files: SkillFile[]; contents: Map<string, Buffer>; sha256: string } {
+function packageFiles(root: string, formatVersion?: 2): { files: SkillFile[]; contents: Map<string, Buffer>; sha256: string } {
   const physicalRoot = realpathSync(root);
   const rows: SkillFile[] = [];
   const contents = new Map<string, Buffer>();
@@ -29,14 +29,16 @@ function packageFiles(root: string): { files: SkillFile[]; contents: Map<string,
       const bytes = readFileSync(path);
       if (sensitiveContent.test(bytes.toString('utf8'))) throw new Error(`Credential-like content excluded from capability package: ${rel}`);
       const sha256 = createHash('sha256').update(bytes).digest('hex');
-      rows.push({ path: rel, sha256, size: bytes.byteLength });
+      const mode = lstatSync(path).mode & 0o111 ? 1 : 0;
+      const classification = /\.(?:sh|bash|zsh|fish|py|pyw|js|mjs|cjs|ts|tsx|jsx|rb|pl|php|ps1|bat|cmd|exe|bin|jar)$/i.test(rel) || mode ? 'executable' : 'text';
+      rows.push({ path: rel, sha256, size: bytes.byteLength, ...(formatVersion === 2 ? { mode, classification } : {}) });
       contents.set(rel, bytes);
     }
   };
   visit(physicalRoot);
   if (!rows.length) throw new Error('Capability package is empty.');
   rows.sort((a, b) => a.path.localeCompare(b.path));
-  const sha256 = createHash('sha256').update(rows.map(file => `${file.path}\0${file.sha256}\0${file.size}`).join('\n')).digest('hex');
+  const sha256 = createHash('sha256').update(rows.map(file => formatVersion === 2 ? `${file.path}\0${file.sha256}\0${file.size}\0${file.mode}\0${file.classification}` : `${file.path}\0${file.sha256}\0${file.size}`).join('\n')).digest('hex');
   return { files: rows, contents, sha256 };
 }
 
@@ -173,7 +175,7 @@ function readJsonObject(path: string): Record<string, unknown> {
   return record(JSON.parse(readFileSync(path, 'utf8')) as unknown, 'harness');
 }
 
-function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness, homeDir: string, packageRoot: string): { path: string; content: Buffer }[] {
+function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness, homeDir: string, packageRoot: string): { path: string; content: Buffer; mode?: number }[] {
   if (capability.kind === 'plugin' && harness === 'claude') {
     const manifestPath = join(packageRoot, '.claude-plugin', 'plugin.json');
     if (!existsSync(manifestPath)) throw new Error('Claude plugin packages require .claude-plugin/plugin.json.');
@@ -188,7 +190,7 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
   }
   if (capability.kind !== 'mcp' && capability.kind !== 'hook') {
     return capability.files.map(file => {
-      if (capability.kind === 'skill') return { path: join(capability.name, file.path), content: readFileSync(join(packageRoot, file.path)) };
+      if (capability.kind === 'skill') return { path: join(capability.name, file.path), content: readFileSync(join(packageRoot, file.path)), ...(file.mode === undefined ? {} : { mode: file.mode }) };
       if (capability.kind === 'tool') {
         if (harness !== 'opencode' || capability.files.length !== 1 || !/\.(?:ts|js)$/i.test(file.path)) throw new Error('OpenCode tool wiring requires one TypeScript or JavaScript tool module.');
         const extension = file.path.slice(file.path.lastIndexOf('.')).toLowerCase();
@@ -322,7 +324,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
     for (const payload of payloads) {
       const destination = join(target, payload.path);
       mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
-      writeFileSync(destination, payload.content, { mode: 0o600 });
+      writeFileSync(destination, payload.content, { mode: payload.mode ? 0o700 : 0o600 });
     }
   } catch (error) {
     restoreWiring(transaction, home, resolve(homeDir));
@@ -337,7 +339,7 @@ export function nativeSkillLinked(id: string, harness: NativeHarness, homeDir = 
   if (!skill || !target || skill.runtimeTrust !== 'trusted' || skill.trustHash !== skill.sha256 || !skillPermissions(skill, home).instructionLoading) return false;
   try {
     const verified = getSkill(id, home).skill;
-    const actual = packageFiles(join(target, verified.name));
+    const actual = packageFiles(join(target, verified.name), verified.packageFormatVersion);
     return actual.sha256 === verified.sha256 && JSON.stringify(actual.files) === JSON.stringify(verified.files);
   } catch { return false; }
 }

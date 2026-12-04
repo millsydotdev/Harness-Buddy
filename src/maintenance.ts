@@ -25,7 +25,7 @@ function copyTree(source: string, target: string): void {
   }
   if (!stat.isFile()) throw new Error(`Backup refuses special files: ${source}`);
   mkdirSync(join(target, '..'), { recursive: true, mode: 0o700 });
-  writeFileSync(target, readFileSync(source), { mode: Number(stat.mode) & 0o600, flag: 'wx' });
+  writeFileSync(target, readFileSync(source), { mode: Number(stat.mode) & 0o111 ? 0o700 : 0o600, flag: 'wx' });
 }
 
 function listFiles(root: string): BackupFile[] {
@@ -68,16 +68,18 @@ function verifyFiles(payload: string, files: BackupFile[]): void {
 }
 
 function validatePackagePayload(payload: string, registry: Registry): void {
-  const checkPackage = (base: string, id: string, name: string, files: SkillFile[], expectedHash: string): void => {
-    const manifestHash = sha256([...files].sort((a, b) => a.path.localeCompare(b.path)).map(file => `${file.path}\0${file.sha256}\0${file.size}`).join('\n'));
+  const checkPackage = (base: string, id: string, name: string, files: SkillFile[], expectedHash: string, formatVersion?: 2): void => {
+    const manifestHash = sha256([...files].sort((a, b) => a.path.localeCompare(b.path)).map(file => formatVersion === 2 ? `${file.path}\0${file.sha256}\0${file.size}\0${file.mode}\0${file.classification}` : `${file.path}\0${file.sha256}\0${file.size}`).join('\n'));
     if (manifestHash !== expectedHash) throw new Error(`Package manifest hash does not match its registry hash: ${id}`);
     for (const file of files) {
       if (!validRelative(file.path) || !/^[a-f0-9]{64}$/.test(file.sha256) || !Number.isSafeInteger(file.size) || file.size < 0) throw new Error(`Invalid package manifest in backup: ${id}`);
       const bytes = readFileSync(join(payload, 'library', base, id, name, ...file.path.split('/')));
-      if (bytes.byteLength !== file.size || sha256(bytes) !== file.sha256) throw new Error(`Package integrity check failed in backup: ${id}/${file.path}`);
+      const path = join(payload, 'library', base, id, name, ...file.path.split('/'));
+      const mode = lstatSync(path).mode & 0o111 ? 1 : 0;
+      if (bytes.byteLength !== file.size || sha256(bytes) !== file.sha256 || (file.mode !== undefined && file.mode !== mode)) throw new Error(`Package integrity check failed in backup: ${id}/${file.path}`);
     }
   };
-  for (const skill of registry.skills) checkPackage('', skill.id, skill.name, skill.files, skill.sha256);
+  for (const skill of registry.skills) checkPackage('', skill.id, skill.name, skill.files, skill.sha256, skill.packageFormatVersion);
   for (const capability of registry.capabilities) checkPackage('capabilities', capability.id, capability.name, capability.files, capability.sha256);
 }
 

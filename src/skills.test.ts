@@ -189,9 +189,10 @@ test('bounds symlink traversal to the configured root and avoids cycles', () => 
   const scan = scanSkills(root, [{ path: root, harness: 'fixture' }]);
   assert.deepEqual(scan.skills.map(skill => skill.name), ['safe-skill']);
   assert.equal(scan.circularLinks, 1);
+  assert.equal(scan.skills[0]?.valid, false, 'packages containing links are excluded');
   const home = join(temp(), 'data');
   const result = importSkills(scan, home);
-  assert.equal(result.imported, 1);
+  assert.equal(result.imported, 0);
   assert.throws(() => getSkill('../../outside', home), /Invalid skill id/);
 });
 
@@ -217,6 +218,24 @@ test('CLI JSON output stays machine-readable', () => {
   const error = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'unknown', '--json'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home } });
   assert.equal(error.status, 1);
   assert.deepEqual(JSON.parse(error.stderr), { error: 'Unknown command: unknown' });
+});
+
+test('scan reports stay private by default and --no-report creates no project docs', () => {
+  const root = temp();
+  createSkill(root, 'report-fixture', 'report-fixture', 'A private report fixture.');
+  const project = temp();
+  const home = join(temp(), 'private-data');
+  const env = { ...process.env, HOME: join(temp(), 'empty-user'), SKILL_MANAGER_HOME: home, SKILL_MANAGER_SKILL_ROOTS: root };
+  const cli = join(process.cwd(), 'dist/cli.js');
+  const noReport = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', cli, 'scan', '--no-report', '--json'], { cwd: project, encoding: 'utf8', env });
+  assert.equal(noReport.status, 0, noReport.stderr);
+  assert.equal(JSON.parse(noReport.stdout).skills.length, 1);
+  assert.equal(existsSync(join(project, 'docs')), false);
+  const saved = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', cli, 'scan'], { cwd: project, encoding: 'utf8', env });
+  assert.equal(saved.status, 0, saved.stderr);
+  assert.match(saved.stdout, /reportDirectory/);
+  assert.equal(existsSync(join(home, 'reports', 'INVENTORY.md')), true);
+  assert.equal(existsSync(join(project, 'docs')), false);
 });
 
 test('explain reports an actionable resolver gap without granting trust', () => {
@@ -370,6 +389,98 @@ test('skill receipt sessions reject untracked reads and report gaps until every 
   const complete = sessions.status(testSessionId) as { allReadsComplete: boolean; reads: { calls: number; complete: boolean }[] };
   assert.equal(complete.allReadsComplete, true);
   assert.equal(complete.reads[0]?.calls, 3);
+  assert.equal((sessions.status(testSessionId, 0, 20, () => 'revoked') as { state: string }).state, 'revoked');
+  assert.equal((sessions.status(testSessionId, 0, 20, () => 'identity-changed') as { state: string }).state, 'identity-changed');
+});
+
+test('skill receipt sessions do not evict live sessions and expose explicit close state', () => {
+  const sessions = new SkillSessions();
+  for (let index = 0; index < 32; index++) sessions.start(undefined, `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`);
+  assert.throws(() => sessions.start(), /capacity reached/);
+  const first = '00000000-0000-4000-8000-000000000000';
+  assert.equal((sessions.status(first) as { state: string }).state, 'no-reads');
+  sessions.close(first);
+  assert.equal((sessions.status(first) as { state: string }).state, 'closed');
+  assert.doesNotThrow(() => sessions.start());
+  let now = 1_000;
+  const expiring = new SkillSessions(() => now);
+  const id = expiring.start().sessionId;
+  now += 30 * 60_000;
+  assert.equal((expiring.status(id) as { state: string }).state, 'expired');
+  assert.throws(() => expiring.require(id), /closed or expired/);
+});
+
+test('package ingestion rejects oversized resources with an explicit exclusion reason', () => {
+  const root = temp();
+  const dir = createSkill(root, 'bounded-skill', 'bounded-skill', 'A bounded ingestion fixture.');
+  writeFileSync(join(dir, 'large.txt'), Buffer.alloc(2 * 1024 * 1024 + 1, 65));
+  const scan = scanSkills(root, [{ path: root, harness: 'fixture' }]);
+  assert.equal(scan.skills[0]?.valid, false);
+  assert.match(scan.skills[0]?.errors.join(' ') ?? '', /file or total byte limit exceeded|ingestion limit/);
+});
+
+test('new package identity binds executable mode and keeps its read permission separate', () => {
+  const root = temp();
+  const dir = createSkill(root, 'mode-bound-skill', 'mode-bound-skill', 'A mode-bound package.', { 'references/run.txt': 'read as inert text' });
+  chmodSync(join(dir, 'references/run.txt'), 0o700);
+  const home = join(temp(), 'mode-bound-home');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  assert.equal(skill.packageFormatVersion, 2);
+  assert.equal(skill.files.find(file => file.path === 'references/run.txt')?.classification, 'executable');
+  trustSkill(skill.id, home);
+  setSkillPermission(skill.id, 'supportingResources', true, home);
+  assert.deepEqual(loadTrustedSkill(skill.id, home).resourcePaths, []);
+  setSkillPermission(skill.id, 'executableResources', true, home);
+  assert.deepEqual(loadTrustedSkill(skill.id, home).resourcePaths, ['references/run.txt']);
+  chmodSync(join(home, 'library', skill.id, skill.name, 'references/run.txt'), 0o600);
+  assert.throws(() => getSkill(skill.id, home), /integrity check failed/);
+});
+
+test('registry journal recovers a committed snapshot and rebuilds the derived index', () => {
+  const home = join(temp(), 'journal-recovery');
+  const base = { version: 3 as const, skills: [], capabilities: [] };
+  writeRegistry(base, home);
+  const before = readFileSync(join(home, 'registry.json'), 'utf8');
+  const next = `${JSON.stringify({ ...base, trustPolicy: { version: 1, skills: {} } }, null, 2)}\n`;
+  writeFileSync(join(home, 'registry-transaction.json'), JSON.stringify({ id: `transaction-${'d'.repeat(8)}-${'e'.repeat(4)}-${'4'.repeat(4)}-${'8'.repeat(4)}-${'f'.repeat(12)}`, before, after: next, moves: [] }), { mode: 0o600 });
+  writeFileSync(join(home, 'registry.json'), next, { mode: 0o600 });
+  assert.deepEqual(readRegistry(home).trustPolicy, { version: 1, skills: {} });
+  assert.equal(existsSync(join(home, 'registry-transaction.json')), false);
+  assert.deepEqual(searchIndex('nothing', 1, home), []);
+});
+
+test('registry journal rolls back moved package directories when publication stops before registry commit', () => {
+  const home = join(temp(), 'journal-package-rollback');
+  const base = { version: 3 as const, skills: [], capabilities: [] };
+  writeRegistry(base, home);
+  const before = readFileSync(join(home, 'registry.json'), 'utf8');
+  const after = `${JSON.stringify({ ...base, trustPolicy: { version: 1, skills: {} } }, null, 2)}\n`;
+  const id = `transaction-${'a'.repeat(8)}-${'b'.repeat(4)}-${'4'.repeat(4)}-${'8'.repeat(4)}-${'c'.repeat(12)}`;
+  const staged = `transactions/${id}/example/example`;
+  const target = 'library/example--1234567890abcdef/example';
+  mkdirSync(join(home, target), { recursive: true });
+  writeFileSync(join(home, target, 'partial'), 'partial');
+  writeFileSync(join(home, 'registry-transaction.json'), JSON.stringify({ id, before, after, moves: [{ staged, target }] }), { mode: 0o600 });
+  assert.deepEqual(readRegistry(home).trustPolicy, undefined);
+  assert.equal(existsSync(join(home, target)), false);
+});
+
+test('registry journal finishes staged package publication after the registry commit point', () => {
+  const home = join(temp(), 'journal-package-commit');
+  const base = { version: 3 as const, skills: [], capabilities: [] };
+  writeRegistry(base, home);
+  const before = readFileSync(join(home, 'registry.json'), 'utf8');
+  const after = `${JSON.stringify({ ...base, trustPolicy: { version: 1, skills: {} } }, null, 2)}\n`;
+  const id = `transaction-${'1'.repeat(8)}-${'2'.repeat(4)}-${'4'.repeat(4)}-${'8'.repeat(4)}-${'3'.repeat(12)}`;
+  const staged = `transactions/${id}/example/example`;
+  const target = 'library/example--1234567890abcdef/example';
+  mkdirSync(join(home, staged), { recursive: true });
+  writeFileSync(join(home, staged, 'SKILL.md'), 'complete');
+  writeFileSync(join(home, 'registry-transaction.json'), JSON.stringify({ id, before, after, moves: [{ staged, target }] }), { mode: 0o600 });
+  writeFileSync(join(home, 'registry.json'), after, { mode: 0o600 });
+  assert.deepEqual(readRegistry(home).trustPolicy, { version: 1, skills: {} });
+  assert.equal(existsSync(join(home, target, 'SKILL.md')), true);
+  assert.equal(existsSync(join(home, `transactions/${id}`)), false);
 });
 
 test('MCP stdio tools use runtime trust and keep supporting-resource access separate', () => {
@@ -383,7 +494,7 @@ test('MCP stdio tools use runtime trust and keep supporting-resource access sepa
     { jsonrpc: '2.0', id: 2, method: 'tools/list' },
     { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'skill_load_v1', arguments: { id: skill.id } } },
   ];
-  const run = (input: Record<string, unknown>[]) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], { encoding: 'utf8', input: `${withReceiptSession(input).map(message => JSON.stringify(message)).join('\n')}\n`, env: { ...process.env, SKILL_MANAGER_HOME: home } });
+  const run = (input: Record<string, unknown>[]) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], { encoding: 'utf8', input: `${withReceiptSession(input).map(message => JSON.stringify(message)).join('\n')}\n`, env: { ...process.env, SKILL_MANAGER_HOME: home } });
   const untrusted = run(messages);
   assert.equal(untrusted.status, 0, untrusted.stderr);
   const firstReplies = untrusted.stdout.trim().split('\n').map(line => JSON.parse(line) as { id: number; result?: { tools?: { name: string; inputSchema?: { required?: string[] } }[]; instructions?: string; isError?: boolean } });
@@ -456,7 +567,7 @@ test('MCP blocks every skill read until a receipt session exists', () => {
   const home = join(temp(), 'receipt-required-home');
   const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
   trustSkill(skill.id, home);
-  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], {
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], {
     encoding: 'utf8', input: [
       { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
       { jsonrpc: '2.0', method: 'notifications/initialized' },
@@ -479,7 +590,7 @@ test('MCP tool traces persist a case label and metadata without task or tool out
   const home = join(temp(), 'mcp-trace-data');
   const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
   trustSkill(skill.id, home);
-  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], {
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], {
     encoding: 'utf8',
     input: withReceiptSession([
       { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
@@ -514,7 +625,7 @@ test('MCP search exposes bounded trusted candidates for harness-side semantic se
     { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'skill_search', arguments: { query: 'metadata candidate' } } },
     { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'skill_search', arguments: { queries: ['metadata candidate', 'candidate 24'] } } }
   ];
-  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], { encoding: 'utf8', input: `${withReceiptSession(messages).map(message => JSON.stringify(message)).join('\n')}\n`, env: { ...process.env, SKILL_MANAGER_HOME: home } });
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], { encoding: 'utf8', input: `${withReceiptSession(messages).map(message => JSON.stringify(message)).join('\n')}\n`, env: { ...process.env, SKILL_MANAGER_HOME: home } });
   assert.equal(result.status, 0, result.stderr);
   const replies = result.stdout.trim().split('\n').map(line => JSON.parse(line) as {id:number;result?:{tools?:{name:string;description:string}[];content?:{text:string}[]}});
   const description = replies.find(reply => reply.id === 2)?.result?.tools?.find(tool => tool.name === 'skill_search')?.description ?? '';
@@ -531,7 +642,7 @@ test('MCP search exposes bounded trusted candidates for harness-side semantic se
 test('MCP exposes read-only harness state, capability state, and skill-use traces', () => {
   const home = join(temp(), 'mcp-observability-home');
   recordSkillToolTrace({ runId: '123e4567-e89b-12d3-a456-426614174000', harness: 'codex', tool: 'skill_resolve', skillIds: [], budgetUsedTokens: 100, budgetLimitTokens: 6000, success: true }, home);
-  const run = (messages: Record<string, unknown>[]) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], {
+  const run = (messages: Record<string, unknown>[]) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], {
     encoding: 'utf8', input: `${withReceiptSession(messages).map(message => JSON.stringify(message)).join('\n')}\n`, env: { ...process.env, SKILL_MANAGER_HOME: home }
   });
   const listedResult = run([
@@ -571,7 +682,7 @@ test('MCP receipts verify complete paged skill and resource delivery and project
   const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
   trustSkill(skill.id, home);
   setSkillPermission(skill.id, 'supportingResources', true, home);
-  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', join(process.cwd(), 'dist/cli.js'), 'mcp', 'serve'], {
+  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', join(process.cwd(), 'dist/cli.js'), 'mcp', 'serve', '--admin'], {
     cwd: temp(), env: { ...process.env, SKILL_MANAGER_HOME: home }, stdio: ['pipe', 'pipe', 'pipe']
   });
   const lines = createInterface({ input: child.stdout });
@@ -633,7 +744,7 @@ test('MCP pages large trusted skill packages without splitting Unicode or exceed
   const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
   trustSkill(skill.id, home);
   const call = (args: Record<string, unknown>) => {
-    const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], {
+    const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], {
       encoding: 'utf8', input: withReceiptSession([
         { jsonrpc:'2.0', id:1, method:'initialize', params:{protocolVersion:'2025-06-18'} },
         { jsonrpc:'2.0', method:'notifications/initialized' },
@@ -667,7 +778,7 @@ test('MCP pages large trusted skill packages without splitting Unicode or exceed
 
 test('MCP memory proposals stay pending and invisible to search', () => {
   const home = join(temp(), 'mcp-memory-home');
-  const call = (name: string, args: Record<string, string>, id: number) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], {
+  const call = (name: string, args: Record<string, string>, id: number) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], {
     encoding: 'utf8', input: `${JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18'}})}\n${JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})}\n${JSON.stringify({jsonrpc:'2.0',id,method:'tools/call',params:{name,arguments:args}})}\n`, env: { ...process.env, SKILL_MANAGER_HOME: home }
   });
   const proposal = call('memory_propose', {scope:'user',title:'Timezone preference',body:'The user prefers UTC.'}, 2);
@@ -680,7 +791,7 @@ test('MCP memory proposals stay pending and invisible to search', () => {
 
 test('MCP lets the harness create and review a skill without granting runtime trust', () => {
   const home = join(temp(), 'mcp-authored-skill-home');
-  const run = (calls: Record<string, unknown>[]) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], {
+  const run = (calls: Record<string, unknown>[]) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], {
     encoding: 'utf8', input: `${withReceiptSession([{jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18'}},{jsonrpc:'2.0',method:'notifications/initialized'},...calls]).map(call => JSON.stringify(call)).join('\n')}\n`, env: { ...process.env, SKILL_MANAGER_HOME: home }
   });
   const created = run([
@@ -749,7 +860,7 @@ test('MCP keeps legacy loads bounded and pages large permitted resources', () =>
     { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'skill_load', arguments: { id: skill.id } } },
     { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'skill_read_resource', arguments: { id: skill.id, path: 'references/large.md' } } }
   ]).map(message => JSON.stringify(message)).join('\n');
-  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], { encoding: 'utf8', input: `${input}\n`, env: { ...process.env, SKILL_MANAGER_HOME: home } });
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], { encoding: 'utf8', input: `${input}\n`, env: { ...process.env, SKILL_MANAGER_HOME: home } });
   assert.equal(result.status, 0, result.stderr);
   const replies = result.stdout.trim().split('\n').map(line => JSON.parse(line) as { id: number; result?: { isError?: boolean; content?: { text?: string }[] } });
   const legacy = replies.find(item => item.id === 2)?.result;
@@ -765,7 +876,7 @@ test('MCP keeps legacy loads bounded and pages large permitted resources', () =>
     { jsonrpc:'2.0', method:'notifications/initialized' },
     { jsonrpc:'2.0', id:4, method:'tools/call', params:{name:'skill_read_resource', arguments:{id:skill.id,path:'references/large.md',offset:first.nextOffset}} }
   ]).map(message => JSON.stringify(message)).join('\n') + '\n';
-  const nextResult = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], { encoding:'utf8', input:nextInput, env:{...process.env,SKILL_MANAGER_HOME:home} });
+  const nextResult = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], { encoding:'utf8', input:nextInput, env:{...process.env,SKILL_MANAGER_HOME:home} });
   assert.equal(nextResult.status, 0, nextResult.stderr);
   const last = JSON.parse(nextResult.stdout.trim().split('\n').at(-1)!) as {result:{content:{text:string}[];isError?:boolean}};
   assert.equal(last.result.isError, false);
@@ -785,7 +896,7 @@ test('MCP enforces per-call output budgets without exhausting long sessions and 
   const home = join(temp(), 'mcp-session-data');
   const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
   trustSkill(skill.id, home);
-  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], {
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], {
     encoding: 'utf8',
     input: withReceiptSession([
       { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
@@ -815,7 +926,7 @@ test('MCP rejects duplicate request IDs and caps concurrent workers', () => {
   const calls = [10, 10, ...Array.from({ length: 12 }, (_, index) => 11 + index)].map(id => ({
     jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'skill_load', arguments: { id: skill.id } }
   }));
-  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], {
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], {
     encoding: 'utf8',
     input: withReceiptSession([{ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }, { jsonrpc: '2.0', method: 'notifications/initialized' }, ...calls]).map(message => JSON.stringify(message)).join('\n') + '\n',
     env: { ...process.env, SKILL_MANAGER_HOME: home }
@@ -1070,7 +1181,7 @@ test('MCP skill evaluation dry-runs an untrusted draft without changing its trus
   createSkill(root, 'release-readiness', 'release-readiness', 'Review release readiness and deployments.');
   const home = join(temp(), 'mcp-draft-eval');
   const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
-  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], {
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], {
     encoding: 'utf8',
     input: `${JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18'}})}\n${JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})}\n${JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/call',params:{name:'skill_evaluate',arguments:{candidateId:skill.id,cases:[{task:'Check release readiness and deployment rollback plans.',expected:'release-readiness'}]}}})}\n`,
     env: { ...process.env, SKILL_MANAGER_HOME: home }
@@ -1118,8 +1229,10 @@ test('skill load exposes a versioned contract and only permitted resource paths'
   assert.equal(loaded.formatVersion, 1);
   assert.equal(loaded.id, skill.id);
   assert.deepEqual(loaded.resourcePaths, ['references/guide.md']);
+  assert.deepEqual(resolveSkills('instructions for contract testing', { home }).skills.find(item => item.id === skill.id)?.resourcePaths, ['references/guide.md']);
   setSkillPermission(skill.id, 'supportingResources', false, home);
   assert.deepEqual(loadTrustedSkill(skill.id, home).resourcePaths, []);
+  assert.deepEqual(resolveSkills('instructions for contract testing', { home }).skills.find(item => item.id === skill.id)?.resourcePaths, []);
 });
 
 test('harness-neutral skill-use evaluation checks loads, resource reads, and abstention from local traces', () => {
@@ -2348,7 +2461,7 @@ test('portable restoration verifies hashes, is idempotent, and preserves a damag
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, readFileSync(source));
   }
-  const portable = { id: skill.id, name: skill.name, description: skill.description, sha256: skill.sha256, files: skill.files };
+  const portable = { id: skill.id, name: skill.name, description: skill.description, sha256: skill.sha256, packageFormatVersion: 2 as const, files: skill.files };
   const home = join(temp(), 'restored-data');
   assert.throws(() => restorePortablePackage({ ...portable, description: '' }, repository, home), /Invalid portable capability entry/);
   assert.equal(restorePortablePackage(portable, repository, home), true);
@@ -2386,7 +2499,7 @@ test('pull retry registers a package whose files were restored before an earlier
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, readFileSync(source));
   }
-  const portable = { id: skill.id, name: skill.name, description: skill.description, sha256: skill.sha256, files: skill.files };
+  const portable = { id: skill.id, name: skill.name, description: skill.description, sha256: skill.sha256, packageFormatVersion: 2 as const, files: skill.files };
   const home = join(temp(), 'restored-data');
   assert.equal(restorePortablePackage(portable, repository, home), true);
   const registry = readRegistry(home);
