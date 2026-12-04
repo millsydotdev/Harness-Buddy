@@ -4,7 +4,7 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { approveSkill, applySourceUpdates, checkSourceUpdates, createSkillSource, getSkill, importSkills, installSource, parseManifest, previewSource, quarantineSkill, registryCounts, scanSkills, setPreferredPack, setPreferredSkill, removePreferredPack, setSkillPermission, trustSkill, trustedSkill } from './skills.js';
-import { dataHome, readRegistry, rebuildIndex, searchIndex, writeRegistry, recentHookActivity, recentSkillToolTraces, skillPermissions, isExecutableResource } from './store.js';
+import { dataHome, readRegistry, rebuildIndex, searchIndex, writeRegistry, recentHookActivity, recentSkillToolTraces, skillPermissions, isExecutableResource, transactionDiagnostics } from './store.js';
 import { CodexAdapter, codexSandboxOptions } from './codex.js';
 import { resolveSkills } from './resolver.js';
 import { approveReviewGroup, applyRuntimeTrustPlan, restoreRuntimeTrustPlan, reviewReport } from './review.js';
@@ -16,7 +16,7 @@ import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, d
 import { approveMemory, deleteMemory, listMemories, proposeMemory, rejectMemory, searchMemories, type MemoryScope } from './memory.js';
 import { evaluateResolverFile, evaluateSkillUseFiles } from './evaluation.js';
 import { approveSource, approvedSources, installApprovedSkill, revokeSource, searchApprovedSources } from './approved_sources.js';
-import { createLocalBackup, listLocalBackups, restoreLocalBackup, runMaintenance } from './maintenance.js';
+import { createLocalBackup, listLocalBackups, restoreLocalBackup, runMaintenance, verifyLocalBackup } from './maintenance.js';
 import { deleteSkillFeedback, recentSkillFeedback } from './feedback.js';
 
 const args = process.argv.slice(2);
@@ -130,7 +130,7 @@ function linkPersonalGateway(targets: NativeHarness[] = nativeHarnesses, dryRun 
 
 async function main(): Promise<void> {
   if (!command || ['help', '--help', '-h'].includes(command)) {
-    output('skill-manager init [--project [path]] [--dry-run]|scan|import --all|sources approve|list|revoke|search|install ...|memory ...|feedback list|delete <id>|maintenance run|backup|backups|restore <id>|capability ...|plugin ...|create <name> --description <text> --instructions <file>|install <source> [--dry-run]|updates <source> [--apply]|eval <cases.json>|eval-use <cases.json> <traces.json>|activity [tools] [limit]|migrate ...|sync ...');
+    output('skill-manager init [--project [path]] [--dry-run]|scan|import --all|sources approve|list|revoke|search|install ...|memory ...|feedback list|delete <id>|maintenance run|backup|backups|verify <id>|stages|restore <id> (disabled)|capability ...|plugin ...|create <name> --description <text> --instructions <file>|install <source> [--dry-run]|updates <source> [--apply]|eval <cases.json>|eval-use <cases.json> <traces.json>|activity [tools] [limit]|migrate ...|sync ...');
     return;
   }
   switch (command) {
@@ -504,8 +504,10 @@ async function main(): Promise<void> {
       if (action === 'run') { output(runMaintenance(home)); return; }
       if (action === 'backup') { output(createLocalBackup(home)); return; }
       if (action === 'backups') { output(listLocalBackups(home)); return; }
+      if (action === 'verify' && id) { output(verifyLocalBackup(id, home)); return; }
+      if (action === 'stages') { output(transactionDiagnostics(home)); return; }
       if (action === 'restore' && id) { output(restoreLocalBackup(id, home)); return; }
-      throw new Error('Usage: skill-manager maintenance run|backup|backups|restore <backup-id>');
+      throw new Error('Usage: skill-manager maintenance run|backup|backups|verify <backup-id>|stages|restore <backup-id> (disabled for in-place restore)');
     }
     case 'restore': {
       output(syncPull());

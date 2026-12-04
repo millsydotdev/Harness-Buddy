@@ -341,6 +341,7 @@ export function importSkills(scan = scanSkills(), home = dataHome()): { discover
   const indexExisted = existsSync(join(home, 'index.sqlite'));
   const registry = readRegistry(home);
   const byHash = new Map(registry.skills.map(skill => [skill.sha256, skill]));
+  const originalIds = new Set(registry.skills.map(skill => skill.id));
   let imported = 0;
   let duplicated = 0;
   let excluded = 0;
@@ -391,7 +392,38 @@ export function importSkills(scan = scanSkills(), home = dataHome()): { discover
     }
   }
   registry.skills.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
-  writeRegistry(registry, home, undefined, packageMoves.length ? { id: transactionId, moves: packageMoves } : undefined);
+  let publishRegistry = registry;
+  let publishMoves = packageMoves;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      writeRegistry(publishRegistry, home, undefined, publishMoves.length ? { id: transactionId, moves: publishMoves } : undefined);
+      break;
+    } catch (error) {
+      if (attempt >= 2 || !(error instanceof Error) || !/Registry changed during this operation/.test(error.message)) throw error;
+      const latest = readRegistry(home);
+      const beforeMerge = new Set(latest.skills.map(skill => skill.id));
+      for (const planned of registry.skills) {
+        const existing = latest.skills.find(skill => skill.id === planned.id);
+        if (existing) {
+          if (existing.sha256 !== planned.sha256) throw new Error(`Conflicting package identity during concurrent import: ${planned.id}`);
+          for (const source of planned.sources) if (!existing.sources.some(item => item.path === source.path)) existing.sources.push(source);
+          existing.reviewReasons = [...new Set([...existing.reviewReasons, ...planned.reviewReasons])];
+        } else if (!originalIds.has(planned.id)) latest.skills.push(planned);
+      }
+      const keptMoves: typeof packageMoves = [];
+      for (const move of packageMoves) {
+        const id = move.target.split('/')[1]!;
+        if (beforeMerge.has(id)) {
+          rmSync(join(home, move.staged), { recursive: true, force: true });
+          imported--; duplicated++;
+        } else keptMoves.push(move);
+      }
+      latest.skills.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+      publishRegistry = latest;
+      publishMoves = keptMoves;
+    }
+  }
+  if (!publishMoves.length) rmSync(join(home, 'transactions', transactionId), { recursive: true, force: true });
   if (!indexExisted) rebuildIndex(home);
   return { discovered: scan.skills.length, imported, duplicated, excluded, failed, complete: scan.complete, incompleteReasons: scan.incompleteReasons, skills: registry.skills };
 }

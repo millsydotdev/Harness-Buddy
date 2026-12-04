@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
-import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import type { CapabilityKind, Registry, SkillPermissions, SkillRecord, TrustPolicy } from './types.js';
 
@@ -8,6 +8,181 @@ const capabilityKinds: CapabilityKind[] = ['tool', 'mcp', 'prompt-command', 'she
 const registrySnapshots = new WeakMap<Registry, { home: string; revision: string | null }>();
 const transactionFile = (home: string): string => join(home, 'registry-transaction.json');
 const publishingHomes = new Set<string>();
+export type PackageOperation = { kind: 'add'; staged: string; target: string } | { kind: 'replace'; staged: string; target: string; rollback: string } | { kind: 'remove'; target: string; rollback: string };
+
+function transactionFault(point: string): void {
+  if (process.env.SKILL_MANAGER_TESTING !== '1') return;
+  if (process.env.SKILL_MANAGER_TEST_PAUSE_AT === point) {
+    const delay = Number(process.env.SKILL_MANAGER_TEST_DELAY_MS ?? 0);
+    if (Number.isSafeInteger(delay) && delay > 0 && delay <= 5_000) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+  }
+  if (process.env.SKILL_MANAGER_TEST_FAULT !== point) return;
+  if (process.env.SKILL_MANAGER_TEST_FAULT_MODE === 'kill') process.kill(process.pid, 'SIGKILL');
+  throw new Error(`Injected transaction fault at ${point}.`);
+}
+
+function operationPath(home: string, id: string, path: string, root: 'transactions' | 'library'): string {
+  const parts = path.split('/');
+  const valid = !path.includes('\\') && parts.every(part => !!part && part !== '.' && part !== '..') && path.length <= 2048 && parts[0] === root && (root !== 'transactions' || (parts[1] === id && parts.length >= 4)) && (root !== 'library' || parts.length === (parts[1] === 'capabilities' ? 4 : 3));
+  if (!valid) throw new Error('Invalid package transaction path.');
+  if (root === 'library') {
+    const packageId = parts[parts[1] === 'capabilities' ? 2 : 1]!;
+    const name = parts.at(-1)!;
+    if (!/^[a-z0-9-]+--[a-f0-9]{16}$/.test(packageId) || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)) throw new Error('Invalid package transaction target identity.');
+  }
+  const absolute = join(home, ...parts);
+  if (relative(home, absolute).startsWith(`..${sep}`)) throw new Error('Package transaction path escapes the private data home.');
+  return absolute;
+}
+
+function movePath(source: string, destination: string): void {
+  mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
+  renameSync(source, destination);
+  syncDirectory(dirname(source));
+  syncDirectory(dirname(destination));
+}
+
+function validateParents(home: string, path: string): void {
+  let current = home;
+  for (const part of relative(home, path).split(sep).slice(0, -1)) {
+    current = join(current, part);
+    try { if (lstatSync(current).isSymbolicLink()) throw new Error('Package transaction path crosses a symbolic link.'); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; else break; }
+  }
+}
+
+function validateOperations(home: string, id: string, operations: PackageOperation[]): void {
+  if (!Array.isArray(operations) || operations.length > 20_000) throw new Error('Invalid package transaction operation list.');
+  const targets = new Set<string>();
+  const ownedPaths = new Set<string>();
+  const treeBudget = { entries: 0 };
+  for (const operation of operations) {
+    if (!operation || !['add', 'replace', 'remove'].includes(operation.kind)) throw new Error('Invalid package transaction operation.');
+    const target = operationPath(home, id, operation.target, 'library');
+    if (targets.has(operation.target)) throw new Error('Package transaction contains duplicate targets.');
+    targets.add(operation.target);
+    if ('staged' in operation) {
+      operationPath(home, id, operation.staged, 'transactions');
+      if (operation.staged.split('/')[2] === 'rollback' || operation.kind === 'replace' && operation.staged.split('/')[2] !== 'staged' || ownedPaths.has(operation.staged)) throw new Error('Invalid or duplicate package staging path.');
+      ownedPaths.add(operation.staged);
+    }
+    if ('rollback' in operation) {
+      operationPath(home, id, operation.rollback, 'transactions');
+      if (operation.rollback.split('/')[2] !== 'rollback' || ownedPaths.has(operation.rollback)) throw new Error('Invalid or duplicate package rollback path.');
+      ownedPaths.add(operation.rollback);
+    }
+    if (operation.kind === 'add' && (!('staged' in operation) || 'rollback' in operation) || operation.kind === 'replace' && (!('staged' in operation) || !('rollback' in operation)) || operation.kind === 'remove' && ('staged' in operation || !('rollback' in operation))) throw new Error('Package transaction operation has invalid paths.');
+    const paths = [target, ...('staged' in operation ? [operationPath(home, id, operation.staged, 'transactions')] : []), ...('rollback' in operation ? [operationPath(home, id, operation.rollback, 'transactions')] : [])];
+    for (const path of paths) validateParents(home, path);
+    for (const path of paths) {
+      if (existsSync(path)) {
+        const stat = lstatSync(path);
+        if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Package transaction path is not a real directory.');
+        syncTree(path, treeBudget);
+      }
+    }
+  }
+}
+
+function packageRecord(registry: Registry, target: string): SkillRecord | Registry['capabilities'][number] | undefined {
+  const parts = target.split('/');
+  const capability = parts[1] === 'capabilities';
+  const id = parts[capability ? 2 : 1];
+  const name = parts[capability ? 3 : 2];
+  return (capability ? registry.capabilities : registry.skills).find(record => record.id === id && record.name === name);
+}
+
+function validatePackageTree(path: string, record: SkillRecord | Registry['capabilities'][number]): void {
+  for (const file of record.files) {
+    if (!file || typeof file.path !== 'string' || file.path.includes('\\') || file.path.startsWith('/') || file.path.split('/').some(part => !part || part === '.' || part === '..') || !/^[a-f0-9]{64}$/.test(file.sha256) || !Number.isSafeInteger(file.size) || file.size < 0 || (file.mode !== undefined && ![0, 1].includes(file.mode))) throw new Error(`Invalid package file metadata in transaction: ${record.id}`);
+  }
+  const files = new Map<string, Buffer>();
+  const visit = (directory: string): void => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const target = join(directory, entry.name);
+      if (entry.isSymbolicLink()) throw new Error('Package transaction tree contains a symbolic link.');
+      if (entry.isDirectory()) visit(target);
+      else if (entry.isFile()) files.set(relative(path, target).split(sep).join('/'), readFileSync(target));
+      else throw new Error('Package transaction tree contains a special file.');
+    }
+  };
+  visit(path);
+  if (files.size !== record.files.length) throw new Error(`Package transaction content does not match registry metadata: ${record.id}`);
+  for (const file of record.files) {
+    const bytes = files.get(file.path);
+    if (!bytes || bytes.byteLength !== file.size || createHash('sha256').update(bytes).digest('hex') !== file.sha256) throw new Error(`Package transaction file failed registry verification: ${record.id}/${file.path}`);
+    if (file.mode !== undefined && Number((statSync(join(path, ...file.path.split('/'))).mode & 0o111) !== 0) !== file.mode) throw new Error(`Package transaction mode failed registry verification: ${record.id}/${file.path}`);
+  }
+  const digest = createHash('sha256').update([...record.files].sort((a, b) => a.path.localeCompare(b.path)).map(file => 'packageFormatVersion' in record && record.packageFormatVersion === 2
+    ? `${file.path}\0${file.sha256}\0${file.size}\0${file.mode}\0${file.classification}`
+    : `${file.path}\0${file.sha256}\0${file.size}`).join('\n')).digest('hex');
+  if (digest !== record.sha256) throw new Error(`Package transaction tree hash does not match registry metadata: ${record.id}`);
+}
+
+function validateOperationContents(home: string, id: string, operations: PackageOperation[], beforeText: string | null, afterText: string, finalized = false): void {
+  const before = beforeText === null ? undefined : JSON.parse(beforeText) as Registry;
+  const after = JSON.parse(afterText) as Registry;
+  for (const operation of operations) {
+    const target = operationPath(home, id, operation.target, 'library');
+    const original = before ? packageRecord(before, operation.target) : undefined;
+    const next = packageRecord(after, operation.target);
+    const staged = 'staged' in operation ? operationPath(home, id, operation.staged, 'transactions') : undefined;
+    const rollback = 'rollback' in operation ? operationPath(home, id, operation.rollback, 'transactions') : undefined;
+    if (operation.kind === 'add') {
+      if (original || !next) throw new Error(`Package addition does not match registry snapshots: ${operation.target}`);
+      const content = staged && existsSync(staged) ? staged : target;
+      if (!existsSync(content)) throw new Error(`Package addition has no verified tree: ${operation.target}`);
+      validatePackageTree(content, next);
+    } else if (operation.kind === 'replace') {
+      if (!original || !next || original.sha256 !== next.sha256 || original.id !== next.id) throw new Error(`Package replacement changes immutable identity: ${operation.target}`);
+      const content = staged && existsSync(staged) ? staged : target;
+      if (!existsSync(content)) throw new Error(`Package replacement has no verified replacement tree: ${operation.target}`);
+      validatePackageTree(content, next);
+    } else {
+      if (!original || next) throw new Error(`Package removal does not match registry snapshots: ${operation.target}`);
+      if (finalized && !existsSync(target)) continue;
+      const content = target && existsSync(target) ? target : rollback;
+      if (!content || !existsSync(content)) throw new Error(`Package removal has no verifiable original tree: ${operation.target}`);
+      validatePackageTree(content, original);
+    }
+  }
+}
+
+function reconcileOperations(home: string, operations: PackageOperation[], commit: boolean): void {
+  for (const operation of operations) {
+    const target = operationPath(home, 'transaction-placeholder', operation.target, 'library');
+    const staged = 'staged' in operation ? operationPath(home, operation.staged.split('/')[1]!, operation.staged, 'transactions') : undefined;
+    const rollback = 'rollback' in operation ? operationPath(home, operation.rollback.split('/')[1]!, operation.rollback, 'transactions') : undefined;
+    if (operation.kind === 'add') {
+      if (commit) {
+        if (staged && existsSync(staged) && !existsSync(target)) { movePath(staged, target); transactionFault('after-package-published'); }
+        if (!existsSync(target) || (staged && existsSync(staged))) throw new Error('Cannot safely complete package addition; transaction paths conflict.');
+      } else if (staged && !existsSync(staged) && existsSync(target)) movePath(target, staged);
+      else if (staged && existsSync(staged) && existsSync(target)) throw new Error('Cannot safely roll back package addition; target is occupied.');
+      else if (staged && !existsSync(staged) && !existsSync(target)) throw new Error('Cannot safely roll back package addition; both staged and target trees are missing.');
+    } else if (operation.kind === 'replace') {
+      if (!staged || !rollback) throw new Error('Invalid package replacement operation.');
+      if (commit) {
+        if (existsSync(staged) && existsSync(target) && !existsSync(rollback)) { movePath(target, rollback); transactionFault('after-original-moved'); }
+        if (existsSync(staged) && !existsSync(target)) { movePath(staged, target); transactionFault('after-package-published'); }
+        if (!existsSync(target) || existsSync(staged)) throw new Error('Cannot safely complete package replacement; transaction paths conflict.');
+      } else {
+        if (existsSync(rollback) && existsSync(target) && !existsSync(staged)) movePath(target, staged);
+        if (existsSync(rollback) && !existsSync(target)) movePath(rollback, target);
+        if (!existsSync(target) || (!existsSync(rollback) && !existsSync(staged))) throw new Error('Cannot safely roll back package replacement; original tree is missing.');
+      }
+    } else {
+      if (!rollback) throw new Error('Invalid package removal operation.');
+      if (commit) {
+        if (existsSync(target) && !existsSync(rollback)) { movePath(target, rollback); transactionFault('after-original-moved'); }
+        if (existsSync(target) || !existsSync(rollback)) throw new Error('Cannot safely complete package removal; transaction paths conflict.');
+      } else {
+        if (existsSync(rollback) && !existsSync(target)) movePath(rollback, target);
+        if (!existsSync(target)) throw new Error('Cannot safely roll back package removal; original tree is missing.');
+      }
+    }
+  }
+}
 
 function syncFile(path: string): void { const fd = openSync(path, 'r'); try { fsyncSync(fd); } finally { closeSync(fd); } }
 function syncDirectory(path: string): void { try { const fd = openSync(path, 'r'); try { fsyncSync(fd); } finally { closeSync(fd); } } catch { /* Directory fsync is not supported on every platform. */ } }
@@ -33,27 +208,32 @@ function recoverRegistryTransaction(home: string): void {
     lock.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE;');
     if (!existsSync(journal)) { lock.exec('COMMIT;'); committed = true; return; }
     if (statSync(journal).size > 34 * 1024 * 1024) throw new Error('Registry transaction journal exceeds its 34 MiB limit.');
-    const entry = JSON.parse(readFileSync(journal, 'utf8')) as { id: string; before: string | null; after: string; moves?: { staged: string; target: string }[] };
-    if (!entry || !/^transaction-[a-f0-9-]{36}$/.test(entry.id) || typeof entry.after !== 'string' || (entry.before !== null && typeof entry.before !== 'string') || Buffer.byteLength(entry.after) > 16 * 1024 * 1024 || (entry.before !== null && Buffer.byteLength(entry.before) > 16 * 1024 * 1024) || !Array.isArray(entry.moves ?? []) || (entry.moves ?? []).length > 20_000 || (entry.moves ?? []).some(move => !move || typeof move.staged !== 'string' || typeof move.target !== 'string' || move.staged.length > 2048 || move.target.length > 2048 || move.staged.includes('\\') || move.target.includes('\\') || !move.staged.startsWith(`transactions/${entry.id}/`) || !move.target.startsWith('library/') || [...move.staged.split('/'), ...move.target.split('/')].some(part => !part || part === '.' || part === '..'))) throw new Error('Invalid registry transaction journal.');
+    const entry = JSON.parse(readFileSync(journal, 'utf8')) as { id: string; expectedRevision?: string | null; before: string | null; after: string; state?: 'prepared' | 'committing' | 'reconciled'; operations?: PackageOperation[]; moves?: { staged: string; target: string }[] };
+    if (!entry || !/^transaction-[a-f0-9-]{36}$/.test(entry.id) || typeof entry.after !== 'string' || (entry.before !== null && typeof entry.before !== 'string') || Buffer.byteLength(entry.after) > 16 * 1024 * 1024 || (entry.before !== null && Buffer.byteLength(entry.before) > 16 * 1024 * 1024) || (entry.expectedRevision !== undefined && entry.expectedRevision !== null && (typeof entry.expectedRevision !== 'string' || entry.expectedRevision.length > 256)) || (entry.state !== undefined && !['prepared', 'committing', 'reconciled'].includes(entry.state)) || !Array.isArray(entry.operations ?? entry.moves ?? []) || (entry.operations ?? entry.moves ?? []).length > 20_000) throw new Error('Invalid registry transaction journal.');
+    const operations: PackageOperation[] = entry.operations ?? (entry.moves ?? []).map(move => ({ kind: 'add' as const, staged: move.staged, target: move.target }));
+    validateOperations(home, entry.id, operations);
     const target = join(home, 'registry.json');
     const current = existsSync(target) ? readFileSync(target, 'utf8') : null;
     if (current !== entry.after && current !== entry.before) throw new Error('Registry transaction encountered an unrelated registry revision; recovery stopped.');
-    const commitDecision = current === entry.after;
+    validateOperationContents(home, entry.id, operations, entry.before, entry.after, entry.state === 'reconciled');
+    transactionFault('during-restart-recovery');
+    const commitDecision = entry.state ? entry.state !== 'prepared' : current === entry.after;
     const selected = commitDecision ? entry.after : entry.before;
-    for (const move of entry.moves ?? []) {
-      const staged = join(home, move.staged);
-      const destination = join(home, move.target);
-      if (relative(home, staged).startsWith(`..${sep}`) || relative(home, destination).startsWith(`..${sep}`)) throw new Error('Registry transaction path escapes the private data home.');
-      if (commitDecision) {
-        if (existsSync(staged) && !existsSync(destination)) { mkdirSync(dirname(destination), { recursive: true, mode: 0o700 }); renameSync(staged, destination); syncDirectory(dirname(staged)); syncDirectory(dirname(destination)); }
-        if (!existsSync(destination)) throw new Error('Committed package transaction is missing a staged package.');
-      } else if (!existsSync(staged) && existsSync(destination)) { rmSync(destination, { recursive: true, force: true }); syncDirectory(dirname(destination)); }
-    }
+    if (entry.state === 'reconciled') {
+      for (const operation of operations) {
+        const targetPath = operationPath(home, entry.id, operation.target, 'library');
+        if ((operation.kind === 'remove') === existsSync(targetPath)) throw new Error('Reconciled package transaction does not match its recorded outcome.');
+      }
+    } else if (entry.state !== 'prepared') reconcileOperations(home, operations, commitDecision);
     const temporary = `${target}.${process.pid}.${randomUUID()}.recovery.tmp`;
     if (selected === null) rmSync(target, { force: true });
-    else { writeFileSync(temporary, selected, { mode: 0o600, flag: 'wx' }); syncFile(temporary); renameSync(temporary, target); syncDirectory(home); }
-    publishingHomes.add(home);
-    try { rebuildIndex(home); } finally { publishingHomes.delete(home); }
+    else if (current !== selected) { writeFileSync(temporary, selected, { mode: 0o600, flag: 'wx' }); syncFile(temporary); renameSync(temporary, target); syncDirectory(home); }
+    if (selected !== null) {
+      publishingHomes.add(home);
+      transactionFault('before-index-reconciliation');
+      try { rebuildIndex(home); } finally { publishingHomes.delete(home); }
+    }
+    transactionFault('before-transaction-cleanup');
     rmSync(join(home, 'transactions', entry.id), { recursive: true, force: true });
     syncDirectory(join(home, 'transactions'));
     rmSync(journal, { force: true });
@@ -139,7 +319,24 @@ export function readRegistry(home = dataHome()): Registry {
   return empty;
 }
 
-export function writeRegistry(registry: Registry, home = dataHome(), expectedRevision?: string | null, packageTransaction?: { id: string; moves: { staged: string; target: string }[] }): void {
+export function transactionDiagnostics(home = dataHome()): { pendingRecovery: boolean; suspectedOrphanStages: { id: string; modifiedAt: string }[]; truncated: boolean } {
+  const pendingRecovery = existsSync(transactionFile(home));
+  if (pendingRecovery) return { pendingRecovery: true, suspectedOrphanStages: [], truncated: false };
+  const root = join(home, 'transactions');
+  if (!existsSync(root)) return { pendingRecovery: false, suspectedOrphanStages: [], truncated: false };
+  const directory = opendirSync(root);
+  const suspects: { id: string; modifiedAt: string }[] = [];
+  let truncated = false;
+  try {
+    for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
+      if (suspects.length === 256) { truncated = true; break; }
+      if (entry.isDirectory() && /^transaction-[a-f0-9-]{36}$/.test(entry.name)) suspects.push({ id: entry.name, modifiedAt: statSync(join(root, entry.name)).mtime.toISOString() });
+    }
+  } finally { directory.closeSync(); }
+  return { pendingRecovery: false, suspectedOrphanStages: suspects, truncated };
+}
+
+export function writeRegistry(registry: Registry, home = dataHome(), expectedRevision?: string | null, packageTransaction?: { id: string; moves?: { staged: string; target: string }[]; operations?: PackageOperation[] }): void {
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const target = join(home, 'registry.json');
   const expected = expectedRevision === undefined
@@ -149,43 +346,55 @@ export function writeRegistry(registry: Registry, home = dataHome(), expectedRev
   let transaction = false;
   const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
   const journal = transactionFile(home);
-  const journalTemp = `${journal}.${process.pid}.${randomUUID()}.tmp`;
   try {
     lock.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE;');
     transaction = true;
+    if (existsSync(journal)) throw new Error('A registry transaction is pending recovery; no new transaction may overwrite its journal.');
     if (currentRegistryRevision(home) !== expected) throw new Error('Registry changed during this operation; retry against the latest revision.');
     const before = existsSync(target) ? readFileSync(target, 'utf8') : null;
     const after = `${JSON.stringify(registry, null, 2)}\n`;
     if (Buffer.byteLength(after) > 16 * 1024 * 1024) throw new Error('Registry exceeds its 16 MiB transaction limit.');
     const transactionId = packageTransaction?.id ?? `transaction-${randomUUID()}`;
-    const moves = packageTransaction?.moves ?? [];
+    const operations: PackageOperation[] = packageTransaction?.operations ?? (packageTransaction?.moves ?? []).map(move => ({ kind: 'add', ...move }));
     if (!/^transaction-[a-f0-9-]{36}$/.test(transactionId)) throw new Error('Invalid package transaction ID.');
-    if (moves.length > 20_000) throw new Error('Registry transaction exceeds its package-move limit.');
-    const stagedBudget = { entries: 0 };
-    for (const move of moves) {
-      if (move.staged.includes('\\') || move.target.includes('\\') || !move.staged.startsWith(`transactions/${transactionId}/`) || !move.target.startsWith('library/') || [...move.staged.split('/'), ...move.target.split('/')].some(part => !part || part === '.' || part === '..') || !existsSync(join(home, move.staged)) || existsSync(join(home, move.target))) throw new Error('Invalid or conflicting staged package transaction.');
-      syncTree(join(home, move.staged), stagedBudget);
-      syncAncestors(dirname(join(home, move.staged)), join(home, 'transactions'));
+    validateOperations(home, transactionId, operations);
+    validateOperationContents(home, transactionId, operations, before, after);
+    for (const operation of operations) {
+      const targetPath = operationPath(home, transactionId, operation.target, 'library');
+      const stagedPath = 'staged' in operation ? operationPath(home, transactionId, operation.staged, 'transactions') : undefined;
+      const rollbackPath = 'rollback' in operation ? operationPath(home, transactionId, operation.rollback, 'transactions') : undefined;
+      if (operation.kind === 'add' && (!stagedPath || !existsSync(stagedPath) || existsSync(targetPath)) || operation.kind === 'replace' && (!stagedPath || !rollbackPath || !existsSync(stagedPath) || !existsSync(targetPath) || existsSync(rollbackPath)) || operation.kind === 'remove' && (!rollbackPath || !existsSync(targetPath) || existsSync(rollbackPath))) throw new Error(`Package ${operation.kind} precondition failed for ${operation.target}.`);
     }
-    const journalContents = JSON.stringify({ id: transactionId, before, after, moves });
+    for (const operation of operations) if ('staged' in operation) syncAncestors(dirname(join(home, operation.staged)), join(home, 'transactions'));
+    transactionFault('after-staging');
+    const journalContents = JSON.stringify({ id: transactionId, expectedRevision: expected, before, after, state: 'prepared', operations });
     if (Buffer.byteLength(journalContents) > 34 * 1024 * 1024) throw new Error('Registry transaction journal exceeds its 34 MiB limit.');
-    writeFileSync(journalTemp, journalContents, { mode: 0o600, flag: 'wx' });
-    syncFile(journalTemp);
-    renameSync(journalTemp, journal);
-    syncDirectory(home);
-    for (const move of moves) { const staged = join(home, move.staged); const destination = join(home, move.target); mkdirSync(dirname(destination), { recursive: true, mode: 0o700 }); renameSync(staged, destination); syncDirectory(dirname(staged)); syncDirectory(dirname(destination)); }
+    const publishJournal = (contents: string): void => {
+      const next = `${journal}.${process.pid}.${randomUUID()}.tmp`;
+      writeFileSync(next, contents, { mode: 0o600, flag: 'wx' }); syncFile(next); renameSync(next, journal); syncDirectory(home);
+    };
+    publishJournal(journalContents);
+    transactionFault('after-journal-publication');
+    publishJournal(JSON.stringify({ id: transactionId, expectedRevision: expected, before, after, state: 'committing', operations }));
+    transactionFault('before-package-moves');
+    reconcileOperations(home, operations, true);
+    transactionFault('before-registry-publication');
     writeFileSync(temporary, after, { mode: 0o600, flag: 'wx' });
     syncFile(temporary);
     renameSync(temporary, target);
     syncDirectory(home);
+    transactionFault('after-registry-publication');
     const signature = fileSignature(target);
     registrySnapshots.set(registry, { home, revision: signature });
     publishingHomes.add(home);
-    try { syncRegistryIndex(registry, home, signature); } finally { publishingHomes.delete(home); }
-    rmSync(journal, { force: true });
-    syncDirectory(home);
+    try { transactionFault('during-index-reconciliation'); syncRegistryIndex(registry, home, signature); } finally { publishingHomes.delete(home); }
+    publishJournal(JSON.stringify({ id: transactionId, expectedRevision: expected, before, after, state: 'reconciled', operations }));
+    transactionFault('before-transaction-cleanup');
     rmSync(join(home, 'transactions', transactionId), { recursive: true, force: true });
     syncDirectory(join(home, 'transactions'));
+    transactionFault('after-transaction-cleanup');
+    rmSync(journal, { force: true });
+    syncDirectory(home);
     lock.exec('COMMIT;');
     transaction = false;
   } catch (error) {
@@ -194,7 +403,6 @@ export function writeRegistry(registry: Registry, home = dataHome(), expectedRev
     throw error;
   } finally {
     rmSync(temporary, { force: true });
-    rmSync(journalTemp, { force: true });
     lock.close();
   }
 }
@@ -247,7 +455,7 @@ function updateIndexMetadata(db: DatabaseSync, registry: Registry, signature: st
 
 function syncRegistryIndex(registry: Registry, home: string, signature: string): void {
   const path = join(home, 'index.sqlite');
-  if (!existsSync(path)) return;
+  if (!existsSync(path)) { rebuildIndex(home); return; }
   const db = new DatabaseSync(path);
   let rebuild = false;
   try {
@@ -388,6 +596,7 @@ export function rebuildIndex(home = dataHome()): void {
     db.exec('PRAGMA busy_timeout = 5000;');
     ensureIndexSchema(db);
     db.exec('BEGIN IMMEDIATE; DELETE FROM skills; DELETE FROM skill_search;');
+    transactionFault('during-index-rebuild');
     for (const skill of registry.skills) insertIndexedSkill(db, skill, registry, home);
     db.prepare('INSERT INTO index_state (key, value) VALUES (\'registry_signature\', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(signature);
     db.prepare('INSERT INTO index_state (key, value) VALUES (\'registry_count\', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(String(registry.skills.length));

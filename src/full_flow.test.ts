@@ -7,7 +7,7 @@ import { approveSource, installApprovedSkill, revokeSource, searchApprovedSource
 import { evaluateResolver } from './evaluation.js';
 import { deleteSkillFeedback, recentSkillFeedback, recordSkillFeedback } from './feedback.js';
 import { approveMemory, deleteMemory, listMemories, proposeMemory, searchMemories } from './memory.js';
-import { createLocalBackup, restoreLocalBackup } from './maintenance.js';
+import { createLocalBackup, restoreLocalBackup, verifyLocalBackup } from './maintenance.js';
 import { reviewSkill } from './review.js';
 import { readTrustedSkillResource, loadTrustedSkill, setSkillPermission, trustSkill, quarantineSkill } from './skills.js';
 
@@ -19,7 +19,7 @@ const temp = (): string => {
 };
 afterEach(() => { for (const path of temporary.splice(0)) rmSync(path, { recursive: true, force: true }); });
 
-test('approved source flows through review, trusted use, feedback, memory, backup, and restore', async () => {
+test('approved source flows through review and backup verification while unsafe in-place restore fails closed', async () => {
   const root = temp();
   const source = join(root, 'approved-source');
   const packageDir = join(source, 'release-notes');
@@ -63,10 +63,10 @@ test('approved source flows through review, trusted use, feedback, memory, backu
   assert.deepEqual(recentSkillFeedback(10, home), []);
   assert.deepEqual(searchMemories('release note preference', { scope: 'user', home }), []);
 
-  const restored = restoreLocalBackup(backup.id, home);
-  assert.ok(restored.rollbackBackupId);
-  assert.equal(loadTrustedSkill(installed.id, home).id, installed.id);
-  assert.deepEqual(recentSkillFeedback(10, home).map(item => item.id), [feedback.id]);
-  assert.equal(searchMemories('release note preference', { scope: 'user', home })[0]?.body, 'Keep release notes concise and include known risks.');
-  assert.equal((await searchApprovedSources('release notes', { home })).candidates[0]?.id, candidate.id);
+  assert.equal(verifyLocalBackup(backup.id, home).id, backup.id);
+  assert.throws(() => restoreLocalBackup(backup.id, home), /In-place backup restore is disabled/);
+  assert.throws(() => loadTrustedSkill(installed.id, home), /not trusted|quarantined/i);
+  assert.deepEqual(recentSkillFeedback(10, home), []);
+  assert.deepEqual(searchMemories('release note preference', { scope: 'user', home }), []);
+  assert.equal((await searchApprovedSources('release notes', { home })).candidates.length, 0);
 });

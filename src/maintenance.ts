@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve, sep } from 'node:path';
-import { exportMemoryStore, replaceMemoryStore, type MemorySnapshot } from './memory.js';
-import { dataHome, readRegistry, rebuildIndex, registryRevision, writeRegistry } from './store.js';
+import { exportMemoryStore, type MemorySnapshot } from './memory.js';
+import { dataHome, readRegistry, rebuildIndex, registryRevision } from './store.js';
 import type { Registry, SkillFile } from './types.js';
 
 type BackupFile = { path: string; sha256: string; size: number };
@@ -157,58 +157,13 @@ export function listLocalBackups(home = dataHome()): BackupManifest[] {
   }).filter((manifest): manifest is BackupManifest => !!manifest).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
-function applySnapshot(payload: string, home: string): void {
-  const staged = join(home, `.maintenance-restore-${randomUUID()}`);
-  const liveLibrary = join(home, 'library');
-  const oldLibrary = `${liveLibrary}.restore-${randomUUID()}`;
-  const oldMemory = exportMemoryStore(home);
-  const oldRevision = registryRevision(home);
-  let movedLibrary = false;
-  let installedLibrary = false;
-  let registryPublished = false;
-  try {
-    mkdirSync(staged, { recursive: true, mode: 0o700 });
-    copyTree(join(payload, 'library'), join(staged, 'library'));
-    const newRegistry = readRegistry(payload);
-    if (existsSync(liveLibrary)) { renameSync(liveLibrary, oldLibrary); movedLibrary = true; }
-    renameSync(join(staged, 'library'), liveLibrary); installedLibrary = true;
-    writeRegistry(newRegistry, home, oldRevision);
-    registryPublished = true;
-    const memory = JSON.parse(readFileSync(join(payload, 'memory-snapshot.json'), 'utf8')) as MemorySnapshot;
-    replaceMemoryStore(memory, home);
-    for (const name of sidecars) {
-      const source = join(payload, name);
-      const target = join(home, name);
-      if (existsSync(source)) {
-        const bytes = readFileSync(source);
-        const temporary = `${target}.${randomUUID()}.tmp`;
-        writeFileSync(temporary, bytes, { mode: 0o600, flag: 'wx' });
-        renameSync(temporary, target);
-      } else if (existsSync(target)) unlinkSync(target);
-    }
-    if (movedLibrary) rmSync(oldLibrary, { recursive: true, force: true });
-  } catch (error) {
-    // Roll back only before registry publication; after that point preserve later state for explicit recovery.
-    if (!registryPublished && registryRevision(home) === oldRevision) try {
-      if (installedLibrary) rmSync(liveLibrary, { recursive: true, force: true });
-      if (movedLibrary && existsSync(oldLibrary)) renameSync(oldLibrary, liveLibrary);
-      replaceMemoryStore(oldMemory, home);
-    } catch { /* The pre-restore backup remains available for manual recovery. */ }
-    throw error;
-  } finally { rmSync(staged, { recursive: true, force: true }); }
+export function verifyLocalBackup(id: string, home = dataHome()): BackupManifest {
+  return readManifest(home, id).manifest;
 }
 
-export function restoreLocalBackup(id: string, home = dataHome()): { restored: { skills: number; capabilities: number; memories: number; proposals: number }; rollbackBackupId: string } {
-  home = resolve(home);
-  const selected = readManifest(home, id);
-  const rollback = createLocalBackup(home);
-  try { applySnapshot(selected.payload, home); rebuildIndex(home); }
-  catch (error) {
-    throw new Error(`Restore failed or needs reconciliation; no broad rollback was applied. Recovery backup ${rollback.id} is available: ${error instanceof Error ? error.message : 'unknown error'}`);
-  }
-  const registry = readRegistry(home);
-  const memory = exportMemoryStore(home);
-  return { restored: { skills: registry.skills.length, capabilities: registry.capabilities.length, memories: memory.memories.length, proposals: memory.proposals.length }, rollbackBackupId: rollback.id };
+export function restoreLocalBackup(id: string, home = dataHome()): never {
+  verifyLocalBackup(id, home);
+  throw new Error('In-place backup restore is disabled because registry, package, memory, and sidecar recovery is not crash-atomic. The backup was verified and left unchanged.');
 }
 
 export function runMaintenance(home = dataHome()): { backup: ReturnType<typeof createLocalBackup> | null; validation: { valid: number; invalid: { id: string; reason: string }[] }; index: { rebuilt: boolean; skills: number } } {

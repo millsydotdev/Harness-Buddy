@@ -261,29 +261,20 @@ export function restorePortablePackage(portable: PortablePackage, root: string, 
     bytesByPath.set(file.path, bytes);
   }
   if (portableHash(rows, portable.packageFormatVersion) !== portable.sha256) throw new Error(`Remote package tree hash failed: ${portable.id}`);
+  const registry = readRegistry(home);
+  const existing = portable.kind ? registry.capabilities.find(item => item.id === portable.id) : registry.skills.find(item => item.id === portable.id);
+  if (!existing || existing.name !== portable.name || existing.sha256 !== portable.sha256 || JSON.stringify(existing.files) !== JSON.stringify(rows) || ('kind' in existing ? existing.kind : undefined) !== portable.kind || ('packageFormatVersion' in existing ? existing.packageFormatVersion : undefined) !== portable.packageFormatVersion) throw new Error(`Portable repair is allowed only for the exact registered package identity: ${portable.id}`);
   if (matchesPortablePackage(targetRoot, portable)) return false;
-  const stagingRoot = join(home, `restore-${portable.id}-${Date.now()}`);
-  const stagedPackage = join(stagingRoot, portable.id, portable.name);
+  const transactionId = `transaction-${randomUUID()}`;
+  const stagedPackage = join(home, 'transactions', transactionId, 'staged', ...(portable.kind ? ['capabilities'] : []), portable.id, portable.name);
+  const rollbackPackage = join(home, 'transactions', transactionId, 'rollback', ...(portable.kind ? ['capabilities'] : []), portable.id, portable.name);
   mkdirSync(stagedPackage, { recursive: true, mode: 0o700 });
   for (const [path, bytes] of bytesByPath) {
     const target = join(stagedPackage, path);
     mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
     writeFileSync(target, bytes, { mode: rows.find(file => file.path === path)?.mode ? 0o700 : 0o600 });
   }
-  const backup = join(home, 'backups', `restore-${Date.now()}-${portable.id}`);
-  let movedExisting = false;
-  try {
-    mkdirSync(dirname(targetRoot), { recursive: true, mode: 0o700 });
-    if (existsSync(targetRoot)) { mkdirSync(dirname(backup), { recursive: true, mode: 0o700 }); renameSync(targetRoot, backup); movedExisting = true; }
-    renameSync(stagedPackage, targetRoot);
-    const currentRegistry = readRegistry(home);
-    if (currentRegistry.skills.some(skill => skill.id === portable.id)) getSkill(portable.id, home);
-    else if (portable.kind && currentRegistry.capabilities.some(item => item.id === portable.id)) inspectCapability(portable.id, home);
-  } catch (error) {
-    if (existsSync(targetRoot)) rmSync(targetRoot, { recursive: true, force: true });
-    if (movedExisting && existsSync(backup)) renameSync(backup, targetRoot);
-    throw error;
-  } finally { rmSync(stagingRoot, { recursive: true, force: true }); }
+  writeRegistry(registry, home, undefined, { id: transactionId, operations: [{ kind: 'replace', staged: relative(home, stagedPackage).split(sep).join('/'), target: relative(home, targetRoot).split(sep).join('/'), rollback: relative(home, rollbackPackage).split(sep).join('/') }] });
   return true;
 }
 

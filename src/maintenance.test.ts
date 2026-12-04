@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import { approveMemory, deleteMemory, listMemories, proposeMemory } from './memory.js';
 import { deleteSkillFeedback, recentSkillFeedback, recordSkillFeedback } from './feedback.js';
-import { createLocalBackup, restoreLocalBackup } from './maintenance.js';
+import { createLocalBackup, restoreLocalBackup, verifyLocalBackup } from './maintenance.js';
 import { importSkills, scanSkills, trustSkill, quarantineSkill } from './skills.js';
 import { readRegistry } from './store.js';
 
@@ -14,7 +14,7 @@ const temporary: string[] = [];
 const temp = (): string => { const path = mkdtempSync(join(tmpdir(), 'skill-manager-maintenance-')); temporary.push(path); return path; };
 afterEach(() => { for (const path of temporary.splice(0)) rmSync(path, { recursive: true, force: true }); });
 
-test('local backup restores hash-verified packages, trust policy, scoped memory, and returns a rollback backup', () => {
+test('local backup verifies while unsafe in-place restore fails closed without changing live state', () => {
   const root = temp(); const skills = join(root, 'skills'); mkdirSync(skills);
   const packageDir = join(skills, 'review-checklist'); mkdirSync(packageDir);
   writeFileSync(join(packageDir, 'SKILL.md'), '---\nname: review-checklist\ndescription: Review changes safely.\n---\n\nCheck tests and risks.\n');
@@ -33,13 +33,12 @@ test('local backup restores hash-verified packages, trust policy, scoped memory,
   assert.equal(deleteSkillFeedback(feedback.id, home), true);
   assert.deepEqual(recentSkillFeedback(10, home), []);
 
-  const restored = restoreLocalBackup(backup.id, home);
-  assert.equal(restored.restored.skills, 1);
-  assert.ok(restored.rollbackBackupId);
-  assert.equal(readRegistry(home).skills[0]?.runtimeTrust, 'trusted');
-  assert.equal(listMemories({ scope: 'user', home })[0]?.body, 'Keep review findings concise.');
-  assert.equal(listMemories({ scope: 'project', projectPath: root, home })[0]?.body, 'Use focused commits.');
-  assert.deepEqual(recentSkillFeedback(10, home).map(record => record.id), [feedback.id]);
+  assert.equal(verifyLocalBackup(backup.id, home).id, backup.id);
+  const memoriesBeforeRestore = listMemories({ home }).map(item => item.id);
+  assert.throws(() => restoreLocalBackup(backup.id, home), /In-place backup restore is disabled/);
+  assert.equal(readRegistry(home).skills[0]?.runtimeTrust, 'quarantined');
+  assert.deepEqual(listMemories({ home }).map(item => item.id), memoriesBeforeRestore);
+  assert.deepEqual(recentSkillFeedback(10, home), []);
 });
 
 test('restore refuses a modified backup before changing the live library', () => {
@@ -56,7 +55,7 @@ test('restore refuses a modified backup before changing the live library', () =>
   assert.equal(readRegistry(home).skills[0]?.name, 'notes');
 });
 
-test('maintenance CLI snapshots, validates, rebuilds the index, and restores with a rollback point', () => {
+test('maintenance CLI snapshots and verifies backups while in-place restore fails closed', () => {
   const root = temp(); const skills = join(root, 'skills'); mkdirSync(skills);
   const packageDir = join(skills, 'quickstart'); mkdirSync(packageDir);
   writeFileSync(join(packageDir, 'SKILL.md'), '---\nname: quickstart\ndescription: Set up a project.\n---\n\nCheck configuration.\n');
@@ -71,8 +70,14 @@ test('maintenance CLI snapshots, validates, rebuilds the index, and restores wit
   const repeated = run('maintenance', 'run');
   assert.equal(repeated.status, 0, repeated.stderr);
   assert.equal((JSON.parse(repeated.stdout) as { backup: { id: string } }).backup.id, report.backup.id);
+  const verified = run('maintenance', 'verify', report.backup.id);
+  assert.equal(verified.status, 0, verified.stderr);
+  const stages = run('maintenance', 'stages');
+  assert.equal(stages.status, 0, stages.stderr);
+  assert.deepEqual(JSON.parse(stages.stdout), { pendingRecovery: false, suspectedOrphanStages: [], truncated: false });
   quarantineSkill(skill.id, home);
   const restored = run('maintenance', 'restore', report.backup.id);
-  assert.equal(restored.status, 0, restored.stderr);
-  assert.equal(readRegistry(home).skills[0]?.runtimeTrust, 'untrusted');
+  assert.notEqual(restored.status, 0);
+  assert.match(restored.stderr, /In-place backup restore is disabled/);
+  assert.equal(readRegistry(home).skills[0]?.runtimeTrust, 'quarantined');
 });
