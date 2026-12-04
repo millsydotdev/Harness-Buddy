@@ -36,7 +36,9 @@ export type CapabilityRecord = {
 
 export type SkillPermissions = { instructionLoading: boolean; supportingResources: boolean; executableResources: boolean; privateGithubBackup: boolean };
 export type TrustPolicy = { version: 1; skills: Record<string, { sha256: string; permissions: SkillPermissions }>; preferredSkills?: string[]; preferredPacks?: Record<string, string[]> };
-export type Registry = { version: 3; skills: SkillRecord[]; capabilities: CapabilityRecord[]; trustPolicy?: TrustPolicy };
+export type PackageProvenance = { sourceType: 'git' | 'npm' | 'local' | 'archive' | 'portable' | 'authored' | 'unknown'; canonicalSource: string; repository?: string; subdirectory?: string; branchOrTag?: string; sourceRevision?: string; declaredVersion?: string; contentHash: string; acquiredAt: string; verification: 'content-hash' | 'npm-integrity' | 'git-revision' | 'unknown' };
+export type PackageVersionRecord = { logicalId: string; namespace: string; name: string; publisherDeclared: boolean; contentId: string; contentHash: string; version: string | null; sourceRevision?: string; provenance: PackageProvenance[] };
+export type Registry = { version: 4; skills: SkillRecord[]; capabilities: CapabilityRecord[]; packageVersions: PackageVersionRecord[]; trustPolicy?: TrustPolicy };
 
 export type DiscoveredSkill = {
   path: string;
@@ -49,6 +51,7 @@ export type DiscoveredSkill = {
   valid: boolean;
   errors: string[];
   reviewReasons: string[];
+  provenance?: PackageProvenance;
 };
 
 export type ScanResult = {

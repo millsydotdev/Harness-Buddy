@@ -3,6 +3,7 @@ import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, opend
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import type { CapabilityKind, Registry, SkillPermissions, SkillRecord, TrustPolicy } from './types.js';
+import { normalizeRegistry, logicalPackageId, canonicalSource, validPackageProvenance, normalizeSemVer } from './packages.js';
 
 const capabilityKinds: CapabilityKind[] = ['tool', 'mcp', 'prompt-command', 'shell-command', 'agent', 'subagent', 'plugin', 'hook'];
 const registrySnapshots = new WeakMap<Registry, { home: string; revision: string | null }>();
@@ -272,10 +273,7 @@ export function readRegistry(home = dataHome()): Registry {
     if (currentRegistryRevision(home) !== revisionBefore) throw new Error('Registry changed while it was being read; retry the operation.');
     if (typeof value === 'object' && value !== null && 'version' in value && 'skills' in value && Array.isArray(value.skills)) {
       const version = value.version;
-      if (version !== 1 && version !== 2 && version !== 3) throw new Error('Unsupported skill registry version.');
-      const legacy = version === 1 ? { version: 2, skills: value.skills.map((skill: Record<string, unknown>) => ({ ...skill, runtimeTrust: 'untrusted', ...(skill.reviewRequired === false ? { syncApprovalHash: skill.sha256 } : {}) })) } : value;
-      const migrated = legacy.version === 2 ? { ...legacy, version: 3, capabilities: [] } : legacy;
-      const registry = migrated as Registry;
+      const registry = normalizeRegistry(value as Record<string, unknown>);
       if (!Array.isArray(registry.capabilities)) throw new Error('Invalid capability registry.');
       if (registry.trustPolicy !== undefined) {
         const policy = registry.trustPolicy;
@@ -306,7 +304,16 @@ export function readRegistry(home = dataHome()): Registry {
         }
         if (!capability.files.length || !capability.sources.every(source => typeof source.path === 'string' && typeof source.harness === 'string' && typeof source.firstSeen === 'string')) throw new Error('Invalid capability package files or provenance.');
       }
-      if (version !== 3) writeRegistry(registry, home, revisionBefore);
+      const packageVersions = new Set<string>();
+      for (const item of registry.packageVersions) {
+        const skill = registry.skills.find(record => record.id === item.contentId);
+        const key = `${item.logicalId}\0${item.version ?? item.contentId}`;
+        if (!skill || item.contentHash !== skill.sha256 || item.name !== skill.name || typeof item.publisherDeclared !== 'boolean' || canonicalSource(item.namespace) !== item.namespace || item.logicalId !== logicalPackageId(item.namespace, item.name) || (item.version !== null && normalizeSemVer(item.version) !== item.version) || !Array.isArray(item.provenance) || !item.provenance.length || item.provenance.some(source => !validPackageProvenance(source, item.contentHash))) throw new Error('Invalid immutable package version record.');
+        if (packageVersions.has(key)) throw new Error('Conflicting immutable package version records.');
+        packageVersions.add(key);
+      }
+      if (registry.skills.some(skill => !registry.packageVersions.some(item => item.contentId === skill.id && item.contentHash === skill.sha256))) throw new Error('Registry skill is missing immutable package version metadata.');
+      if (version !== 4) writeRegistry(registry, home, revisionBefore);
       else registrySnapshots.set(registry, { home, revision: revisionBefore });
       return registry;
     }
@@ -314,7 +321,7 @@ export function readRegistry(home = dataHome()): Registry {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
-  const empty: Registry = { version: 3, skills: [], capabilities: [] };
+  const empty: Registry = { version: 4, skills: [], capabilities: [], packageVersions: [] };
   registrySnapshots.set(empty, { home, revision: revisionBefore });
   return empty;
 }
@@ -337,6 +344,16 @@ export function transactionDiagnostics(home = dataHome()): { pendingRecovery: bo
 }
 
 export function writeRegistry(registry: Registry, home = dataHome(), expectedRevision?: string | null, packageTransaction?: { id: string; moves?: { staged: string; target: string }[]; operations?: PackageOperation[] }): void {
+  if (registry.version !== 4 || !Array.isArray(registry.packageVersions)) throw new Error('Registry writes require the current versioned package schema.');
+  const packageVersionKeys = new Set<string>();
+  for (const item of registry.packageVersions) {
+    const skill = registry.skills.find(record => record.id === item.contentId);
+    const key = `${item.logicalId}\0${item.version ?? item.contentId}`;
+    if (!skill || item.contentHash !== skill.sha256 || item.name !== skill.name || typeof item.publisherDeclared !== 'boolean' || canonicalSource(item.namespace) !== item.namespace || item.logicalId !== logicalPackageId(item.namespace, item.name) || (item.version !== null && normalizeSemVer(item.version) !== item.version) || !Array.isArray(item.provenance) || !item.provenance.length || item.provenance.some(source => !validPackageProvenance(source, item.contentHash))) throw new Error('Invalid immutable package version record.');
+    if (packageVersionKeys.has(key)) throw new Error('Conflicting immutable package version records.');
+    packageVersionKeys.add(key);
+  }
+  if (registry.skills.some(skill => !registry.packageVersions.some(item => item.contentId === skill.id && item.contentHash === skill.sha256))) throw new Error('Registry skill is missing immutable package version metadata.');
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const target = join(home, 'registry.json');
   const expected = expectedRevision === undefined
@@ -794,11 +811,27 @@ export function searchIndex(query: string, limit = 20, home = dataHome(), truste
 
 export function searchTrustedSkills(query: string, limit = 100, home = dataHome()): (SearchHit & { preferred: boolean; skill: SkillRecord; textMatches: string[]; searchText: string })[] {
   const terms = [...new Set(query.match(/[\p{L}\p{N}_-]+/gu) ?? [])].map(term => term.toLowerCase());
-  return searchRows(query, limit, home, true, true).map(({ record_json, preferred, search_body, ...hit }) => {
+  const indexed = searchRows(query, limit, home, true, true).map(({ record_json, preferred, search_body, ...hit }) => {
     const words = search_body.toLowerCase().match(/[\p{L}\p{N}_-]+/gu) ?? [];
     const textMatches = terms.filter(term => words.some(word => word === term || (term.length >= 4 && word.startsWith(term))));
     return { ...hit, preferred: preferred === 1, skill: JSON.parse(record_json) as SkillRecord, textMatches, searchText: search_body };
   });
+  syncIndexIfStale(home);
+  const db = new DatabaseSync(join(home, 'index.sqlite'), { readOnly: true });
+  try {
+    const metadata = withCurrentIndex(db, home, () => {
+      const prefixes = [...new Set(terms.flatMap(term => term.length >= 5 ? [term, term.slice(0, -1)] : [term]).filter(term => term.length >= 2))].slice(0, 64);
+      if (!prefixes.length) return [];
+      const conditions = prefixes.flatMap(() => ['lower(s.name) LIKE ?', 'lower(s.description) LIKE ?']);
+      const rank = prefixes.flatMap(() => ['(lower(s.name) LIKE ?)', '(lower(s.description) LIKE ?)']).join(' + ');
+      const trusted = ' AND s.runtime_trusted = 1 AND s.instruction_loading = 1';
+      const rows = db.prepare(`SELECT s.id, s.name, s.description, s.sha256, s.record_json, s.preferred FROM skills s WHERE (${conditions.join(' OR ')})${trusted} ORDER BY (${rank}) DESC, s.id LIMIT ?`).all(...prefixes.flatMap(term => [`%${term}%`, `%${term}%`]), ...prefixes.flatMap(term => [`%${term}%`, `%${term}%`]), Math.max(1, Math.min(limit, 100))) as (SearchHit & { record_json: string; preferred: number })[];
+      return rows.map(({ record_json, preferred, ...hit }) => ({ ...hit, score: 0, preferred: preferred === 1, skill: JSON.parse(record_json) as SkillRecord, textMatches: [], searchText: `${hit.name} ${hit.description}` }));
+    });
+    const byId = new Map<string, (typeof indexed)[number]>(metadata.map(hit => [hit.id, hit]));
+    for (const hit of indexed) if (!byId.has(hit.id)) byId.set(hit.id, hit);
+    return [...byId.values()].slice(0, Math.max(1, Math.min(limit, 100)));
+  } finally { db.close(); }
 }
 
 export function indexedTrustedSkill(id: string, home = dataHome()): SkillRecord | undefined {

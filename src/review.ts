@@ -5,6 +5,7 @@ import { parseDocument } from 'yaml';
 import { readRegistry, writeRegistry, dataHome, skillPermissions, registryRevision } from './store.js';
 import { getSkill } from './skills.js';
 import type { Registry } from './types.js';
+import { normalizeRegistry } from './packages.js';
 
 type Risk = 'critical' | 'high' | 'medium' | 'low';
 type Finding = { code: string; risk: Risk; files: string[]; evidence: string };
@@ -166,13 +167,9 @@ export function restoreRuntimeTrustPlan(transaction: string, home = dataHome()):
   if (!/^[\w.-]+$/.test(transaction)) throw new Error('Invalid trust-policy transaction identifier.');
   const backup = join(home, 'backups', `trust-policy-${transaction}.json`);
   if (!existsSync(backup)) throw new Error('No matching trust-policy rollback manifest exists.');
-  const snapshot = JSON.parse(readFileSync(backup, 'utf8')) as { version?: number; before?: { version?: number; skills?: Registry['skills']; capabilities?: Registry['capabilities']; trustPolicy?: Registry['trustPolicy'] }; after?: { version?: number; skills?: Registry['skills']; capabilities?: Registry['capabilities']; trustPolicy?: Registry['trustPolicy'] } };
-  const migrateSnapshot = (value?: typeof snapshot.before): Registry | undefined => {
-    if (!value || !Array.isArray(value.skills) || ![2, 3].includes(value.version ?? 0)) return undefined;
-    const capabilities = value.version === 3 && Array.isArray(value.capabilities) ? value.capabilities : [];
-    return value.trustPolicy
-      ? { version: 3, skills: value.skills, capabilities, trustPolicy: value.trustPolicy }
-      : { version: 3, skills: value.skills, capabilities };
+  const snapshot = JSON.parse(readFileSync(backup, 'utf8')) as { version?: number; before?: Record<string, unknown>; after?: Record<string, unknown> };
+  const migrateSnapshot = (value?: Record<string, unknown>): Registry | undefined => {
+    try { return value ? normalizeRegistry(value) : undefined; } catch { return undefined; }
   };
   const before = migrateSnapshot(snapshot.before);
   const after = migrateSnapshot(snapshot.after);
