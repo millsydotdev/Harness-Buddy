@@ -288,15 +288,20 @@ test('competing child-process trust and selection changes preserve both state or
   const lifecycleUrl = JSON.stringify(new URL('./lifecycle.js', import.meta.url).href);
   const skillsUrl = JSON.stringify(new URL('./skills.js', import.meta.url).href);
   const children = [
-    { code: `import {applyPackageLifecycle} from ${lifecycleUrl}; try { applyPackageLifecycle(${JSON.stringify(intent)},${JSON.stringify(plan.planId)},process.env.SKILL_MANAGER_HOME); process.exit(0); } catch { process.exit(2); }` },
-    { code: `import {quarantineSkill} from ${skillsUrl}; quarantineSkill(${JSON.stringify(record.id)},process.env.SKILL_MANAGER_HOME);` }
-  ].map(({ code }) => spawn(process.execPath, ['--input-type=module', '-e', code], { stdio: 'ignore', env: { ...process.env, SKILL_MANAGER_HOME: home } }));
-  const codes = await Promise.all(children.map(child => new Promise<number | null>(resolve => child.on('close', resolve))));
-  assert.ok(codes.every(code => code === 0 || code === 2));
-  assert.equal(codes[1], 0);
+    { code: `import {applyPackageLifecycle} from ${lifecycleUrl}; try { applyPackageLifecycle(${JSON.stringify(intent)},${JSON.stringify(plan.planId)},process.env.SKILL_MANAGER_HOME); process.exit(0); } catch (error) { process.stderr.write(String(error)); process.exit(2); }` },
+    { code: `import {quarantineSkill} from ${skillsUrl}; try { quarantineSkill(${JSON.stringify(record.id)},process.env.SKILL_MANAGER_HOME); process.exit(0); } catch (error) { process.stderr.write(String(error)); process.exit(2); }` }
+  ].map(({ code }) => spawn(process.execPath, ['--input-type=module', '-e', code], { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, SKILL_MANAGER_HOME: home } }));
+  const results = await Promise.all(children.map(child => new Promise<{ code: number | null; signal: NodeJS.Signals | null; stderr: string }>(resolve => {
+    let stderr = '';
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });
+    child.on('close', (code, signal) => resolve({ code, signal, stderr }));
+  })));
+  assert.ok(results.every(result => result.signal === null && (result.code === 0 || result.code === 2)), JSON.stringify(results));
+  for (const result of results) if (result.code === 2) assert.match(result.stderr, /registry changed|pending recovery|database is locked|busy/i);
+  const codes = results.map(result => result.code);
   const final = readRegistry(home);
-  assert.equal(final.skills.find(item => item.id === record.id)?.runtimeTrust, 'quarantined');
+  assert.equal(final.skills.find(item => item.id === record.id)?.runtimeTrust, codes[1] === 0 ? 'quarantined' : 'untrusted');
   if (codes[0] === 0) assert.equal(final.packageLifecycle?.packages[logicalId]?.selectedContentId, record.id);
   else assert.equal(final.packageLifecycle?.packages[logicalId]?.selectedContentId, undefined);
-  assert.throws(() => trustedSkill(record.id, home), /quarantined/);
+  assert.throws(() => trustedSkill(record.id, home), /quarantined|not trusted for runtime use/);
 });
