@@ -1,8 +1,10 @@
 # Harness compatibility
 
+The following table is the machine-specific status recorded on 3 December 2026. Phase 6A.1 did not repeat live harness checks. Fixture-tested wiring, MCP protocol/tool discovery, live content delivery, and permission verification are distinct forms of evidence.
+
 | Harness | Installed / detected | Connected | Live verification | Shared mechanism |
 |---|---|---|---|---|
-| Codex CLI / app | Yes | Yes; gateway, hook, App Server skill entry | Verified 3 Dec 2026 with a read-only ephemeral native-skill session; resource permissions not tested | Native hook, resolver, SDK/App Server; multi-skill turns can delegate independent research and review to configured native agents |
+| Codex CLI / app | Yes | Yes; gateway, hook, App Server skill entry | Verified 3 Dec 2026 with a read-only ephemeral native-skill session; resource permissions not tested | Native hook, resolver, SDK/App Server; multi-skill guidance keeps work in the current chat |
 | Claude Code | Yes | Yes; native skill and MCP entry | Not live-verified. Isolated Ollama sessions did not load the requested skill; hosted auth status is logged out. MCP health check connected. | MCP server and native skill |
 | Gemini CLI | Yes | Yes; shared native skill route; MCP disabled in untrusted workspaces | Delivery not live-verified; no auth method configured. CLI discovers the shared guide and reports an existing same-name Gemini-specific copy as shadowed; that copy is preserved. | Shared Agent Skills root and optional MCP |
 | OpenCode | Yes | Yes; native skill and local MCP entry | Live-verified 3 Dec 2026 with local-model MCP delivery and allowed/denied resource reads. | Native skill and MCP |
@@ -12,12 +14,12 @@
 | Cursor | App present | Yes; native skill and MCP entry | Not verified; `cursor-agent` CLI is absent | Native skill and MCP |
 | Goose | Yes | `goose skills list` discovers the shared guide; MCP entry is configured | Live-verified 3 Dec 2026 with local-model MCP delivery and allowed/denied resource reads. | Shared Agent Skills root and MCP extension |
 | Aider | Binary detected | Unknown; no documented native skill or MCP route | Not verified | No supported route identified |
-| OpenAI Agents SDK | Not installed in host; smoke-tested in temporary environment (0.26.2) | Eight allowlisted tools discovered over local stdio MCP (MCP 2.3.0) | No model session | See [adapter example](OPENAI-AGENTS-SDK.md) |
+| OpenAI Agents SDK | Not installed in host; earlier temporary check used SDK 0.26.2 | Earlier 8-tool allowlist was discovered over local stdio MCP (MCP 2.3.0); current 12-tool allowlist was not rechecked with the SDK | No model session | See [examples](OPENAI-AGENTS-SDK.md) |
 | Custom | Environment marker only | No | No | Unsupported |
 
 Installed, detected, connected, and live-verified are separate states. The private local verification record identifies the test skill and exact hash, route, harness version, timestamp, and whether resource permissions were checked. `harness list` marks a harness verified only while that recorded route remains configured. A configured MCP entry or native skill directory alone is not proof of live delivery. Read-only client checks on 3 December confirmed Skill-Manager connections in Claude Code, OpenCode, and Pi; Gemini reported MCP disabled because the workspace is untrusted, and Goose's CLI discovered its shared native skill. OpenCode's live check used a temporary V1 config because that installed build rejected the V2 provider shape. Goose, OpenCode, and Pi used local Ollama model sessions; no hosted model was used.
 
-Codex multi-agent delegation requires the host's multi-agent feature and specialist roles to be enabled. Skill-Manager gives the lead agent ordered stage guidance and asks it to delegate independent, read-only research and final review when those roles are available; implementation stays coordinated in the lead. Other harnesses receive the skill guidance but may not support native agent delegation.
+Skill-Manager gives Codex ordered stage guidance and keeps research, implementation, and review in the current chat. Multi-agent dispatch is disabled in the personal Codex config. Other harnesses receive the same current-chat guidance.
 
 ## Personal, global, and business scope
 

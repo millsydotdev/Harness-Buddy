@@ -29,4 +29,4 @@ Skill-Manager may offer deterministic default resolution and machine-readable ex
 
 ## Current evidence
 
-The project has a TypeScript CLI, local package library, versioned JSON registry, SQLite FTS5 index, deterministic resolver, stdio MCP server, and harness-specific Codex integration. That is the implementation baseline, not proof that every listed workflow is mature. See the [feature matrix](FEATURE-MATRIX.md), [full audit](FULL-PROJECT-AUDIT.md), and [phase status](PHASE-6A.md).
+The project has a TypeScript CLI, local package library, versioned JSON registry, SQLite FTS5 index, deterministic resolver, stdio MCP server, and harness-specific Codex integration. That is the implementation baseline, not proof that every listed workflow is mature. See the [feature matrix](FEATURE-MATRIX.md), [full audit](FULL-PROJECT-AUDIT.md), and [current phase status](PHASE-6A.1.md); [Phase 6A](PHASE-6A.md) is historical.

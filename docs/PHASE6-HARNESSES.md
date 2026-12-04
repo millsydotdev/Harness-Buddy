@@ -1,5 +1,7 @@
 # Phase 6 — Universal harness integration
 
+Historical compatibility notes below reflect checks recorded on 3 December 2026. Phase 6A.1 did not rerun live harness sessions; use the evidence type and date when interpreting each status.
+
 ## Shared adapter boundary
 
 The shared surface is `skill-manager mcp serve`, a stdio MCP server. It exposes bounded trusted skill search and resolution, hash-verified instruction loading, separately permission-checked resource reads, harness-authored skill creation and static review, approved-source search and exact-candidate import, approved-memory search, and pending memory proposals. `skill_create` accepts instructions plus up to 32 validated UTF-8 text resources (100 KB total), so a draft can include references and templates while remaining a complete package. The harness supplies the AI authoring; Skill-Manager stores and validates the package, then leaves new content hashes runtime-untrusted for explicit local approval. Sources must be explicitly approved through the local CLI before the harness can search them. It supports MCP's 2025 initialize handshake and the 2026 stateless discovery flow. Protocol tests verify delivery through MCP; only actual harness sessions can be marked live-verified.
@@ -24,7 +26,7 @@ Context token counts are estimates based on UTF-8 size and Unicode code points, 
 | Cursor | Native skills and stdio/HTTP MCP | Native skill delivery is detectable. `mcpConfigured` inspects the user MCP file and current workspace `.cursor/mcp.json`. |
 | Goose | Shared Agent Skills root and stdio MCP extension | Live local-model MCP delivery and allowed/denied resource reads were verified on 3 December 2026. The shared native guide is also discovered under `~/.agents/skills`. |
 | Aider | No documented native MCP config | Executable detection is reported; no client connection status is inferred. |
-| OpenAI Agents SDK | Local stdio MCP client/server integration | The host example's `--check` path discovered all seven allowlisted tools with SDK 0.26.2 and MCP 2.3.0 in a temporary environment. No live model session or skill instruction delivery was run. See [OpenAI Agents SDK adapter](OPENAI-AGENTS-SDK.md). |
+| OpenAI Agents SDK | Local stdio MCP client/server integration | The earlier 8-tool allowlist was discovered with SDK 0.26.2 and MCP 2.3.0 in a temporary environment. The updated 12-tool allowlist and session workflow were not rechecked with the SDK. No model session or skill instruction delivery was run. See [OpenAI Agents SDK examples](OPENAI-AGENTS-SDK.md). |
 
 Status inspection is read-only. Explicit setup through `init` or `harness connect --all` updates supported native skill links, Claude/Gemini prompt hooks, and inspected MCP settings while preserving unrelated entries. Melvu's connector hub and Aider's unsupported MCP surface remain unknown. Only the user and current-workspace files listed above are checked; a missing result does not rule out machine-wide settings. A configured entry is not a live verification claim.
 

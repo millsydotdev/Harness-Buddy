@@ -1,5 +1,7 @@
 # Security threat model
 
+This threat model was reconciled against the committed Phase 6A.1 implementation on 4 December 2026. It records code-level controls and known gaps, not a security certification or a managed external code scan.
+
 ## Scope and trust boundaries
 
 Skill-Manager is local-first package infrastructure. The primary assets are the private package library, registry and trust policy, project/harness configuration, credentials used for source access, and the integrity of data returned to consuming harnesses.
@@ -9,10 +11,10 @@ Skill-Manager is local-first package infrastructure. The primary assets are the 
 | Source to scanner | Malicious local package, Git repository, npm package, archive | Local filesystem and user time/memory | Inert reads, secret checks, public HTTPS filter, bounded archive extraction, npm SHA-512 check | Local file count/bytes and Git clone work lack complete limits |
 | Scanner to private library | Path tricks, symlink changes, oversized files | Package files, provenance, registry | Real-path containment and content hashes | TOCTOU and partial package/registry/index publication |
 | Registry to resolver | Tampered registry, stale index, malicious metadata | Trust decisions and instruction delivery | Schema checks, hash bindings, FTS index, revision checks | Registry parse cost; crash recovery and audit trail need work |
-| Resolver to harness | Prompt-injection instructions, hidden resource names, stale permissions | Harness context and policy | Exact-hash trust and bounded result count/budget; direct resource checks | Resolver returns unfiltered resource path metadata; five-item cap can truncate closure |
+| Resolver to harness | Prompt-injection instructions, hidden resource names, stale permissions, partial pages | Harness context and policy | Exact-hash trust, bounded result count/budget, direct resource checks, checksum/page metadata, in-memory transfer receipt | Resolver can expose resource path metadata beyond effective read permission; fixed five-item closure cap remains |
 | Harness adapter to user config | Adapter bug or malformed configuration | Native harness configuration and skills | Dry-run/reversible transactions and path checks in supported flows | Platform and client-version coverage is incomplete |
 | Local library to GitHub backup | Wrong repository, public destination, modified package | Private skill content and provenance | Canonical repository/private visibility check, exact hashes, allowlisted staged files | Default repo belongs to project owner; sync targets need explicit user ownership |
-| Runtime tool surface | Client can invoke administrative MCP tools | Trust and configuration state | Writes generally remain untrusted or use explicit flags | Read and admin tools share one server/tool list |
+| Runtime tool surface | Client can invoke administrative MCP tools | Trust and configuration state | Writes generally remain untrusted or require explicit local approval; project registration is dry-run by default | Read and admin tools share one server/tool list; no read-only server profile |
 
 ## Adversaries and failure modes
 
@@ -21,6 +23,7 @@ Skill-Manager is local-first package infrastructure. The primary assets are the 
 - A package changes after review or a resource permission decision is made.
 - Concurrent processes or crashes interrupt registry, package, or index updates.
 - A harness client misunderstands a tool result, treats metadata as permission, or consumes a partial paged transfer.
+- A client treats a transfer receipt as proof of comprehension, compliance, or authorization. The receipt records character coverage only and is lost when the server process exits.
 - A sync configuration points at the wrong private repository or a repository changes after verification.
 - A benign bug exposes private provenance, writes reports into the caller's current directory, or returns inaccessible resource names.
 
@@ -35,7 +38,7 @@ Skill-Manager is local-first package infrastructure. The primary assets are the 
 
 ## Current controls
 
-Archive extraction rejects unsafe paths and links and caps entry and expanded sizes (`src/archive.ts`). Remote sources require public HTTPS addresses, limit redirects and download size, and npm tarballs are SHA-512 checked (`src/sources.ts`). Registry writes use a SQLite write lock, revision comparison, a unique temporary file, and atomic rename (`src/store.ts`). Package reads verify registered files and hashes (`src/skills.ts`). Runtime trust, supporting-resource, executable-resource, and private backup permissions are distinct (`src/types.ts`, `src/store.ts`). Remote sync verifies repository identity/private visibility and stages allowlisted approved hash-verified files (`src/remote.ts`). Tests cover many fixtures; see [audit](FULL-PROJECT-AUDIT.md).
+Archive extraction rejects unsafe paths and links and caps entry and expanded sizes (`src/archive.ts`). Remote sources require public HTTPS addresses, limit redirects and download size, and npm tarballs are SHA-512 checked (`src/sources.ts`). Registry writes use a SQLite write lock, revision comparison, a unique temporary file, and atomic rename (`src/store.ts`). Package reads verify registered files and hashes (`src/skills.ts`). Runtime trust, supporting-resource, executable-resource, and private backup permissions are distinct (`src/types.ts`, `src/store.ts`). Remote sync verifies repository identity/private visibility and stages allowlisted approved hash-verified files (`src/remote.ts`). New agent/subagent capability imports and wiring are disabled; legacy records remain recognizable. The MCP and Codex routes require a task-scoped read receipt and page large content; this improves transfer observability but does not add a trust boundary. Tests cover many fixtures; see [audit](FULL-PROJECT-AUDIT.md).
 
 ## Gaps ranked for follow-up
 
@@ -53,8 +56,9 @@ Archive extraction rejects unsafe paths and links and caps entry and expanded si
 - Add a privacy-safe audit log for trust, quarantine, permission, source, and sync changes.
 - Add adversarial TOCTOU, cross-process, crash, and platform-specific path/mode tests.
 - Make canonical backup repository ownership explicit before a user's first sync.
-- Add resource/rate limits and bounded source refresh behavior for Git operations.
+- Add resource/time limits and bounded source refresh behavior for Git operations.
 - Define stale/revoked package behavior for active harness sessions.
+- Reduce transfer receipt claims to observable coverage; do not use receipts for authorization or compliance decisions.
 
 ## Verification plan
 

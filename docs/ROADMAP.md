@@ -1,61 +1,64 @@
 # Roadmap
 
-This roadmap follows the independent infrastructure boundary in [Project Direction](PROJECT-DIRECTION.md). Feature IDs and evidence live in the [feature matrix](FEATURE-MATRIX.md); the current baseline and technical debt live in [Phase 6A](PHASE-6A.md).
+The canonical implementation ledger is the [Feature Matrix](FEATURE-MATRIX.md); current evidence and audit findings are in [Phase 6A.1](PHASE-6A.1.md). [Phase 6A](PHASE-6A.md) is the historical initial assessment. The current published baseline is Phase 6A.1. Phase 6B implementation has not started.
 
-## Phase 6A — Baseline and architecture
+## Phase 6B — Integrity, bounds, and recovery (P0)
 
-- [x] Inspect current repository, dirty tree, installed runtime, branch history, and configured remote.
-- [x] Run build/tests, dependency audit, package dry run, runtime validation, index rebuild, and harness diagnostics.
-- [x] Record the feature and security audit, architecture boundary, harness contract, and prioritized gaps.
-- [ ] Publish reviewed Phase 6A documentation on the existing development branch.
+Dependencies: reconciled 6A.1 baseline.
 
-## Phase 6B — Correctness and safe boundaries (P0)
+- Bound local package scan, import, read, and index work by file count, per-file bytes, total bytes, and elapsed work; bound Git source operations.
+- Bind executable-resource classification to immutable package metadata and exact-hash approvals.
+- Filter resolver resource metadata through effective permissions while retaining direct broker authorization.
+- Make package file, registry, and index publication recoverable as a documented transaction.
+- Send reports only to explicit paths or private data-home locations; remove implicit writes into arbitrary working directories.
+- Add fault injection, adversarial symlink/mode, and cross-process/crash recovery tests.
+- Add a structurally read-only runtime MCP profile separated from administration.
 
-Dependencies: Phase 6A.
+Acceptance: adversarial and injected-failure fixtures prove no package content executes, no denied resource is disclosed/read, no unbounded input is accepted, and every interrupted update is either rolled back or recoverable without losing approved state.
 
-- Add per-package and aggregate limits to local scan/import/index paths, not only remote archive extraction.
-- Make local import/update and registry/index publication recoverable as one operation; test failure injection at each boundary.
-- Bind executable-resource classification to immutable package metadata and revalidate it at use.
-- Filter resolver resource metadata by effective permissions and maintain broker-side authorization on every read.
-- Move scan/import/review reports to an explicit output path or private data home; never write into an arbitrary current working directory implicitly.
-- Add cross-process registry/index concurrency and crash-recovery tests.
+## Phase 6C — Package lifecycle and catalogue semantics (P1)
 
-Acceptance: malicious path/size/mode and injected failure fixtures are rejected without execution or partial published state; concurrent writers preserve all accepted updates; denied resource paths are neither described as available nor readable.
+Dependencies: Phase 6B transaction and identity design.
 
-## Phase 6C — Package identity and dependency lifecycle (P1)
+- Define publisher-qualified immutable package identities and version records without breaking existing IDs.
+- Add lock data, dependency constraints, conflict reports, and closure limits based on bytes/count with explicit incomplete outcomes.
+- Complete pin/update/replace/archive/remove/rollback lifecycle operations, preserving approval separation.
+- Add safe offline bundles and orphan cleanup after transaction semantics are established.
+- Add project/profile-scoped preferences and explicit precedence.
+- Add alternative candidates, structured no-match evidence, categories/tags, and metadata-quality checks.
 
-Dependencies: Phase 6B; identity decision in [Target Architecture](TARGET-ARCHITECTURE.md).
+Acceptance: a clean environment reproduces an exact lock; deterministic update/rollback and dependency-conflict tests preserve trust bindings and unrelated packages.
 
-- Add publisher/source-qualified identities, explicit versions, immutable version records, lock data, and safe update/pin/rollback operations.
-- Support dependency version constraints, conflict explanations, and dependency closure that is bounded by bytes and count rather than a fixed five-item ceiling.
-- Add replacement, deprecation/archive, offline export/import, bulk operations, and orphan cleanup after a recoverable transaction design.
-- Preserve legacy package IDs and trust bindings through an explicit migration plan.
+## Phase 6D — Stable interfaces and portability (P1)
 
-Acceptance: reproducible install from a lock record, deterministic update plan, rollback to a prior hash, and dependency resolution with conflict and limit tests.
+Dependencies: define public contracts before increasing adapter scope.
 
-## Phase 6D — Public local interfaces and portability (P1)
+- Version CLI JSON, MCP results/errors, and any supported public library API.
+- Separate optional Codex SDK integration from core/MCP runtime installation.
+- Document adapter capability negotiation, supported versions, cancellation, error, and fallback contracts.
+- Add supported Linux, macOS, and Windows CI after declaring the OS/Node support matrix.
+- Confirm license, disclosure path, contribution expectations, and reproducible release provenance.
 
-Dependencies: Phase 6B; define public contracts before adapters expand.
+Acceptance: core install/use works without a harness or AI credentials; every declared platform passes clean install, tests, pack, and isolated CLI/protocol checks.
 
-- Version CLI JSON and shared API error types; add schema/compatibility fixtures.
-- Separate core interfaces from Codex SDK/runtime dependencies and verify install/use without Codex installed.
-- Define project/profile configuration and preference precedence.
-- Add platform CI for supported Linux, macOS, and Windows environments; make paths and executable metadata portable.
-- Document package authoring, provenance, licenses, contribution rules, and security reporting.
+## Phase 6E — Scale, quality, and ergonomics (P2)
 
-Acceptance: clean install and core package/search flows work on all declared platforms without a harness or AI credentials; supported adapter contract tests pass against versioned fixtures.
+Dependencies: transaction safety and stable public contracts.
 
-## Phase 6E — Catalogue scale and diagnostics (P2)
+- Benchmark package ingestion, registry read/write, search, resolution, full integrity checks, memory, disk, and retrieval latency at stated catalogue sizes.
+- Use benchmark results to decide incremental indexing, cache, or recovery improvements.
+- Expand owner-labeled evaluation cases for relevant selection, alternatives, misses, and false positives without copying private package contents into the repository.
+- Add shell completion, consistent progress, bulk management, and recovery diagnostics.
+- Improve package author lint/format/reference checks and lifecycle reporting.
 
-Dependencies: Phase 6C and public API stability.
+Acceptance: reproducible benchmarks and documented resource budgets guide changes; diagnostics and automation have stable machine-readable results.
 
-- Benchmark realistic package ingestion, registry reads/writes, search, resolution, memory, disk use, and retrieval latency at target library sizes.
-- Add incremental refresh, invalidation, garbage collection, and health diagnostics where benchmark evidence justifies them.
-- Expand resolver evaluations with owner-labeled data and report no-match, alternatives, confidence evidence, and override paths.
-- Add shell completion and more complete non-interactive progress/report options.
+## Decisions requiring an explicit product choice
 
-Acceptance: published reproducible benchmark fixtures and explicit latency/memory budgets; no catalogue-sized context growth.
+- Publisher and version identity model; registry schema migration policy.
+- Project/profile configuration format and preference precedence.
+- Whether to publish a library SDK and its compatibility window.
+- Local backup retention and portable bundle format.
+- Supported operating systems and Node versions.
 
-## Deferred / excluded
-
-Inference, mandatory embeddings, an autonomous agent, executing skill scripts, a hosted service, and a GUI remain outside the core. Reconsider only through an explicit product decision and threat/data-flow review.
+Inference, mandatory embeddings, an autonomous agent, script execution, hosted service, and GUI remain outside the current core. No Phase 6B work is included in the Phase 6A.1 reconciliation.

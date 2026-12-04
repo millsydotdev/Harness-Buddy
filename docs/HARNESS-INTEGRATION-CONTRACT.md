@@ -1,6 +1,6 @@
 # Harness integration contract
 
-Harness adapters are optional clients of Skill-Manager's local infrastructure. They do not move task reasoning or approval authority into the core. The current transport surface is CLI/JSON plus stdio MCP; this document defines the contract to stabilize as public interfaces.
+Harness adapters are optional clients of Skill-Manager's local infrastructure. They do not move task reasoning or approval authority into the core. The current transport surface is CLI/JSON plus stdio MCP; this document defines the contract to stabilize as public interfaces. Phase 6A.1 adds experimental, process-local transfer receipts to MCP and Codex dynamic tools. They are session diagnostics and do not establish comprehension or authorization.
 
 ## Responsibilities
 
@@ -38,7 +38,7 @@ The current session receipt implementation is in-memory and is lost when the ser
 
 For each adapter and supported version, keep fixtures for initialization, tool discovery, search/resolve, complete paged load, denied resource, stale hash, cancellation, malformed arguments, and structured errors. Use handshake and tool-discovery checks without model calls for protocol compatibility. Use separate live-session tests for actual delivery and permission behavior; configuration presence alone is not verification.
 
-The local environment snapshot in Phase 6A reports live delivery/permission verification for OpenCode, Pi, and Goose, and Codex native route delivery without permission verification. Claude, Gemini, Cursor, and Antigravity are configured but not recorded as live-verified. Melvu and Aider connection state is unknown; OpenAI Agents SDK example detection is not installed. These statuses are per observed local environment, not general product compatibility claims.
+The 3 December 2026 local snapshot recorded live delivery and permission checks for OpenCode, Pi, and Goose, and Codex native route delivery without permission verification. It listed Claude, Gemini, Cursor, and Antigravity as configured without live verification; Melvu and Aider as unknown; and the OpenAI Agents SDK as an example-only connection check. Phase 6A.1 did not repeat those live tests. Treat the snapshot as historical, machine-specific evidence, not current or general compatibility.
 
 ## Official protocol references checked
 

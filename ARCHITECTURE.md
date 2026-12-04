@@ -24,7 +24,7 @@ local package library ──► versioned registry + SQLite FTS5 index
                                      bounded skill records and resources for a harness
 ```
 
-`SKILL.md` and copied supporting files are canonical. Registry v3 keeps the existing skill records and adds typed capability packages for agents, tools, MCP definitions, commands, plugins, and hooks. Package file hashes, source evidence, runtime trust, activation approval, and private-sync approval stay separate. Registry v1 and v2 migrate while retaining existing skill trust and sync hashes.
+`SKILL.md` and copied supporting files are canonical. Registry v3 keeps the existing skill records and adds typed capability packages for tools, MCP definitions, commands, plugins, hooks, and legacy agent records. New agent and subagent imports and wiring are disabled. Package file hashes, source evidence, runtime trust, activation approval, and private-sync approval stay separate. Registry v1 and v2 migrate while retaining existing skill trust and sync hashes.
 
 The SQLite database is a rebuildable search index. Resolution filters for exact-hash runtime trust, ranks relevant candidates, follows bounded dependencies, and enforces context budgets. Package loading verifies the complete registered file set before returning instructions or permitted supporting resources. Executable resources require their own permission and are never run by import, static review, resolution, or synchronization.
 

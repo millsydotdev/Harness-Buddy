@@ -1,5 +1,7 @@
 # Target architecture
 
+Current state: the repository has a local package manager, deterministic catalogue, CLI, MCP server, Codex adapter, and harness configuration services. This target describes boundaries to preserve and interfaces to complete; it is not a claim that every box is a stable public API. See the [Phase 6A.1 audit](PHASE-6A.1.md) and the granular [feature matrix](FEATURE-MATRIX.md).
+
 ## Shape
 
 Keep one local application with modules and explicit interfaces. The core must run without an installed AI harness. A persistent server, plugin host, or distributed service is not justified by the current evidence.
@@ -34,7 +36,7 @@ CLI / public library API
 | MCP and Codex interfaces | `src/mcp.ts`, `src/codex.ts` | Optional adapters calling shared core services |
 | Harness setup, diagnostics, reversible wiring | `src/harness.ts` | Adapter package; must not own core policy or package identity |
 | Private portable backup | `src/remote.ts` | Explicit optional sync adapter; remote identity and privacy verified before writes |
-| Guidance, scoped memory, feedback, evaluations | `src/project.ts`, `src/memory.ts`, `src/feedback.ts`, `src/evaluation.ts` | Optional support services; must not turn task execution into a core responsibility |
+| Guidance, scoped memory, feedback, evaluations, transfer receipts | `src/project.ts`, `src/memory.ts`, `src/feedback.ts`, `src/evaluation.ts`, `src/skill_sessions.ts` | Optional support services; receipts describe transfer coverage only and must not turn task execution into a core responsibility |
 
 ## Data and trust flow
 
@@ -49,10 +51,11 @@ CLI / public library API
 ## Interfaces and state
 
 - Keep package operations behind typed core functions; CLI, MCP, and adapters call those functions instead of implementing trust checks independently.
+- Keep `src/codex.ts` optional at the product boundary. Today `@openai/codex-sdk` is still a required npm dependency even when a user only needs core or MCP behavior.
 - Keep registry changes serialized and revision-checked. Make multi-file package replacement transactional with a recovery record and reconcile the search index after commit.
 - Keep source metadata, package identity, publisher/source identity, version, content hash, and local provenance distinct. Do not place private paths in portable manifests.
 - Make errors structured at public boundaries: invalid input, not found, untrusted, denied, stale version, conflict, resource limit, and storage failure.
-- Treat project/profile configuration as an explicit namespace for preferences and policy. User-global defaults may exist, but project-local choices must not silently become global.
+- `project_status` and managed project guidance exist; project-scoped preferences/policy do not yet. Add those behind an explicit namespace before project-specific behavior is introduced.
 - Version CLI JSON and MCP output contracts and publish compatibility tests for each supported adapter.
 
 ## Not in the core

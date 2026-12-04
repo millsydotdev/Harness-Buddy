@@ -1,5 +1,7 @@
 # Phase 6A — Repository baseline and readiness
 
+Historical snapshot: this report records the initial Phase 6A assessment before the Phase 6A.1 reconciliation. Its “uncommitted” inventory and test/branch numbers are not current. Use [Phase 6A.1](PHASE-6A.1.md), [Feature Matrix](FEATURE-MATRIX.md), and [Roadmap](ROADMAP.md) for the reconciled baseline and next work.
+
 ## Status
 
 Assessment and documentation are published on the development branch. The initial documentation commit `978be22742633797116cf378822e72143d6e35d1` was pushed and independently verified against both `git ls-remote` and the GitHub branch API. Existing user edits remain uncommitted and unstaged by this assessment.

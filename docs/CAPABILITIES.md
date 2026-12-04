@@ -1,17 +1,17 @@
 # Capability catalog
 
-Registry v3 preserves the existing skill records and adds hash-bound records for tools, MCP definitions, prompt commands, shell commands, agents, subagents, plugins, and hooks. Registry v1 and v2 files migrate on read; old skill trust and sync hashes are retained unchanged. Package files and provenance stay in the private data home.
+Registry v3 preserves the existing skill records and adds hash-bound records for tools, MCP definitions, prompt commands, shell commands, plugins, and hooks. Agent and subagent records remain readable for compatibility, but new agent/subagent imports and all their wiring are disabled. Registry v1 and v2 files migrate on read; old skill trust and sync hashes are retained unchanged. Package files and provenance stay in the private data home.
 
 ## CLI
 
 ```sh
 skill-manager capability list
 skill-manager capability search "code review"
-skill-manager capability import agent ./reviewer --name reviewer --description "Review code changes"
-skill-manager capability trust agent--reviewer--<hash>
-skill-manager capability approve-activation agent--reviewer--<hash>
-skill-manager capability approve-sync agent--reviewer--<hash>
-skill-manager capability wire agent--reviewer--<hash> claude
+skill-manager capability import tool ./lookup --name lookup --description "Look up approved local records"
+skill-manager capability trust tool--lookup--<hash>
+skill-manager capability approve-activation tool--lookup--<hash>
+skill-manager capability approve-sync tool--lookup--<hash>
+skill-manager capability wire tool--lookup--<hash> opencode
 skill-manager migrate out codex <skill-id> --dry-run
 skill-manager migrate out codex <skill-id> --apply
 skill-manager migrate restore <transaction-id>
@@ -30,13 +30,13 @@ Imports reject credential-like paths and common literal secrets. New records sta
 
 ## Native support
 
-Codex, Claude Code, Gemini CLI, OpenCode, Antigravity, Melvu, Pi, and Cursor support reversible Agent Skill directory wiring. Codex, Claude Code, Gemini CLI, and OpenCode report support by capability type. Skills and agent/subagent definitions have native directory wiring; prompt command formats are checked per harness. Codex, Claude, and Gemini hook JSON configs and Claude/Gemini/OpenCode MCP JSON configs are merged with existing settings and can be rolled back. Goose's stdio MCP extension is merged into `~/.config/goose/config.yaml` while retaining comments and unrelated extensions. OpenCode MCP and plugin state edits require strict global JSON; existing JSONC config is left untouched. Claude plugins with `.claude-plugin/plugin.json`, Gemini extensions with `gemini-extension.json`, and OpenCode local plugins can be wired into native discovery locations. Claude and Gemini enable/disable actions use their native CLIs; OpenCode toggles append the plugin ID or `-plugin-id` to the global config and return a rollback transaction. Custom tools and shell-command Markdown definitions are supported for OpenCode; shell blocks run only when OpenCode evaluates the approved command. Codex MCP, non-native plugin formats, OpenCode hooks, and tools/commands for other harnesses report partial support. The existing `harness connect|disconnect codex` commands continue to manage Skill-Manager's own Codex gateway and prompt hook.
+Codex, Claude Code, Gemini CLI, OpenCode, Antigravity, Melvu, Pi, and Cursor support reversible Agent Skill directory wiring. Codex, Claude Code, Gemini CLI, and OpenCode report support by capability type. Prompt command formats are checked per harness. Codex, Claude, and Gemini hook JSON configs and Claude/Gemini/OpenCode MCP JSON configs are merged with existing settings and can be rolled back. Goose's stdio MCP extension is merged into `~/.config/goose/config.yaml` while retaining comments and unrelated extensions. OpenCode MCP and plugin state edits require strict global JSON; existing JSONC config is left untouched. Claude plugins with `.claude-plugin/plugin.json`, Gemini extensions with `gemini-extension.json`, and OpenCode local plugins can be wired into native discovery locations. Claude and Gemini enable/disable actions use their native CLIs; OpenCode toggles append the plugin ID or `-plugin-id` to the global config and return a rollback transaction. Custom tools and shell-command Markdown definitions are supported for OpenCode; shell blocks run only when OpenCode evaluates the approved command. Agent/subagent support reports unsupported; Codex MCP, non-native plugin formats, OpenCode hooks, and tools/commands for other harnesses report partial support. The existing `harness connect|disconnect codex` commands continue to manage Skill-Manager's own Codex gateway and prompt hook.
 
 Capabilities can be approved for private sync separately from runtime trust with `capability approve-sync <id>`. The portable manifest includes only package metadata and hashes; local provenance and machine paths remain private. `plugin discover claude` reads marketplace-available listings from Claude Code, while `plugin marketplace list` lists configured Claude marketplaces. Adding, removing, or publishing marketplaces is outside this manager flow. Plugin removal uses the wiring rollback transaction.
 
 ## Harness-authored skill packages
 
-The `skill_create` MCP tool accepts `name`, `description`, `instructions`, and an optional `resources` object that maps safe relative paths to UTF-8 text. It creates the complete package in the personal library and returns its ID and hash without its local path. Resource paths cannot be absolute, traverse outside the package, overwrite `SKILL.md`, or target `.git`/`node_modules`; packages allow at most 32 resource files, 50 KB per file, and 100 KB total. Imported drafts remain runtime-untrusted and require local exact-hash approval.
+The MCP server exposes `project_status` and dry-run-first `project_register` for current-project guidance, plus `skill_session_start` and `skill_session_status` for in-memory receipts of complete skill package and resource transfers. All instruction and resource reads require an active receipt session ID; receipts track checksummed character coverage and never store content. The Codex dynamic-tool route uses the same session behavior. `skill_create` accepts `name`, `description`, `instructions`, and an optional `resources` object that maps safe relative paths to UTF-8 text. It creates the complete package in the personal library and returns its ID and hash without its local path. Resource paths cannot be absolute, traverse outside the package, overwrite `SKILL.md`, or target `.git`/`node_modules`; packages allow at most 32 resource files, 50 KB per file, and 100 KB total. Imported drafts remain runtime-untrusted and require local exact-hash approval.
 
 ## Local memory
 
