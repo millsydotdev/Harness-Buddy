@@ -79,7 +79,7 @@ test('MCP exposes approved-source search and exact-candidate import without sour
   makeSkill(source, 'release-checklist', 'Review release checklists and version changes.', 'Check package versions and release notes.');
   const home = join(temp(), 'mcp-library');
   const approved = approveSource(source, home);
-  const call = (name: string, args: Record<string, unknown>) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], {
+  const call = (name: string, args: Record<string, unknown>) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], {
     encoding: 'utf8',
     input: `${JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18'}})}\n${JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})}\n${JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/call',params:{name,arguments:args}})}\n`,
     env: { ...process.env, SKILL_MANAGER_HOME: home }
@@ -94,4 +94,19 @@ test('MCP exposes approved-source search and exact-candidate import without sour
   const installedReply = JSON.parse(installed.stdout.trim().split('\n').at(-1)!) as {result:{content:{text:string}[]}};
   assert.equal(JSON.parse(installedReply.result.content[0]!.text).runtimeTrust, 'untrusted');
   assert.equal(readRegistry(home).skills.length, 1);
+});
+
+test('MCP runtime hides administration tools and rejects direct admin dispatch', () => {
+  const home = join(temp(), 'runtime-library');
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], {
+    encoding: 'utf8',
+    input: `${JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18'}})}\n${JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})}\n${JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/list'})}\n${JSON.stringify({jsonrpc:'2.0',id:3,method:'tools/call',params:{name:'source_install',arguments:{}}})}\n`,
+    env: { ...process.env, SKILL_MANAGER_HOME: home }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const replies = result.stdout.trim().split('\n').map(line => JSON.parse(line) as { id?: number; result?: { tools?: { name: string }[]; content?: { text: string }[]; isError?: boolean } });
+  const listed = replies.find(reply => reply.id === 2)?.result?.tools ?? [];
+  assert.ok(listed.some(tool => tool.name === 'skill_resolve'));
+  assert.ok(!listed.some(tool => tool.name === 'source_install' || tool.name === 'memory_propose' || tool.name === 'skill_create'));
+  assert.equal(replies.find(reply => reply.id === 3)?.result?.isError, true);
 });

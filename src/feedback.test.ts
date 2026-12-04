@@ -52,7 +52,7 @@ test('MCP records explicit owner feedback without retaining answer text or crite
       { jsonrpc: '2.0', id: 2, method: 'tools/list' },
       { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'skill_feedback', arguments: { caseId: 'review-case-01', outcome: 'fail', answer: 'Sensitive answer that must not persist.', answerChecks: { mustContain: ['absent'], mustNotContain: ['Sensitive'] } } } }
     ];
-    const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], { encoding: 'utf8', input: `${messages.map(message => JSON.stringify(message)).join('\n')}\n`, env: { ...process.env, SKILL_MANAGER_HOME: home } });
+    const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], { encoding: 'utf8', input: `${messages.map(message => JSON.stringify(message)).join('\n')}\n`, env: { ...process.env, SKILL_MANAGER_HOME: home } });
     assert.equal(result.status, 0, result.stderr);
     const replies = result.stdout.trim().split('\n').map(line => JSON.parse(line) as { id?: number; result?: { tools?: { name: string }[]; content?: { text: string }[] } });
     assert.ok(replies.find(reply => reply.id === 2)?.result?.tools?.some(tool => tool.name === 'skill_feedback'));

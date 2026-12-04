@@ -677,7 +677,8 @@ export async function restoreCodex(transaction?: string): Promise<{ transaction:
   return { transaction: manifest.transaction ?? latest.slice('codex-consolidation-'.length, -'.json'.length), restored: manifest.changes.length };
 }
 
-export function writeReviewSummary(report: ReturnType<typeof import('./review.js').reviewReport>, path = 'docs/TRUST-REVIEW.md'): void {
+export function writeReviewSummary(report: ReturnType<typeof import('./review.js').reviewReport>, path = join(dataHome(), 'reports', 'TRUST-REVIEW.md')): void {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const rows = report.groups.map(group => `| ${group.id} | ${group.source} | ${group.risk} | ${group.count} | ${group.runtimeTrusted} | ${group.syncApproved} |`).join('\n');
-  writeFileSync(path, `# Trust review summary\n\nGenerated static analysis report. It recommends review groups but does not approve packages. Local source paths are omitted.\n\nAnalyzed packages: ${report.analyzed}\n\n| Group | Source | Risk | Packages | Runtime trusted | Sync approved |\n|---|---|---|---:|---:|---:|\n${rows || '| none | — | — | 0 | 0 | 0 |'}\n`);
+  writeFileSync(path, `# Trust review summary\n\nGenerated static analysis report. It recommends review groups but does not approve packages. Local source paths are omitted.\n\nAnalyzed packages: ${report.analyzed}\n\n| Group | Source | Risk | Packages | Runtime trusted | Sync approved |\n|---|---|---|---:|---:|---:|\n${rows || '| none | — | — | 0 | 0 | 0 |'}\n`, { mode: 0o600 });
 }

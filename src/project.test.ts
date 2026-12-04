@@ -87,7 +87,7 @@ test('project init initializes the shared library on first use and dry-run leave
   const claudeMcp = JSON.parse(applied.stdout).harnessMcp.find((item: {harness:string}) => item.harness === 'claude');
   assert.equal(claudeMcp.action, 'added');
   assert.deepEqual(JSON.parse(readFileSync(join(harnessHome, '.claude.json'), 'utf8')).mcpServers['skill-manager'].args, ['mcp', 'serve']);
-  const mcp = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', cli, 'mcp', 'serve'], {
+  const mcp = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', cli, 'mcp', 'serve', '--admin'], {
     cwd: root, encoding: 'utf8',
     input: `${JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18'}})}\n${JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})}\n${JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/list'})}\n`,
     env: { ...process.env, HOME: harnessHome, SKILL_MANAGER_HOME: home }
