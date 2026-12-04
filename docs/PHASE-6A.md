@@ -2,7 +2,7 @@
 
 ## Status
 
-Assessment and documentation complete in the working tree. Publication is not complete until the documentation commit is pushed and the remote SHA is verified. Existing user edits remain uncommitted and unstaged by this assessment.
+Assessment and documentation are published on the development branch. The initial documentation commit `978be22742633797116cf378822e72143d6e35d1` was pushed and independently verified against both `git ls-remote` and the GitHub branch API. Existing user edits remain uncommitted and unstaged by this assessment.
 
 ## Snapshot
 
