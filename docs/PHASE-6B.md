@@ -4,7 +4,7 @@ This document records the Phase 6B implementation status against the Phase 6A.1 
 
 ## Implemented in this change
 
-- Local package manifest, file, total-byte, file-count, entry-count, depth, path-length, traversal-count, and elapsed-time bounds. Reads are descriptor-based, checked for file changes, and reject links and binary resources.
+- Local package manifest, file, total-byte, file-count, entry-count, depth, path-length, traversal-count, and elapsed-time bounds. Reads are descriptor-based and checked for file changes; symlinks and malformed UTF-8 are rejected. Binary assets are hash-bound but withheld from text delivery, and unknown resources fail closed.
 - Resolver resource metadata now uses the same effective permission filter as the trusted package loader. Direct resource reads continue to recheck trust, membership, permission, and content hash.
 - New package format 2 records hash-bind a normalized executable bit and a deterministic class: instructions, documentation, text reference, template, binary asset, executable, or unknown. Binary and unknown resources stay unavailable through text delivery; executable content also needs separate permission. Legacy packages keep their IDs and hashes and cannot receive executable-resource access because mode was not previously bound.
 - MCP runtime mode has an explicit allowlist enforced for tool discovery and direct dispatch. `skill-manager mcp serve --admin` selects the management surface; default harness configuration remains runtime mode.
@@ -21,4 +21,4 @@ This document records the Phase 6B implementation status against the Phase 6A.1 
 
 ## Verification
 
-Starting from the 146-test Phase 6A.1 baseline, the branch now passes `npm ci`, `npm run build`, and `npm test` with 154/154 tests. `npm audit --audit-level=high` reported zero vulnerabilities. `npm pack --dry-run --json` listed 61 package files; a tarball installed in an isolated temporary prefix and its CLI launched successfully. Separate runtime/admin MCP stdio smokes passed, including direct runtime denial of an admin-only tool. `git diff --check` passed. Detached-checkout and hosted CI evidence is pending.
+Starting from the 146-test Phase 6A.1 baseline, the branch passes `npm ci`, `npm run build`, and `npm test` with 155/155 tests. `npm audit --audit-level=high` reported zero vulnerabilities. `npm pack --dry-run --json` listed 61 package files; a tarball installed in an isolated temporary prefix and its CLI launched successfully. A detached clean checkout also passed install, all tests, audit, pack checks, and isolated CLI launch. Separate runtime/admin MCP stdio smokes passed, including direct runtime denial of an admin-only tool. `git diff --check` passed. Hosted CI run 47420133280 is in progress.
