@@ -40,4 +40,4 @@ See [Package Identity and Versions](PACKAGE-IDENTITY-AND-VERSIONS.md) for the fo
 - `git diff --check` passed before commit.
 - Repeated `npm ci`, `npm test` (180/180), `npm audit --audit-level=high`, and package dry run from a clean detached checkout at implementation commit `1f078c4`.
 - Packed that checkout and installed its tarball in an isolated prefix; CLI help passed and MCP exposed 11 runtime tools and 21 admin tools, with `skill_create` hidden from runtime.
-- Hosted PR CI status is pending push and will be recorded after it runs.
+- PR #2 hosted CI passed on commit `b07df429f41a1324f26d38f95ca972ef9a86df3a`: [CI run 47439661402](https://github.com/millsydotdev/Skill-Manager/actions/runs/47439661402) and [CI run 47439667403](https://github.com/millsydotdev/Skill-Manager/actions/runs/47439667403). Both test jobs completed successfully.
