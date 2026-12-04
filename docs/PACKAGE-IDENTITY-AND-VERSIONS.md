@@ -14,20 +14,20 @@ Namespaces currently use normalized npm package names, canonical HTTPS Git/archi
 
 Registry provenance records source type, path-free canonical source identity, repository/subdirectory/branch metadata when known, exact acquired Git revision or declared npm version when known, content hash, and acquisition time. Mutable branches/tags are context only; the exact Git commit is the acquired revision. npm archive integrity is checked before extraction. Archive/local/portable records bind the acquired package tree hash. These checks establish bytes, not publisher authenticity, authorship, or upstream immutability. Portable imports preserve source claims as unverified and add a separate hash-verified portable acquisition observation. Raw local paths remain only in the existing private source records.
 
-Provenance and identity metadata never grants trust. Runtime trust, resource permissions, quarantine, and private-sync approval remain independently bound to the existing content hash. A new content hash remains untrusted; metadata aliases cannot change this. Portable manifests may carry optional `packageVersions` metadata and older manifests remain valid. Runtime MCP and exact-ID skill retrieval contracts are unchanged.
+Provenance and identity metadata never grants trust. Runtime trust, resource permissions, quarantine, and private-sync approval remain independently bound to the existing content hash. A new content hash remains untrusted; metadata aliases cannot change this. Portable manifests may carry optional `packageVersions` metadata and older manifests remain valid. The optional registry `packageLifecycle` extension adds per-logical-package selection, pin, archive, and bounded history state without changing immutable package content or trust fields; see [Package Lifecycle](PACKAGE-LIFECYCLE.md). Runtime MCP and exact-ID retrieval remain compatible, with optional logical identity context for scoped loads of shared content.
 
 ## Migration and commands
 
 Registry v1, v2, and v3 migrate deterministically to v4 with the same skill IDs, package hashes, source records, capability records, trust policy, and exact trust/sync hashes. Legacy entries become unknown/unversioned records; no SemVer or publisher is invented. The established read path persists the upgrade through the journaled registry transaction. `skill-manager packages migrate --dry-run` previews counts and hash-bound trust preservation; `--apply` performs that same transaction explicitly. Legacy v2/v3 runtime rollback snapshots are normalized before comparison; a changed registry still blocks rollback.
 
-- `skill-manager packages list [--json]` lists at most 500 logical identities.
-- `skill-manager packages show <logical-id> [--json]` shows identity and up to 100 version summaries.
-- `skill-manager packages versions <logical-id> [--json]` lists up to 100 immutable content records.
-- `skill-manager packages provenance <content-id> [--json]` shows up to 100 path-free provenance observations.
+- `skill-manager packages list|show|versions|provenance <id> [--offset N --limit N]` use bounded pages with total and continuation metadata.
+- `skill-manager packages status|history <logical-id> [--offset N --limit N]` inspect lifecycle state and bounded events.
+- `skill-manager packages diff <old-content-id> <new-content-id> [--offset N --limit N]` shows bounded, hash-verified comparison data.
+- `skill-manager packages select|deselect|pin|unpin|archive|unarchive|uninstall|rollback ... --dry-run|--apply --plan-id <id>` preview and apply lifecycle changes.
 - `skill-manager packages migrate --dry-run|--apply [--json]` previews or applies the schema migration.
 
 Display-name lookups are not used by these commands. An ambiguous display name is reported with exact logical-ID alternatives. The CLI does not load package contents to list metadata.
 
 ## Current limits and deferred work
 
-Local source identities are currently derived from the resolved source-root path; moving a source root creates a new logical namespace, while identical content still deduplicates by its immutable content ID. Stable user-managed local source handles and verified publisher identities require a future source-registration design. The overlay does not implement update activation, version pinning, versioned dependencies, lockfiles, rollback, uninstall, or automatic newest-version selection. Those remain later lifecycle work.
+Local source identities are currently derived from the resolved source-root path; moving a source root creates a new logical namespace, while identical content still deduplicates by its immutable content ID. Stable user-managed local source handles and verified publisher identities require a future source-registration design. Lifecycle pinning is content-exact and does not solve versioned dependencies. Upstream update acquisition, versioned dependency resolution, lockfiles, and general garbage collection remain deferred.

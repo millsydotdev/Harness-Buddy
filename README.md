@@ -2,9 +2,9 @@
 
 Local-first infrastructure for managing Agent Skills packages. Skill-Manager handles package storage, deterministic discovery, integrity, trust policy, and retrieval; the consuming harness supplies reasoning and task execution. Core package-management flows do not require a model, AI service, or installed harness. Canonical package files and source provenance live under `~/.local/share/skill-manager`; the Git repository contains the manager itself. Imported skills are not added to Git until reviewed and approved. See [Project Direction](docs/PROJECT-DIRECTION.md).
 
-The current reconciled baseline and next-phase scope are in [Phase 6A.1](docs/PHASE-6A.1.md), with actionable subfeatures in the [Feature Matrix](docs/FEATURE-MATRIX.md), current findings in the [Full Project Audit](docs/FULL-PROJECT-AUDIT.md), and dependency-ordered work in the [Roadmap](docs/ROADMAP.md). [Phase 6A](docs/PHASE-6A.md) is the historical initial assessment.
+The current implementation ledger is the [Feature Matrix](docs/FEATURE-MATRIX.md), with lifecycle evidence in [Phase 6C.2A](docs/PHASE-6C.2A.md), findings in the [Full Project Audit](docs/FULL-PROJECT-AUDIT.md), and remaining work in the [Roadmap](docs/ROADMAP.md). Earlier phase reports are historical.
 
-Registry v4 adds source-qualified logical package identities and immutable declared-version/unversioned metadata while preserving existing hash-derived IDs and trust decisions. Inspect it with `skill-manager packages list|show|versions|provenance`; see [package identity and version details](docs/PACKAGE-IDENTITY-AND-VERSIONS.md) and the [Phase 6C.1 report](docs/PHASE-6C.1.md). Version metadata does not activate or trust content.
+Registry v4 adds source-qualified logical package identities and immutable declared-version/unversioned metadata while preserving existing hash-derived IDs and trust decisions. Inspect and manage it with `skill-manager packages list|show|versions|provenance|status|history|diff|select|pin|archive|uninstall|rollback`; mutating commands require a dry-run plan and exact plan ID to apply. See [package identity and version details](docs/PACKAGE-IDENTITY-AND-VERSIONS.md), [package lifecycle](docs/PACKAGE-LIFECYCLE.md), and the [Phase 6C.2A report](docs/PHASE-6C.2A.md). Version metadata and lifecycle selection do not activate or trust content.
 
 ## Requirements
 

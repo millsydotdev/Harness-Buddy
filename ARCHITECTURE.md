@@ -24,7 +24,7 @@ local package library ──► versioned registry + SQLite FTS5 index
                                      bounded skill records and resources for a harness
 ```
 
-`SKILL.md` and copied supporting files are canonical. Registry v4 keeps existing skill and capability records and adds the `packageVersions` overlay described in [Package Identity and Versions](docs/PACKAGE-IDENTITY-AND-VERSIONS.md). Existing name/hash IDs remain the exact retrieval and trust keys. New agent and subagent imports and wiring are disabled. Package file hashes, source evidence, runtime trust, activation approval, and private-sync approval stay separate. Registry v1, v2, and v3 migrate while retaining existing skill trust and sync hashes.
+`SKILL.md` and copied supporting files are canonical. Registry v4 keeps existing skill and capability records and adds `packageVersions` plus an optional manager-owned `packageLifecycle` overlay described in [Package Identity and Versions](docs/PACKAGE-IDENTITY-AND-VERSIONS.md) and [Package Lifecycle](docs/PACKAGE-LIFECYCLE.md). Existing name/hash IDs remain exact retrieval and trust keys. New agent and subagent imports and wiring are disabled. Package file hashes, source evidence, runtime trust, lifecycle selection, activation approval, and private-sync approval stay separate. Registry v1, v2, and v3 migrate while retaining existing skill trust and sync hashes; older v4 registries remain legacy-compatible until a logical package is explicitly managed.
 
 The SQLite database is a rebuildable search index. Resolution filters for exact-hash runtime trust, ranks relevant candidates, follows bounded dependencies, and enforces context budgets. Package loading verifies the complete registered file set before returning instructions or permitted supporting resources. Executable resources require their own permission and are never run by import, static review, resolution, or synchronization.
 
@@ -33,6 +33,7 @@ Current modules:
 - `src/skills.ts`: safe discovery, manifest validation, package hashing, import, provenance, and local installs.
 - `src/store.ts`: local registry, SQLite FTS5 index, search, and trust policy.
 - `src/packages.ts`: canonical source identity, SemVer version records, and deterministic registry migration.
+- `src/lifecycle.ts` and `src/lifecycle-state.ts`: shared runtime eligibility, exact-version lifecycle plans, bounded package comparison, and selection/archive/uninstall operations.
 - `src/resolver.ts`: deterministic ranking, trust filtering, dependency closure, cycle detection, and token budgets.
 - `src/review.ts`: read-only static checks, review groups, and explicit hash-bound approvals.
 - `src/harness.ts`: harness detection, Codex gateway, consolidation plans, and backup-based restore.

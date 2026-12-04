@@ -1,6 +1,6 @@
 # Roadmap
 
-The canonical implementation ledger is the [Feature Matrix](FEATURE-MATRIX.md); current status and evidence are in [Phase 6C.1](PHASE-6C.1.md). Earlier phase reports are historical.
+The canonical implementation ledger is the [Feature Matrix](FEATURE-MATRIX.md); current status and evidence are in [Phase 6C.2A](PHASE-6C.2A.md). Earlier phase reports are historical.
 
 ## Phase 6B — Integrity, bounds, and recovery (P0)
 
@@ -22,17 +22,25 @@ Dependencies: Phase 6B transaction and recovery foundation.
 
 - Additive source-qualified logical identities, immutable SemVer/unversioned records, structured provenance, registry v4 compatibility, and bounded read-only CLI inspection are implemented. See [Phase 6C.1](PHASE-6C.1.md).
 
-## Phase 6C.2 — Package lifecycle and catalogue semantics (planned)
+## Phase 6C.2A — Local package lifecycle (implemented; validation in report)
 
 Dependencies: Phase 6C.1 identity and version model.
 
-- Add lock data, dependency constraints, conflict reports, and closure limits based on bytes/count with explicit incomplete outcomes.
-- Complete pin/update/replace/archive/remove/rollback lifecycle operations, preserving approval separation.
-- Add safe offline bundles and orphan cleanup after transaction semantics are established.
-- Add project/profile-scoped preferences and explicit precedence.
-- Add alternative candidates, structured no-match evidence, categories/tags, and metadata-quality checks.
+- Explicitly select and pin installed immutable content; archive, compare, uninstall, and roll back with stale-plan checks.
+- Enforce lifecycle selection through managed search, resolver, exact loads, resource delivery, and native publication eligibility.
+- Keep shared content until its final package relationship is removed; journal final removal and clear trust on removal.
+- Keep legacy registry v4 content eligible until its logical identity enters explicit selection mode.
 
-Acceptance: a clean environment reproduces an exact lock; deterministic update/rollback and dependency-conflict tests preserve trust bindings and unrelated packages.
+See [Phase 6C.2A](PHASE-6C.2A.md) and [Package Lifecycle](PACKAGE-LIFECYCLE.md). This phase does not implement upstream updates or dependency version solving.
+
+## Remaining Phase 6C.2 work
+
+- Add lock data, dependency constraints, richer conflict reports, and closure limits based on bytes/count with explicit incomplete outcomes.
+- Add stable local source handles, upstream acquisition plans, and publisher authenticity as separately scoped features.
+- Add safe offline bundles and orphan cleanup after transaction semantics are established.
+- Add project/profile-scoped preferences, alternative candidates, structured no-match evidence, categories/tags, and metadata-quality checks.
+
+Acceptance: a clean environment reproduces an exact lock; deterministic update and dependency-conflict tests preserve trust bindings and unrelated packages.
 
 ## Phase 6D — Stable interfaces and portability (P1)
 
