@@ -59,4 +59,6 @@ export type ScanResult = {
   duplicateDirectories: number;
   circularLinks: number;
   invalid: number;
+  complete: boolean;
+  incompleteReasons: string[];
 };

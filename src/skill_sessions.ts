@@ -111,10 +111,10 @@ export class SkillSessions {
         if (to > end) { receivedCharacters += to - Math.max(from, end); end = to; }
       }
       const complete = read.totalCharacters === 0 || (contiguous && end === read.totalCharacters);
-      return { kind: read.kind, skillId: read.skillId, ...(read.path ? { path: read.path } : {}), sha256: read.sha256, totalCharacters: read.totalCharacters, receivedCharacters, calls: read.calls, complete, authorization: read.authorization };
+      return { kind: read.kind, skillId: read.skillId, ...(read.path && read.authorization === 'authorized' ? { path: read.path } : {}), sha256: read.sha256, totalCharacters: read.totalCharacters, receivedCharacters, calls: read.calls, complete, authorization: read.authorization };
     });
     const denied = all.some(read => read.authorization !== 'authorized');
-    return { ...(session.projectId ? { projectId: session.projectId } : {}), startedAt: session.startedAt, state: session.closed ? 'closed' : denied ? all.some(read => read.authorization === 'identity-changed') ? 'identity-changed' : 'revoked' : all.length === 0 ? 'no-reads' : all.every(read => read.ranges.length === 1 && read.ranges[0]![0] === 0 && read.ranges[0]![1] === read.totalCharacters) ? 'completed' : 'partial', readCount: all.length, allReadsComplete: !denied && all.every(read => read.totalCharacters === 0 || (read.ranges.length === 1 && read.ranges[0]![0] === 0 && read.ranges[0]![1] === read.totalCharacters)), offset, nextOffset: offset + reads.length < all.length ? offset + reads.length : null, reads };
+    return { ...(session.projectId ? { projectId: session.projectId } : {}), startedAt: session.startedAt, state: session.closed ? 'closed' : denied ? all.some(read => read.authorization === 'identity-changed') ? 'identity-changed' : 'revoked' : all.length === 0 ? 'no-reads' : all.every(read => read.ranges.length === 1 && read.ranges[0]![0] === 0 && read.ranges[0]![1] === read.totalCharacters) ? 'completed' : 'partial', readCount: all.length, allReadsComplete: all.length > 0 && !denied && all.every(read => read.totalCharacters === 0 || (read.ranges.length === 1 && read.ranges[0]![0] === 0 && read.ranges[0]![1] === read.totalCharacters)), offset, nextOffset: offset + reads.length < all.length ? offset + reads.length : null, reads };
   }
 
   private expire(): void {

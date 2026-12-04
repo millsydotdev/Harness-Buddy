@@ -21,7 +21,7 @@ const binaryFile = /\.(?:png|jpe?g|gif|webp|ico|pdf|zip|gz|tar|mp3|wav|ogg|mp4|m
 export function classifySkillFile(path: string, mode: number): NonNullable<SkillFile['classification']> {
   return executableFile.test(path) || mode ? 'executable' : path === 'SKILL.md' ? 'instructions' : binaryFile.test(path) ? 'binary' : /\.(?:md|markdown|rst|adoc|html?)$/i.test(path) ? 'documentation' : /\.(?:j2|jinja2?|tmpl|template|mustache|hbs|handlebars)$/i.test(path) ? 'template' : /\.(?:txt|json|ya?ml|toml|csv|tsv|xml|ini|cfg|conf|properties|log)$/i.test(path) ? 'text-reference' : 'unknown';
 }
-export const PACKAGE_LIMITS = { manifestBytes: 512 * 1024, fileBytes: 2 * 1024 * 1024, totalBytes: 8 * 1024 * 1024, aggregateScanBytes: 64 * 1024 * 1024, files: 256, entries: 2048, depth: 24, pathLength: 1024, scanEntries: 50_000, scanMs: 60_000 } as const;
+export const PACKAGE_LIMITS = { manifestBytes: 512 * 1024, fileBytes: 2 * 1024 * 1024, totalBytes: 8 * 1024 * 1024, aggregateScanBytes: 256 * 1024 * 1024, files: 256, entries: 2048, depth: 24, pathLength: 1024, scanEntries: 50_000, scanMs: 60_000 } as const;
 
 function readBounded(file: string, maximum: number, expected?: { dev: number; ino: number; size: number; mtimeMs: number }): Buffer {
   const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
@@ -183,7 +183,8 @@ function packageFiles(skillDir: string, totalByteLimit = PACKAGE_LIMITS.totalByt
             const fileRel = relative(realRoot, physicalFile);
             if (fileRel === '..' || fileRel.startsWith(`..${sep}`)) { secret = true; continue; }
             const stat = lstatSync(item);
-            if (stat.size > PACKAGE_LIMITS.fileBytes || bytesRead + stat.size > totalByteLimit || (scanBudget && scanBudget.bytesRead + stat.size > PACKAGE_LIMITS.aggregateScanBytes)) throw new Error('Package file or total byte limit exceeded.');
+            if (scanBudget && scanBudget.bytesRead + stat.size > PACKAGE_LIMITS.aggregateScanBytes) throw new Error('Aggregate scan byte limit exceeded.');
+            if (stat.size > PACKAGE_LIMITS.fileBytes || bytesRead + stat.size > totalByteLimit) throw new Error('Package file or total byte limit exceeded.');
             if (rel.length > PACKAGE_LIMITS.pathLength) throw new Error('Package path length limit exceeded.');
             if (found.length >= PACKAGE_LIMITS.files) throw new Error('Package file count limit exceeded.');
             const content = readBounded(item, PACKAGE_LIMITS.fileBytes, stat);
@@ -278,6 +279,7 @@ export function scanSkills(cwd = process.cwd(), rootOverrides?: { path: string; 
   const exclusions = [...excludedPaths, ...savedExclusions, ...(process.env.SKILL_MANAGER_EXCLUDED_ROOTS ?? '').split(delimiter).filter(Boolean)].map(path => resolve(path));
   const skills: DiscoveredSkill[] = [];
   const inaccessible: string[] = [];
+  const incompleteReasons: string[] = [];
   let duplicateDirectories = 0;
   let circularLinks = 0;
   const scanBudget = { started: Date.now(), entries: 0 };
@@ -293,11 +295,19 @@ export function scanSkills(cwd = process.cwd(), rootOverrides?: { path: string; 
       const skillDir = dirname(file);
       const errors: string[] = [];
       let details = { name: basename(skillDir), description: '' };
-      try { details = parseManifest(file, scanReadBudget); } catch (error) { errors.push(error instanceof Error ? error.message : 'Invalid manifest.'); }
+      try { details = parseManifest(file, scanReadBudget); } catch (error) {
+        const message = error instanceof Error ? error.message : 'Invalid manifest.';
+        errors.push(message);
+        if (message.includes('Aggregate scan byte limit')) incompleteReasons.push(message);
+      }
       if (details.name === 'skill-manager') return;
       let packageInfo = { files: [] as SkillFile[], secret: false };
       try { packageInfo = packageFiles(skillDir, PACKAGE_LIMITS.totalBytes, scanReadBudget); }
-      catch (error) { errors.push(error instanceof Error ? error.message : 'Package exceeds ingestion limits or contains unsupported files.'); }
+      catch (error) {
+        const message = error instanceof Error ? error.message : 'Package exceeds ingestion limits or contains unsupported files.';
+        errors.push(message);
+        if (message.includes('Aggregate scan byte limit')) incompleteReasons.push(message);
+      }
       if (packageInfo.secret) errors.push('Package contains a credential-like file, link, or secret pattern; excluded from import.');
       const reviewReasons = ['Human review required before synchronising this imported package.'];
       if (isProjectSpecificSource(skillDir)) reviewReasons.push('Project-specific source location.');
@@ -314,18 +324,20 @@ export function scanSkills(cwd = process.cwd(), rootOverrides?: { path: string; 
       });
     }, exclusions, scanBudget);
     inaccessible.push(...traversal.inaccessible);
+    incompleteReasons.push(...traversal.inaccessible.filter(reason => /scan (?:limit|entry limit) reached/.test(reason)));
     duplicateDirectories += traversal.duplicateDirectories;
     circularLinks += traversal.circularLinks;
   }
   const seen = new Set<string>();
   let duplicates = 0;
   for (const skill of skills) { if (seen.has(skill.sha256)) duplicates++; else seen.add(skill.sha256); }
-  return { roots: roots.map(root => ({ ...root, exists: exists(root.path), accessible: exists(root.path) && !inaccessible.includes(root.path) })), skills, inaccessible, duplicates, duplicateDirectories, circularLinks, invalid: skills.filter(skill => !skill.valid).length };
+  const uniqueIncompleteReasons = [...new Set(incompleteReasons)];
+  return { roots: roots.map(root => ({ ...root, exists: exists(root.path), accessible: exists(root.path) && !inaccessible.includes(root.path) })), skills, inaccessible, duplicates, duplicateDirectories, circularLinks, invalid: skills.filter(skill => !skill.valid && !skill.errors.some(error => error.includes('Aggregate scan byte limit'))).length, complete: uniqueIncompleteReasons.length === 0, incompleteReasons: uniqueIncompleteReasons };
 }
 
 function exists(path: string): boolean { try { statSync(path); return true; } catch { return false; } }
 
-export function importSkills(scan = scanSkills(), home = dataHome()): { discovered: number; imported: number; duplicated: number; excluded: number; failed: number; skills: SkillRecord[] } {
+export function importSkills(scan = scanSkills(), home = dataHome()): { discovered: number; imported: number; duplicated: number; excluded: number; failed: number; complete: boolean; incompleteReasons: string[]; skills: SkillRecord[] } {
   const indexExisted = existsSync(join(home, 'index.sqlite'));
   const registry = readRegistry(home);
   const byHash = new Map(registry.skills.map(skill => [skill.sha256, skill]));
@@ -381,7 +393,7 @@ export function importSkills(scan = scanSkills(), home = dataHome()): { discover
   registry.skills.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
   writeRegistry(registry, home, undefined, packageMoves.length ? { id: transactionId, moves: packageMoves } : undefined);
   if (!indexExisted) rebuildIndex(home);
-  return { discovered: scan.skills.length, imported, duplicated, excluded, failed, skills: registry.skills };
+  return { discovered: scan.skills.length, imported, duplicated, excluded, failed, complete: scan.complete, incompleteReasons: scan.incompleteReasons, skills: registry.skills };
 }
 
 function verifySkillPackage(skill: SkillRecord, home: string): { skill: SkillRecord; path: string; content: string; resources: string[] } {
@@ -629,7 +641,7 @@ async function withScannedSource<T>(source: string, consume: (scan: ScanResult) 
   } finally { if (temporary) removeTree(temporary, { recursive: true, force: true }); }
 }
 
-type SourceUpdateReport = { source: string; new: { name: string; id: string; sha256: string }[]; updates: { name: string; currentId: string; candidateId: string; currentSha256: string; candidateSha256: string; trustChanges: false }[]; unchanged: number; excluded: number };
+type SourceUpdateReport = { source: string; new: { name: string; id: string; sha256: string }[]; updates: { name: string; currentId: string; candidateId: string; currentSha256: string; candidateSha256: string; trustChanges: false }[]; unchanged: number; excluded: number; complete: boolean; incompleteReasons: string[] };
 
 function sourceUpdateReport(source: string, scan: ScanResult, home: string): SourceUpdateReport {
   const versionsByName = new Map<string, SkillRecord[]>();
@@ -647,7 +659,7 @@ function sourceUpdateReport(source: string, scan: ScanResult, home: string): Sou
       updates.push({ name: candidate.name, currentId: current.id, candidateId: id, currentSha256: current.sha256, candidateSha256: candidate.sha256, trustChanges: false });
     }
   }
-  return { source, new: newPackages, updates, unchanged, excluded: scan.invalid };
+  return { source, new: newPackages, updates, unchanged, excluded: scan.invalid, complete: scan.complete, incompleteReasons: scan.incompleteReasons };
 }
 
 export async function checkSourceUpdates(source: string, home = dataHome()): Promise<SourceUpdateReport> {
@@ -656,6 +668,7 @@ export async function checkSourceUpdates(source: string, home = dataHome()): Pro
 
 export async function applySourceUpdates(source: string, home = dataHome()): Promise<SourceUpdateReport & { imported: number; failed: number; runtimeTrust: 'untrusted' }> {
   return withScannedSource(source, scan => {
+    if (!scan.complete) throw new Error(`Source update scan is incomplete: ${scan.incompleteReasons.join('; ')}`);
     const report = sourceUpdateReport(source, scan, home);
     const candidates = new Set(report.updates.map(update => update.candidateId));
     if (!candidates.size) return { ...report, imported: 0, failed: 0, runtimeTrust: 'untrusted' };
@@ -667,6 +680,7 @@ export async function applySourceUpdates(source: string, home = dataHome()): Pro
 
 export async function installSource(source: string, home = dataHome()): Promise<ReturnType<typeof importSkills>> {
   return withScannedSource(source, scan => {
+    if (!scan.complete) throw new Error(`Source scan is incomplete: ${scan.incompleteReasons.join('; ')}`);
     if (!scan.skills.length) throw new Error('Source contains no Agent Skills package with a SKILL.md.');
     return importSkills(scan, home);
   });

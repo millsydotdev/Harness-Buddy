@@ -9,13 +9,13 @@ import { delimiter, dirname, join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { afterEach, test } from 'node:test';
 import { parse as parseYaml } from 'yaml';
-import { approveSkill, applySourceUpdates, checkSourceUpdates, getSkill, importSkills, installSource, loadTrustedSkill, parseGitSource, parseManifest, previewSource, quarantineSkill, readTrustedSkillResource, scanSkills, setPreferredPack, setPreferredSkill, setSkillPermission, skillDependencies, trustSkill, trustedSkill } from './skills.js';
+import { approveSkill, applySourceUpdates, checkSourceUpdates, getSkill, importSkills, installSource, loadTrustedSkill, PACKAGE_LIMITS, parseGitSource, parseManifest, previewSource, quarantineSkill, readTrustedSkillResource, scanSkills, setPreferredPack, setPreferredSkill, setSkillPermission, skillDependencies, trustSkill, trustedSkill } from './skills.js';
 import { estimateTokens, readRegistry, searchIndex, searchTrustedSkills, recentHookActivity, recentSkillToolTraces, recordSkillToolTrace, lastHookActivityForSession, rebuildIndex, registryRevision, skillPermissions, writeRegistry } from './store.js';
 import { resolveSkills } from './resolver.js';
 import { approveReviewGroup, applyRuntimeTrustPlan, restoreRuntimeTrustPlan, reviewReport } from './review.js';
 import { codexConsolidationPlan, codexHome, codexPromptHookConnected, HOOK_CONTEXT_BUDGET, isSubstantialPrompt, resolvePromptContext, runPromptHook } from './harness.js';
 import { connectCodex, connectCodexMcp, connectHarnessMcpAll, connectPromptHooksAll, connectUserGateways, disconnectCodex, disconnectCodexMcp, codexGatewayConnected, harnessStatus, recordHarnessVerification } from './harness.js';
-import { mergePortablePackages, porcelainPaths, pushDestinationsMatch, registerPortablePackage, restorePortablePackage, unpublishedCommitCount } from './remote.js';
+import { mergePortablePackages, porcelainPaths, pushDestinationsMatch, registerPortablePackage, restorePortablePackage, restorePortablePackages, unpublishedCommitCount } from './remote.js';
 import { agentWorkflowInstruction, codexSandboxOptions, codexTextPage, DynamicToolBudget, permittedResourcePaths } from './codex.js';
 import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, capabilitySupport, discoverPlugins, importCapability, inspectCapability, nativeCapabilityTarget, nativeSkillLinked, pluginStatus, restoreWiring, setPluginEnabled, trustCapability, wireCapability } from './capabilities.js';
 import { evaluateResolver, evaluateSkillUse, runSkillUseEvaluation } from './evaluation.js';
@@ -391,6 +391,11 @@ test('skill receipt sessions reject untracked reads and report gaps until every 
   assert.equal(complete.reads[0]?.calls, 3);
   assert.equal((sessions.status(testSessionId, 0, 20, () => 'revoked') as { state: string }).state, 'revoked');
   assert.equal((sessions.status(testSessionId, 0, 20, () => 'identity-changed') as { state: string }).state, 'identity-changed');
+  const resourceSession = sessions.start(undefined, '123e4567-e89b-42d3-a456-426614174001').sessionId;
+  sessions.record(resourceSession, 'skill_read_resource', { id: args.id, path: 'private/guide.md' }, JSON.stringify({ id: args.id, path: 'private/guide.md', resourceSha256: 'b'.repeat(64), offset: 0, totalCharacters: 4, chunk: 'text' }));
+  const deniedPage = sessions.status(resourceSession, 0, 20, () => 'revoked') as { reads: { path?: string; authorization: string }[] };
+  assert.equal(deniedPage.reads[0]?.authorization, 'revoked');
+  assert.equal('path' in deniedPage.reads[0]!, false);
 });
 
 test('skill receipt sessions do not evict live sessions and expose explicit close state', () => {
@@ -399,6 +404,7 @@ test('skill receipt sessions do not evict live sessions and expose explicit clos
   assert.throws(() => sessions.start(), /capacity reached/);
   const first = '00000000-0000-4000-8000-000000000000';
   assert.equal((sessions.status(first) as { state: string }).state, 'no-reads');
+  assert.equal((sessions.status(first) as { allReadsComplete: boolean }).allReadsComplete, false);
   sessions.close(first);
   assert.equal((sessions.status(first) as { state: string }).state, 'closed');
   assert.doesNotThrow(() => sessions.start());
@@ -417,6 +423,33 @@ test('package ingestion rejects oversized resources with an explicit exclusion r
   const scan = scanSkills(root, [{ path: root, harness: 'fixture' }]);
   assert.equal(scan.skills[0]?.valid, false);
   assert.match(scan.skills[0]?.errors.join(' ') ?? '', /file or total byte limit exceeded|ingestion limit/);
+});
+
+test('legitimate catalogue reads above the aggregate scan budget remain complete', () => {
+  const root = temp();
+  for (let index = 0; index < 34; index++) {
+    const dir = createSkill(root, `large-${index}`, `large-${index}`, 'A bounded large-catalogue fixture.');
+    mkdirSync(join(dir, 'references'));
+    writeFileSync(join(dir, 'references', 'large.txt'), 'x'.repeat(2 * 1024 * 1024));
+  }
+  const scan = scanSkills(root, [{ path: root, harness: 'fixture' }]);
+  assert.equal(scan.complete, true);
+  assert.equal(scan.skills.length, 34);
+  assert.equal(scan.invalid, 0);
+});
+
+test('aggregate scan limits report incomplete discovery separately from invalid packages', () => {
+  const root = temp();
+  createSkill(root, 'limited-scan', 'limited-scan', 'A discovery limit fixture.');
+  const limits = PACKAGE_LIMITS as { aggregateScanBytes: number };
+  const original = limits.aggregateScanBytes;
+  try {
+    limits.aggregateScanBytes = 1;
+    const scan = scanSkills(root, [{ path: root, harness: 'fixture' }]);
+    assert.equal(scan.complete, false);
+    assert.equal(scan.invalid, 0);
+    assert.ok(scan.incompleteReasons.length > 0);
+  } finally { limits.aggregateScanBytes = original; }
 });
 
 test('new package identity binds executable mode and keeps its read permission separate', () => {
@@ -467,6 +500,22 @@ test('registry journal recovers a committed snapshot and rebuilds the derived in
   assert.deepEqual(readRegistry(home).trustPolicy, { version: 1, skills: {} });
   assert.equal(existsSync(join(home, 'registry-transaction.json')), false);
   assert.deepEqual(searchIndex('nothing', 1, home), []);
+});
+
+test('a fresh process completes journal recovery before reading registry state', () => {
+  const home = join(temp(), 'journal-child-recovery');
+  const base = { version: 3 as const, skills: [], capabilities: [] };
+  writeRegistry(base, home);
+  const before = readFileSync(join(home, 'registry.json'), 'utf8');
+  const after = `${JSON.stringify({ ...base, trustPolicy: { version: 1, skills: {} } }, null, 2)}\n`;
+  const id = `transaction-${'9'.repeat(8)}-${'a'.repeat(4)}-${'4'.repeat(4)}-${'8'.repeat(4)}-${'b'.repeat(12)}`;
+  writeFileSync(join(home, 'registry-transaction.json'), JSON.stringify({ id, before, after, moves: [] }), { mode: 0o600 });
+  writeFileSync(join(home, 'registry.json'), after, { mode: 0o600 });
+  const script = `import {readRegistry} from ${JSON.stringify(new URL('./store.js', import.meta.url).href)}; process.stdout.write(JSON.stringify(readRegistry(process.env.REGISTRY_HOME).trustPolicy));`;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', env: { ...process.env, REGISTRY_HOME: home } });
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), { version: 1, skills: {} });
+  assert.equal(existsSync(join(home, 'registry-transaction.json')), false);
 });
 
 test('registry journal rolls back moved package directories when publication stops before registry commit', () => {
@@ -2491,6 +2540,29 @@ test('portable restoration verifies hashes, is idempotent, and preserves a damag
   assert.equal(restorePortablePackage(portable, repository, home), true);
   assert.equal(readFileSync(restoredFile, 'utf8').includes('Portable skill instructions.'), true);
   assert.equal(readdirSync(join(home, 'backups')).length, 1);
+});
+
+test('portable pull stages all newly registered files with one untrusted registry publication', () => {
+  const root = temp();
+  createSkill(root, 'portable-pull', 'portable-pull', 'Pulled portable package.', { 'references/guide.md': 'Verified remote content.' });
+  const sourceHome = join(temp(), 'portable-pull-source');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), sourceHome).skills[0]!;
+  const repository = temp();
+  for (const file of skill.files) {
+    const source = join(sourceHome, 'library', skill.id, skill.name, file.path);
+    const target = join(repository, 'library', 'skills', skill.id, skill.name, file.path);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, readFileSync(source));
+  }
+  const portable = { id: skill.id, name: skill.name, description: skill.description, sha256: skill.sha256, packageFormatVersion: 2 as const, files: skill.files };
+  const home = join(temp(), 'portable-pull-target');
+  assert.deepEqual(restorePortablePackages([portable], repository, home), { restored: 1, skipped: 0 });
+  const restored = readRegistry(home).skills[0]!;
+  assert.equal(restored.runtimeTrust, 'untrusted');
+  assert.equal(restored.syncApprovalHash, restored.sha256);
+  assert.equal(readFileSync(join(home, 'library', skill.id, skill.name, 'SKILL.md'), 'utf8').includes('Pulled portable package.'), true);
+  assert.equal(existsSync(join(home, 'registry-transaction.json')), false);
+  assert.deepEqual(restorePortablePackages([portable], repository, home), { restored: 0, skipped: 1 });
 });
 
 test('porcelain v1 NUL parsing preserves the leading status column and paths with spaces', () => {
