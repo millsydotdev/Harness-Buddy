@@ -12,13 +12,15 @@ import { codexConsolidateApply, codexConsolidationDryRun, codexGatewayConnected,
 import { syncDryRun, syncPull, syncPush } from './remote.js';
 import { runMcpServer } from './mcp.js';
 import { initializeProject } from './project.js';
-import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, discoverPlugins, importCapability, inspectCapability, nativeCapabilityTarget, nativeSkillLinked, pluginStatus, restoreWiring, searchCapabilities, setPluginEnabled, trustCapability, wireCapability, type NativeHarness } from './capabilities.js';
+import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, discoverPlugins, importCapability, inspectCapability, nativeCapabilityTarget, nativeSkillLinked, knownNativeSkillPublications, pluginStatus, restoreWiring, searchCapabilities, setPluginEnabled, trustCapability, wireCapability, type NativeHarness } from './capabilities.js';
 import { approveMemory, deleteMemory, listMemories, proposeMemory, rejectMemory, searchMemories, type MemoryScope } from './memory.js';
 import { evaluateResolverFile, evaluateSkillUseFiles } from './evaluation.js';
 import { approveSource, approvedSources, installApprovedSkill, revokeSource, searchApprovedSources } from './approved_sources.js';
 import { createLocalBackup, listLocalBackups, restoreLocalBackup, runMaintenance, verifyLocalBackup } from './maintenance.js';
 import { deleteSkillFeedback, recentSkillFeedback } from './feedback.js';
 import { normalizeRegistry } from './packages.js';
+import { applyPackageLifecycle, diffPackageVersions, packageLifecycleHistory, packageLifecycleStatus, planPackageLifecycle, type LifecycleIntent } from './lifecycle.js';
+import { runtimeEligibility } from './lifecycle-state.js';
 
 const args = process.argv.slice(2);
 const json = args.includes('--json');
@@ -37,6 +39,22 @@ function output(value: unknown): void { console.log(json ? JSON.stringify(value,
 function flagValue(name: string, fallback: string): string {
   const index = positional.indexOf(name);
   return index >= 0 ? positional[index + 1] ?? fallback : fallback;
+}
+
+function page<T>(rows: T[], values: string[], defaultLimit: number, maximum: number): { items: T[]; total: number; offset: number; limit: number; nextOffset: number | null; truncated: boolean } {
+  const parsed = (flag: string, fallback: number): number => {
+    const raw = flagValue(flag, String(fallback));
+    if (!/^\d+$/.test(raw)) throw new Error(`${flag} must be a non-negative integer.`);
+    const number = Number(raw);
+    if (!Number.isSafeInteger(number)) throw new Error(`${flag} is outside the safe integer range.`);
+    return number;
+  };
+  const offset = parsed('--offset', 0);
+  const limit = parsed('--limit', defaultLimit);
+  if (limit < 1 || limit > maximum) throw new Error(`--limit must be between 1 and ${maximum}.`);
+  const items = rows.slice(offset, offset + limit);
+  const nextOffset = offset + items.length < rows.length ? offset + items.length : null;
+  return { items, total: rows.length, offset, limit, nextOffset, truncated: nextOffset !== null || offset > 0 };
 }
 
 function initializeLibrary(): void {
@@ -116,8 +134,9 @@ function validateLibrary(packageIds?: Set<string>): { valid: number; invalid: { 
 
 const nativeHarnesses: NativeHarness[] = ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose'];
 function linkPersonalGateway(targets: NativeHarness[] = nativeHarnesses, dryRun = false): { id?: string; links: { harness: NativeHarness; state: 'already-linked' | 'would-link' | 'linked'; transaction?: string }[]; reason?: string } {
-  const skill = readRegistry(home).skills
-    .filter(item => item.name === 'skill-manager-personal' && item.runtimeTrust === 'trusted' && item.trustHash === item.sha256 && skillPermissions(item, home).instructionLoading)
+  const registry = readRegistry(home);
+  const skill = registry.skills
+    .filter(item => item.name === 'skill-manager-personal' && runtimeEligibility(registry, item).eligible && skillPermissions(item, home, registry.trustPolicy ?? { version: 1, skills: {} }).instructionLoading)
     .sort((a, b) => b.importedAt.localeCompare(a.importedAt))[0];
   if (!skill) return { links: [], reason: 'No runtime-trusted skill-manager-personal package is available.' };
   const links = targets.map(harness => {
@@ -131,12 +150,13 @@ function linkPersonalGateway(targets: NativeHarness[] = nativeHarnesses, dryRun 
 
 async function main(): Promise<void> {
   if (!command || ['help', '--help', '-h'].includes(command)) {
-    output('skill-manager init [--project [path]] [--dry-run]|scan|import --all|packages list|show <logical-id>|versions <logical-id>|provenance <content-id>|migrate --dry-run|--apply|sources approve|list|revoke|search|install ...|memory ...|feedback list|delete <id>|maintenance run|backup|backups|verify <id>|stages|restore <id> (disabled)|capability ...|plugin ...|create <name> --description <text> --instructions <file>|install <source> [--dry-run]|updates <source> [--apply]|eval <cases.json>|eval-use <cases.json> <traces.json>|activity [tools] [limit]|migrate ...|sync ...');
+    output('skill-manager init [--project [path]] [--dry-run]|scan|import --all|packages list|show|versions|status|history [--offset N --limit N]|provenance|diff <old-content-id> <new-content-id>|select|deselect|pin|unpin|archive|unarchive|uninstall|rollback <logical-id> [content-id] --dry-run|--apply --plan-id <id>|migrate --dry-run|--apply|sources approve|list|revoke|search|install ...|memory ...|feedback list|delete <id>|maintenance run|backup|backups|verify <id>|stages|restore <id> (disabled)|capability ...|plugin ...|create <name> --description <text> --instructions <file>|install <source> [--dry-run]|updates <source> [--apply]|eval <cases.json>|eval-use <cases.json> <traces.json>|activity [tools] [limit]|migrate ...|sync ...');
     return;
   }
   switch (command) {
     case 'packages': {
-      const [action, identity] = rest;
+      const [action, identity, contentArg] = rest;
+      const contentId = ['deselect', 'unpin', 'status', 'history'].includes(action ?? '') ? undefined : contentArg;
       if (action === 'migrate') {
         const path = join(home, 'registry.json');
         if (!existsSync(path)) { output({ currentVersion: 4, migrated: 0, action: 'no-registry' }); return; }
@@ -151,23 +171,50 @@ async function main(): Promise<void> {
       if (action === 'list') {
         const grouped = new Map<string, typeof metadata>();
         for (const item of metadata) grouped.set(item.logicalId, [...(grouped.get(item.logicalId) ?? []), item]);
-        const all = [...grouped.values()].map(rows => ({ logicalId: rows[0]!.logicalId, name: rows[0]!.name, namespace: rows[0]!.namespace, publisherDeclared: rows[0]!.publisherDeclared, versions: rows.length })).sort((a, b) => a.name.localeCompare(b.name) || a.logicalId.localeCompare(b.logicalId));
-        output({ packages: all.slice(0, 500), truncated: all.length > 500 }); return;
+        const all = [...grouped.values()].map(rows => { const state = registry.packageLifecycle?.packages[rows[0]!.logicalId]; return { logicalId: rows[0]!.logicalId, name: rows[0]!.name, namespace: rows[0]!.namespace, publisherDeclared: rows[0]!.publisherDeclared, versions: rows.length, selectedContentId: state?.selectedContentId ?? null, pinnedContentId: state?.pinnedContentId ?? null, archivedVersions: state?.archivedContentIds.length ?? 0, selectionMode: state?.selectionManaged ? 'explicit' : 'legacy-compatible' }; }).sort((a, b) => a.name.localeCompare(b.name) || a.logicalId.localeCompare(b.logicalId));
+        const result = page(all, rest, 500, 500); output({ packages: result.items, total: result.total, offset: result.offset, limit: result.limit, nextOffset: result.nextOffset, truncated: result.truncated }); return;
+      }
+      if (action === 'diff' && identity && contentId) {
+        const offset = Number(flagValue('--offset', '0'));
+        const limit = Number(flagValue('--limit', '20'));
+        output(diffPackageVersions(identity, contentId, home, offset, limit)); return;
       }
       if (!identity) throw new Error('Usage: skill-manager packages list|show <logical-id>|versions <logical-id>|provenance <content-id>');
       if (action === 'provenance') {
         const records = metadata.filter(item => item.contentId === identity);
         if (!records.length) throw new Error(`Unknown package content ID: ${identity}`);
-        output({ records: records.slice(0, 100).map(item => ({ logicalId: item.logicalId, name: item.name, contentId: item.contentId, contentHash: item.contentHash, version: item.version, sourceRevision: item.sourceRevision, provenance: item.provenance.slice(0, 100).map(source => ({ ...source })), provenanceTruncated: item.provenance.length > 100 })), truncated: records.length > 100 }); return;
+        const observations = records.flatMap(item => item.provenance.map(source => ({ logicalId: item.logicalId, name: item.name, contentId: item.contentId, contentHash: item.contentHash, version: item.version, sourceRevision: item.sourceRevision, observation: { ...source } }))).sort((a, b) => a.logicalId.localeCompare(b.logicalId) || a.observation.acquiredAt.localeCompare(b.observation.acquiredAt));
+        const result = page(observations, rest, 100, 100); output({ records: result.items, total: result.total, offset: result.offset, limit: result.limit, nextOffset: result.nextOffset, truncated: result.truncated }); return;
+      }
+      if (!['show', 'versions'].includes(action ?? '') && ['select', 'deselect', 'pin', 'unpin', 'archive', 'unarchive', 'uninstall', 'rollback'].includes(action ?? '')) {
+        if (!identity) throw new Error(`Usage: skill-manager packages ${action} <logical-id> [<content-id>] --dry-run|--apply`);
+        const operation = action as LifecycleIntent['operation'];
+        const intent: LifecycleIntent = { operation, logicalId: identity, ...(contentId ? { contentId } : {}) };
+        const planIdArg = flagValue('--plan-id', '');
+        const native = operation === 'uninstall' && contentId ? knownNativeSkillPublications(contentId, process.env.HOME ?? process.cwd(), home) : [];
+        if (rest.includes('--apply')) { if (!planIdArg) throw new Error('Applying lifecycle changes requires --plan-id from a dry run.'); output(applyPackageLifecycle(intent, planIdArg, home, native)); return; }
+        if (!rest.includes('--dry-run') || rest.includes('--apply')) throw new Error(`Usage: skill-manager packages ${operation} <logical-id> [<content-id>] --dry-run|--apply --plan-id <id>`);
+        output({ ...planPackageLifecycle(intent, home, native), action: 'dry-run' }); return;
+      }
+      if (action === 'status') {
+        if (!identity) throw new Error('Usage: skill-manager packages status <logical-id> [--offset N --limit N]');
+        const status = packageLifecycleStatus(identity, home);
+        const result = page(status.versions as Record<string, unknown>[], rest, 100, 100);
+        output({ ...status, versions: result.items, total: result.total, offset: result.offset, limit: result.limit, nextOffset: result.nextOffset, truncated: result.truncated }); return;
+      }
+      if (action === 'history') {
+        if (!identity) throw new Error('Usage: skill-manager packages history <logical-id> [--offset N --limit N]');
+        const result = page(packageLifecycleHistory(identity, home), rest, 100, 100);
+        output({ logicalId: identity, events: result.items, total: result.total, offset: result.offset, limit: result.limit, nextOffset: result.nextOffset, truncated: result.truncated }); return;
       }
       const rows = metadata.filter(item => item.logicalId === identity);
       if (!rows.length) {
         const alternatives = [...new Set(metadata.filter(item => item.name === identity).map(item => item.logicalId))].sort();
         throw new Error(alternatives.length ? `Display name is ambiguous; use a logical ID: ${alternatives.join(', ')}` : `Unknown logical package ID: ${identity}`);
       }
-      if (action !== 'show' && action !== 'versions') throw new Error('Usage: skill-manager packages list|show <logical-id>|versions <logical-id>|provenance <content-id>');
-      const versions = rows.slice(0, 100).map(item => ({ version: item.version, contentId: item.contentId, contentHash: item.contentHash, sourceRevision: item.sourceRevision, runtimeTrust: registry.skills.find(skill => skill.id === item.contentId)?.runtimeTrust ?? 'unknown' }));
-      output(action === 'versions' ? { logicalId: rows[0]!.logicalId, versions, truncated: rows.length > 100 } : { logicalId: rows[0]!.logicalId, name: rows[0]!.name, namespace: rows[0]!.namespace, publisherDeclared: rows[0]!.publisherDeclared, versions, truncated: rows.length > 100 }); return;
+      if (action !== 'show' && action !== 'versions') throw new Error('Usage: skill-manager packages list|show|versions|status|history|provenance|diff|select|deselect|pin|unpin|archive|unarchive|uninstall|rollback');
+      const result = page(rows.map(item => ({ version: item.version, contentId: item.contentId, contentHash: item.contentHash, sourceRevision: item.sourceRevision, runtimeTrust: registry.skills.find(skill => skill.id === item.contentId)?.runtimeTrust ?? 'unknown', selected: registry.packageLifecycle?.packages[identity]?.selectedContentId === item.contentId, pinned: registry.packageLifecycle?.packages[identity]?.pinnedContentId === item.contentId, archived: registry.packageLifecycle?.packages[identity]?.archivedContentIds.includes(item.contentId) ?? false })), rest, 100, 100);
+      output(action === 'versions' ? { logicalId: rows[0]!.logicalId, versions: result.items, total: result.total, offset: result.offset, limit: result.limit, nextOffset: result.nextOffset, truncated: result.truncated } : action === 'show' ? { logicalId: rows[0]!.logicalId, name: rows[0]!.name, namespace: rows[0]!.namespace, publisherDeclared: rows[0]!.publisherDeclared, selectionMode: registry.packageLifecycle?.packages[identity]?.selectionManaged ? 'explicit' : 'legacy-compatible', versions: result.items, total: result.total, offset: result.offset, limit: result.limit, nextOffset: result.nextOffset, truncated: result.truncated } : (() => { throw new Error('Usage: skill-manager packages list|show|versions|status|history|provenance|diff|select|deselect|pin|unpin|archive|unarchive|uninstall|rollback'); })()); return;
     }
     case 'sources': {
       const [action, source, candidate] = rest;

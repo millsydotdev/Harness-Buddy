@@ -9,6 +9,7 @@ import { extname } from 'node:path';
 import { unpackSkillArchive } from './archive.js';
 import { fetchNpmArchive, fetchPublicHttps } from './sources.js';
 import { dataHome, readRegistry, indexedTrustedSkill, writeRegistry, rebuildIndex, readTrustPolicy, skillPermissions, isExecutableResource } from './store.js';
+import { runtimeEligibility } from './lifecycle-state.js';
 import type { DiscoveredSkill, PackageProvenance, Registry, ScanResult, SkillFile, SkillRecord } from './types.js';
 import { mergePackageVersion, packageVersionFor } from './packages.js';
 
@@ -457,10 +458,13 @@ export function getSkill(id: string, home = dataHome(), registry = readRegistry(
   return verifySkillPackage(skill, home);
 }
 
-export function trustedIndexedSkill(id: string, home = dataHome()): ReturnType<typeof getSkill> {
+export function trustedIndexedSkill(id: string, home = dataHome(), logicalId?: string): ReturnType<typeof getSkill> {
   const record = indexedTrustedSkill(id, home);
   if (!record) throw new Error(`Skill is not trusted for runtime use: ${id}`);
-  return verifySkillPackage(record, home);
+  const result = verifySkillPackage(record, home);
+  const eligibility = runtimeEligibility(readRegistry(home), result.skill, { ...(logicalId ? { logicalId } : {}), integrityVerified: true });
+  if (!eligibility.eligible) throw new Error(eligibility.reason === 'untrusted-or-revoked' ? `Skill is not trusted for runtime use (${eligibility.reason}): ${id}` : `Skill is not available for runtime use (${eligibility.reason}): ${id}`);
+  return result;
 }
 
 export function trustSkill(id: string, home = dataHome()): SkillRecord {
@@ -584,9 +588,10 @@ export function skillRoutingMetadataFromContent(content: string): SkillRoutingMe
   };
 }
 
-export function trustedSkill(id: string, home = dataHome()): ReturnType<typeof getSkill> {
+export function trustedSkill(id: string, home = dataHome(), logicalId?: string): ReturnType<typeof getSkill> {
   const result = getSkill(id, home);
-  if (result.skill.runtimeTrust !== 'trusted' || result.skill.trustHash !== result.skill.sha256 || !skillPermissions(result.skill, home).instructionLoading) throw new Error(`Skill is not trusted for runtime use: ${id}`);
+  const eligibility = runtimeEligibility(readRegistry(home), result.skill, { ...(logicalId ? { logicalId } : {}), integrityVerified: true });
+  if (!eligibility.eligible) throw new Error(eligibility.reason === 'untrusted-or-revoked' ? `Skill is not trusted for runtime use (${eligibility.reason}): ${id}` : `Skill is not available for runtime use (${eligibility.reason}): ${id}`);
   return result;
 }
 
@@ -603,13 +608,13 @@ function resourceAuthorized(skill: ReturnType<typeof trustedSkill>, path: string
   return !isExecutable || skill.skill.packageFormatVersion === 2 && executable;
 }
 
-export function loadTrustedSkill(id: string, home = dataHome()): { formatVersion: 1; id: string; name: string; instructions: string; resourcePaths: string[] } {
-  const skill = trustedSkill(id, home);
-  return { formatVersion: 1, id: skill.skill.id, name: skill.skill.name, instructions: skill.content, resourcePaths: trustedSkillResourcePaths(skill, home) };
+export function loadTrustedSkill(id: string, home = dataHome(), logicalId?: string): { formatVersion: 1; id: string; name: string; instructions: string; resourcePaths: string[]; logicalId?: string } {
+  const skill = trustedSkill(id, home, logicalId);
+  return { formatVersion: 1, id: skill.skill.id, name: skill.skill.name, instructions: skill.content, resourcePaths: trustedSkillResourcePaths(skill, home), ...(logicalId ? { logicalId } : {}) };
 }
 
-export function readTrustedSkillResource(id: string, path: string, home = dataHome()): string {
-  const skill = trustedSkill(id, home);
+export function readTrustedSkillResource(id: string, path: string, home = dataHome(), logicalId?: string): string {
+  const skill = trustedSkill(id, home, logicalId);
   if (!path || path.includes('\\') || path.split('/').some(part => part === '.' || part === '..') || !skill.resources.includes(path)) throw new Error('Resource path is not declared by the skill package.');
   const target = resolve(skill.path, path);
   if (!target.startsWith(`${resolve(skill.path)}${sep}`)) throw new Error('Resource path escapes the package.');
@@ -626,7 +631,7 @@ export function readTrustedSkillResource(id: string, path: string, home = dataHo
 
 export function registryCounts(registry = readRegistry(), home = dataHome()): Record<string, number> {
   const policy = registry.trustPolicy ?? { version: 1 as const, skills: {} };
-  return { total: registry.skills.length, pendingReview: registry.skills.filter(skill => skill.reviewRequired || skill.syncApprovalHash !== skill.sha256).length, approvedForSync: registry.skills.filter(skill => skill.syncApprovalHash === skill.sha256 && skillPermissions(skill, home, policy).privateGithubBackup).length, runtimeTrusted: registry.skills.filter(skill => skill.runtimeTrust === 'trusted' && skill.trustHash === skill.sha256 && skillPermissions(skill, home, policy).instructionLoading).length, quarantined: registry.skills.filter(skill => skill.runtimeTrust === 'quarantined').length };
+  return { total: registry.skills.length, pendingReview: registry.skills.filter(skill => skill.reviewRequired || skill.syncApprovalHash !== skill.sha256).length, approvedForSync: registry.skills.filter(skill => skill.syncApprovalHash === skill.sha256 && skillPermissions(skill, home, policy).privateGithubBackup).length, runtimeTrusted: registry.skills.filter(skill => runtimeEligibility(registry, skill).eligible && skillPermissions(skill, home, policy).instructionLoading).length, quarantined: registry.skills.filter(skill => skill.runtimeTrust === 'quarantined').length };
 }
 
 async function withScannedSource<T>(source: string, consume: (scan: ScanResult) => T, authored = false): Promise<T> {

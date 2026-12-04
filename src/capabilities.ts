@@ -4,6 +4,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { dataHome, isExecutableResource, readRegistry, skillPermissions, writeRegistry } from './store.js';
 import { classifySkillFile, getSkill } from './skills.js';
+import { runtimeEligibility } from './lifecycle-state.js';
 import type { CapabilityKind, CapabilityRecord, Registry, SkillFile } from './types.js';
 
 const kinds: CapabilityKind[] = ['skill', 'tool', 'mcp', 'prompt-command', 'shell-command', 'agent', 'subagent', 'plugin', 'hook'];
@@ -285,7 +286,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
     if (!skill) throw error;
     const verified = getSkill(id, home);
     const permissions = skillPermissions(skill, home);
-    if (skill.runtimeTrust !== 'trusted' || skill.trustHash !== skill.sha256 || !permissions.instructionLoading) throw new Error('Native skill activation requires exact-hash runtime trust.');
+    if (!runtimeEligibility(readRegistry(home), skill).eligible || !permissions.instructionLoading) throw new Error('Native skill activation requires current runtime eligibility.');
     if (verified.resources.some(path => isExecutableResource(path, verified.path)) && !permissions.executableResources) throw new Error('Native skill contains executable resources; approve executable-resource use before wiring.');
     capability = { ...skill, kind: 'skill' };
     packageRoot = verified.path;
@@ -330,14 +331,29 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
 }
 
 export function nativeSkillLinked(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome()): boolean {
-  const skill = readRegistry(home).skills.find(item => item.id === id);
+  const registry = readRegistry(home);
+  const skill = registry.skills.find(item => item.id === id);
   const target = nativeCapabilityTarget('skill', harness, homeDir);
-  if (!skill || !target || skill.runtimeTrust !== 'trusted' || skill.trustHash !== skill.sha256 || !skillPermissions(skill, home).instructionLoading) return false;
+  if (!skill || !target || !runtimeEligibility(registry, skill).eligible || !skillPermissions(skill, home, registry.trustPolicy ?? { version: 1, skills: {} }).instructionLoading) return false;
   try {
     const verified = getSkill(id, home).skill;
     const actual = packageFiles(join(target, verified.name), verified.packageFormatVersion);
     return actual.sha256 === verified.sha256 && JSON.stringify(actual.files) === JSON.stringify(verified.files);
   } catch { return false; }
+}
+
+export function knownNativeSkillPublications(id: string, homeDir = process.env.HOME ?? process.cwd(), home = dataHome()): NativeHarness[] {
+  const skill = readRegistry(home).skills.find(item => item.id === id);
+  if (!skill) return [];
+  return (['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose'] as NativeHarness[]).filter(harness => {
+    const target = nativeCapabilityTarget('skill', harness, homeDir);
+    if (!target) return false;
+    try {
+      const verified = getSkill(id, home).skill;
+      const actual = packageFiles(join(target, verified.name), verified.packageFormatVersion);
+      return actual.sha256 === verified.sha256 && JSON.stringify(actual.files) === JSON.stringify(verified.files);
+    } catch { return false; }
+  });
 }
 
 export function restoreWiring(transaction: string, home = dataHome(), homeDir = process.env.HOME ?? process.cwd()): { transaction: string; restored: number } {
@@ -389,7 +405,7 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
 
 export function capabilityStatus(registry: Registry = readRegistry()): { id: string; kind: CapabilityKind; name: string; trusted: boolean; activationApproved: boolean; targets: Record<NativeHarness, string> }[] {
   const rows = registry.capabilities.map(item => ({ id: item.id, kind: item.kind, name: item.name, trusted: item.runtimeTrust === 'trusted' && item.trustHash === item.sha256, activationApproved: item.activationHash === item.sha256 }));
-  rows.push(...registry.skills.map(item => ({ id: item.id, kind: 'skill' as const, name: item.name, trusted: item.runtimeTrust === 'trusted' && item.trustHash === item.sha256, activationApproved: item.runtimeTrust === 'trusted' && item.trustHash === item.sha256 })));
+  rows.push(...registry.skills.map(item => ({ id: item.id, kind: 'skill' as const, name: item.name, trusted: runtimeEligibility(registry, item).eligible, activationApproved: runtimeEligibility(registry, item).eligible })));
   return rows.map(item => ({ ...item, targets: Object.fromEntries((Object.keys(nativeRoots) as NativeHarness[]).map(harness => [harness, capabilitySupport(item.kind, harness)])) as Record<NativeHarness, string> }));
 }
 

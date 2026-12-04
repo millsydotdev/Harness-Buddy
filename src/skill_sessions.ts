@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 
-type Read = { kind: 'instructions' | 'package' | 'resource'; skillId: string; path?: string; sha256: string; totalCharacters: number; ranges: [number, number][]; calls: number };
+type Read = { kind: 'instructions' | 'package' | 'resource'; skillId: string; logicalId?: string; path?: string; sha256: string; totalCharacters: number; ranges: [number, number][]; calls: number };
 type Session = { projectId?: string; startedAt: string; startedMs: number; reads: Map<string, Read>; calls: number; closed?: boolean };
 type ReadAuthorization = 'authorized' | 'revoked' | 'identity-changed';
 
@@ -69,8 +69,9 @@ export class SkillSessions {
     } else throw new Error('Skill read could not be recorded in the session receipt.');
 
     if (!/^[a-f0-9]{64}$/.test(sha256) || !Number.isSafeInteger(offset) || !Number.isSafeInteger(totalCharacters) || offset < 0 || totalCharacters < 0 || length < 0 || offset + length > totalCharacters) throw new Error('Invalid skill read coverage for receipt.');
-    const key = `${kind}\0${args.id}\0${path ?? ''}\0${sha256}`;
-    const read = session.reads.get(key) ?? { kind, skillId: args.id, ...(path ? { path } : {}), sha256, totalCharacters, ranges: [], calls: 0 };
+    const logicalId = typeof args.logicalId === 'string' ? args.logicalId : undefined;
+    const key = `${kind}\0${args.id}\0${logicalId ?? ''}\0${path ?? ''}\0${sha256}`;
+    const read = session.reads.get(key) ?? { kind, skillId: args.id, ...(logicalId ? { logicalId } : {}), ...(path ? { path } : {}), sha256, totalCharacters, ranges: [], calls: 0 };
     if (!session.reads.has(key) && session.reads.size >= SESSION_LIMITS.reads) throw new Error('Skill receipt session read limit reached.');
     if (read.totalCharacters !== totalCharacters) throw new Error('Skill read length changed during receipt session.');
     if (read.ranges.length >= SESSION_LIMITS.ranges) throw new Error('Skill receipt session range limit reached.');
@@ -111,7 +112,7 @@ export class SkillSessions {
         if (to > end) { receivedCharacters += to - Math.max(from, end); end = to; }
       }
       const complete = read.totalCharacters === 0 || (contiguous && end === read.totalCharacters);
-      return { kind: read.kind, skillId: read.skillId, ...(read.path && read.authorization === 'authorized' ? { path: read.path } : {}), sha256: read.sha256, totalCharacters: read.totalCharacters, receivedCharacters, calls: read.calls, complete, authorization: read.authorization };
+      return { kind: read.kind, skillId: read.skillId, ...(read.logicalId ? { logicalId: read.logicalId } : {}), ...(read.path && read.authorization === 'authorized' ? { path: read.path } : {}), sha256: read.sha256, totalCharacters: read.totalCharacters, receivedCharacters, calls: read.calls, complete, authorization: read.authorization };
     });
     const denied = all.some(read => read.authorization !== 'authorized');
     return { ...(session.projectId ? { projectId: session.projectId } : {}), startedAt: session.startedAt, state: session.closed ? 'closed' : denied ? all.some(read => read.authorization === 'identity-changed') ? 'identity-changed' : 'revoked' : all.length === 0 ? 'no-reads' : all.every(read => read.ranges.length === 1 && read.ranges[0]![0] === 0 && read.ranges[0]![1] === read.totalCharacters) ? 'completed' : 'partial', readCount: all.length, allReadsComplete: all.length > 0 && !denied && all.every(read => read.totalCharacters === 0 || (read.ranges.length === 1 && read.ranges[0]![0] === 0 && read.ranges[0]![1] === read.totalCharacters)), offset, nextOffset: offset + reads.length < all.length ? offset + reads.length : null, reads };

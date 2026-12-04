@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import type { CapabilityKind, Registry, SkillPermissions, SkillRecord, TrustPolicy } from './types.js';
 import { normalizeRegistry, logicalPackageId, canonicalSource, validPackageProvenance, normalizeSemVer } from './packages.js';
+import { runtimeEligibility, validPackageLifecycle } from './lifecycle-state.js';
 
 const capabilityKinds: CapabilityKind[] = ['tool', 'mcp', 'prompt-command', 'shell-command', 'agent', 'subagent', 'plugin', 'hook'];
 const registrySnapshots = new WeakMap<Registry, { home: string; revision: string | null }>();
@@ -281,6 +282,7 @@ export function readRegistry(home = dataHome()): Registry {
         for (const [id, entry] of Object.entries(policy.skills)) if (!/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id) || !/^[a-f0-9]{64}$/.test(entry?.sha256 ?? '') || ['instructionLoading', 'supportingResources', 'executableResources', 'privateGithubBackup'].some(key => typeof (entry?.permissions as unknown as Record<string, unknown> | undefined)?.[key] !== 'boolean')) throw new Error('Invalid local trust policy entry.');
         if (!validTrustPreferences(policy)) throw new Error('Invalid local trust preferences.');
       }
+      if (!validPackageLifecycle(registry.packageLifecycle, registry)) throw new Error('Invalid package lifecycle registry.');
       const ids = new Set<string>();
       for (const skill of registry.skills) {
         if (typeof skill.name !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(skill.name) || typeof skill.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(skill.sha256) || skill.id !== `${skill.name}--${skill.sha256.slice(0, 16)}` || typeof skill.description !== 'string' || !skill.description.trim() || skill.description.length > 1024 || !Array.isArray(skill.files) || !Array.isArray(skill.sources) || !Array.isArray(skill.reviewReasons) || skill.reviewReasons.some(reason => typeof reason !== 'string') || typeof skill.reviewRequired !== 'boolean' || !['untrusted', 'trusted', 'quarantined'].includes(skill.runtimeTrust) || (skill.trustHash !== undefined && !/^[a-f0-9]{64}$/.test(skill.trustHash)) || (skill.syncApprovalHash !== undefined && !/^[a-f0-9]{64}$/.test(skill.syncApprovalHash)) || ids.has(skill.id)) throw new Error('Invalid skill registry record.');
@@ -345,6 +347,7 @@ export function transactionDiagnostics(home = dataHome()): { pendingRecovery: bo
 
 export function writeRegistry(registry: Registry, home = dataHome(), expectedRevision?: string | null, packageTransaction?: { id: string; moves?: { staged: string; target: string }[]; operations?: PackageOperation[] }): void {
   if (registry.version !== 4 || !Array.isArray(registry.packageVersions)) throw new Error('Registry writes require the current versioned package schema.');
+  if (!validPackageLifecycle(registry.packageLifecycle, registry)) throw new Error('Invalid package lifecycle registry.');
   const packageVersionKeys = new Set<string>();
   for (const item of registry.packageVersions) {
     const skill = registry.skills.find(record => record.id === item.contentId);
@@ -436,6 +439,9 @@ function ensureIndexSchema(db: DatabaseSync): void {
   if (!columns.has('runtime_trusted')) db.exec('ALTER TABLE skills ADD COLUMN runtime_trusted INTEGER NOT NULL DEFAULT 0');
   if (!columns.has('instruction_loading')) db.exec('ALTER TABLE skills ADD COLUMN instruction_loading INTEGER NOT NULL DEFAULT 0');
   if (!columns.has('preferred')) db.exec('ALTER TABLE skills ADD COLUMN preferred INTEGER NOT NULL DEFAULT 0');
+  if (!columns.has('runtime_eligible')) {
+    db.exec('ALTER TABLE skills ADD COLUMN runtime_eligible INTEGER NOT NULL DEFAULT 0; DELETE FROM index_state WHERE key = \'registry_signature\';');
+  }
 }
 
 function fileSignature(path: string): string {
@@ -454,13 +460,14 @@ function preferredIds(registry: Registry): Set<string> {
 }
 
 function updateIndexMetadata(db: DatabaseSync, registry: Registry, signature: string, home: string): { indexed: number; updated: number } {
-  const update = db.prepare('UPDATE skills SET record_json = ?, runtime_trusted = ?, instruction_loading = ?, preferred = ? WHERE id = ?');
+  const update = db.prepare('UPDATE skills SET record_json = ?, runtime_trusted = ?, instruction_loading = ?, preferred = ?, runtime_eligible = ? WHERE id = ?');
   const preferred = preferredIds(registry);
   let updated = 0;
   for (const skill of registry.skills) {
     const trusted = skill.runtimeTrust === 'trusted' && skill.trustHash === skill.sha256;
     const permissions = skillPermissions(skill, home, registry.trustPolicy ?? { version: 1, skills: {} });
-    updated += Number(update.run(JSON.stringify(skill), Number(trusted), Number(trusted && permissions.instructionLoading), Number(preferred.has(skill.id)), skill.id).changes);
+    const eligible = runtimeEligibility(registry, skill).eligible;
+    updated += Number(update.run(JSON.stringify(skill), Number(trusted), Number(trusted && permissions.instructionLoading), Number(preferred.has(skill.id)), Number(eligible), skill.id).changes);
   }
   const indexed = Number((db.prepare('SELECT count(*) AS count FROM skills').get() as { count: number }).count);
   if (updated === registry.skills.length && indexed === registry.skills.length) {
@@ -565,7 +572,7 @@ function insertIndexedSkill(db: DatabaseSync, skill: SkillRecord, registry: Regi
   const trusted = skill.runtimeTrust === 'trusted' && skill.trustHash === skill.sha256;
   const permissions = skillPermissions(skill, home, registry.trustPolicy ?? { version: 1, skills: {} });
   const preferred = preferredIds(registry).has(skill.id);
-  db.prepare('INSERT OR REPLACE INTO skills (id, name, description, body, sha256, record_json, runtime_trusted, instruction_loading, preferred) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(skill.id, skill.name, skill.description, body, skill.sha256, JSON.stringify(skill), Number(trusted), Number(trusted && permissions.instructionLoading), Number(preferred));
+  db.prepare('INSERT OR REPLACE INTO skills (id, name, description, body, sha256, record_json, runtime_trusted, instruction_loading, preferred, runtime_eligible) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(skill.id, skill.name, skill.description, body, skill.sha256, JSON.stringify(skill), Number(trusted), Number(trusted && permissions.instructionLoading), Number(preferred), Number(runtimeEligibility(registry, skill).eligible));
   db.prepare('DELETE FROM skill_search WHERE id = ?').run(skill.id);
   db.prepare('INSERT INTO skill_search VALUES (?, ?, ?, ?)').run(skill.id, skill.name, skill.description, searchable);
 }
@@ -772,7 +779,7 @@ function searchRows(query: string, limit: number, home: string, trustedOnly: boo
       const terms = query.match(/[\p{L}\p{N}_-]+/gu) ?? [];
       if (!terms.length) return [];
       const phrases = terms.map(term => `"${term.replaceAll('"', '""')}"*`);
-      const trusted = trustedOnly ? ' AND s.runtime_trusted = 1 AND s.instruction_loading = 1' : '';
+      const trusted = trustedOnly ? ' AND s.runtime_trusted = 1 AND s.instruction_loading = 1 AND s.runtime_eligible = 1' : '';
       const select = `SELECT s.id, s.name, s.description, s.sha256, s.record_json, s.preferred, skill_search.body AS search_body, rank AS score FROM skill_search JOIN skills s USING (id) WHERE skill_search MATCH ?${trusted} ORDER BY rank LIMIT ?`;
       const cap = Math.max(1, Math.min(limit, 100));
       if (phrases.length > 1) {
@@ -824,7 +831,7 @@ export function searchTrustedSkills(query: string, limit = 100, home = dataHome(
       if (!prefixes.length) return [];
       const conditions = prefixes.flatMap(() => ['lower(s.name) LIKE ?', 'lower(s.description) LIKE ?']);
       const rank = prefixes.flatMap(() => ['(lower(s.name) LIKE ?)', '(lower(s.description) LIKE ?)']).join(' + ');
-      const trusted = ' AND s.runtime_trusted = 1 AND s.instruction_loading = 1';
+      const trusted = ' AND s.runtime_trusted = 1 AND s.instruction_loading = 1 AND s.runtime_eligible = 1';
       const rows = db.prepare(`SELECT s.id, s.name, s.description, s.sha256, s.record_json, s.preferred FROM skills s WHERE (${conditions.join(' OR ')})${trusted} ORDER BY (${rank}) DESC, s.id LIMIT ?`).all(...prefixes.flatMap(term => [`%${term}%`, `%${term}%`]), ...prefixes.flatMap(term => [`%${term}%`, `%${term}%`]), Math.max(1, Math.min(limit, 100))) as (SearchHit & { record_json: string; preferred: number })[];
       return rows.map(({ record_json, preferred, ...hit }) => ({ ...hit, score: 0, preferred: preferred === 1, skill: JSON.parse(record_json) as SkillRecord, textMatches: [], searchText: `${hit.name} ${hit.description}` }));
     });
@@ -838,10 +845,10 @@ export function indexedTrustedSkill(id: string, home = dataHome()): SkillRecord 
   syncIndexIfStale(home);
   const db = new DatabaseSync(join(home, 'index.sqlite'), { readOnly: true });
   try { return withCurrentIndex(db, home, () => {
-    const row = db.prepare('SELECT record_json FROM skills WHERE id = ? AND runtime_trusted = 1 AND instruction_loading = 1').get(id) as { record_json: string } | undefined;
+    const row = db.prepare('SELECT record_json FROM skills WHERE id = ? AND runtime_trusted = 1 AND instruction_loading = 1 AND runtime_eligible = 1').get(id) as { record_json: string } | undefined;
     if (!row) return undefined;
     const skill = JSON.parse(row.record_json) as SkillRecord;
-    return skill.runtimeTrust === 'trusted' && skill.trustHash === skill.sha256 ? skill : undefined;
+    return runtimeEligibility(readRegistry(home), skill).eligible ? skill : undefined;
   }); } finally { db.close(); }
 }
 
@@ -849,9 +856,9 @@ export function findIndexedTrustedSkill(reference: string, home = dataHome()): S
   syncIndexIfStale(home);
   const db = new DatabaseSync(join(home, 'index.sqlite'), { readOnly: true });
   try { return withCurrentIndex(db, home, () => {
-    const row = db.prepare('SELECT record_json FROM skills WHERE (id = ? OR name = ?) AND runtime_trusted = 1 AND instruction_loading = 1 ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, id LIMIT 1').get(reference, reference, reference) as { record_json: string } | undefined;
+    const row = db.prepare('SELECT record_json FROM skills WHERE (id = ? OR name = ?) AND runtime_trusted = 1 AND instruction_loading = 1 AND runtime_eligible = 1 ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, id LIMIT 1').get(reference, reference, reference) as { record_json: string } | undefined;
     if (!row) return undefined;
     const skill = JSON.parse(row.record_json) as SkillRecord;
-    return skill.runtimeTrust === 'trusted' && skill.trustHash === skill.sha256 ? skill : undefined;
+    return runtimeEligibility(readRegistry(home), skill).eligible ? skill : undefined;
   }); } finally { db.close(); }
 }

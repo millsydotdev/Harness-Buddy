@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import { parse as parseYaml, parseDocument } from 'yaml';
 import { CodexAdapter } from './codex.js';
 import { readRegistry, dataHome, estimateTokens, lastHookActivityForSession, recordHookActivity, recordSkillToolTrace, skillPermissions, isExecutableResource, type HookActivity } from './store.js';
+import { runtimeEligibility } from './lifecycle-state.js';
 import { getSkill, packageMatches, parseManifest, trustedSkill } from './skills.js';
 import { routeSkillTask } from './routing.js';
 import { activeAssistantRule } from './guidance.js';
@@ -640,7 +641,7 @@ export function codexConsolidationPlan(skills: NativeSkill[], cwd = process.cwd(
     const record = registry.skills.find(item => item.sources.some(source => source.path === pkgPath));
     let verified = false;
     if (record) try { const central = getSkill(record.id, home); verified = packageMatches(pkgPath, central.skill.files, central.skill.sha256); } catch { verified = false; }
-    const trusted = record?.runtimeTrust === 'trusted' && record.trustHash === record.sha256;
+    const trusted = record ? runtimeEligibility(registry, record).eligible : false;
     const mayDisable = skill.name !== 'skill-manager' && skill.enabled && ['user-managed', 'shared-agent-skill'].includes(category) && verified && trusted;
     const reason = skill.name === 'skill-manager' ? 'The Skill-Manager gateway is always kept.' : category === 'plugin-owned' ? 'Plugin-owned skills are left intact.' : category === 'project-local' ? 'Project-local skills are left intact.' : !record ? 'No matching central package is registered.' : !verified ? 'Native package content does not exactly match the integrity-verified central package.' : !trusted ? 'Matching central package is not runtime-trusted.' : mayDisable ? 'Native package matches the trusted, integrity-verified central package.' : 'System skill is left intact.';
     return { name: skill.name, path: skill.path, category, enabled: skill.enabled, action: mayDisable ? 'disable' : 'keep', reason };
