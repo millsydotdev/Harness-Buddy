@@ -21,7 +21,7 @@ Harness adapters are optional clients of Skill-Manager's local infrastructure. T
 5. **Finish:** inspect transfer receipt status. A complete receipt proves character coverage only; it does not prove the harness understood or followed the skill.
 6. **Administer:** import, create, approve, quarantine, wire, restore, or sync only through a distinct user-approved administrative action.
 
-The current session receipt implementation is in-memory and is lost when the server restarts. Its status is diagnostic evidence, not an authorization token.
+The current session receipt implementation is in-memory and is lost when the server restarts. Its status is diagnostic evidence, not an authorization token. An empty session reports `no-reads` and `allReadsComplete: false`; current authorization is rechecked for recorded reads and resource paths are omitted when access is revoked or package identity changed. Receipts prove only server-side character transfer coverage, not harness receipt, understanding, application, or execution.
 
 ## Contract requirements
 

@@ -1,6 +1,6 @@
 # Phase 6B — core boundaries and recovery
 
-This document records the Phase 6B implementation status against the Phase 6A.1 baseline. It is an implementation ledger, not a claim that every requested workstream is complete.
+Historical snapshot of the Phase 6B implementation at its original commit. Current corrections and follow-up evidence are in [Phase 6B.1](PHASE-6B.1.md); this file is retained for history and is not the current status summary.
 
 ## Implemented in this change
 
@@ -17,7 +17,7 @@ This document records the Phase 6B implementation status against the Phase 6A.1 
 
 - Import package moves, registry publication, and index rebuild share a recovery journal. Backup restore and portable pull retain rollback/idempotency behavior but do not use the same journal. A crash before journal creation may leave an unregistered staging directory under the private `transactions/` tree.
 - The complete failure-injection matrix and abrupt process-kill recovery tests remain. Existing concurrent registry-writer coverage is in-process; separate-process prompt-hook concurrency is covered.
-- A clean detached checkout and remote CI result remain to be recorded.
+- The clean detached checkout and CI result below were recorded for the original Phase 6B commit; see Phase 6B.1 for current verification.
 
 ## Verification
 

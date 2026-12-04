@@ -1,6 +1,6 @@
 # Roadmap
 
-The canonical implementation ledger is the [Feature Matrix](FEATURE-MATRIX.md); current evidence and audit findings are in [Phase 6A.1](PHASE-6A.1.md). [Phase 6A](PHASE-6A.md) is the historical initial assessment. The current published baseline is Phase 6A.1. Phase 6B implementation has not started.
+The canonical implementation ledger is the [Feature Matrix](FEATURE-MATRIX.md); current status and evidence are in [Phase 6B.1](PHASE-6B.1.md). [Phase 6A](PHASE-6A.md), [Phase 6A.1](PHASE-6A.1.md), and [Phase 6B](PHASE-6B.md) are historical baselines/reports.
 
 ## Phase 6B — Integrity, bounds, and recovery (P0)
 
@@ -9,7 +9,7 @@ Dependencies: reconciled 6A.1 baseline.
 - Bound local package scan, import, read, and index work by file count, per-file bytes, total bytes, and elapsed work; bound Git source operations.
 - Bind executable-resource classification to immutable package metadata and exact-hash approvals.
 - Filter resolver resource metadata through effective permissions while retaining direct broker authorization.
-- Make package file, registry, and index publication recoverable as a documented transaction.
+- Make package file, registry, and index publication recoverable as a documented transaction; extend it to backup restoration and remaining replacement paths.
 - Send reports only to explicit paths or private data-home locations; remove implicit writes into arbitrary working directories.
 - Add fault injection, adversarial symlink/mode, and cross-process/crash recovery tests.
 - Add a structurally read-only runtime MCP profile separated from administration.
@@ -61,7 +61,4 @@ Acceptance: reproducible benchmarks and documented resource budgets guide change
 - Local backup retention and portable bundle format.
 - Supported operating systems and Node versions.
 
-Inference, mandatory embeddings, an autonomous agent, script execution, hosted service, and GUI remain outside the current core. No Phase 6B work is included in the Phase 6A.1 reconciliation.
-# Phase 6B status
-
-The partial implementation ledger is [Phase 6B](PHASE-6B.md). Remaining P0 work includes unifying backup restore and portable pull with the import registry journal, cleaning pre-journal staging after a crash, and completing the interruption/failure-injection matrix. Local clean-checkout, isolated package, audit, pack, and protocol-smoke checks pass; close the phase only after hosted CI succeeds and the transaction gaps are addressed.
+Inference, mandatory embeddings, an autonomous agent, script execution, hosted service, and GUI remain outside the current core. Phase 6B is in progress; Phase 6B.1 has improved registry/import recovery and portable pull, but backup restore, crash matrix, orphan cleanup, and resumable scanning remain incomplete. See the status summary at the top of [Phase 6B.1](PHASE-6B.1.md).
