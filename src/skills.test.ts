@@ -10,7 +10,7 @@ import { gzipSync } from 'node:zlib';
 import { afterEach, test } from 'node:test';
 import { parse as parseYaml } from 'yaml';
 import { approveSkill, applySourceUpdates, checkSourceUpdates, getSkill, importSkills, installSource, loadTrustedSkill, PACKAGE_LIMITS, parseGitSource, parseManifest, previewSource, quarantineSkill, readTrustedSkillResource, scanSkills, setPreferredPack, setPreferredSkill, setSkillPermission, skillDependencies, trustSkill, trustedSkill } from './skills.js';
-import { estimateTokens, readRegistry, searchIndex, searchTrustedSkills, recentHookActivity, recentSkillToolTraces, recordSkillToolTrace, lastHookActivityForSession, rebuildIndex, registryRevision, skillPermissions, writeRegistry } from './store.js';
+import { estimateTokens, readRegistry, searchIndex, searchTrustedSkills, recentHookActivity, recentSkillToolTraces, recordSkillToolTrace, lastHookActivityForSession, rebuildIndex, registryRevision, skillPermissions, transactionDiagnostics, writeRegistry } from './store.js';
 import { resolveSkills } from './resolver.js';
 import { approveReviewGroup, applyRuntimeTrustPlan, restoreRuntimeTrustPlan, reviewReport } from './review.js';
 import { codexConsolidationPlan, codexHome, codexPromptHookConnected, HOOK_CONTEXT_BUDGET, isSubstantialPrompt, resolvePromptContext, runPromptHook } from './harness.js';
@@ -518,17 +518,283 @@ test('a fresh process completes journal recovery before reading registry state',
   assert.equal(existsSync(join(home, 'registry-transaction.json')), false);
 });
 
+test('real import process termination recovers each add-publication boundary', () => {
+  const fixture = temp();
+  createSkill(fixture, 'crash-add', 'crash-add', 'Crash-boundary import fixture.');
+  const importScript = `import {scanSkills,importSkills} from ${JSON.stringify(new URL('./skills.js', import.meta.url).href)}; importSkills(scanSkills(process.env.FIXTURE_ROOT,[{path:process.env.FIXTURE_ROOT,harness:'fixture'}]),process.env.SKILL_MANAGER_HOME);`;
+  const restartScript = `import {readRegistry} from ${JSON.stringify(new URL('./store.js', import.meta.url).href)}; process.stdout.write(JSON.stringify(readRegistry(process.env.SKILL_MANAGER_HOME).skills.map(x=>x.id)));`;
+  const points = ['after-staging','after-journal-publication','after-package-published','before-registry-publication','after-registry-publication','during-index-rebuild','before-transaction-cleanup','after-transaction-cleanup'];
+  for (const point of points) {
+    const home = join(temp(), `add-${point}`);
+    writeRegistry({ version: 3, skills: [], capabilities: [] }, home);
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', importScript], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home, FIXTURE_ROOT: fixture, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_FAULT: point, SKILL_MANAGER_TEST_FAULT_MODE: 'kill' } });
+    assert.equal(child.signal, 'SIGKILL', `${point}: ${child.stderr}`);
+    if (point === 'after-staging') assert.equal(transactionDiagnostics(home).suspectedOrphanStages.length, 1);
+    const restarted = spawnSync(process.execPath, ['--input-type=module', '-e', restartScript], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home } });
+    assert.equal(restarted.status, 0, `${point}: ${restarted.stderr}`);
+    const ids = JSON.parse(restarted.stdout) as string[];
+    if (['after-staging','after-journal-publication'].includes(point)) {
+      assert.deepEqual(ids, [], point);
+      assert.equal(existsSync(join(home, 'library')), false, point);
+    } else {
+      assert.equal(ids.length, 1, point);
+      assert.match(readFileSync(join(home, 'library', ids[0]!, 'crash-add', 'SKILL.md'), 'utf8'), /Crash-boundary/);
+      assert.equal(getSkill(ids[0]!, home).skill.runtimeTrust, 'untrusted');
+    }
+    const repeated = spawnSync(process.execPath, ['--input-type=module', '-e', restartScript], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home } });
+    assert.equal(repeated.status, 0, `${point} repeated recovery: ${repeated.stderr}`);
+    assert.deepEqual(JSON.parse(repeated.stdout), ids, `${point} repeated recovery`);
+    if (point === 'after-staging') assert.equal(transactionDiagnostics(home).suspectedOrphanStages.length, 1, 'diagnostic leaves suspected staging untouched');
+  }
+});
+
+test('package transactions verify staged bytes before moving or journaling them', () => {
+  const source = temp();
+  const directory = createSkill(source, 'verified-stage', 'verified-stage', 'Expected staged package.');
+  const record = importSkills(scanSkills(source, [{ path: source, harness: 'fixture' }]), join(temp(), 'record-source')).skills[0]!;
+  const home = join(temp(), 'invalid-staged-tree');
+  writeRegistry({ version: 3, skills: [], capabilities: [] }, home);
+  const id = 'transaction-123e4567-e89b-42d3-a456-426614174000';
+  const staged = join(home, 'transactions', id, 'staged', record.id, record.name);
+  mkdirSync(staged, { recursive: true });
+  writeFileSync(join(staged, 'SKILL.md'), 'bytes do not match the registry');
+  const next = readRegistry(home);
+  next.skills.push(record);
+  assert.throws(() => writeRegistry(next, home, undefined, { id, operations: [{ kind: 'add', staged: `transactions/${id}/staged/${record.id}/${record.name}`, target: `library/${record.id}/${record.name}` }] }), /failed registry verification/);
+  assert.equal(existsSync(join(home, 'library', record.id)), false);
+  assert.equal(existsSync(join(home, 'registry-transaction.json')), false);
+
+  const linkedHome = join(temp(), 'linked-transaction-home');
+  writeRegistry({ version: 3, skills: [], capabilities: [] }, linkedHome);
+  const outside = temp();
+  symlinkSync(outside, join(linkedHome, 'library'));
+  const linkedRegistry = readRegistry(linkedHome);
+  linkedRegistry.skills.push(record);
+  const validStage = join(linkedHome, 'transactions', id, 'staged', record.id, record.name);
+  mkdirSync(validStage, { recursive: true });
+  writeFileSync(join(validStage, 'SKILL.md'), readFileSync(join(directory, 'SKILL.md')));
+  assert.throws(() => writeRegistry(linkedRegistry, linkedHome, undefined, { id, operations: [{ kind: 'add', staged: `transactions/${id}/staged/${record.id}/${record.name}`, target: `library/${record.id}/${record.name}` }] }), /symbolic link/);
+  assert.equal(existsSync(join(outside, record.id)), false);
+});
+
+test('real replacement and removal termination recover registry, package trees, and permissions', () => {
+  const source = temp();
+  createSkill(source, 'replace-me', 'replace-me', 'Recoverable replacement fixture.');
+  const script = `import {mkdirSync,writeFileSync} from 'node:fs'; import {dirname,join} from 'node:path'; import {readRegistry,writeRegistry} from ${JSON.stringify(new URL('./store.js', import.meta.url).href)}; const home=process.env.SKILL_MANAGER_HOME; const registry=readRegistry(home); const id=process.env.PACKAGE_ID; const kind=process.env.OP_KIND; const tx='transaction-123e4567-e89b-42d3-a456-426614174000'; const target='library/'+id+'/replace-me'; const rollback='transactions/'+tx+'/rollback/'+id+'/replace-me'; let operations; if(kind==='replace'){ const staged='transactions/'+tx+'/staged/'+id+'/replace-me'; mkdirSync(join(home,staged),{recursive:true}); writeFileSync(join(home,staged,'SKILL.md'),process.env.PACKAGE_TEXT); operations=[{kind,staged,target,rollback}]; } else { registry.skills=registry.skills.filter(x=>x.id!==id); operations=[{kind,target,rollback}]; } writeRegistry(registry,home,undefined,{id:tx,operations});`;
+  const points = ['after-staging', 'after-journal-publication', 'after-original-moved', 'after-package-published', 'before-registry-publication', 'after-registry-publication', 'during-index-reconciliation', 'before-transaction-cleanup', 'after-transaction-cleanup'];
+  for (const kind of ['replace', 'remove']) for (const point of (kind === 'replace' ? points : points.filter(item => item !== 'after-package-published'))) {
+    const home = join(temp(), `${kind}-${point}`);
+    const skill = importSkills(scanSkills(source, [{ path: source, harness: 'fixture' }]), home).skills[0]!;
+    trustSkill(skill.id, home);
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home, PACKAGE_ID: skill.id, PACKAGE_TEXT: readFileSync(join(home, 'library', skill.id, skill.name, 'SKILL.md'), 'utf8'), OP_KIND: kind, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_FAULT: point, SKILL_MANAGER_TEST_FAULT_MODE: 'kill' } });
+    assert.equal(child.signal, 'SIGKILL', `${kind}/${point}: ${child.stderr}`);
+    const registry = readRegistry(home);
+    if (['after-staging', 'after-journal-publication'].includes(point)) {
+      assert.equal(registry.skills[0]?.id, skill.id, `${point} prepared registry`);
+      assert.equal(getSkill(skill.id, home).skill.runtimeTrust, 'trusted', `${point} prepared package`);
+    } else if (kind === 'replace') {
+      assert.equal(registry.skills[0]?.id, skill.id, `${point} registry`);
+      assert.equal(registry.skills[0]?.runtimeTrust, 'trusted', `${point} trust`);
+      assert.equal(getSkill(skill.id, home).skill.runtimeTrust, 'trusted', `${point} package`);
+      assert.match(readFileSync(join(home, 'library', skill.id, skill.name, 'SKILL.md'), 'utf8'), /Recoverable replacement/);
+      assert.ok(searchIndex('Recoverable replacement fixture', 10, home).some(hit => hit.id === skill.id), `${point} indexed replacement`);
+    } else {
+      assert.equal(registry.skills.length, 0, `${point} registry`);
+      assert.equal(existsSync(join(home, 'library', skill.id, skill.name)), false, `${point} removal`);
+      assert.equal(searchIndex('Recoverable replacement fixture', 10, home).some(hit => hit.id === skill.id), false, `${point} removed from index`);
+    }
+    assert.equal(existsSync(join(home, 'registry-transaction.json')), false, `${point} journal cleanup`);
+    readRegistry(home);
+  }
+});
+
+test('portable pull and repair recover real process termination without transferring trust', () => {
+  const source = temp();
+  createSkill(source, 'remote-skill', 'remote-skill', 'Portable crash recovery fixture.');
+  const sourceHome = join(temp(), 'portable-crash-source');
+  const skill = importSkills(scanSkills(source, [{ path: source, harness: 'fixture' }]), sourceHome).skills[0]!;
+  const repository = temp();
+  for (const file of skill.files) {
+    const target = join(repository, 'library', 'skills', skill.id, skill.name, file.path);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, readFileSync(join(sourceHome, 'library', skill.id, skill.name, file.path)));
+  }
+  const portable = { id: skill.id, name: skill.name, description: skill.description, sha256: skill.sha256, packageFormatVersion: 2 as const, files: skill.files };
+  const moduleUrl = JSON.stringify(new URL('./remote.js', import.meta.url).href);
+  const restart = `import {readRegistry} from ${JSON.stringify(new URL('./store.js', import.meta.url).href)}; process.stdout.write(JSON.stringify(readRegistry(process.env.SKILL_MANAGER_HOME).skills.map(x=>x.id)));`;
+  const pull = `import {restorePortablePackages} from ${moduleUrl}; const p=JSON.parse(process.env.PORTABLE); restorePortablePackages([p],process.env.REPOSITORY,process.env.SKILL_MANAGER_HOME);`;
+  const pullPoints = ['after-staging', 'after-journal-publication', 'after-package-published', 'before-registry-publication', 'after-registry-publication', 'during-index-rebuild', 'during-index-reconciliation', 'before-transaction-cleanup', 'after-transaction-cleanup'];
+  for (const point of pullPoints) {
+    const pullHome = join(temp(), `portable-pull-${point}`);
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', pull], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: pullHome, REPOSITORY: repository, PORTABLE: JSON.stringify(portable), SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_FAULT: point, SKILL_MANAGER_TEST_FAULT_MODE: 'kill' } });
+    assert.equal(child.signal, 'SIGKILL', `${point}: ${child.stderr}`);
+    const recovered = spawnSync(process.execPath, ['--input-type=module', '-e', restart], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: pullHome } });
+    assert.equal(recovered.status, 0, `${point}: ${recovered.stderr}`);
+    const expectedIds = ['after-staging', 'after-journal-publication'].includes(point) ? [] : [skill.id];
+    assert.deepEqual(JSON.parse(recovered.stdout), expectedIds, point);
+    if (expectedIds.length) {
+      assert.equal(readRegistry(pullHome).skills[0]?.runtimeTrust, 'untrusted');
+      assert.match(readFileSync(join(pullHome, 'library', skill.id, skill.name, 'SKILL.md'), 'utf8'), /Portable crash recovery/);
+    }
+  }
+
+  const repairScript = `import {restorePortablePackage} from ${moduleUrl}; restorePortablePackage(JSON.parse(process.env.PORTABLE),process.env.REPOSITORY,process.env.SKILL_MANAGER_HOME);`;
+  for (const point of ['after-staging', 'after-journal-publication', 'after-original-moved', 'after-package-published', 'before-registry-publication', 'after-registry-publication', 'during-index-reconciliation', 'before-transaction-cleanup', 'after-transaction-cleanup']) {
+    const home = join(temp(), `portable-repair-${point}`);
+    const installed = importSkills(scanSkills(source, [{ path: source, harness: 'fixture' }]), home).skills[0]!;
+    trustSkill(installed.id, home);
+    approveSkill(installed.id, home);
+    writeFileSync(join(home, 'library', installed.id, installed.name, 'SKILL.md'), 'local damage');
+    const repair = spawnSync(process.execPath, ['--input-type=module', '-e', repairScript], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home, REPOSITORY: repository, PORTABLE: JSON.stringify(portable), SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_FAULT: point, SKILL_MANAGER_TEST_FAULT_MODE: 'kill' } });
+    assert.equal(repair.signal, 'SIGKILL', `${point}: ${repair.stderr}`);
+    const final = readRegistry(home).skills[0]!;
+    assert.equal(final.runtimeTrust, 'trusted', `${point} runtime trust`);
+    assert.equal(final.trustHash, final.sha256, `${point} trust hash`);
+    assert.equal(final.syncApprovalHash, final.sha256, `${point} sync approval`);
+    if (['after-staging', 'after-journal-publication'].includes(point)) assert.equal(readFileSync(join(home, 'library', final.id, final.name, 'SKILL.md'), 'utf8'), 'local damage');
+    else assert.match(readFileSync(join(home, 'library', final.id, final.name, 'SKILL.md'), 'utf8'), /Portable crash recovery/);
+  }
+});
+
+test('concurrent portable repairs serialize or fail stale without damaging the approved package', async () => {
+  const source = temp();
+  createSkill(source, 'repair-race', 'repair-race', 'Concurrent repair fixture.');
+  const home = join(temp(), 'portable-repair-race');
+  const skill = importSkills(scanSkills(source, [{ path: source, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(skill.id, home);
+  approveSkill(skill.id, home);
+  const repository = temp();
+  for (const file of skill.files) {
+    const target = join(repository, 'library', 'skills', skill.id, skill.name, file.path);
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, readFileSync(join(home, 'library', skill.id, skill.name, file.path)));
+  }
+  writeFileSync(join(home, 'library', skill.id, skill.name, 'SKILL.md'), 'damaged before competing repairs');
+  const portable = { id: skill.id, name: skill.name, description: skill.description, sha256: skill.sha256, packageFormatVersion: 2 as const, files: skill.files };
+  const script = `import {restorePortablePackage} from ${JSON.stringify(new URL('./remote.js', import.meta.url).href)}; restorePortablePackage(JSON.parse(process.env.PORTABLE),process.env.REPOSITORY,process.env.SKILL_MANAGER_HOME);`;
+  const run = (pause: boolean): Promise<{ code: number | null; stderr: string }> => new Promise(resolve => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script], { env: { ...process.env, SKILL_MANAGER_HOME: home, REPOSITORY: repository, PORTABLE: JSON.stringify(portable), ...(pause ? { SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_PAUSE_AT: 'after-staging', SKILL_MANAGER_TEST_DELAY_MS: '700' } : {}) }, stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = ''; child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+    child.on('close', code => resolve({ code, stderr }));
+  });
+  const first = run(true);
+  await new Promise(resolve => setTimeout(resolve, 120));
+  const second = run(false);
+  const outcomes = await Promise.all([first, second]);
+  assert.equal(outcomes.filter(item => item.code === 0).length, 1, outcomes.map(item => item.stderr).join('\n'));
+  assert.equal(outcomes.filter(item => item.code !== 0 && /Registry changed during this operation/.test(item.stderr)).length, 1);
+  assert.equal(getSkill(skill.id, home).skill.runtimeTrust, 'trusted');
+  assert.equal(readRegistry(home).skills[0]?.syncApprovalHash, skill.sha256);
+  assert.match(readFileSync(join(home, 'library', skill.id, skill.name, 'SKILL.md'), 'utf8'), /Concurrent repair fixture/);
+});
+
+test('pending journals reject stale writers and independent processes retain both imports', async () => {
+  const home = join(temp(), 'concurrent-import-home');
+  const stale = readRegistry(home);
+  const abandonedRoot = temp();
+  createSkill(abandonedRoot, 'abandoned', 'abandoned', 'Interrupted import fixture.');
+  const importScript = `import {scanSkills,importSkills} from ${JSON.stringify(new URL('./skills.js', import.meta.url).href)}; importSkills(scanSkills(process.env.FIXTURE_ROOT,[{path:process.env.FIXTURE_ROOT,harness:'fixture'}]),process.env.SKILL_MANAGER_HOME);`;
+  const abandoned = spawnSync(process.execPath, ['--input-type=module', '-e', importScript], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home, FIXTURE_ROOT: abandonedRoot, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_FAULT: 'after-journal-publication', SKILL_MANAGER_TEST_FAULT_MODE: 'kill' } });
+  assert.equal(abandoned.signal, 'SIGKILL', abandoned.stderr);
+  assert.equal(transactionDiagnostics(home).pendingRecovery, true);
+  assert.throws(() => writeRegistry(stale, home), /pending recovery/);
+  const recoveryScript = `import {readRegistry} from ${JSON.stringify(new URL('./store.js', import.meta.url).href)}; readRegistry(process.env.SKILL_MANAGER_HOME);`;
+  const interruptedRecovery = spawnSync(process.execPath, ['--input-type=module', '-e', recoveryScript], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_FAULT: 'during-restart-recovery', SKILL_MANAGER_TEST_FAULT_MODE: 'kill' } });
+  assert.equal(interruptedRecovery.signal, 'SIGKILL', interruptedRecovery.stderr);
+  assert.equal(transactionDiagnostics(home).pendingRecovery, true);
+  const recoveryWriter = spawnSync(process.execPath, ['--input-type=module', '-e', importScript], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home, FIXTURE_ROOT: abandonedRoot } });
+  assert.equal(recoveryWriter.status, 0, recoveryWriter.stderr);
+  assert.equal(readRegistry(home).skills[0]?.name, 'abandoned');
+  assert.equal(existsSync(join(home, 'registry-transaction.json')), false);
+
+  const one = temp(); const two = temp();
+  createSkill(one, 'concurrent-one', 'concurrent-one', 'First concurrent fixture.');
+  createSkill(two, 'concurrent-two', 'concurrent-two', 'Second concurrent fixture.');
+  const run = (fixture: string, pause: boolean): Promise<{ code: number | null; signal: NodeJS.Signals | null; stderr: string }> => new Promise(resolve => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', importScript], { env: { ...process.env, SKILL_MANAGER_HOME: home, FIXTURE_ROOT: fixture, ...(pause ? { SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_PAUSE_AT: 'after-staging', SKILL_MANAGER_TEST_DELAY_MS: '700' } : {}) }, stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = ''; child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+    child.on('close', (code, signal) => resolve({ code, signal, stderr }));
+  });
+  const first = run(one, true);
+  await new Promise(resolve => setTimeout(resolve, 120));
+  const second = run(two, false);
+  const outcomes = await Promise.all([first, second]);
+  assert.deepEqual(outcomes.map(item => item.code), [0, 0], outcomes.map(item => item.stderr).join('\n'));
+  assert.deepEqual(readRegistry(home).skills.map(skill => skill.name).sort(), ['abandoned', 'concurrent-one', 'concurrent-two']);
+  assert.ok(searchIndex('concurrent fixture', 10, home).length >= 2);
+
+  const sameA = temp(); const sameB = temp();
+  createSkill(sameA, 'same-skill', 'same-skill', 'Conflicting identity fixture.');
+  createSkill(sameB, 'same-skill', 'same-skill', 'Conflicting identity fixture.');
+  const identical = await Promise.all([run(sameA, true), run(sameB, false)]);
+  assert.deepEqual(identical.map(item => item.code), [0, 0], identical.map(item => item.stderr).join('\n'));
+  assert.equal(readRegistry(home).skills.filter(skill => skill.name === 'same-skill').length, 1, JSON.stringify(readRegistry(home).skills.map(skill => ({ id: skill.id, name: skill.name }))));
+});
+
+test('a trust writer racing an import fails stale without losing the accepted import', async () => {
+  const existingRoot = temp();
+  createSkill(existingRoot, 'existing', 'existing', 'Existing untrusted fixture.');
+  const home = join(temp(), 'trust-import-race');
+  const existing = importSkills(scanSkills(existingRoot, [{ path: existingRoot, harness: 'fixture' }]), home).skills[0]!;
+  const incomingRoot = temp();
+  createSkill(incomingRoot, 'incoming', 'incoming', 'Incoming concurrent fixture.');
+  const importer = `import {scanSkills,importSkills} from ${JSON.stringify(new URL('./skills.js', import.meta.url).href)}; importSkills(scanSkills(process.env.FIXTURE_ROOT,[{path:process.env.FIXTURE_ROOT,harness:'fixture'}]),process.env.SKILL_MANAGER_HOME);`;
+  const trust = `import {trustSkill} from ${JSON.stringify(new URL('./skills.js', import.meta.url).href)}; trustSkill(process.env.PACKAGE_ID,process.env.SKILL_MANAGER_HOME);`;
+  const run = (script: string, env: Record<string, string>): Promise<{ code: number | null; stderr: string }> => new Promise(resolve => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script], { env: { ...process.env, SKILL_MANAGER_HOME: home, ...env }, stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = ''; child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+    child.on('close', code => resolve({ code, stderr }));
+  });
+  const first = run(importer, { FIXTURE_ROOT: incomingRoot, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_PAUSE_AT: 'after-staging', SKILL_MANAGER_TEST_DELAY_MS: '700' });
+  await new Promise(resolve => setTimeout(resolve, 120));
+  const second = run(trust, { PACKAGE_ID: existing.id });
+  const [importResult, trustResult] = await Promise.all([first, second]);
+  assert.equal(importResult.code, 0, importResult.stderr);
+  assert.notEqual(trustResult.code, 0);
+  assert.match(trustResult.stderr, /Registry changed during this operation/);
+  const registry = readRegistry(home);
+  assert.equal(registry.skills.length, 2);
+  assert.equal(registry.skills.find(item => item.id === existing.id)?.runtimeTrust, 'untrusted');
+});
+
+test('a reader waits through replacement and receives the verified package', async () => {
+  const source = temp();
+  createSkill(source, 'reader-skill', 'reader-skill', 'Reader replacement fixture.');
+  const home = join(temp(), 'reader-during-replacement');
+  const skill = importSkills(scanSkills(source, [{ path: source, harness: 'fixture' }]), home).skills[0]!;
+  const writer = `import {mkdirSync,writeFileSync} from 'node:fs'; import {join} from 'node:path'; import {readRegistry,writeRegistry} from ${JSON.stringify(new URL('./store.js', import.meta.url).href)}; const home=process.env.SKILL_MANAGER_HOME; const id=process.env.PACKAGE_ID; const tx='transaction-123e4567-e89b-42d3-a456-426614174000'; const target='library/'+id+'/reader-skill'; const staged='transactions/'+tx+'/staged/'+id+'/reader-skill'; const rollback='transactions/'+tx+'/rollback/'+id+'/reader-skill'; mkdirSync(join(home,staged),{recursive:true}); writeFileSync(join(home,staged,'SKILL.md'),process.env.PACKAGE_TEXT); writeRegistry(readRegistry(home),home,undefined,{id:tx,operations:[{kind:'replace',staged,target,rollback}]});`;
+  const reader = `import {getSkill} from ${JSON.stringify(new URL('./skills.js', import.meta.url).href)}; process.stdout.write(getSkill(process.env.PACKAGE_ID,process.env.SKILL_MANAGER_HOME).skill.name);`;
+  const run = (script: string, env: Record<string, string>): Promise<{ code: number | null; stdout: string; stderr: string }> => new Promise(resolve => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script], { env: { ...process.env, SKILL_MANAGER_HOME: home, PACKAGE_ID: skill.id, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = ''; let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+    child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+    child.on('close', code => resolve({ code, stdout, stderr }));
+  });
+  const writerResult = run(writer, { PACKAGE_TEXT: readFileSync(join(home, 'library', skill.id, skill.name, 'SKILL.md'), 'utf8'), SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_PAUSE_AT: 'after-original-moved', SKILL_MANAGER_TEST_DELAY_MS: '700' });
+  await new Promise(resolve => setTimeout(resolve, 120));
+  const readerResult = await run(reader, {});
+  const completedWriter = await writerResult;
+  assert.equal(completedWriter.code, 0, completedWriter.stderr);
+  assert.equal(readerResult.code, 0, readerResult.stderr);
+  assert.equal(readerResult.stdout, 'reader-skill');
+  assert.equal(getSkill(skill.id, home).skill.sha256, skill.sha256);
+});
+
 test('registry journal rolls back moved package directories when publication stops before registry commit', () => {
   const home = join(temp(), 'journal-package-rollback');
+  const source = temp();
+  const directory = createSkill(source, 'example', 'example', 'Synthetic journal package.');
+  const record = importSkills(scanSkills(source, [{ path: source, harness: 'fixture' }]), join(temp(), 'journal-source')).skills[0]!;
   const base = { version: 3 as const, skills: [], capabilities: [] };
   writeRegistry(base, home);
   const before = readFileSync(join(home, 'registry.json'), 'utf8');
-  const after = `${JSON.stringify({ ...base, trustPolicy: { version: 1, skills: {} } }, null, 2)}\n`;
+  const after = `${JSON.stringify({ ...base, skills: [record] }, null, 2)}\n`;
   const id = `transaction-${'a'.repeat(8)}-${'b'.repeat(4)}-${'4'.repeat(4)}-${'8'.repeat(4)}-${'c'.repeat(12)}`;
-  const staged = `transactions/${id}/example/example`;
-  const target = 'library/example--1234567890abcdef/example';
+  const staged = `transactions/${id}/staged/${record.id}/${record.name}`;
+  const target = `library/${record.id}/${record.name}`;
   mkdirSync(join(home, target), { recursive: true });
-  writeFileSync(join(home, target, 'partial'), 'partial');
+  writeFileSync(join(home, target, 'SKILL.md'), readFileSync(join(directory, 'SKILL.md')));
   writeFileSync(join(home, 'registry-transaction.json'), JSON.stringify({ id, before, after, moves: [{ staged, target }] }), { mode: 0o600 });
   assert.deepEqual(readRegistry(home).trustPolicy, undefined);
   assert.equal(existsSync(join(home, target)), false);
@@ -536,18 +802,21 @@ test('registry journal rolls back moved package directories when publication sto
 
 test('registry journal finishes staged package publication after the registry commit point', () => {
   const home = join(temp(), 'journal-package-commit');
+  const source = temp();
+  const directory = createSkill(source, 'example', 'example', 'Synthetic journal package.');
+  const record = importSkills(scanSkills(source, [{ path: source, harness: 'fixture' }]), join(temp(), 'journal-source')).skills[0]!;
   const base = { version: 3 as const, skills: [], capabilities: [] };
   writeRegistry(base, home);
   const before = readFileSync(join(home, 'registry.json'), 'utf8');
-  const after = `${JSON.stringify({ ...base, trustPolicy: { version: 1, skills: {} } }, null, 2)}\n`;
+  const after = `${JSON.stringify({ ...base, skills: [record] }, null, 2)}\n`;
   const id = `transaction-${'1'.repeat(8)}-${'2'.repeat(4)}-${'4'.repeat(4)}-${'8'.repeat(4)}-${'3'.repeat(12)}`;
-  const staged = `transactions/${id}/example/example`;
-  const target = 'library/example--1234567890abcdef/example';
+  const staged = `transactions/${id}/staged/${record.id}/${record.name}`;
+  const target = `library/${record.id}/${record.name}`;
   mkdirSync(join(home, staged), { recursive: true });
-  writeFileSync(join(home, staged, 'SKILL.md'), 'complete');
+  writeFileSync(join(home, staged, 'SKILL.md'), readFileSync(join(directory, 'SKILL.md')));
   writeFileSync(join(home, 'registry-transaction.json'), JSON.stringify({ id, before, after, moves: [{ staged, target }] }), { mode: 0o600 });
   writeFileSync(join(home, 'registry.json'), after, { mode: 0o600 });
-  assert.deepEqual(readRegistry(home).trustPolicy, { version: 1, skills: {} });
+  assert.deepEqual(readRegistry(home).skills.map(skill => skill.id), [record.id]);
   assert.equal(existsSync(join(home, target, 'SKILL.md')), true);
   assert.equal(existsSync(join(home, `transactions/${id}`)), false);
 });
@@ -1887,9 +2156,9 @@ test('generic capability sync approval is separate from runtime trust and surviv
   mkdirSync(dirname(target), { recursive: true });
   writeFileSync(target, bytes);
   const localHome = join(temp(), 'pulled-data');
-  assert.equal(restorePortablePackage(portable, repository, localHome), true);
+  assert.deepEqual(restorePortablePackages([portable], repository, localHome), { restored: 1, skipped: 0 });
   const registry = readRegistry(localHome);
-  assert.equal(registerPortablePackage(registry, portable), true);
+  assert.equal(registerPortablePackage(registry, portable), false);
   assert.equal(registry.capabilities[0]?.runtimeTrust, 'untrusted');
   assert.equal(registry.capabilities[0]?.syncApprovalHash, capability.sha256);
   assert.deepEqual(registry.capabilities[0]?.sources, []);
@@ -2518,7 +2787,7 @@ test('static review flags prompt injection and destructive instructions without 
   assert.equal(readFileSync(join(home, 'library', skill.id, skill.name, 'scripts/example.sh'), 'utf8').includes('rm -rf'), true);
 });
 
-test('portable restoration verifies hashes, is idempotent, and preserves a damaged package backup', () => {
+test('portable repair uses a replacement transaction and preserves trust and sync approval', () => {
   const root = temp();
   createSkill(root, 'portable-notes', 'portable-notes', 'Portable skill instructions.', { 'references/guide.md': 'Keep the source attribution with each claim.\n' });
   const sourceHome = join(temp(), 'source-data');
@@ -2531,15 +2800,21 @@ test('portable restoration verifies hashes, is idempotent, and preserves a damag
     writeFileSync(target, readFileSync(source));
   }
   const portable = { id: skill.id, name: skill.name, description: skill.description, sha256: skill.sha256, packageFormatVersion: 2 as const, files: skill.files };
-  const home = join(temp(), 'restored-data');
+  const home = sourceHome;
+  trustSkill(skill.id, home);
+  approveSkill(skill.id, home);
   assert.throws(() => restorePortablePackage({ ...portable, description: '' }, repository, home), /Invalid portable capability entry/);
-  assert.equal(restorePortablePackage(portable, repository, home), true);
+  assert.throws(() => restorePortablePackage(portable, repository, join(temp(), 'unregistered-repair')), /exact registered package identity/);
   assert.equal(restorePortablePackage(portable, repository, home), false);
   const restoredFile = join(home, 'library', skill.id, skill.name, 'SKILL.md');
   writeFileSync(restoredFile, 'local corruption');
   assert.equal(restorePortablePackage(portable, repository, home), true);
   assert.equal(readFileSync(restoredFile, 'utf8').includes('Portable skill instructions.'), true);
-  assert.equal(readdirSync(join(home, 'backups')).length, 1);
+  const repaired = readRegistry(home).skills[0]!;
+  assert.equal(repaired.runtimeTrust, 'trusted');
+  assert.equal(repaired.trustHash, repaired.sha256);
+  assert.equal(repaired.syncApprovalHash, repaired.sha256);
+  assert.equal(existsSync(join(home, 'registry-transaction.json')), false);
 });
 
 test('portable pull stages all newly registered files with one untrusted registry publication', () => {
@@ -2579,7 +2854,7 @@ test('portable manifest merging retains remote packages and rejects same-id conf
   assert.throws(() => mergePortablePackages([local], [{ ...local, description: 'changed' }]), /Conflicting portable package metadata/);
 });
 
-test('pull retry registers a package whose files were restored before an earlier pull failed', () => {
+test('portable pull registers verified packages and is idempotent after publication', () => {
   const root = temp();
   createSkill(root, 'retry', 'retry', 'Retry package.');
   const sourceHome = join(temp(), 'source-data');
@@ -2593,11 +2868,11 @@ test('pull retry registers a package whose files were restored before an earlier
   }
   const portable = { id: skill.id, name: skill.name, description: skill.description, sha256: skill.sha256, packageFormatVersion: 2 as const, files: skill.files };
   const home = join(temp(), 'restored-data');
-  assert.equal(restorePortablePackage(portable, repository, home), true);
+  assert.deepEqual(restorePortablePackages([portable], repository, home), { restored: 1, skipped: 0 });
   const registry = readRegistry(home);
-  assert.equal(restorePortablePackage(portable, repository, home), false);
-  assert.equal(registerPortablePackage(registry, portable), true);
-  assert.equal(registerPortablePackage(registry, portable), false);
+  assert.equal(registry.skills.length, 1);
+  assert.equal(registry.skills[0]?.runtimeTrust, 'untrusted');
+  assert.deepEqual(restorePortablePackages([portable], repository, home), { restored: 0, skipped: 1 });
   assert.equal(registry.skills.length, 1);
   assert.equal(registry.skills[0]?.runtimeTrust, 'untrusted');
   assert.equal(registry.skills[0]?.syncApprovalHash, portable.sha256);
