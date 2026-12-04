@@ -32,7 +32,18 @@ All mutations require an explicit plan ID to apply. Plans expose the expected re
 
 ## Validation record
 
-Validation results are added after clean-checkout/package checks, remote publication, CI, and historical review-thread dispositions finish. This file does not treat CLI syntax or type declarations alone as acceptance evidence.
+Validation was run from the clean detached checkout at implementation commit `d3a43bdb1dd8744f4ae436ac9cf7f412c1dc90af`:
+
+- `npm ci` completed.
+- `npm test`: 192/192 passed.
+- `npm audit --audit-level=high`: zero vulnerabilities.
+- `npm pack --dry-run --json`: passed; 70 files, including both lifecycle modules and the phase documentation.
+- Installed the packed tarball in an isolated prefix; installed CLI help passed.
+- Runtime/admin MCP protocol smoke passed; runtime hides `package_diff` and rejects direct calls, admin lists it.
+- GitHub Actions CI run [47448693868](https://github.com/millsydotdev/Skill-Manager/actions/runs/47448693868) passed both test jobs. CodeRabbit status completed successfully without new review threads.
+- PR #2's three historic review findings were replied to with commit and regression-test references, then resolved.
+
+This file does not treat CLI syntax or type declarations alone as acceptance evidence.
 
 ## Deferred scope
 
