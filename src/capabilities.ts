@@ -30,7 +30,7 @@ function packageFiles(root: string, formatVersion?: 2): { files: SkillFile[]; co
       if (sensitiveContent.test(bytes.toString('utf8'))) throw new Error(`Credential-like content excluded from capability package: ${rel}`);
       const sha256 = createHash('sha256').update(bytes).digest('hex');
       const mode = lstatSync(path).mode & 0o111 ? 1 : 0;
-      const classification = /\.(?:sh|bash|zsh|fish|py|pyw|js|mjs|cjs|ts|tsx|jsx|rb|pl|php|ps1|bat|cmd|exe|bin|jar)$/i.test(rel) || mode ? 'executable' : 'text';
+      const classification = /\.(?:sh|bash|zsh|fish|py|pyw|js|mjs|cjs|ts|tsx|jsx|rb|pl|php|ps1|bat|cmd|exe|bin|jar)$/i.test(rel) || mode ? 'executable' : 'text-reference';
       rows.push({ path: rel, sha256, size: bytes.byteLength, ...(formatVersion === 2 ? { mode, classification } : {}) });
       contents.set(rel, bytes);
     }

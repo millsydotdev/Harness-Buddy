@@ -9,7 +9,7 @@ import { delimiter, dirname, join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { afterEach, test } from 'node:test';
 import { parse as parseYaml } from 'yaml';
-import { approveSkill, applySourceUpdates, checkSourceUpdates, getSkill, importSkills, installSource, loadTrustedSkill, parseGitSource, parseManifest, previewSource, quarantineSkill, scanSkills, setPreferredPack, setPreferredSkill, setSkillPermission, skillDependencies, trustSkill, trustedSkill } from './skills.js';
+import { approveSkill, applySourceUpdates, checkSourceUpdates, getSkill, importSkills, installSource, loadTrustedSkill, parseGitSource, parseManifest, previewSource, quarantineSkill, readTrustedSkillResource, scanSkills, setPreferredPack, setPreferredSkill, setSkillPermission, skillDependencies, trustSkill, trustedSkill } from './skills.js';
 import { estimateTokens, readRegistry, searchIndex, searchTrustedSkills, recentHookActivity, recentSkillToolTraces, recordSkillToolTrace, lastHookActivityForSession, rebuildIndex, registryRevision, skillPermissions, writeRegistry } from './store.js';
 import { resolveSkills } from './resolver.js';
 import { approveReviewGroup, applyRuntimeTrustPlan, restoreRuntimeTrustPlan, reviewReport } from './review.js';
@@ -434,6 +434,26 @@ test('new package identity binds executable mode and keeps its read permission s
   assert.deepEqual(loadTrustedSkill(skill.id, home).resourcePaths, ['references/run.txt']);
   chmodSync(join(home, 'library', skill.id, skill.name, 'references/run.txt'), 0o600);
   assert.throws(() => getSkill(skill.id, home), /integrity check failed/);
+});
+
+test('format 2 classifies package files and withholds binary and unknown resources', () => {
+  const root = temp();
+  const dir = createSkill(root, 'classified-skill', 'classified-skill', 'A classified package.', { 'references/guide.md': '# Guide', 'templates/mail.j2': 'Hello {{ name }}', 'payload.custom': 'unsupported format' });
+  mkdirSync(join(dir, 'assets'));
+  writeFileSync(join(dir, 'assets/icon.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00]));
+  const home = join(temp(), 'classification-home');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  const classes = new Map(skill.files.map(file => [file.path, file.classification]));
+  assert.equal(classes.get('SKILL.md'), 'instructions');
+  assert.equal(classes.get('references/guide.md'), 'documentation');
+  assert.equal(classes.get('templates/mail.j2'), 'template');
+  assert.equal(classes.get('assets/icon.png'), 'binary');
+  assert.equal(classes.get('payload.custom'), 'unknown');
+  trustSkill(skill.id, home);
+  setSkillPermission(skill.id, 'supportingResources', true, home);
+  assert.deepEqual(loadTrustedSkill(skill.id, home).resourcePaths, ['references/guide.md', 'templates/mail.j2']);
+  assert.throws(() => readTrustedSkillResource(skill.id, 'assets/icon.png', home), /not approved/);
+  assert.throws(() => readTrustedSkillResource(skill.id, 'payload.custom', home), /not approved/);
 });
 
 test('registry journal recovers a committed snapshot and rebuilds the derived index', () => {

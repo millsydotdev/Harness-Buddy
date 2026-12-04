@@ -16,6 +16,8 @@ const packageHash = (files: SkillFile[], version: 1 | 2 = files.some(file => fil
 const omittedDirectory = new Set(['.git', 'node_modules', '.cache', '__pycache__']);
 const sensitivePath = /(^|\/)(\.env(?:\..*)?|credentials?(?:\..*)?|secrets?(?:\..*)?|id_(?:rsa|ed25519)|[^/]*(?:private[-_]?key|token|secret)[^/]*)$/i;
 const sensitiveContent = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{24,}|AKIA[0-9A-Z]{16})\b/;
+const executableFile = /\.(?:sh|bash|zsh|fish|py|pyw|js|mjs|cjs|ts|tsx|jsx|rb|pl|php|ps1|bat|cmd|exe|bin|jar)$/i;
+const binaryFile = /\.(?:png|jpe?g|gif|webp|ico|pdf|zip|gz|tar|mp3|wav|ogg|mp4|mov|woff2?|ttf|otf)$/i;
 export const PACKAGE_LIMITS = { manifestBytes: 512 * 1024, fileBytes: 2 * 1024 * 1024, totalBytes: 8 * 1024 * 1024, aggregateScanBytes: 64 * 1024 * 1024, files: 256, entries: 2048, depth: 24, pathLength: 1024, scanEntries: 50_000, scanMs: 60_000 } as const;
 
 function readBounded(file: string, maximum: number, expected?: { dev: number; ino: number; size: number; mtimeMs: number }): Buffer {
@@ -184,13 +186,16 @@ function packageFiles(skillDir: string, totalByteLimit = PACKAGE_LIMITS.totalByt
             const content = readBounded(item, PACKAGE_LIMITS.fileBytes, stat);
             bytesRead += content.byteLength;
             if (scanBudget) scanBudget.bytesRead += content.byteLength;
-            if (content.includes(0)) throw new Error(`Binary file excluded from package: ${rel}`);
-            let text: string;
-            try { text = new TextDecoder('utf-8', { fatal: true }).decode(content); }
-            catch { throw new Error(`Malformed UTF-8 excluded from package: ${rel}`); }
-            if (sensitiveContent.test(text)) { secret = true; continue; }
             const mode = stat.mode & 0o111 ? 1 : 0;
-            found.push({ path: rel, sha256: hash(content), size: content.byteLength, mode, classification: /\.(?:sh|bash|zsh|fish|py|pyw|js|mjs|cjs|ts|tsx|jsx|rb|pl|php|ps1|bat|cmd|exe|bin|jar)$/i.test(rel) || Boolean(mode & 0o111) ? 'executable' : 'text' });
+            const classification: NonNullable<SkillFile['classification']> = executableFile.test(rel) || mode ? 'executable' : rel === 'SKILL.md' ? 'instructions' : binaryFile.test(rel) ? 'binary' : /\.(?:md|markdown|rst|adoc|html?)$/i.test(rel) ? 'documentation' : /\.(?:j2|jinja2?|tmpl|template|mustache|hbs|handlebars)$/i.test(rel) ? 'template' : /\.(?:txt|json|ya?ml|toml|csv|tsv|xml|ini|cfg|conf|properties|log)$/i.test(rel) ? 'text-reference' : 'unknown';
+            if (classification !== 'binary') {
+              if (content.includes(0)) throw new Error(`Binary file excluded from package: ${rel}`);
+              let text: string;
+              try { text = new TextDecoder('utf-8', { fatal: true }).decode(content); }
+              catch { throw new Error(`Malformed UTF-8 excluded from package: ${rel}`); }
+              if (sensitiveContent.test(text)) { secret = true; continue; }
+            }
+            found.push({ path: rel, sha256: hash(content), size: content.byteLength, mode, classification });
           }
         } catch (error) {
           if (error instanceof Error && /limit exceeded|ingestion limit|changed while it was being read|Malformed UTF-8|Special file excluded/.test(error.message)) throw error;
@@ -537,6 +542,7 @@ export function trustedSkillResourcePaths(skill: ReturnType<typeof trustedSkill>
 function resourceAuthorized(skill: ReturnType<typeof trustedSkill>, path: string, supporting: boolean, executable: boolean): boolean {
   if (!supporting || !skill.resources.includes(path)) return false;
   const metadata = skill.skill.files.find(file => file.path === path);
+  if (metadata?.classification === 'binary' || metadata?.classification === 'unknown') return false;
   const isExecutable = metadata?.classification === 'executable' || isExecutableResource(path, skill.path);
   return !isExecutable || skill.skill.packageFormatVersion === 2 && executable;
 }

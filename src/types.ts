@@ -1,4 +1,4 @@
-export type SkillFile = { path: string; sha256: string; size: number; mode?: number; classification?: 'text' | 'executable' };
+export type SkillFile = { path: string; sha256: string; size: number; mode?: number; classification?: 'instructions' | 'documentation' | 'text-reference' | 'template' | 'binary' | 'executable' | 'unknown' };
 
 export type SkillRecord = {
   id: string;

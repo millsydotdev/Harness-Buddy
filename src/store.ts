@@ -91,7 +91,7 @@ export function readRegistry(home = dataHome()): Registry {
         const paths = new Set<string>();
         for (const file of skill.files) {
           if (typeof file.path !== 'string' || isAbsolute(file.path) || file.path.includes('\\') || file.path.split('/').some(part => !part || part === '.' || part === '..') || typeof file.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(file.sha256) || !Number.isSafeInteger(file.size) || file.size < 0 || paths.has(file.path)) throw new Error('Unsafe or duplicate skill file path or metadata in registry.');
-          if ((file.mode !== undefined && ![0, 1].includes(file.mode)) || (file.classification !== undefined && !['text', 'executable'].includes(file.classification))) throw new Error('Invalid hash-bound skill file classification.');
+          if ((file.mode !== undefined && ![0, 1].includes(file.mode)) || (file.classification !== undefined && !['instructions', 'documentation', 'text-reference', 'template', 'binary', 'executable', 'unknown'].includes(file.classification))) throw new Error('Invalid hash-bound skill file classification.');
           paths.add(file.path);
         }
         if (skill.packageFormatVersion !== undefined && (skill.packageFormatVersion !== 2 || skill.files.some(file => file.mode === undefined || file.classification === undefined))) throw new Error('Invalid skill package format metadata.');

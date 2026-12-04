@@ -152,7 +152,7 @@ function validatePortablePackage(value: unknown): asserts value is PortablePacka
   const paths = new Set<string>();
   for (const file of skill.files) {
     if (!file || typeof file.path !== 'string' || file.path.includes('\\') || /[\0\r\n]/.test(file.path) || file.path.split('/').some(part => !part || part === '.' || part === '..') || !/^[a-f0-9]{64}$/.test(file.sha256) || !Number.isSafeInteger(file.size) || file.size < 0 || paths.has(file.path)) throw new Error('Unsafe or duplicate file in portable manifest.');
-    if ((file.mode !== undefined && ![0, 1].includes(file.mode)) || (file.classification !== undefined && !['text', 'executable'].includes(file.classification))) throw new Error('Invalid portable executable classification.');
+    if ((file.mode !== undefined && ![0, 1].includes(file.mode)) || (file.classification !== undefined && !['instructions', 'documentation', 'text-reference', 'template', 'binary', 'executable', 'unknown'].includes(file.classification))) throw new Error('Invalid portable executable classification.');
     paths.add(file.path);
   }
   if (skill.packageFormatVersion !== undefined && (skill.kind !== undefined || skill.packageFormatVersion !== 2 || skill.files.some(file => file.mode === undefined || file.classification === undefined))) throw new Error('Invalid portable package format metadata.');
