@@ -1,0 +1,24 @@
+# Phase 6B — core boundaries and recovery
+
+This document records the Phase 6B implementation status against the Phase 6A.1 baseline. It is an implementation ledger, not a claim that every requested workstream is complete.
+
+## Implemented in this change
+
+- Local package manifest, file, total-byte, file-count, entry-count, depth, path-length, traversal-count, and elapsed-time bounds. Reads are descriptor-based, checked for file changes, and reject links and binary resources.
+- Resolver resource metadata now uses the same effective permission filter as the trusted package loader. Direct resource reads continue to recheck trust, membership, permission, and content hash.
+- New package format 2 records hash-bind a normalized executable bit and a deterministic class: instructions, documentation, text reference, template, binary asset, executable, or unknown. Binary and unknown resources stay unavailable through text delivery; executable content also needs separate permission. Legacy packages keep their IDs and hashes and cannot receive executable-resource access because mode was not previously bound.
+- MCP runtime mode has an explicit allowlist enforced for tool discovery and direct dispatch. `skill-manager mcp serve --admin` selects the management surface; default harness configuration remains runtime mode.
+- Receipt sessions are capped at 32 live sessions, 30 minutes, 128 reads, and 512 calls per session. They merge page coverage as pages arrive, page status output, reject silent eviction, and expose close/expired/no-read/partial/completed states.
+- Scan/import reports default to the private data home under `reports/`; `--no-report` disables them and `--report-output <directory>` opts into another destination. JSON remains on stdout.
+- Sync requires `SKILL_MANAGER_GITHUB_REPOSITORY`; there is no personal repository fallback.
+- Registry writes journal before/after snapshots and recover the authoritative registry plus the derived SQLite index after interruption.
+
+## Not complete
+
+- Import package moves, registry publication, and index rebuild share a recovery journal. Backup restore and portable pull retain rollback/idempotency behavior but do not use the same journal. A crash before journal creation may leave an unregistered staging directory under the private `transactions/` tree.
+- The complete failure-injection matrix and abrupt process-kill recovery tests remain. Existing concurrent registry-writer coverage is in-process; separate-process prompt-hook concurrency is covered.
+- A clean detached checkout and remote CI result remain to be recorded.
+
+## Verification
+
+Starting from the 146-test Phase 6A.1 baseline, the branch now passes `npm ci`, `npm run build`, and `npm test` with 154/154 tests. `npm audit --audit-level=high` reported zero vulnerabilities. `npm pack --dry-run --json` listed 61 package files; a tarball installed in an isolated temporary prefix and its CLI launched successfully. Separate runtime/admin MCP stdio smokes passed, including direct runtime denial of an admin-only tool. `git diff --check` passed. Detached-checkout and hosted CI evidence is pending.

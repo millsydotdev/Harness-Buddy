@@ -45,12 +45,10 @@ Archive extraction rejects unsafe paths and links and caps entry and expanded si
 
 ### P0
 
-- Bound local scan, import, package read, and index work by file count, bytes, and time.
-- Bind executable classification and permissions to an immutable package version; recheck at read/use.
-- Filter resource metadata through effective permissions while retaining broker-side checks.
-- Journal or atomically publish package files, registry, and index with crash/failure recovery.
-- Separate read-only runtime interface from package/trust/configuration administration.
-- Make reports opt-in and explicit-path, or store private diagnostic output in the data home.
+- Add registry/index input-size ceilings and complete the interruption/failure-injection matrix.
+- Extend the import journal to backup restore and portable pull, and clean staging left before journal creation.
+- Expand adversarial TOCTOU coverage; same-user filesystem races remain bounded by host OS semantics.
+- Measure Git disk enforcement headroom; its 100 ms quota polling can overshoot briefly.
 
 ### P1
 
@@ -66,3 +64,6 @@ Archive extraction rejects unsafe paths and links and caps entry and expanded si
 Use temporary directories and generated fixtures only. Never execute imported scripts or inspect private package bodies for the repository report. Inject failures at file copy, registry publication, index update, backup creation, and restore. Test symlink swaps, file-mode changes, duplicate IDs, malformed manifests, large trees, redirect/DNS rebinding cases, and concurrent writers. Each denial test should prove both that the content is unavailable and that no approval state changed.
 
 This document is an engineering threat model, not a certification. Static findings and passing tests do not prove the absence of vulnerabilities.
+## Phase 6B boundary updates
+
+Local package ingestion applies the ceilings in [Resource Limits](RESOURCE-LIMITS.md). Symlinks and malformed text are rejected; binary assets are hash-bound but withheld from text delivery, and unknown types fail closed. Resource metadata follows effective permissions, while direct reads reauthorize and verify content. MCP runtime discovery and dispatch use an allowlist; administration requires explicit `--admin`. Receipt sessions are bounded and in-memory. Registry/index interruption recovery is journaled for imports, but backup restore and portable pull are not covered by the same journal. Filesystem TOCTOU guarantees remain limited by Node and host OS APIs. New package format 2 binds executable classification; legacy identity is preserved.

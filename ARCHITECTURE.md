@@ -79,3 +79,6 @@ Keep installed stable deployments separate from development checkouts. Developme
 - Codex's persistent gateway is instruction-based; selection in an ordinary session is measured, not guaranteed.
 - App Server dynamic tools are experimental and opt-in. SDK start/resume uses supported SDK types and supplies selected instructions in the prompt.
 - Desktop GUI and web dashboard work are out of scope.
+# Phase 6B runtime boundaries
+
+Current limits, registry journal recovery, and known transaction coverage gaps are documented in [Phase 6B](docs/PHASE-6B.md), [Resource Limits](docs/RESOURCE-LIMITS.md), and [Transactions and Recovery](docs/TRANSACTIONS-AND-RECOVERY.md). MCP runtime mode is the default and has an explicit tool allowlist; `--admin` selects the administrative tool surface. Registry JSON remains authoritative and SQLite FTS remains rebuildable.

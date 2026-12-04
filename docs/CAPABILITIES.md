@@ -52,3 +52,6 @@ skill-manager memory delete <memory-id>
 ```
 
 Wiring only copies approved files into harness discovery locations. `init` and `harness connect --all` preserve existing Claude/Gemini prompt hooks while adding Skill-Manager's bounded local context hook; `init --dry-run` previews these changes. Skill-Manager does not execute imported scripts or launch MCP servers. The harness controls their later execution. Do not treat a catalog entry as safe merely because it was imported or statically inspected.
+## Phase 6B runtime surface
+
+`mcp serve` runs the runtime allowlist by default. `mcp serve --admin` explicitly exposes administrative tools. Receipt sessions cap concurrent live sessions, age, reads, and calls; status returns pages of at most 20 reads and can report no reads, partial, complete, closed, or expired state. Local scan/import reports are private by default and can be disabled with `--no-report` or redirected with `--report-output <directory>`. See [Resource Limits](RESOURCE-LIMITS.md) for package ceilings and [Phase 6B](PHASE-6B.md) for gaps.

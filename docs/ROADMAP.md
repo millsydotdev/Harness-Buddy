@@ -62,3 +62,6 @@ Acceptance: reproducible benchmarks and documented resource budgets guide change
 - Supported operating systems and Node versions.
 
 Inference, mandatory embeddings, an autonomous agent, script execution, hosted service, and GUI remain outside the current core. No Phase 6B work is included in the Phase 6A.1 reconciliation.
+# Phase 6B status
+
+The partial implementation ledger is [Phase 6B](PHASE-6B.md). Remaining P0 work includes unifying backup restore and portable pull with the import registry journal, cleaning pre-journal staging after a crash, and completing the interruption/failure-injection matrix. Run the clean-checkout, isolated package, audit, pack, protocol-smoke, and CI checks before closing this phase.

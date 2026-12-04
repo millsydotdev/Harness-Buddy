@@ -84,3 +84,6 @@ npm run benchmark
 `npm run benchmark` creates and removes a synthetic SQLite catalogue under the system temporary directory; see [the measurements and limits](docs/CATALOGUE-BENCHMARK.md).
 
 See the [install and workflow rating](docs/INSTALL-AND-FLOW-RATING.md), [project roadmap](ROADMAP.md), [architecture](ARCHITECTURE.md), [Phase 2](docs/PHASE-2.md), [Phase 5](docs/PHASE-5.md), [harness plan](docs/PHASE6-HARNESSES.md), [resolver](docs/RESOLVER.md), [trust review](docs/TRUST-REVIEW.md), [consolidation](docs/CONSOLIDATION.md), [harness compatibility](docs/HARNESS-COMPATIBILITY.md), [maintenance](docs/MAINTENANCE.md), and [progress](docs/PROGRESS.md).
+# Phase 6B status
+
+The current core-boundary implementation and remaining gaps are tracked in [Phase 6B](docs/PHASE-6B.md). Local package reads now have explicit limits; MCP defaults to a read-only runtime allowlist, with management tools available through `skill-manager mcp serve --admin`. Scan/import reports stay under the private data home unless disabled or redirected. Configure `SKILL_MANAGER_GITHUB_REPOSITORY` before using sync.
