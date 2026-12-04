@@ -1,13 +1,13 @@
 # Skill-Manager
 
-Local-first registry for Agent Skills packages. Canonical package files and source provenance live under `~/.local/share/skill-manager`; the Git repository contains the manager itself. Imported skills are not added to Git until reviewed and approved.
+Local-first infrastructure for managing Agent Skills packages. Skill-Manager handles package storage, deterministic discovery, integrity, trust policy, and retrieval; the consuming harness supplies reasoning and task execution. Core package-management flows do not require a model, AI service, or installed harness. Canonical package files and source provenance live under `~/.local/share/skill-manager`; the Git repository contains the manager itself. Imported skills are not added to Git until reviewed and approved. See [Project Direction](docs/PROJECT-DIRECTION.md).
 
 ## Requirements
 
 - Node.js 22.23.1 or newer (uses the built-in `node:sqlite` module with FTS5)
 - Git
 - GitHub CLI only for the private GitHub `sync` command
-- Codex CLI for native Codex discovery and SDK execution
+- Codex CLI only for optional Codex integration and SDK execution
 
 ## Start
 

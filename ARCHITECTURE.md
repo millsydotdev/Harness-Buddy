@@ -2,11 +2,11 @@
 
 ## Product boundary
 
-Skill-Manager is a personal, local-first, autonomous capability system. It owns one central library, memory and knowledge, context engine, index, and trust policy. Native harness adapters present that shared system to compatible AI tools. The product is a CLI and interactive TUI; it has no desktop GUI or web dashboard.
+Skill-Manager is independent, local-first infrastructure for managing Agent Skills. It owns package storage, metadata, deterministic discovery, integrity checks, and trust policy. The consuming harness owns reasoning, planning, and task execution. Harness adapters are optional clients of shared core services; package management and discovery do not require an AI service or a particular harness. See [Project Direction](docs/PROJECT-DIRECTION.md) and [Target Architecture](docs/TARGET-ARCHITECTURE.md) for the intended product boundary and future design. This file describes the current implementation, including experimental support services.
 
-The system can discover and acquire skills from GitHub, GitLab, registries, websites, archives, and local sources. It detects capability gaps, proposes acquisition from approved sources, and can create and evaluate a custom skill when no suitable capability exists. Skill composition, packs, dependency graphs, reusable workflows, scoped memory, evaluations, feedback, continuous improvement, maintenance, versioning, backup, and restoration build on the same library.
+Current optional features include approved-source acquisition, skill authoring, evaluation, scoped memory, feedback, maintenance, backup, and restoration. Their presence does not make model use, autonomous task execution, or skill execution part of the core product.
 
-Autonomy does not change trust. Package integrity, instruction loading, supporting-resource access, executable-resource use, and backup approval remain separate, explicit, and bound to reproducible package versions. Skill-Manager never grants itself permissions or replaces its installed stable runtime with untested development code.
+Package integrity, instruction loading, supporting-resource access, executable-resource use, and backup approval remain separate and explicit. Trust decisions are bound to package hashes. Imported content is data and is not run by the manager.
 
 ## Current local architecture
 
@@ -21,7 +21,7 @@ local package library ──► versioned registry + SQLite FTS5 index
       │                                          │
       └── hash verification + trust policy ─────┤
                                                  ▼
-                                     bounded task-specific context
+                                     bounded skill records and resources for a harness
 ```
 
 `SKILL.md` and copied supporting files are canonical. Registry v3 keeps the existing skill records and adds typed capability packages for agents, tools, MCP definitions, commands, plugins, and hooks. Package file hashes, source evidence, runtime trust, activation approval, and private-sync approval stay separate. Registry v1 and v2 migrate while retaining existing skill trust and sync hashes.
@@ -60,7 +60,7 @@ The catalogue can grow without growing agent context: discovery returns bounded 
 
 ## Universal harness model
 
-Every adapter uses the same package IDs, content store, registry, trust policy, scoped memory, context engine, and evaluation data. Adapters are thin protocol boundaries, not independent skill stores. They use a harness's native skills, hooks, and SDK when supported; MCP or the CLI carries shared operations such as search, resolve, acquire, memory access, and evaluation when native mechanisms are insufficient.
+Adapters share package IDs, content store, registry, and trust policy. Optional services such as memory and evaluation are exposed only where supported. Adapters are protocol boundaries, not independent skill stores. They use a harness's native skills, hooks, or SDK when supported; MCP or the CLI carries shared package operations when native mechanisms are insufficient.
 
 Prefer on-demand activation and lifecycle hooks that can inject selected context. When a harness only discovers files from native skill directories, expose a shared central package location where supported, or use a bounded native bridge. Do not copy each package into multiple harness stores unless a harness requires it and the copy can be kept hash-identical. Preserve built-in, plugin-owned, system, and workspace skills.
 
@@ -70,7 +70,7 @@ Adapters must report what was selected, delivered, skipped, and why, without sto
 
 The import path does not run scripts. Symlink traversal stays inside the selected scan root; loops are detected. Credential-like files and common token/private-key patterns exclude a package. Imported content remains untrusted until a human approves its exact hash. Runtime trust does not grant executable-resource or GitHub-backup permission. External acquisition, publication, and backup remain explicit actions.
 
-Stable deployment is a separate installation from the development checkout. Development may use Skill-Manager to improve itself only through the installed stable runtime and its approved capabilities. New code is tested before promotion; self-hosting cannot approve its own permissions or overwrite the stable version with untested changes.
+Keep installed stable deployments separate from development checkouts. Development code must not grant its own trust or overwrite a stable installation without an explicit, verified release process.
 
 ## Current limits
 

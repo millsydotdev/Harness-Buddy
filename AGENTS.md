@@ -1,5 +1,11 @@
 # Project instructions
 
+## Product boundary
+
+Skill-Manager is independent, local-first infrastructure for managing Agent Skills. The consuming harness owns reasoning, planning, and task execution. Keep core package management and deterministic discovery usable without a model, AI service, cloud account, or one specific harness; keep harness adapters optional and isolated. For decisions or changes that affect this boundary, read [Project Direction](docs/PROJECT-DIRECTION.md), [Target Architecture](docs/TARGET-ARCHITECTURE.md), and [Phase 6A status](docs/PHASE-6A.md).
+
+For repository baseline, security, or capability-gap work, use [Feature Matrix](docs/FEATURE-MATRIX.md), [Full Project Audit](docs/FULL-PROJECT-AUDIT.md), and [Security Threat Model](docs/SECURITY-THREAT-MODEL.md). The existing module ownership map is in [Codex Navigation Guide](docs/CODEX-NAVIGATION-GUIDE.md).
+
 - Keep the local skill library outside harness discovery directories and outside this repository by default.
 - Treat each Agent Skill as a complete package. Preserve relative supporting resources; never execute imported scripts.
 - Keep source paths and provenance in the private local registry, not generated repository documentation.
