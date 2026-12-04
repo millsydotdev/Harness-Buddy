@@ -24,6 +24,7 @@ Skill-Manager is local-first package infrastructure. The primary assets are the 
 - Concurrent processes or crashes interrupt registry, package, or index updates.
 - A harness client misunderstands a tool result, treats metadata as permission, or consumes a partial paged transfer.
 - A client treats a transfer receipt as proof of comprehension, compliance, or authorization. The receipt records character coverage only and is lost when the server process exits.
+- A client treats the stable project ID as anonymized. It is an unkeyed, truncated hash of the canonical absolute path and may be guessed for common paths.
 - A sync configuration points at the wrong private repository or a repository changes after verification.
 - A benign bug exposes private provenance, writes reports into the caller's current directory, or returns inaccessible resource names.
 
