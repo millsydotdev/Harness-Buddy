@@ -12,7 +12,7 @@
     "benchmark": "node scripts/benchmark-catalogue.mjs",
     "prepack": "npm run build"
   },
-  "files": ["dist/approved_sources.js", "dist/archive.js", "dist/capabilities.js", "dist/cli.js", "dist/codex.js", "dist/evaluation.js", "dist/feedback.js", "dist/harness.js", "dist/maintenance.js", "dist/mcp.js", "dist/memory.js", "dist/project.js", "dist/remote.js", "dist/resolver.js", "dist/review.js", "dist/routing.js", "dist/skills.js", "dist/sources.js", "dist/store.js", "dist/types.js", "README.md", "ARCHITECTURE.md", "docs", "examples"],
+  "files": ["dist/approved_sources.js", "dist/archive.js", "dist/capabilities.js", "dist/cli.js", "dist/codex.js", "dist/evaluation.js", "dist/feedback.js", "dist/guidance.js", "dist/harness.js", "dist/maintenance.js", "dist/mcp.js", "dist/memory.js", "dist/project.js", "dist/remote.js", "dist/resolver.js", "dist/review.js", "dist/routing.js", "dist/skill_sessions.js", "dist/skills.js", "dist/sources.js", "dist/store.js", "dist/types.js", "README.md", "ARCHITECTURE.md", "docs", "!docs/INVENTORY.md", "!docs/MIGRATION.md", "examples"],
   "engines": {
     "node": ">=22.23.1"
   },

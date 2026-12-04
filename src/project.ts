@@ -1,6 +1,7 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, lstatSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { activeAssistantRule } from './guidance.js';
 
 const start = '<!-- skill-manager:begin -->';
 const end = '<!-- skill-manager:end -->';
@@ -9,6 +10,8 @@ const block = [
   '## Skill-Manager',
   '',
   'MANDATORY: Before planning, editing, debugging, or reviewing any non-trivial task, you MUST query Skill-Manager for matching reusable, task-specific instructions and state which trusted skill IDs were applied (or confirm none matched).',
+  `- ${activeAssistantRule}`,
+  '- At task start, call `project_status` and `skill_session_start`. Pass the returned `sessionId` to each `skill_load`, `skill_load_v1`, and `skill_read_resource` call; reads fail without an active receipt. Concatenate every returned page in offset order through `complete: true`; before finishing, call `skill_session_status` and finish any incomplete reads. The receipt verifies character coverage, not that instructions were understood or followed.',
   '- Prefer MCP: call `skill_resolve` first. Treat its lexical ranking as a shortlist, not a confidence score: check whether the top results directly cover the task domain and intended outcome, not just shared generic words. If no result clearly fits, evidence is weak, or the task spans domains, use `skill_search` (up to 20 trusted candidates) with the task’s core concepts, compare candidates by meaning, then `skill_load_v1` only selected exact IDs. It is fine to load no skills when none fit. Read a listed resource only with `skill_read_resource` when needed.',
   '- Without MCP, use `skill-manager resolve "<task>" --json`, `skill-manager search "<query>" --json`, and `skill-manager get "<id>" --json`; load only runtime-trusted instructions.',
   '- Use `memory_search` only for relevant approved memory, with the `user` or `project` scope. Propose concise durable facts or preferences with `memory_propose`; never include raw prompts, transcripts, secrets, or credentials. Proposals require local approval.',
@@ -16,6 +19,15 @@ const block = [
   '- Run `skill-manager init --project` only when asked to initialize or refresh this project guidance. Imported packages remain untrusted until explicitly reviewed and approved.',
   end
 ].join('\n');
+
+export function projectStatus(projectPath = process.cwd()): { projectId: string; registered: boolean; action: 'create' | 'update' | 'unchanged' } {
+  const status = initializeProject(projectPath, true);
+  return {
+    projectId: createHash('sha256').update(status.root).digest('hex').slice(0, 24),
+    registered: status.action === 'unchanged',
+    action: status.action
+  };
+}
 
 export function initializeProject(projectPath = process.cwd(), dryRun = false): { initialized: true; root: string; file: string; action: 'create' | 'update' | 'unchanged'; dryRun: boolean } {
   const root = realpathSync(resolve(projectPath));

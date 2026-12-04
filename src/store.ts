@@ -363,16 +363,17 @@ export function recordSkillToolTrace(trace: Omit<SkillToolTrace, 'id' | 'occurre
   return record;
 }
 
-export function recentSkillToolTraces(limit = 100, home = dataHome(), caseId?: string): SkillToolTrace[] {
+export function recentSkillToolTraces(limit = 100, home = dataHome(), caseId?: string, offset = 0): SkillToolTrace[] {
   const path = join(home, 'hook-activity.sqlite');
   if (!existsSync(path)) return [];
   const boundedLimit = Number.isSafeInteger(limit) ? Math.max(1, Math.min(limit, 2000)) : 100;
+  const boundedOffset = Number.isSafeInteger(offset) ? Math.max(0, offset) : 0;
   const db = new DatabaseSync(path, { readOnly: true });
   try {
     if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_tool_activity'").get()) return [];
     const rows = caseId
-      ? db.prepare('SELECT * FROM skill_tool_activity WHERE case_id = ? ORDER BY occurred_at DESC LIMIT ?').all(caseId, boundedLimit)
-      : db.prepare('SELECT * FROM skill_tool_activity ORDER BY occurred_at DESC LIMIT ?').all(boundedLimit);
+      ? db.prepare('SELECT * FROM skill_tool_activity WHERE case_id = ? ORDER BY occurred_at DESC LIMIT ? OFFSET ?').all(caseId, boundedLimit, boundedOffset)
+      : db.prepare('SELECT * FROM skill_tool_activity ORDER BY occurred_at DESC LIMIT ? OFFSET ?').all(boundedLimit, boundedOffset);
     return (rows as { id:string;run_id:string;case_id:string|null;occurred_at:string;harness:string;tool:string;skill_ids:string;resource_path:string|null;budget_used_tokens:number;budget_limit_tokens:number;success:number }[]).flatMap(row => {
       try {
         const skillIds = JSON.parse(row.skill_ids) as string[];

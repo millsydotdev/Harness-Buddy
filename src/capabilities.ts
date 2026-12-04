@@ -41,7 +41,8 @@ function packageFiles(root: string): { files: SkillFile[]; contents: Map<string,
 }
 
 export function importCapability(kind: CapabilityKind, source: string, options: CapabilityOptions = {}): CapabilityRecord {
-  if (!kinds.includes(kind) || kind === 'skill') throw new Error('Import skills with `skill-manager install`; capability import accepts tools, MCPs, commands, agents, plugins, and hooks.');
+  if (!kinds.includes(kind) || kind === 'skill') throw new Error('Import skills with `skill-manager install`; capability import accepts tools, MCPs, commands, plugins, and hooks.');
+  if (kind === 'agent' || kind === 'subagent') throw new Error('Agent and subagent capabilities are disabled; delegation is not supported.');
   const home = options.home ?? dataHome();
   const root = resolve(source);
   if (!existsSync(root) || lstatSync(root).isSymbolicLink() || !lstatSync(root).isDirectory()) throw new Error('Capability source must be a real local directory.');
@@ -142,6 +143,7 @@ export function nativeCapabilityTarget(kind: CapabilityKind, harness: NativeHarn
 }
 
 export function capabilitySupport(kind: CapabilityKind, harness: NativeHarness): 'native' | 'partial' | 'unsupported' {
+  if (kind === 'agent' || kind === 'subagent') return 'unsupported';
   if (kind === 'skill' || nativeRoots[harness][kind]) return 'native';
   if (kind === 'hook' && harness === 'opencode') return 'partial';
   if (kind === 'plugin' && harness !== 'opencode') return 'partial';
@@ -290,6 +292,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
     capability = { ...skill, kind: 'skill' };
     packageRoot = verified.path;
   }
+  if (capability.kind === 'agent' || capability.kind === 'subagent') throw new Error('Agent and subagent capabilities are disabled; delegation is not supported.');
   if (capability.kind !== 'skill' && (capability.runtimeTrust !== 'trusted' || capability.trustHash !== capability.sha256 || capability.activationHash !== capability.sha256)) throw new Error('Native activation requires exact-hash trust and activation approval.');
   const support = capabilitySupport(capability.kind, harness);
   const target = nativeCapabilityTarget(capability.kind, harness, homeDir);
