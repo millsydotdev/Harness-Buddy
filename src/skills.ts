@@ -18,6 +18,9 @@ const sensitivePath = /(^|\/)(\.env(?:\..*)?|credentials?(?:\..*)?|secrets?(?:\.
 const sensitiveContent = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{24,}|AKIA[0-9A-Z]{16})\b/;
 const executableFile = /\.(?:sh|bash|zsh|fish|py|pyw|js|mjs|cjs|ts|tsx|jsx|rb|pl|php|ps1|bat|cmd|exe|bin|jar)$/i;
 const binaryFile = /\.(?:png|jpe?g|gif|webp|ico|pdf|zip|gz|tar|mp3|wav|ogg|mp4|mov|woff2?|ttf|otf)$/i;
+export function classifySkillFile(path: string, mode: number): NonNullable<SkillFile['classification']> {
+  return executableFile.test(path) || mode ? 'executable' : path === 'SKILL.md' ? 'instructions' : binaryFile.test(path) ? 'binary' : /\.(?:md|markdown|rst|adoc|html?)$/i.test(path) ? 'documentation' : /\.(?:j2|jinja2?|tmpl|template|mustache|hbs|handlebars)$/i.test(path) ? 'template' : /\.(?:txt|json|ya?ml|toml|csv|tsv|xml|ini|cfg|conf|properties|log)$/i.test(path) ? 'text-reference' : 'unknown';
+}
 export const PACKAGE_LIMITS = { manifestBytes: 512 * 1024, fileBytes: 2 * 1024 * 1024, totalBytes: 8 * 1024 * 1024, aggregateScanBytes: 64 * 1024 * 1024, files: 256, entries: 2048, depth: 24, pathLength: 1024, scanEntries: 50_000, scanMs: 60_000 } as const;
 
 function readBounded(file: string, maximum: number, expected?: { dev: number; ino: number; size: number; mtimeMs: number }): Buffer {
@@ -187,7 +190,7 @@ function packageFiles(skillDir: string, totalByteLimit = PACKAGE_LIMITS.totalByt
             bytesRead += content.byteLength;
             if (scanBudget) scanBudget.bytesRead += content.byteLength;
             const mode = stat.mode & 0o111 ? 1 : 0;
-            const classification: NonNullable<SkillFile['classification']> = executableFile.test(rel) || mode ? 'executable' : rel === 'SKILL.md' ? 'instructions' : binaryFile.test(rel) ? 'binary' : /\.(?:md|markdown|rst|adoc|html?)$/i.test(rel) ? 'documentation' : /\.(?:j2|jinja2?|tmpl|template|mustache|hbs|handlebars)$/i.test(rel) ? 'template' : /\.(?:txt|json|ya?ml|toml|csv|tsv|xml|ini|cfg|conf|properties|log)$/i.test(rel) ? 'text-reference' : 'unknown';
+            const classification = classifySkillFile(rel, mode);
             if (classification !== 'binary') {
               if (content.includes(0)) throw new Error(`Binary file excluded from package: ${rel}`);
               let text: string;
