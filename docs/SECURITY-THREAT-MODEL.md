@@ -46,7 +46,7 @@ Archive extraction rejects unsafe paths and links and caps entry and expanded si
 ### P0
 
 - Add registry/index input-size ceilings and complete the interruption/failure-injection matrix.
-- Extend the import journal to backup restore and portable pull, and clean staging left before journal creation.
+- Keep multi-store backup restore disabled until it has durable recovery; diagnose pre-journal staging without deleting it based only on age.
 - Expand adversarial TOCTOU coverage; same-user filesystem races remain bounded by host OS semantics.
 - Measure Git disk enforcement headroom; its 100 ms quota polling can overshoot briefly.
 
@@ -66,4 +66,4 @@ Use temporary directories and generated fixtures only. Never execute imported sc
 This document is an engineering threat model, not a certification. Static findings and passing tests do not prove the absence of vulnerabilities.
 ## Phase 6B boundary updates
 
-Local package ingestion applies the ceilings in [Resource Limits](RESOURCE-LIMITS.md). Symlinks and malformed text are rejected; binary assets are hash-bound but withheld from text delivery, and unknown types fail closed. Resource metadata follows effective permissions, while direct reads reauthorize and verify content. MCP runtime discovery and dispatch use an allowlist; administration requires explicit `--admin`. Receipt sessions are bounded and in-memory. Registry/index interruption recovery is journaled for imports, but backup restore and portable pull are not covered by the same journal. Filesystem TOCTOU guarantees remain limited by Node and host OS APIs. New package format 2 binds executable classification; legacy identity is preserved.
+Local package ingestion applies the ceilings in [Resource Limits](RESOURCE-LIMITS.md). Symlinks and malformed text are rejected; binary assets are hash-bound but withheld from text delivery, and unknown types fail closed. Resource metadata follows effective permissions, while direct reads reauthorize and verify content. MCP runtime discovery and dispatch use an allowlist; administration requires explicit `--admin`. Receipt sessions are bounded and in-memory. Add, replace, and remove package changes, portable pull, and standalone portable repair use the journaled registry transaction with real process-termination tests. Backup restore remains disabled because package files, registry, memory SQLite, and sidecars do not share a durable transaction. Filesystem TOCTOU guarantees remain limited by Node and host OS APIs. New package format 2 binds executable classification; legacy identity is preserved.

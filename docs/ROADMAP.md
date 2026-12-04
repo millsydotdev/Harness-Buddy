@@ -1,6 +1,6 @@
 # Roadmap
 
-The canonical implementation ledger is the [Feature Matrix](FEATURE-MATRIX.md); current status and evidence are in [Phase 6B.1](PHASE-6B.1.md). [Phase 6A](PHASE-6A.md), [Phase 6A.1](PHASE-6A.1.md), and [Phase 6B](PHASE-6B.md) are historical baselines/reports.
+The canonical implementation ledger is the [Feature Matrix](FEATURE-MATRIX.md); current status and evidence are in [Phase 6B.2](PHASE-6B.2.md). Earlier phase reports are historical.
 
 ## Phase 6B — Integrity, bounds, and recovery (P0)
 
@@ -9,7 +9,7 @@ Dependencies: reconciled 6A.1 baseline.
 - Bound local package scan, import, read, and index work by file count, per-file bytes, total bytes, and elapsed work; bound Git source operations.
 - Bind executable-resource classification to immutable package metadata and exact-hash approvals.
 - Filter resolver resource metadata through effective permissions while retaining direct broker authorization.
-- Make package file, registry, and index publication recoverable as a documented transaction; extend it to backup restoration and remaining replacement paths.
+- Keep add, replace, remove, portable pull, and portable repair on the documented journal; deliver a durable multi-store backup restore before re-enabling in-place restore.
 - Send reports only to explicit paths or private data-home locations; remove implicit writes into arbitrary working directories.
 - Add fault injection, adversarial symlink/mode, and cross-process/crash recovery tests.
 - Add a structurally read-only runtime MCP profile separated from administration.
@@ -61,4 +61,4 @@ Acceptance: reproducible benchmarks and documented resource budgets guide change
 - Local backup retention and portable bundle format.
 - Supported operating systems and Node versions.
 
-Inference, mandatory embeddings, an autonomous agent, script execution, hosted service, and GUI remain outside the current core. Phase 6B is in progress; Phase 6B.1 has improved registry/import recovery and portable pull, but backup restore, crash matrix, orphan cleanup, and resumable scanning remain incomplete. See the status summary at the top of [Phase 6B.1](PHASE-6B.1.md).
+Inference, mandatory embeddings, an autonomous agent, script execution, hosted service, and GUI remain outside the current core. Phase 6B.2 completes journaled package mutation and process-kill recovery coverage. Backup restore remains disabled, suspected orphan stages are diagnostic-only, and resumable scanning remains incomplete. See [Phase 6B.2 status and evidence](PHASE-6B.2.md).
