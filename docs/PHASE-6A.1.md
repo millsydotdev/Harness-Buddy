@@ -20,6 +20,7 @@ Previously unpublished implementation now in the branch:
 - `src/store.ts`: offset pagination for local tool traces.
 - `src/capabilities.ts`: disables new agent/subagent import and wiring; legacy registry records remain represented.
 - `package.json`: includes the two new runtime modules in the package file list.
+- `package.json`, `src/package.test.ts`: include runtime modules and exclude generated runtime reports from npm tarballs.
 - `src/project.test.ts`, `src/skills.test.ts`: project, session, paging, MCP, security-boundary, and capability tests.
 
 The OpenAI Agents SDK integration remains as an external host-side example in `examples/openai-agents-sdk/skill_manager_agent.py` and now follows the receipt contract. `skill_manager_mcp_check.py` separately checks MCP tool discovery without a model call. The Skills Manager core does not invoke a model. Agent/subagent capability import/wiring is disabled; useful external harness integrations remain supported.
@@ -37,17 +38,22 @@ Only repository source, tests, examples, package metadata, and public documentat
 | Check | Result | Scope and limits |
 |---|---|---|
 | `npm test` | Pass: 146 tests, 0 failures | Includes build and fixture tests; does not establish cross-platform/live harness compatibility. |
+| `npm ci` | Pass in detached clean worktree at `4275348`; installed 8 packages from the lockfile | npm reported 0 vulnerabilities. |
+| `npm run build` | Pass in the clean worktree | TypeScript compilation succeeded. |
 | `npm audit --audit-level=high` | Pass: 0 vulnerabilities | Point-in-time registry advisory result. |
 | `npm pack --dry-run --json` | Pass: 58 entries; includes `dist/guidance.js`, `dist/skill_sessions.js`, docs, and both SDK examples; excludes the two generated reports | Does not publish the package. |
-| CLI smoke | Pass: `node dist/cli.js --help` returned command usage | Local built entry point. |
-| MCP protocol/tool discovery | Pass in fixture tests; explicit clean-checkout smoke result is recorded below | No live AI task. |
+| CLI smoke | Pass: `--help` and `init --project <temporary-directory> --dry-run` | Clean worktree with isolated `HOME` and `SKILL_MANAGER_HOME`. |
+| MCP protocol/tool discovery | Pass: MCP `2025-06-18` stdio handshake, 20 tools discovered, session start returned an ID | Clean worktree; no skill content was transferred by the standalone smoke. |
 | Registry/integrity tests | Pass in isolated fixtures within the 146-test suite | No user's real registry/library was read or changed. |
 | Harness adapter tests | Pass for isolated configuration fixtures within the suite | Distinct from live harness verification; none was run in Phase 6A.1. |
-| Fresh checkout and clean install | See final clean-checkout addendum after the isolated worktree run | Must not rely on ignored build output or user data. |
-| Isolated package install/use | See final package-install addendum after packing into a temporary prefix | No npm publish or release. |
+| Fresh checkout and clean install | Pass in `/tmp/skill-manager-phase6a1-clean`, detached at `4275348`; `npm ci`, build, and all 146 tests passed | Only the report-only documentation follow-up is outside this exact worktree run; all source/tests/package metadata/audit docs were present. |
+| Isolated package install/use | Pass: temporary tarball install and packaged `skill-manager --help` smoke | `npm install --ignore-scripts` used a temporary local tarball; no npm publish or release. |
 | `git diff --check` | Pass | Checked before staging and repeated on the final committed diff. |
+| SDK example syntax | Pass: both Python examples compile | Syntax-only; no SDK installation or model call. |
 
 The initial historical local audit recorded four harnesses with then-current live permission checks on 3 December 2026. Those checks were not repeated here; do not treat them as current. This pass distinguishes fixture tests, protocol smoke checks, and live harness checks.
+
+The clean worktree test result was 146 passed, 0 failed, 0 skipped. `npm audit --audit-level=high` reported 0 vulnerabilities. An npm tarball was installed in an isolated prefix and its packaged CLI returned usage successfully. These checks did not use a global Skill-Manager, the private registry/library, existing user harness settings, AI authentication, or a live model.
 
 ## Audit conclusions and remaining gaps
 
@@ -57,7 +63,7 @@ Remaining P0 findings: bound local scan/import/index work; bind executable class
 
 ## External verification and status
 
-The repository is private and the existing branch was pushed without force after reviewing the staged set. The final remote SHA, commit list, GitHub Actions result, and clean-checkout/package validation are recorded in the handover accompanying this report. If the new CI run is still pending, its run URL and actual status are reported as pending; it is not described as passed.
+The repository was verified private (`millsydotdev/Skill-Manager`) before publication. The branch was pushed without force after reviewing the staged set. Implementation and audit commits are `ac3c725` (receipt-backed delivery and retained external SDK example), `94c57b5` (receipt/paging tests and isolated PATH fixture), and `4275348` (granular feature/security audit). A report-only follow-up records the final clean-checkout results. Final local/remote SHA and the new GitHub Actions run URL/status are recorded in the handover; pending CI is reported as pending, not passed.
 
 ## Next phase
 
