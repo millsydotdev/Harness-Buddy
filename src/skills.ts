@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync as removeTree } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { extname } from 'node:path';
 import { unpackSkillArchive } from './archive.js';
-import { fetchNpmArchive, fetchPublicHttps } from './sources.js';
+import { fetchNpmArchiveWithIntegrity, fetchPublicHttps } from './sources.js';
 import { dataHome, readRegistry, indexedTrustedSkill, writeRegistry, rebuildIndex, readTrustPolicy, skillPermissions, isExecutableResource } from './store.js';
 import { runtimeEligibility } from './lifecycle-state.js';
 import type { DiscoveredSkill, PackageProvenance, Registry, ScanResult, SkillFile, SkillRecord } from './types.js';
@@ -340,7 +340,7 @@ export function scanSkills(cwd = process.cwd(), rootOverrides?: { path: string; 
 
 function exists(path: string): boolean { try { statSync(path); return true; } catch { return false; } }
 
-export function importSkills(scan = scanSkills(), home = dataHome()): { discovered: number; imported: number; duplicated: number; excluded: number; failed: number; complete: boolean; incompleteReasons: string[]; skills: SkillRecord[] } {
+export function importSkills(scan = scanSkills(), home = dataHome(), expectedRevision?: string | null): { discovered: number; imported: number; duplicated: number; excluded: number; failed: number; complete: boolean; incompleteReasons: string[]; skills: SkillRecord[] } {
   const indexExisted = existsSync(join(home, 'index.sqlite'));
   const registry = readRegistry(home);
   const byHash = new Map(registry.skills.map(skill => [skill.sha256, skill]));
@@ -405,10 +405,10 @@ export function importSkills(scan = scanSkills(), home = dataHome()): { discover
   let publishMoves = packageMoves;
   for (let attempt = 0; ; attempt++) {
     try {
-      writeRegistry(publishRegistry, home, undefined, publishMoves.length ? { id: transactionId, moves: publishMoves } : undefined);
+      writeRegistry(publishRegistry, home, expectedRevision, publishMoves.length ? { id: transactionId, moves: publishMoves } : undefined);
       break;
     } catch (error) {
-      if (attempt >= 2 || !(error instanceof Error) || !/Registry changed during this operation/.test(error.message)) throw error;
+      if (expectedRevision !== undefined || attempt >= 2 || !(error instanceof Error) || !/Registry changed during this operation/.test(error.message)) throw error;
       const latest = readRegistry(home);
       const beforeMerge = new Set(latest.skills.map(skill => skill.id));
       for (const planned of registry.skills) {
@@ -634,7 +634,7 @@ export function registryCounts(registry = readRegistry(), home = dataHome()): Re
   return { total: registry.skills.length, pendingReview: registry.skills.filter(skill => skill.reviewRequired || skill.syncApprovalHash !== skill.sha256).length, approvedForSync: registry.skills.filter(skill => skill.syncApprovalHash === skill.sha256 && skillPermissions(skill, home, policy).privateGithubBackup).length, runtimeTrusted: registry.skills.filter(skill => runtimeEligibility(registry, skill).eligible && skillPermissions(skill, home, policy).instructionLoading).length, quarantined: registry.skills.filter(skill => skill.runtimeTrust === 'quarantined').length };
 }
 
-async function withScannedSource<T>(source: string, consume: (scan: ScanResult) => T, authored = false): Promise<T> {
+async function withScannedSource<T>(source: string, consume: (scan: ScanResult) => T, authored = false, exactGitRevision?: string): Promise<T> {
   let root = resolve(source);
   try { if (statSync(root).isFile() && basename(root) === 'SKILL.md') root = dirname(root); } catch { /* Git URLs are resolved below. */ }
   let temporary: string | undefined;
@@ -643,12 +643,12 @@ async function withScannedSource<T>(source: string, consume: (scan: ScanResult) 
   try {
     if (source.startsWith('npm:')) {
       temporary = mkdtempSync(join(tmpdir(), 'skill-manager-'));
-      const archive = await fetchNpmArchive(source);
+      const { archive, integrity } = await fetchNpmArchiveWithIntegrity(source);
       root = join(temporary, 'package');
       unpackSkillArchive(archive, root);
       harness = 'Npm registry';
       const spec = source.slice(4); const separator = spec.lastIndexOf('@');
-      provenance = { sourceType: 'npm', canonicalSource: `npm:${spec.slice(0, separator).toLowerCase()}`, declaredVersion: spec.slice(separator + 1), contentHash: '', acquiredAt: new Date().toISOString(), verification: 'npm-integrity' };
+      provenance = { sourceType: 'npm', canonicalSource: `npm:${spec.slice(0, separator).toLowerCase()}`, declaredVersion: spec.slice(separator + 1), npmIntegrity: integrity, contentHash: '', acquiredAt: new Date().toISOString(), verification: 'npm-integrity' };
     } else if (/^https:\/\//i.test(source) && /\.(?:tgz|tar|tar\.gz|zip)(?:[?#].*)?$/i.test(source)) {
       temporary = mkdtempSync(join(tmpdir(), 'skill-manager-'));
       const archive = await fetchPublicHttps(source);
@@ -669,7 +669,13 @@ async function withScannedSource<T>(source: string, consume: (scan: ScanResult) 
       const packagePath = parsed.path;
       if (packagePath?.split('/').some(part => !part || part === '.' || part === '..')) throw new Error('Remote skill subdirectory is not a safe relative path.');
       const sparse = Boolean(packagePath);
-      await boundedGit(['clone', '--depth', '1', ...(sparse ? ['--filter=blob:none', '--sparse'] : []), ...(branch ? ['--branch', branch] : []), parsed.repository, temporary], temporary, 120_000);
+      if (exactGitRevision) {
+        if (!/^[a-f0-9]{40,64}$/i.test(exactGitRevision)) throw new Error('Planned Git revision is invalid.');
+        await boundedGit(['init', temporary], temporary, 30_000);
+        await boundedGit(['-C', temporary, 'remote', 'add', 'origin', parsed.repository], temporary, 30_000);
+        await boundedGit(['-C', temporary, 'fetch', '--depth', '1', 'origin', exactGitRevision], temporary, 120_000);
+        await boundedGit(['-C', temporary, 'checkout', '--detach', 'FETCH_HEAD'], temporary, 30_000);
+      } else await boundedGit(['clone', '--depth', '1', ...(sparse ? ['--filter=blob:none', '--sparse'] : []), ...(branch ? ['--branch', branch] : []), parsed.repository, temporary], temporary, 120_000);
       if (packagePath) {
         await boundedGit(['-C', temporary, 'sparse-checkout', 'set', packagePath], temporary, 30_000);
         root = join(temporary, packagePath);
@@ -728,15 +734,8 @@ export async function checkSourceUpdates(source: string, home = dataHome()): Pro
 }
 
 export async function applySourceUpdates(source: string, home = dataHome()): Promise<SourceUpdateReport & { imported: number; failed: number; runtimeTrust: 'untrusted' }> {
-  return withScannedSource(source, scan => {
-    if (!scan.complete) throw new Error(`Source update scan is incomplete: ${scan.incompleteReasons.join('; ')}`);
-    const report = sourceUpdateReport(source, scan, home);
-    const candidates = new Set(report.updates.map(update => update.candidateId));
-    if (!candidates.size) return { ...report, imported: 0, failed: 0, runtimeTrust: 'untrusted' };
-    const changed = scan.skills.filter(skill => skill.valid && candidates.has(`${skill.name}--${skill.sha256.slice(0, 16)}`));
-    const result = importSkills({ ...scan, skills: changed, invalid: 0, duplicates: 0 }, home);
-    return { ...report, imported: result.imported, failed: result.failed, runtimeTrust: 'untrusted' };
-  });
+  void source; void home;
+  throw new Error('Bulk source update application is disabled. Use an exact-candidate update plan and explicit apply.');
 }
 
 export async function installSource(source: string, home = dataHome(), authored = false, canonicalNamespace?: string): Promise<ReturnType<typeof importSkills>> {
@@ -748,22 +747,36 @@ export async function installSource(source: string, home = dataHome(), authored 
   }, authored);
 }
 
-export async function installSourceSkill(source: string, candidateId: string, home = dataHome(), canonicalNamespace?: string): Promise<SkillRecord> {
+export async function installSourceSkill(source: string, candidateId: string, home = dataHome(), canonicalNamespace?: string, publication?: { sha256: string; expectedRevision: string | null; sourceRevision?: string; npmIntegrity?: string; declaredVersion?: string; publish: (scan: ScanResult) => SkillRecord }): Promise<SkillRecord> {
   return withScannedSource(source, scan => {
     const candidate = scan.skills.find(skill => skill.valid && `${skill.name}--${skill.sha256.slice(0, 16)}` === candidateId);
     if (!candidate) throw new Error(`Skill candidate changed or no longer available: ${candidateId}`);
+    if (publication && candidate.sha256 !== publication.sha256) throw new Error('Exact planned candidate bytes are no longer available.');
+    if (publication?.sourceRevision && candidate.provenance?.sourceRevision !== publication.sourceRevision) throw new Error('Exact planned Git revision is no longer available.');
+    if (publication?.npmIntegrity && candidate.provenance?.npmIntegrity !== publication.npmIntegrity) throw new Error('Exact planned npm archive integrity metadata changed.');
+    if (publication?.declaredVersion && candidate.provenance?.declaredVersion !== publication.declaredVersion) throw new Error('Exact planned package version is no longer available.');
     if (canonicalNamespace && candidate.provenance) candidate.provenance = { ...candidate.provenance, canonicalSource: canonicalNamespace };
-    const result = importSkills({ ...scan, skills: [candidate], invalid: 0, duplicates: 0 }, home);
+    const selected = { ...scan, skills: [candidate], invalid: 0, duplicates: 0 };
+    if (publication) return publication.publish(selected);
+    const result = importSkills(selected, home);
     const installed = result.skills.find(skill => skill.id === candidateId);
     if (!installed) throw new Error(`Skill candidate could not be registered: ${candidateId}`);
     return installed;
+  }, false, publication?.sourceRevision);
+}
+
+export async function inspectSourceCandidate<T>(source: string, candidateId: string, consume: (candidate: DiscoveredSkill) => T): Promise<T> {
+  return withScannedSource(source, scan => {
+    const candidate = scan.skills.find(skill => skill.valid && `${skill.name}--${skill.sha256.slice(0, 16)}` === candidateId);
+    if (!candidate) throw new Error('Exact source candidate is no longer available.');
+    return consume(candidate);
   });
 }
 
-export async function previewSource(source: string): Promise<{ discovered: number; valid: { id: string; name: string; description: string; sha256: string; files: number; reviewReasons: string[]; declaredVersion?: string; sourceRevision?: string; verification?: PackageProvenance['verification'] }[]; excluded: { name: string; reasons: string[] }[]; complete: boolean; incompleteReasons: string[] }> {
+export async function previewSource(source: string): Promise<{ discovered: number; valid: { id: string; name: string; description: string; sha256: string; files: number; reviewReasons: string[]; declaredVersion?: string; sourceRevision?: string; npmIntegrity?: string; verification?: PackageProvenance['verification'] }[]; excluded: { name: string; reasons: string[] }[]; complete: boolean; incompleteReasons: string[] }> {
   return withScannedSource(source, scan => ({
     discovered: scan.skills.length,
-    valid: scan.skills.filter(skill => skill.valid).map(skill => ({ id: `${skill.name}--${skill.sha256.slice(0, 16)}`, name: skill.name, description: skill.description, sha256: skill.sha256, files: skill.files.length, reviewReasons: skill.reviewReasons, ...(skill.provenance?.declaredVersion ? { declaredVersion: skill.provenance.declaredVersion } : {}), ...(skill.provenance?.sourceRevision ? { sourceRevision: skill.provenance.sourceRevision } : {}), ...(skill.provenance?.verification ? { verification: skill.provenance.verification } : {}) })),
+    valid: scan.skills.filter(skill => skill.valid).map(skill => ({ id: `${skill.name}--${skill.sha256.slice(0, 16)}`, name: skill.name, description: skill.description, sha256: skill.sha256, files: skill.files.length, reviewReasons: skill.reviewReasons, ...(skill.provenance?.declaredVersion ? { declaredVersion: skill.provenance.declaredVersion } : {}), ...(skill.provenance?.sourceRevision ? { sourceRevision: skill.provenance.sourceRevision } : {}), ...(skill.provenance?.npmIntegrity ? { npmIntegrity: skill.provenance.npmIntegrity } : {}), ...(skill.provenance?.verification ? { verification: skill.provenance.verification } : {}) })),
     excluded: scan.skills.filter(skill => !skill.valid).map(skill => ({ name: skill.name, reasons: skill.errors })), complete: scan.complete, incompleteReasons: scan.incompleteReasons
   }));
 }

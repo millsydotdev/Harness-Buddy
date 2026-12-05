@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
-import { applyApprovedUpdate, applySourceRelocation, approveSource, approvedSources, installApprovedSkill, outdatedApprovedSource, planApprovedUpdate, planSourceRelocation, refreshApprovedSource, revokeSource, searchApprovedSources } from './approved_sources.js';
+import { applyApprovedUpdate, applySourceRelocation, approveSource, approvedSources, diffApprovedUpdateCandidate, inspectApprovedUpdatePlan, installApprovedSkill, outdatedApprovedSource, planApprovedUpdate, planSourceRelocation, refreshApprovedSource, revokeSource, searchApprovedSources } from './approved_sources.js';
 import { readRegistry } from './store.js';
 import { applyPackageLifecycle, planPackageLifecycle } from './lifecycle.js';
 
@@ -43,6 +43,45 @@ test('harness source search only scans approved sources and installs only the se
   assert.deepEqual(readRegistry(home).skills.map(skill => skill.name), ['meeting-synthesis']);
 });
 
+test('independent CLI processes preserve concurrent source registrations', async () => {
+  const home = join(temp(), 'library');
+  const sources = [temp(), temp()];
+  const add = (path: string) => new Promise<{ code: number | null; stderr: string }>((resolve, reject) => {
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'sources', 'add', path, '--json'], { env: { ...process.env, SKILL_MANAGER_HOME: home }, stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '';
+    child.stderr.setEncoding('utf8').on('data', chunk => stderr += chunk);
+    child.once('error', reject); child.once('close', code => resolve({ code, stderr }));
+  });
+  const results = await Promise.all(sources.map(add));
+  assert.deepEqual(results.map(result => result.code), [0, 0]);
+  assert.equal(approvedSources(home).length, 2);
+});
+
+test('revocation racing source refresh discards the stale refresh result', async () => {
+  const sourcePath = temp(); makeSkill(sourcePath, 'refresh-race', 'Fixture for a refresh race.', 'Safe instructions.');
+  const home = join(temp(), 'library'); const source = approveSource(sourcePath, home);
+  const refresh = refreshApprovedSource(source.id, home);
+  assert.equal(revokeSource(source.id, home), true);
+  await assert.rejects(refresh, /changed during refresh/);
+  assert.deepEqual(JSON.parse(readFileSync(join(home, 'approved-source-index.json'), 'utf8')), { version: 1, entries: [] });
+});
+
+test('planned candidate diff is read-only, exact, bounded, and path-private', async () => {
+  const sourcePath = temp(); makeSkill(sourcePath, 'diff-candidate', 'Compare a staged candidate.', 'First revision.');
+  const home = join(temp(), 'library'); const source = approveSource(sourcePath, home);
+  const original = (await searchApprovedSources('staged candidate', { home })).candidates[0]!;
+  await installApprovedSkill(source.id, original.id, home);
+  makeSkill(sourcePath, 'diff-candidate', 'Compare a staged candidate.', 'Second revision with changed instructions.');
+  await refreshApprovedSource(source.id, home);
+  const candidate = (await searchApprovedSources('staged candidate', { home })).candidates[0]!;
+  const plan = await planApprovedUpdate(source.id, candidate.id, home);
+  const before = readRegistry(home);
+  const diff = await diffApprovedUpdateCandidate(plan.planId, { home });
+  assert.equal((diff.files as { status: string }[]).some(file => file.status === 'modified'), true);
+  assert.equal(JSON.stringify(diff).includes(sourcePath), false);
+  assert.deepEqual(readRegistry(home), before);
+});
+
 test('approved source entries reject unapproved remote forms, revoke cleanly, and reject stale candidate hashes', async () => {
   const home = join(temp(), 'private-library');
   assert.throws(() => approveSource('http://example.com/skills.git', home), /HTTPS/);
@@ -56,6 +95,16 @@ test('approved source entries reject unapproved remote forms, revoke cleanly, an
   assert.deepEqual(approvedSources(home), []);
   assert.equal(existsSync(join(home, 'approved-sources.json')), true);
   assert.match(readFileSync(join(home, 'approved-sources.json'), 'utf8'), /"sources": \[\]/);
+});
+
+test('tracked npm registration is explicit and preserves exact-version registration identity', () => {
+  const home = join(temp(), 'library');
+  const tracked = approveSource('npm-track:@scope/example', home);
+  const exact = approveSource('npm:@scope/example@1.2.3', home);
+  assert.equal(tracked.type, 'npm-tracked');
+  assert.equal(exact.type, 'npm');
+  assert.notEqual(tracked.id, exact.id);
+  assert.equal(tracked.canonicalNamespace, exact.canonicalNamespace);
 });
 
 test('approved source search reuses a private metadata index and purges it on revoke', async () => {
@@ -128,7 +177,12 @@ test('approved update plans bind exact candidate and registry state without sele
   applyPackageLifecycle(pin, planPackageLifecycle(pin, home).planId, home);
   await assert.rejects(applyApprovedUpdate(source.id, secondCandidate.id, stalePlan.planId, home, stalePlan.logicalId), /stale/);
   const plan = await planApprovedUpdate(source.id, secondCandidate.id, home);
+  assert.equal(inspectApprovedUpdatePlan(plan.planId, home).state, 'prepared');
+  const restarted = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'packages', 'update-plan', plan.planId, '--json'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home } });
+  assert.equal(restarted.status, 0, restarted.stderr);
+  assert.equal(JSON.parse(restarted.stdout).state, 'prepared');
   const updated = await applyApprovedUpdate(source.id, secondCandidate.id, plan.planId, home, plan.logicalId);
+  assert.equal(inspectApprovedUpdatePlan(plan.planId, home).state, 'applied');
   const registry = readRegistry(home);
   assert.notEqual(updated.sha256, first.sha256);
   assert.equal(updated.runtimeTrust, 'untrusted');
@@ -165,7 +219,7 @@ test('legacy approved-source records migrate deterministically without changing 
   assert.equal(migrated.configRevision, 1);
   assert.equal(migrated.canonicalNamespace, source.canonicalNamespace);
   assert.equal(approveSource(sourcePath, home).id, source.id);
-  assert.equal(JSON.parse(readFileSync(join(home, 'approved-sources.json'), 'utf8')).version, 1);
+  assert.equal(JSON.parse(readFileSync(join(home, 'approved-sources.json'), 'utf8')).version, 3);
 });
 
 test('MCP exposes approved-source search and exact-candidate import without source paths', () => {
