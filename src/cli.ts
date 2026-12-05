@@ -47,7 +47,7 @@ function humanOutput(value: unknown): string {
     const width = Math.max(1, terminalWidth - continuation.length);
     for (let start = 0; start < line.length; start += start ? width : terminalWidth) lines.push(`${start ? continuation : ''}${line.slice(start, start + (start ? width : terminalWidth))}`);
   };
-  const render = (item: unknown, label: string, depth: number): void => {
+  const render = (item: unknown, label: string, depth: number, page?: { offset: number; total: number }): void => {
     const pad = '  '.repeat(depth);
     if (item === null || ['string', 'number', 'boolean'].includes(typeof item)) { wrappedLine(`${pad}${label}: ${item === null ? 'unknown' : String(item)}`, `${pad}  `); return; }
     if (Array.isArray(item)) {
@@ -59,12 +59,12 @@ function humanOutput(value: unknown): string {
         const maxColumns = Math.max(1, Math.min(6, Math.floor((terminalWidth - pad.length) / 10)));
         const keys = preference.filter(key => rows.some(row => key in row)).slice(0, maxColumns);
         const columns = keys.length ? keys : Object.keys(rows[0]!).slice(0, maxColumns);
-        if (columns.some(key => ['id', 'logicalId', 'contentId'].includes(key))) {
+        if (rows.some(row => ['id', 'logicalId', 'contentId'].some(key => key in row) || Object.values(row).some(child => child !== null && typeof child === 'object'))) {
           for (const row of rows) {
             lines.push(`${pad}  ${String(row.name ?? row.version ?? 'item')}`);
-            for (const key of columns) wrappedLine(`${pad}    ${key}: ${String(row[key] ?? 'unknown')}`, `${pad}      `);
+            for (const [key, child] of Object.entries(row)) if (key !== 'name') render(child, key, depth + 2);
           }
-          if (item.length > visible.length) lines.push(`${pad}  … ${item.length - visible.length} more; use --offset ${visible.length} to continue`);
+          appendTruncation(item.length, visible.length, depth, page);
           return;
         }
         const availableWidth = Math.max(4, terminalWidth - pad.length - 2);
@@ -77,16 +77,27 @@ function humanOutput(value: unknown): string {
         lines.push(`${pad}  ${columns.map((key, index) => cell(key, widths[index]!)).join('  ')}`);
         for (const row of rows) lines.push(`${pad}  ${columns.map((key, index) => cell(row[key], widths[index]!)).join('  ')}`);
       } else for (const [index, child] of visible.entries()) render(child, String(index + 1), depth + 1);
-      if (item.length > visible.length) lines.push(`${pad}  … ${item.length - visible.length} more; use --offset ${visible.length} to continue`);
+      appendTruncation(item.length, visible.length, depth, page);
       return;
     }
     if (typeof item === 'object') {
       lines.push(`${pad}${label}:`);
-      for (const [key, child] of Object.entries(item)) render(child, key, depth + 1);
+      const row = item as Record<string, unknown>;
+      const childPage = Number.isSafeInteger(row.offset) && Number.isSafeInteger(row.total) ? { offset: row.offset as number, total: row.total as number } : undefined;
+      for (const [key, child] of Object.entries(row)) render(child, key, depth + 1, childPage);
     }
   };
+  function appendTruncation(totalRows: number, visibleRows: number, depth: number, page?: { offset: number; total: number }): void {
+    const nextOffset = page ? page.offset + visibleRows : undefined;
+    const remaining = page ? Math.max(0, page.total - nextOffset!) : totalRows - visibleRows;
+    if (!remaining) return;
+    const hint = nextOffset === undefined ? 'use --json to show full details' : `use --offset ${nextOffset} --limit ${Math.min(20, remaining)}`;
+    wrappedLine(`${'  '.repeat(depth)}  … ${remaining} more; ${hint}`, `${'  '.repeat(depth + 2)}`);
+  }
   if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
-    for (const [key, child] of Object.entries(value)) render(child, key, 0);
+    const row = value as Record<string, unknown>;
+    const page = Number.isSafeInteger(row.offset) && Number.isSafeInteger(row.total) ? { offset: row.offset as number, total: row.total as number } : undefined;
+    for (const [key, child] of Object.entries(row)) render(child, key, 0, page);
   } else render(value, 'result', 0);
   return lines.join('\n');
 }

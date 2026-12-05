@@ -8,7 +8,7 @@ This milestone closes two CLI review findings, prepares a candidate package, and
 |---|---|
 | Review finding A: symlinked executable discovery | Fix present; regression now covers two physical targets and a duplicate symlink alias. |
 | Review finding B: complete CLI identities | Fix present; PTY regression checks logical ID, content ID, and plan ID at 42 and 100 columns. |
-| Current-head Codex review | Pending after pushing this review-closure commit; exact reviewed SHA must be recorded from the new receipt. |
+| Current-head Codex review | Pending after pushing the final renderer and pagination fixes; record the exact reviewed SHA from the new receipt. |
 | Hosted CI | The two prior workflows passed all six supported jobs at `1adf44e`. Changes in this milestone require fresh checks at the final SHA. |
 | Isolated supported-runtime rehearsal | To be run against the exact current-head-reviewed package. |
 | Owner installation, live MCP, practical retrieval | Pending separate explicit authorization; no real changes made. |
@@ -17,9 +17,9 @@ This milestone closes two CLI review findings, prepares a candidate package, and
 
 The executable check in `installationDiagnostics()` follows symlinks with `statSync`, checks executable permission on POSIX, and canonicalizes each candidate with `realpathSync` before deduplication. Commit `8f42f24` contains the implementation fix. The added regression creates links to two different executable installations plus an alias to the first; it expects both canonical targets once and a duplicate count of one. The synthetic scripts are never executed by the diagnostic.
 
-The human renderer prints identifier-bearing rows vertically and wraps long fields instead of shortening them. Commit `8f42f24` contains the renderer fix. The PTY regression obtains exact logical/content IDs from package inspection and an exact lifecycle plan ID from a dry-run selection preview, then verifies all three remain recoverable at 42 and 100 columns. JSON output remains used to compare the same identities.
+The human renderer prints identity-bearing rows vertically and wraps long fields instead of shortening them. Commit `8f42f24` contains the original renderer fix. A later current-head review found that detailed review reports still compressed nested findings into abbreviated table cells and that pagination hints ignored a requested starting offset. The renderer now recursively prints nested records and evidence, wraps the resulting lines, and derives continuation offsets from the response page metadata. Regression coverage checks review content ID, risk code, file path, executable-resource evidence, lifecycle plan IDs, and package-list continuation from offset 10 at 42 and 100 columns. The full JSON report remains the comparison source for exact identities.
 
-The two original review threads should be replied to and resolved only after their regressions pass on the final pushed SHA. The newly requested Codex review must identify that exact SHA. Historical review at `350b3b9` and prior green CI do not verify this changed commit.
+The two original review threads and the two additional current-head renderer/pagination findings should be replied to and resolved only after their regressions pass on the final pushed SHA. The newly requested Codex review must identify that exact SHA. Historical review at `350b3b9` and prior green CI do not verify this changed commit.
 
 ## Candidate and synthetic rehearsal procedure
 
