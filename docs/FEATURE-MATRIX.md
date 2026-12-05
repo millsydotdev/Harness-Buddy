@@ -1,5 +1,7 @@
 # Feature matrix — Phase 6C.2B current ledger
 
+Installation and usability capabilities added in Phase 6UX.1 are summarized in [the phase report](PHASE-6UX.1.md). Shell completion, detached-checkout verification, and supported hosted-matrix evidence remain open.
+
 This is the granular capability ledger reconciled through Phase 6C.2B.2. “Implemented” means source and fixture evidence exist; it does not claim universal platform or live-harness verification. “Partial” means a working path exists with a material gap. “Experimental” is present but has limited compatibility or lifecycle guarantees. “Missing” means no supported implementation was found. Current upstream lifecycle evidence is in [Phase 6C.2B.2](PHASE-6C.2B.2.md); earlier phase reports are historical.
 
 Priority: P0 protects trust/data integrity; P1 is required for a dependable product contract; P2 improves lifecycle, scale, or ergonomics. Acceptance criteria are proposed completion checks, not claims that work has started.

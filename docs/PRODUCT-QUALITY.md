@@ -1,5 +1,7 @@
 # Product quality acceptance framework
 
+Installation and usability status is tracked in [Phase 6UX.1](PHASE-6UX.1.md). Grouped help, redirected JSON compatibility, build identity, local status, bounded journal diagnostics, preview-first guided setup, and major installed package workflows have synthetic subprocess fixtures. Detached-checkout and supported hosted-matrix evidence remain required before the phase can be called complete.
+
 This is the quality gate for Skill-Manager's wider product goal. It records evidence without scoring the product or treating synthetic coverage as proof of real harness or user behavior. Performance targets below are proposals until measured on declared hardware.
 
 | Dimension | Current verified capability | Known limitations | Objective future acceptance test and practical workflow | Evidence | Blocking dependencies |

@@ -1,13 +1,13 @@
 # Roadmap
 
-The canonical implementation ledger is the [Feature Matrix](FEATURE-MATRIX.md); current status and evidence are in [Phase 6C.2B](PHASE-6C.2B.md). Earlier phase reports are historical.
+The canonical implementation ledger is the [Feature Matrix](FEATURE-MATRIX.md); current status and evidence are in [Phase 6UX.1](PHASE-6UX.1.md) and [Phase 6C.2B](PHASE-6C.2B.md). Earlier phase reports are historical.
 
 ## Product priorities
 
 1. Complete upstream lifecycle verification and its release gate.
 2. Deterministic dependency and compatibility resolution.
 3. Independent core distribution and optional harness adapters.
-4. Onboarding, CLI usability, and diagnostics.
+4. Complete installed-product onboarding, CLI usability, upgrade assistance, and diagnostics (Phase 6UX.1).
 5. Universal harness compatibility.
 6. Discovery and large-library performance.
 7. Profiles, lockfiles, portability, and recovery.
