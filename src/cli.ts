@@ -3,7 +3,7 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathS
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { approveSkill, checkSourceUpdates, createSkillSource, getSkill, importSkills, installSource, parseManifest, previewSource, quarantineSkill, registryCounts, scanSkills, setPreferredPack, setPreferredSkill, removePreferredPack, setSkillPermission, trustSkill, trustedIndexedSkill, trustedSkill } from './skills.js';
+import { approveSkill, checkSourceUpdates, createSkillSource, getSkill, importSkills, installSource, parseManifest, previewSource, quarantineSkill, registryCounts, scanSkills, setPreferredPack, setPreferredSkill, removePreferredPack, setSkillPermission, trustSkill, trustedSkill } from './skills.js';
 import { dataHome, readRegistry, rebuildIndex, searchIndex, writeRegistry, recentHookActivity, recentSkillToolTraces, skillPermissions, isExecutableResource, transactionDiagnostics } from './store.js';
 import { CodexAdapter, codexSandboxOptions } from './codex.js';
 import { resolveSkills } from './resolver.js';
@@ -21,7 +21,8 @@ import { deleteSkillFeedback, recentSkillFeedback } from './feedback.js';
 import { normalizeRegistry } from './packages.js';
 import { applyPackageLifecycle, diffPackageVersions, packageLifecycleHistory, packageLifecycleStatus, planPackageLifecycle, type LifecycleIntent } from './lifecycle.js';
 import { runtimeEligibility } from './lifecycle-state.js';
-import { parseDependencyDeclarations, resolveDependencyLock, type DependencyCandidate, type DependencyRoot } from './dependencies.js';
+import { resolveDependencyPlan } from './dependency_service.js';
+import type { DependencyRoot } from './dependencies.js';
 
 const args = process.argv.slice(2);
 const json = args.includes('--json');
@@ -151,36 +152,18 @@ function linkPersonalGateway(targets: NativeHarness[] = nativeHarnesses, dryRun 
 
 async function main(): Promise<void> {
   if (!command || ['help', '--help', '-h'].includes(command)) {
-    output('skill-manager init [--project [path]] [--dry-run]|scan|import --all|packages list|show|versions|status|history|outdated --source <source-id>|--all [--offset N --limit N]|update <logical-id> --source <source-id> --candidate <content-id>|--version <exact-version> --dry-run|--apply --plan-id <id>|update-plan <plan-id>|update-diff --plan-id <id>|provenance|diff <old-content-id> <new-content-id>|select|deselect|pin|unpin|archive|unarchive|uninstall|rollback <logical-id> [content-id] --dry-run|--apply --plan-id <id>|migrate --dry-run|--apply|sources list|add|show|versions|relocate|refresh|revoke|search|install ...|memory ...|feedback list|delete <id>|maintenance run|backup|backups|verify <id>|stages|restore <id> (disabled)|capability ...|plugin ...|create <name> --description <text> --instructions <file> [--identity <key>]|install <source> [--dry-run]|updates <source> (report only; --apply disabled)|eval <cases.json>|eval-use <cases.json> <traces.json>|activity [tools] [limit]|migrate ...|sync ...');
+    output('skill-manager init [--project [path]] [--dry-run]|scan|import --all|dependencies resolve <logical-id|content-id> [roots...]|packages list|show|versions|status|history|outdated --source <source-id>|--all [--offset N --limit N]|update <logical-id> --source <source-id> --candidate <content-id>|--version <exact-version> --dry-run|--apply --plan-id <id>|update-plan <plan-id>|update-diff --plan-id <id>|provenance|diff <old-content-id> <new-content-id>|select|deselect|pin|unpin|archive|unarchive|uninstall|rollback <logical-id> [content-id] --dry-run|--apply --plan-id <id>|migrate --dry-run|--apply|sources list|add|show|versions|relocate|refresh|revoke|search|install ...|memory ...|feedback list|delete <id>|maintenance run|backup|backups|verify <id>|stages|restore <id> (disabled)|capability ...|plugin ...|create <name> --description <text> --instructions <file> [--identity <key>]|install <source> [--dry-run]|updates <source> (report only; --apply disabled)|eval <cases.json>|eval-use <cases.json> <traces.json>|activity [tools] [limit]|migrate ...|sync ...');
     return;
   }
   switch (command) {
     case 'dependencies': {
       if (rest[0] !== 'resolve') throw new Error('Usage: skill-manager dependencies resolve <logical-id|content-id> [root ...]');
-      const registry = readRegistry(home);
       const roots: DependencyRoot[] = rest.slice(1).filter(value => !value.startsWith('--')).map(value => {
         if (/^pkg--[a-f0-9]{32}$/.test(value)) return { logicalId: value };
         if (/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(value)) return { contentId: value };
         throw new Error(`Invalid package dependency root: ${value}`);
       });
-      const available = registry.packageVersions.filter(version => {
-        const skill = registry.skills.find(item => item.id === version.contentId);
-        return !!skill && skill.sha256 === version.contentHash && runtimeEligibility(registry, skill, { logicalId: version.logicalId }).eligible;
-      });
-      if (available.length > 1000) {
-        output({ schemaVersion: 1, status: 'incomplete', roots: [], packages: [], conflicts: [], reason: { reason: 'candidate-limit', maximum: 1000 } });
-        return;
-      }
-      const candidates: DependencyCandidate[] = [];
-      for (const version of available) {
-        try {
-          const loaded = trustedIndexedSkill(version.contentId, home, version.logicalId);
-          candidates.push({ logicalId: version.logicalId, name: version.name, contentId: version.contentId, contentHash: version.contentHash, version: version.version, dependencies: parseDependencyDeclarations(loaded.content), manifestBytes: Buffer.byteLength(loaded.content) });
-        } catch (error) {
-          if (!(error instanceof Error) || !/not trusted|not available for runtime use/.test(error.message)) throw error;
-        }
-      }
-      output(resolveDependencyLock(roots, candidates));
+      output(resolveDependencyPlan(roots, home));
       return;
     }
     case 'packages': {

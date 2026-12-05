@@ -46,7 +46,7 @@ export function agentWorkflowInstruction(skillCount: number, stages: string[]): 
 }
 function renderedSkillContext(resolved: ReturnType<typeof resolveSkills>): string {
   const instructions = resolved.skills.map(item => {
-    const skill = trustedSkill(item.id);
+    const skill = trustedSkill(item.id, dataHome(), item.logicalId);
     const paths = permittedResourcePaths(skill);
     return `## ${item.name}${item.stage ? ` — ${item.stage}` : ''}\n${canExposePackagePath(skill) ? `Package: ${skill.path}` : 'Package directory is hidden by local policy.'}\nApproved resources: ${paths.join(', ') || 'none'}\n\n${skill.content}`;
   }).join('\n\n');
@@ -179,8 +179,8 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
         let response: string;
         while (true) {
           const resolved = resolveSkills(query, { budget: resolveBudget });
-          response = JSON.stringify({ skills: resolved.skills.map(({ id, name, score, estimatedTokens, reasons, resourcePaths }) => ({ id, name, score, estimatedTokens, reasons, resourcePaths })), stages: resolved.stages });
-          const reserved = estimateTokens(response) + resolved.skills.reduce((total, skill) => total + estimateTokens(JSON.stringify(loadTrustedSkill(skill.id))), 0);
+          response = JSON.stringify({ skills: resolved.skills.map(({ id, logicalId, name, score, estimatedTokens, reasons, dependencies, dependencyEdges, resourcePaths }) => ({ id, logicalId, name, score, estimatedTokens, reasons, dependencies, dependencyEdges, resourcePaths })), stages: resolved.stages, dependencyPlan: resolved.dependencyPlan });
+          const reserved = estimateTokens(response) + resolved.skills.reduce((total, skill) => total + estimateTokens(JSON.stringify(loadTrustedSkill(skill.id, dataHome(), skill.logicalId))), 0);
           if (reserved <= available) break;
           const nextBudget = Math.min(resolveBudget - 1, resolved.estimatedTokens - (reserved - available));
           if (nextBudget < 1 || nextBudget >= resolveBudget) throw new Error('Skill resolution metadata leaves no room for the selected skill context.');
@@ -272,7 +272,7 @@ export class CodexAdapter {
     if (resolved.estimatedTokens > budget) throw new Error('Rendered trusted skill context exceeds the configured context budget.');
     const input = context ? `${context}\n\n--- User task ---\n${prompt}` : prompt;
     const codex = new Codex();
-    const thread = codex.startThread({ workingDirectory: cwd, skipGitRepoCheck: true, ...codexSandboxOptions(sandbox), additionalDirectories: resolved.skills.map(item => trustedSkill(item.id)).filter(canExposePackagePath).map(skill => skill.path) });
+    const thread = codex.startThread({ workingDirectory: cwd, skipGitRepoCheck: true, ...codexSandboxOptions(sandbox), additionalDirectories: resolved.skills.map(item => trustedSkill(item.id, dataHome(), item.logicalId)).filter(canExposePackagePath).map(skill => skill.path) });
     const result = await thread.run(input, signal ? { signal } : {});
     return { response: result.finalResponse, threadId: thread.id, usage: result.usage, resolved };
   }
@@ -283,7 +283,7 @@ export class CodexAdapter {
     resolved.estimatedTokens = estimateTokens(context);
     if (resolved.estimatedTokens > budget) throw new Error('Rendered trusted skill context exceeds the configured context budget.');
     const input = context ? `${context}\n\n--- User task ---\n${prompt}` : prompt;
-    const thread = new Codex().resumeThread(threadId, { workingDirectory: cwd, skipGitRepoCheck: true, ...codexSandboxOptions(sandbox), additionalDirectories: resolved.skills.map(item => trustedSkill(item.id)).filter(canExposePackagePath).map(skill => skill.path) });
+    const thread = new Codex().resumeThread(threadId, { workingDirectory: cwd, skipGitRepoCheck: true, ...codexSandboxOptions(sandbox), additionalDirectories: resolved.skills.map(item => trustedSkill(item.id, dataHome(), item.logicalId)).filter(canExposePackagePath).map(skill => skill.path) });
     const result = await thread.run(input, signal ? { signal } : {});
     return { response: result.finalResponse, threadId, usage: result.usage, resolved };
   }

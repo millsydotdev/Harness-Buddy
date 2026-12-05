@@ -412,7 +412,7 @@ export function resolvePromptContext(prompt: string, home = dataHome(), sessionI
       skippedIds.add(item.id);
       continue;
     }
-    const skill = trustedSkill(item.id, home);
+    const skill = trustedSkill(item.id, home, item.logicalId);
     const permissions = skillPermissions(skill.skill, home);
     const resources = permissions.supportingResources ? skill.resources.filter(path => permissions.executableResources || !isExecutableResource(path, skill.path)).map(path => join(skill.path, path)) : [];
     const packagePathAllowed = permissions.supportingResources && (permissions.executableResources || !skill.resources.some(path => isExecutableResource(path, skill.path)));
