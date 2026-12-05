@@ -28,7 +28,7 @@ test('project init preserves AGENTS.md, supports dry-run, and updates idempotent
   assert.equal(configured.split('<!-- skill-manager:begin -->').length - 1, 1);
   assert.match(configured, /skill_resolve/);
   assert.match(configured, /skill_search.*20 trusted candidates/);
-  assert.match(configured, /skill_load.*selected exact IDs/);
+  assert.match(configured, /Load each required package with skill_load_v1.*exact content ID, logicalId, and sessionId/);
   assert.match(configured, /current assistant completes the user’s task in this chat/);
   assert.match(configured, /delegation and agent dispatch are disabled/);
   assert.match(configured, /applying the complete instructions from each selected skill/);

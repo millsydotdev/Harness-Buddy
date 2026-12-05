@@ -15,10 +15,12 @@ export function createDependencyCatalog(home: string): DependencyCatalog {
   const skills = new Map(registry.skills.map(skill => [skill.id, skill]));
   const candidates: DependencyCandidate[] = registry.packageVersions.map(version => {
     const skill = skills.get(version.contentId);
-    if (!skill || skill.sha256 !== version.contentHash) return { logicalId: version.logicalId, name: version.name, namespace: version.namespace, contentId: version.contentId, contentHash: version.contentHash, version: version.version, eligible: false, unavailableReason: 'integrity', manifestBytes: 0 };
+    const lifecycle = registry.packageLifecycle?.packages[version.logicalId];
+    const state = { selected: lifecycle?.selectedContentId === version.contentId, pinned: lifecycle?.pinnedContentId === version.contentId, archived: lifecycle?.archivedContentIds.includes(version.contentId) ?? false };
+    if (!skill || skill.sha256 !== version.contentHash) return { logicalId: version.logicalId, name: version.name, namespace: version.namespace, contentId: version.contentId, contentHash: version.contentHash, version: version.version, ...state, eligible: false, unavailableReason: 'integrity', manifestBytes: 0 };
     const manifestBytes = skill.files.find(file => file.path === 'SKILL.md')?.size;
     const eligibility = runtimeEligibility(registry, skill, { logicalId: version.logicalId });
-    return { logicalId: version.logicalId, name: version.name, namespace: version.namespace, contentId: version.contentId, contentHash: version.contentHash, version: version.version, eligible: eligibility.eligible && manifestBytes !== undefined, ...(!eligibility.eligible && eligibility.reason ? { unavailableReason: eligibility.reason } : manifestBytes === undefined ? { unavailableReason: 'integrity' } : {}), manifestBytes: manifestBytes ?? 0, packageBytes: skill.files.reduce((total, file) => total + file.size, 0) };
+    return { logicalId: version.logicalId, name: version.name, namespace: version.namespace, contentId: version.contentId, contentHash: version.contentHash, version: version.version, ...state, eligible: eligibility.eligible && manifestBytes !== undefined, ...(!eligibility.eligible && eligibility.reason ? { unavailableReason: eligibility.reason } : manifestBytes === undefined ? { unavailableReason: 'integrity' } : {}), manifestBytes: manifestBytes ?? 0, packageBytes: skill.files.reduce((total, file) => total + file.size, 0) };
   });
   const loaded = new Map<string, DependencyCandidate>();
   const loadCandidate = (base: DependencyCandidate): DependencyCandidate => {

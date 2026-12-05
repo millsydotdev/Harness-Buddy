@@ -45,3 +45,7 @@ The latest review summary on PR #3 covers `491ac3d8fd1222b6865f45e0fe8e455aaf1f8
 - Existing same-name foreign harness entries are left untouched and surfaced as conflicts.
 - Prompt-hook and native filesystem delivery remain distinct from receipt-backed MCP reads.
 - PR #3 stays open and unmerged; no release is published.
+
+## Follow-up record
+
+The findings above are the historical Phase 6D.2A.1 state. Phase 6D.2A.2 adds identity-aware discovery, a shared retrieval service, scoped CLI reads, bounded plan/status pages, typed delivery records, and bounded receipt lifecycle metadata. Its current evidence and any still-open acceptance rows are tracked in [Phase 6D.2A.2](PHASE-6D.2A.2.md); this earlier report is not the current completion verdict.

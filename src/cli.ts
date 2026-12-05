@@ -5,8 +5,8 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import semver from 'semver';
-import { approveSkill, checkSourceUpdates, createSkillSource, getSkill, importSkills, installSource, parseManifest, previewSource, quarantineSkill, readTrustedSkillResource, registryCounts, scanSkills, setPreferredPack, setPreferredSkill, removePreferredPack, setSkillPermission, trustSkill, trustedSkill, trustedSkillDirectoryExposure, trustedSkillResourcePaths } from './skills.js';
-import { dataHome, readRegistry, rebuildIndex, searchIndex, writeRegistry, recentHookActivity, recentSkillToolTraces, skillPermissions, isExecutableResource, transactionDiagnostics } from './store.js';
+import { approveSkill, checkSourceUpdates, createSkillSource, getSkill, importSkills, installSource, parseManifest, previewSource, quarantineSkill, registryCounts, scanSkills, setPreferredPack, setPreferredSkill, removePreferredPack, setSkillPermission, trustSkill, trustedSkill } from './skills.js';
+import { dataHome, readRegistry, rebuildIndex, writeRegistry, recentHookActivity, recentSkillToolTraces, skillPermissions, isExecutableResource, transactionDiagnostics, searchIndex } from './store.js';
 import { resolveSkills } from './resolver.js';
 import { approveReviewGroup, applyRuntimeTrustPlan, restoreRuntimeTrustPlan, reviewReport } from './review.js';
 import { codexConsolidateApply, codexConsolidationDryRun, codexGatewayConnected, codexPromptHookConnected, codexHome, connectCodex, connectCodexMcp, connectHarnessMcpAll, connectPromptHooksAll, connectUserGateways, disconnectCodex, disconnectCodexMcp, findExecutable, harnessStatus, preflightCodexMcp, recordHarnessVerification, runPromptHook, restoreCodex, writeReviewSummary } from './harness.js';
@@ -22,16 +22,17 @@ import { deleteSkillFeedback, recentSkillFeedback } from './feedback.js';
 import { normalizeRegistry } from './packages.js';
 import { applyPackageLifecycle, diffPackageVersions, packageLifecycleHistory, packageLifecycleStatus, planPackageLifecycle, type LifecycleIntent } from './lifecycle.js';
 import { runtimeEligibility } from './lifecycle-state.js';
-import { resolveDependencyPlan } from './dependency_service.js';
 import type { DependencyRoot } from './dependencies.js';
 import { compatibilityReport } from './compatibility.js';
 import { BUILD_ID, NODE_ENGINE, PRODUCT_VERSION } from './product.js';
+import { RetrievalError, SkillRetrievalService } from './retrieval_service.js';
 
 const args = process.argv.slice(2);
 const json = args.includes('--json');
 const positional = args.filter(arg => arg !== '--json');
 const [command, ...rest] = positional;
 const home = dataHome();
+const retrieval = new SkillRetrievalService(home);
 
 async function readStdin(): Promise<string> {
   const chunks: Buffer[] = [];
@@ -129,7 +130,7 @@ Getting started
 
 Library and discovery
   scan [--no-report] | import --all | search <query> | resolve <task>
-  get <skill-id> | resource <skill-id> <relative-path>
+  get <skill-id> [--logical-id <logical-id>] | resource <skill-id> <relative-path> [--logical-id <logical-id>]
   packages list | packages show <logical-id> | packages versions <logical-id>
 
 Package lifecycle
@@ -397,12 +398,23 @@ async function main(): Promise<void> {
     }
     case 'dependencies': {
       if (rest[0] !== 'resolve') throw new Error('Usage: skill-manager dependencies resolve <logical-id|content-id> [root ...]');
-      const roots: DependencyRoot[] = rest.slice(1).filter(value => !value.startsWith('--')).map(value => {
+      const operands = rest.slice(1).filter(value => !value.startsWith('--'));
+      const roots: DependencyRoot[] = operands.map(value => {
         if (/^pkg--[a-f0-9]{32}$/.test(value)) return { logicalId: value };
         if (/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(value)) return { contentId: value };
         throw new Error(`Invalid package dependency root: ${value}`);
       });
-      output(resolveDependencyPlan(roots, home));
+      if (!roots.length) throw new Error('Provide one or more exact dependency roots.');
+      const first = retrieval.resolveDependencies(roots);
+      const packages = [...first.packages];
+      const edges = [...first.edges];
+      let current = first;
+      while (!current.complete) {
+        current = retrieval.resolveDependencies([], current.continuationId, current.nextPackageOffset ?? packages.length, current.nextEdgeOffset ?? edges.length);
+        packages.push(...current.packages);
+        edges.push(...current.edges);
+      }
+      output({ ...first, packages: packages.map(pkg => ({ ...pkg, dependencies: edges.filter(edge => edge.fromLogicalId === pkg.logicalId && edge.fromContentId === pkg.contentId).map(({ fromLogicalId: _fromLogicalId, fromContentId: _fromContentId, ...edge }) => edge) })), edges, packageOffset: 0, edgeOffset: 0, nextPackageOffset: null, nextEdgeOffset: null, complete: true, continuationId: undefined });
       return;
     }
     case 'packages': {
@@ -708,14 +720,14 @@ async function main(): Promise<void> {
       return;
     }
     case 'search': {
-      const query = rest.join(' ').replace(/^-/, '');
-      const hits = searchIndex(query);
+      const query = rest.filter(argument => argument !== '--json').join(' ');
+      const hits = retrieval.search(query);
       output(json ? hits : hits.map(hit => `${hit.id}\t${hit.name}\t${hit.description}`).join('\n'));
       return;
     }
     case 'resolve': {
       const task = taskText(rest, ['--harness', '--budget', '--max', '--pack']);
-      output(resolveSkills(task, { harness: flagValue('--harness', 'codex'), budget: Number(flagValue('--budget', '6000')), maxCandidates: Number(flagValue('--max', '5')), ...(positional.includes('--pack') ? { pack: flagValue('--pack', '') } : {}) }));
+      output(retrieval.resolve(task, Number(flagValue('--budget', '6000')), { harness: flagValue('--harness', 'codex'), maxCandidates: Number(flagValue('--max', '5')), ...(positional.includes('--pack') ? { pack: flagValue('--pack', '') } : {}) }));
       return;
     }
     case 'explain': {
@@ -827,20 +839,22 @@ async function main(): Promise<void> {
       return;
     }
     case 'get': {
-      const result = trustedSkill(rest[0] ?? '');
-      const resources = trustedSkillResourcePaths(result, home);
-      const packagePathAllowed = trustedSkillDirectoryExposure(result, home);
-      const { path, ...metadata } = result;
-      const { sources, ...skillMetadata } = metadata.skill;
-      const skill = { ...skillMetadata, files: metadata.skill.files.filter(file => file.path === 'SKILL.md' || resources.includes(file.path)) };
-      output(json ? { ...metadata, skill, ...(packagePathAllowed ? { path } : {}), resources } : `${result.content}\n\nSupporting resources:\n${resources.map(path => `- ${path}`).join('\n') || 'Access denied by local trust policy.'}`);
+      const logicalId = flagValue('--logical-id', '') || undefined;
+      const operands = rest.filter((value, index) => value !== '--logical-id' && rest[index - 1] !== '--logical-id');
+      if (operands.length !== 1 || rest.includes('--logical-id') && !logicalId) throw new Error('Usage: skill-manager get <skill-id> [--logical-id <logical-id>]');
+      const result = retrieval.getPackage(operands[0]!, logicalId);
+      const { sources, ...skillMetadata } = result.skill;
+      const skill = { ...skillMetadata, files: result.skill.files.filter(file => file.path === 'SKILL.md' || result.resources.includes(file.path)) };
+      output(json ? { skill, content: result.content, ...(result.path ? { path: result.path } : {}), resources: result.resources } : `${result.content}\n\nSupporting resources:\n${result.resources.map(path => `- ${path}`).join('\n') || 'Access denied by local trust policy.'}`);
       return;
     }
     case 'resource': {
       const id = rest[0] ?? '';
       const path = rest[1] ?? '';
-      if (!id || !path || rest.length !== 2) throw new Error('Usage: skill-manager resource <skill-id> <relative-path>');
-      const content = readTrustedSkillResource(id, path, home);
+      const logicalId = flagValue('--logical-id', '') || undefined;
+      const operands = rest.filter((value, index) => value !== '--logical-id' && rest[index - 1] !== '--logical-id');
+      if (!id || !path || operands.length !== 2) throw new Error('Usage: skill-manager resource <skill-id> <relative-path> [--logical-id <logical-id>]');
+      const content = retrieval.readResourceContent(id, path, logicalId);
       output(json ? { id, path, content } : content);
       return;
     }
@@ -1127,7 +1141,7 @@ async function main(): Promise<void> {
 main().catch(error => {
   const message = error instanceof Error ? error.message : 'Skill Manager failed.';
   if (json) {
-    const code = /Unsupported.*(?:version|schema)/i.test(message) ? 'UNSUPPORTED_SCHEMA'
+    const code = error instanceof RetrievalError ? error.code : /Unsupported.*(?:version|schema)/i.test(message) ? 'UNSUPPORTED_SCHEMA'
       : /optional.*codex-sdk|requires @openai\/codex-sdk/i.test(message) ? 'OPTIONAL_ADAPTER_MISSING'
       : /recovery|transaction is pending/i.test(message) ? 'RECOVERY_REQUIRED'
       : /[Pp]ermission denied|EACCES/.test(message) ? 'PERMISSION_DENIED'

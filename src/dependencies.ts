@@ -16,6 +16,9 @@ export type DependencyCandidate = {
   dependencies?: DependencyDeclaration[];
   conflicts?: string[];
   eligible?: boolean;
+  selected?: boolean;
+  pinned?: boolean;
+  archived?: boolean;
   unavailableReason?: string;
   manifestBytes: number;
   packageBytes?: number;

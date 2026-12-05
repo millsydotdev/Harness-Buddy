@@ -4,15 +4,15 @@ The source of truth is the schema catalogue and runtime/admin profiles in `src/t
 
 | Tool | Profile | Permission / effect | Handler and output boundary |
 | --- | --- | --- | --- |
-| `skill_search` | Runtime | Read-only trusted search | FTS query or up to four grouped searches; bounded candidates. |
-| `skill_resolve` | Runtime | Read-only deterministic selection | Resolver result with exact IDs and bounded metadata. |
-| `dependency_resolve` | Runtime | Read-only exact dependency planning | `src/dependency_service.ts`; bounded plan; does not install/select/trust. |
+| `skill_search` | Runtime | Read-only trusted search | Shared retrieval service returns bounded candidate cards with logical/content identities and lifecycle eligibility. |
+| `skill_resolve` | Runtime | Read-only deterministic selection | Identity-aware shortlist; distinct logical packages with the same display name are not collapsed. |
+| `dependency_resolve` | Runtime | Read-only exact dependency planning | Shared retrieval service returns package/edge pages and a registry-bound continuation; does not install/select/trust. |
 | `skill_load` | Runtime | Requires active receipt and runtime trust | Legacy instruction text; bounded. |
-| `skill_load_v1` | Runtime | Requires active receipt and runtime trust | Format-versioned package envelope; pages large instructions and keeps exact identity. |
-| `skill_read_resource` | Runtime | Requires active receipt, current resource permission, integrity and valid path | Authorized UTF-8 resource; pages large content; executable/binary/unknown files are denied under policy. |
+| `skill_load_v1` | Runtime | Requires active receipt and runtime trust | Shared retrieval service; small package keeps its complete legacy object shape, large package returns an explicit checksum/offset page envelope. |
+| `skill_read_resource` | Runtime | Requires active receipt, current resource permission, integrity and valid path | Shared retrieval service returns permitted UTF-8 bytes; large content is paged with typed receipt metadata. |
 | `skill_session_start` | Runtime | Creates process-local receipt | UUID and optional project context. Project failure is now non-blocking. |
-| `skill_session_require` | Runtime | Registers validated exact requirements | Resolves selected roots and stores the complete exact dependency closure; does not authorize or install it. |
-| `skill_session_status` | Runtime | Read-only receipt check | Paged transfer coverage plus current authorization; does not prove comprehension. |
+| `skill_session_require` | Runtime | Registers validated exact requirements | Resolves and binds exact roots, hashes, edges, registry revision, and session; same-session continuation is supported. A new failed plan invalidates previous requirements. |
+| `skill_session_status` | Runtime | Read-only receipt check | Separate summary, requirements, edge, and read pages; current authorization and transfer coverage, not comprehension. |
 | `skill_session_close` | Runtime | Closes receipt | Process-local state. |
 | `capability_status` | Runtime | Read-only local status | Paged skill/capability trust and harness support. |
 | `harness_status` | Runtime | Read-only local status | Configuration/detection evidence, not a live connection test. |
@@ -30,8 +30,8 @@ The source of truth is the schema catalogue and runtime/admin profiles in `src/t
 | `project_register` | Admin | Previews by default; `apply=true` writes managed block | Applies only to server `cwd`; explicit action required. |
 | `skill_activity` | Admin | Read-only local trace inspection | Bounded trace metadata, not prompt or package content. |
 
-All tools define `inputSchema`; MCP and Codex dynamic boundaries validate types, required fields, additional properties, enums, ranges, patterns, UUIDs, arrays, object maps, `oneOf`, and `not` before dispatch. This validator implements the catalogue's currently used schema subset. `src/mcp.ts` still contains handler-level checks, which remain defense in depth. Output errors are text `isError` payloads and are not yet a uniform versioned error object for every tool.
+All tools define `inputSchema`; MCP and Codex dynamic boundaries validate types, required fields, additional properties, enums, ranges, patterns, UUIDs, arrays, object maps, `oneOf`, and `not` before dispatch. This validator implements the catalogue's currently used schema subset. Managed retrieval returns versioned `{schemaVersion: 1, error: {code, message}}` errors through MCP and Codex; administrative error unification remains later work.
 
-The actual availability sets are regression-tested: 14 runtime and 11 admin-only tools. Unknown names and admin-only names in runtime mode are returned as unavailable without dispatch. Profile descriptions are generated from `src/guidance.ts`. Bundled skill and CLI fallback guidance are not all generated from the catalogue yet.
+The actual availability sets are regression-tested: 14 runtime and 11 admin-only tools. Unknown names and admin-only names in runtime mode are returned as unavailable without dispatch. Profile descriptions are generated from `src/guidance.ts`; the bundled gateway and SDK example carry a parity test for the retrieval sequence and complete-versus-paged wording.
 
 Phase 6D.2A.1: the MCP stdio reader enforces a 1 MiB line limit before JSON parse and caps concurrent requests at 32. See [Phase 6D.2A.1](PHASE-6D.2A.1.md).

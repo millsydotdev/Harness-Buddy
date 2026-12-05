@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import type { CapabilityKind, Registry, SkillPermissions, SkillRecord, TrustPolicy } from './types.js';
 import { normalizeRegistry, logicalPackageId, canonicalSource, validPackageProvenance, normalizeSemVer } from './packages.js';
 import { runtimeEligibility, validPackageLifecycle } from './lifecycle-state.js';
+import { RetrievalError } from './retrieval_errors.js';
 
 const capabilityKinds: CapabilityKind[] = ['tool', 'mcp', 'prompt-command', 'shell-command', 'agent', 'subagent', 'plugin', 'hook'];
 const registrySnapshots = new WeakMap<Registry, { home: string; revision: string | null }>();
@@ -266,7 +267,7 @@ export function estimateTokens(text: string): number {
 
 export function readRegistry(home = dataHome()): Registry {
   const registryPath = join(home, 'registry.json');
-  const unsupportedSchema = (): Error => new Error('Unsupported skill registry version. Run `skill-manager compatibility --json` and upgrade Skill-Manager before accessing this registry; stored data was not changed.');
+  const unsupportedSchema = (): Error => new RetrievalError('UNSUPPORTED_SCHEMA', 'Unsupported skill registry version. Run `skill-manager compatibility --json` and upgrade Skill-Manager before accessing this registry; stored data was not changed.');
   const assertVersion = (serialized: string | null | undefined): void => {
     if (serialized == null) return;
     try {
@@ -791,9 +792,9 @@ export function lastHookActivityForSession(sessionHash: string, home = dataHome(
   return hookActivity(home, 1, sessionHash)[0];
 }
 
-export type SearchHit = Pick<SkillRecord, 'id' | 'name' | 'description' | 'sha256'> & { score: number };
+type IndexedSearchRow = Pick<SkillRecord, 'id' | 'name' | 'description' | 'sha256'> & { score: number; record_json: string; preferred: number; search_body: string };
 
-type IndexedSearchRow = SearchHit & { record_json: string; preferred: number; search_body: string };
+export type SearchHit = Pick<SkillRecord, 'id' | 'name' | 'description' | 'sha256'> & { score: number; logicalId?: string; namespace?: string; version?: string | null; contentHash?: string; selected?: boolean; pinned?: boolean; archived?: boolean; runtimeEligible?: boolean };
 
 function searchRows(query: string, limit: number, home: string, trustedOnly: boolean, includePartialMatches = false): IndexedSearchRow[] {
   if (!query.trim()) throw new Error('Search query cannot be empty.');
@@ -857,7 +858,7 @@ export function searchTrustedSkills(query: string, limit = 100, home = dataHome(
       const conditions = prefixes.flatMap(() => ['lower(s.name) LIKE ?', 'lower(s.description) LIKE ?']);
       const rank = prefixes.flatMap(() => ['(lower(s.name) LIKE ?)', '(lower(s.description) LIKE ?)']).join(' + ');
       const trusted = ' AND s.runtime_trusted = 1 AND s.instruction_loading = 1 AND s.runtime_eligible = 1';
-      const rows = db.prepare(`SELECT s.id, s.name, s.description, s.sha256, s.record_json, s.preferred FROM skills s WHERE (${conditions.join(' OR ')})${trusted} ORDER BY (${rank}) DESC, s.id LIMIT ?`).all(...prefixes.flatMap(term => [`%${term}%`, `%${term}%`]), ...prefixes.flatMap(term => [`%${term}%`, `%${term}%`]), Math.max(1, Math.min(limit, 100))) as (SearchHit & { record_json: string; preferred: number })[];
+      const rows = db.prepare(`SELECT s.id, s.name, s.description, s.sha256, s.record_json, s.preferred FROM skills s WHERE (${conditions.join(' OR ')})${trusted} ORDER BY (${rank}) DESC, s.id LIMIT ?`).all(...prefixes.flatMap(term => [`%${term}%`, `%${term}%`]), ...prefixes.flatMap(term => [`%${term}%`, `%${term}%`]), Math.max(1, Math.min(limit, 100))) as IndexedSearchRow[];
       return rows.map(({ record_json, preferred, ...hit }) => ({ ...hit, score: 0, preferred: preferred === 1, skill: JSON.parse(record_json) as SkillRecord, textMatches: [], searchText: `${hit.name} ${hit.description}` }));
     });
     const byId = new Map<string, (typeof indexed)[number]>(metadata.map(hit => [hit.id, hit]));

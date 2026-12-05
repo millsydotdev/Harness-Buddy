@@ -40,6 +40,8 @@
     "dist/product.js",
     "dist/project.js",
     "dist/remote.js",
+    "dist/retrieval_errors.js",
+    "dist/retrieval_service.js",
     "dist/resolver.js",
     "dist/review.js",
     "dist/routing.js",

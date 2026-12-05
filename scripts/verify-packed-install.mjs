@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import { createHash } from 'node:crypto';
 
 const root = process.cwd();
 const temp = realpathSync(mkdtempSync(join(tmpdir(), 'skill-manager-packed-')));
@@ -101,20 +103,30 @@ try {
   const guidedHome = join(temp, 'guided-data');
   const guidedEnv = { ...env, SKILL_MANAGER_HOME: guidedHome };
   const library = join(temp, 'library-root');
+  const dependencyNames = Array.from({ length: 6 }, (_, index) => `portable-dep${index + 1}`);
   mkdirSync(join(library, 'portable-smoke', 'references'), { recursive: true });
   mkdirSync(join(library, 'portable-smoke', 'scripts'), { recursive: true });
-  mkdirSync(join(library, 'portable-dep'), { recursive: true });
   mkdirSync(join(library, 'portable-conflict'), { recursive: true });
-  writeFileSync(join(library, 'portable-smoke', 'SKILL.md'), '---\nname: portable-smoke\ndescription: A synthetic package for packed CLI acceptance.\ndependencies: [portable-dep]\n---\n\nUse this package only as a local install fixture.\n');
+  writeFileSync(join(library, 'portable-smoke', 'SKILL.md'), `---\nname: portable-smoke\ndescription: A synthetic package for packed CLI acceptance.\ndependencies: [${dependencyNames.join(', ')}]\n---\n\nUse this package only as a local install fixture.\n`);
   writeFileSync(join(library, 'portable-smoke', 'references', 'guide.md'), 'Synthetic supporting resource.\n');
+  const metadataResource = JSON.stringify({ resourceSha256: 'a'.repeat(64), packageSha256: 'b'.repeat(64), offset: 0, complete: true });
+  writeFileSync(join(library, 'portable-smoke', 'references', 'metadata.json'), metadataResource);
+  const largeUnicodeResource = '🧪'.repeat(20_000);
+  writeFileSync(join(library, 'portable-smoke', 'references', 'large-unicode.md'), largeUnicodeResource);
   writeFileSync(join(library, 'portable-smoke', 'scripts', 'check.sh'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-  writeFileSync(join(library, 'portable-dep', 'SKILL.md'), '---\nname: portable-dep\ndescription: A synthetic local dependency.\n---\n\nUse only in the packed test fixture.\n');
-  writeFileSync(join(library, 'portable-conflict', 'SKILL.md'), '---\nname: portable-conflict\ndescription: A synthetic package with an impossible dependency range.\ndependencies:\n  - name: portable-dep\n    range: ^2.0.0\n---\n\nUse only in the packed test fixture.\n');
+  for (const [index, name] of dependencyNames.entries()) {
+    mkdirSync(join(library, name), { recursive: true });
+    const shared = index < 2 ? '\ndependencies: [portable-shared]' : '';
+    writeFileSync(join(library, name, 'SKILL.md'), `---\nname: ${name}\ndescription: A synthetic local dependency.${shared}\n---\n\nUse only in the packed test fixture.\n`);
+  }
+  mkdirSync(join(library, 'portable-shared'), { recursive: true });
+  writeFileSync(join(library, 'portable-shared', 'SKILL.md'), '---\nname: portable-shared\ndescription: A shared synthetic transitive dependency.\n---\n\nUse only in the packed test fixture.\n');
+  writeFileSync(join(library, 'portable-conflict', 'SKILL.md'), '---\nname: portable-conflict\ndescription: A synthetic package with an impossible dependency range.\ndependencies:\n  - name: portable-dep1\n    range: ^2.0.0\n---\n\nUse only in the packed test fixture.\n');
   timingStart = Date.now();
   const setupPreviewCall = spawnSync(process.execPath, [cli, 'setup', '--guided', '--library', library], { encoding: 'utf8', env: guidedEnv });
   assert.equal(setupPreviewCall.status, 0, setupPreviewCall.stderr);
   const setupPreview = JSON.parse(setupPreviewCall.stdout);
-  assert.equal(setupPreview.discovery.valid, 3);
+  assert.equal(setupPreview.discovery.valid, 9);
   assert.equal(existsSync(join(guidedHome, 'registry.json')), false, 'setup preview changed the data home');
   const setupApply = spawnSync(process.execPath, [cli, 'setup', '--guided', '--library', library, '--apply', '--plan-id', setupPreview.planId], { encoding: 'utf8', env: guidedEnv });
   assert.equal(setupApply.status, 0, setupApply.stderr);
@@ -122,11 +134,11 @@ try {
   const importedCall = spawnSync(process.execPath, [cli, 'packages', 'list', '--json'], { encoding: 'utf8', env: guidedEnv });
   assert.equal(importedCall.status, 0, importedCall.stderr);
   const importedPackages = JSON.parse(importedCall.stdout);
-  assert.equal(importedPackages.packages.length, 3);
+  assert.equal(importedPackages.packages.length, 9);
   timingStart = Date.now();
   const search = spawnSync(process.execPath, [cli, 'search', 'portable', '--json'], { encoding: 'utf8', env: guidedEnv });
   assert.equal(search.status, 0, search.stderr);
-  assert.ok(JSON.parse(search.stdout).some(result => result.name === 'portable-smoke'));
+  assert.ok(JSON.parse(search.stdout).some(result => result.name === 'portable-smoke'), search.stdout);
   const contentIds = new Map();
   for (const item of importedPackages.packages) {
     const versionsCall = spawnSync(process.execPath, [cli, 'packages', 'versions', item.logicalId, '--json'], { encoding: 'utf8', env: guidedEnv });
@@ -150,9 +162,129 @@ try {
   assert.equal(dependencyPlan.status, 0, dependencyPlan.stderr);
   const resolved = JSON.parse(dependencyPlan.stdout);
   assert.equal(resolved.status, 'resolved');
-  assert.equal(resolved.packages.length, 2);
-  assert.ok(resolved.usage.packages >= 2);
+  assert.equal(resolved.packages.length, 8);
+  assert.ok(resolved.usage.packages >= 8);
   timings.dependencyResolutionMs = Date.now() - timingStart;
+  const rootPackage = importedPackages.packages.find(item => item.name === 'portable-smoke');
+  const dependencyPackage = importedPackages.packages.find(item => item.name === 'portable-dep1');
+  const rootContentId = contentIds.get('portable-smoke');
+  const dependencyContentId = contentIds.get('portable-dep1');
+  const allowResources = spawnSync(process.execPath, [cli, 'policy', 'set', rootContentId, 'supportingResources', 'allow', '--json'], { encoding: 'utf8', env: guidedEnv });
+  assert.equal(allowResources.status, 0, allowResources.stderr);
+  const cliScopedGet = spawnSync(process.execPath, [cli, 'get', rootContentId, '--logical-id', rootPackage.logicalId, '--json'], { encoding: 'utf8', env: guidedEnv });
+  assert.equal(cliScopedGet.status, 0, cliScopedGet.stderr);
+  const cliScopedResource = spawnSync(process.execPath, [cli, 'resource', rootContentId, 'references/guide.md', '--logical-id', rootPackage.logicalId, '--json'], { encoding: 'utf8', env: guidedEnv });
+  assert.equal(cliScopedResource.status, 0, cliScopedResource.stderr);
+
+  const mcp = spawn(process.execPath, [cli, 'mcp', 'serve'], { stdio: ['pipe', 'pipe', 'pipe'], env: guidedEnv });
+  const outputLines = createInterface({ input: mcp.stdout });
+  const lineIterator = outputLines[Symbol.asyncIterator]();
+  let requestId = 1;
+  const mcpRequest = async (method, params = {}) => {
+    const id = requestId++;
+    mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    const line = await lineIterator.next();
+    assert.equal(line.done, false, `packed MCP server closed before replying to ${method}`);
+    const reply = JSON.parse(line.value);
+    assert.equal(reply.id, id);
+    return reply.result;
+  };
+  try {
+    await mcpRequest('initialize', { protocolVersion: '2025-06-18' });
+    mcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+    const discovered = JSON.parse((await mcpRequest('tools/call', { name: 'skill_resolve', arguments: { query: 'portable package smoke' } })).content[0].text);
+    assert.ok(discovered.candidates.some(item => item.logicalId === rootPackage.logicalId && item.contentId === rootContentId));
+    const receiptId = '123e4567-e89b-42d3-a456-426614174111';
+    const started = JSON.parse((await mcpRequest('tools/call', { name: 'skill_session_start', arguments: { sessionId: receiptId } })).content[0].text);
+    assert.equal(started.sessionId, receiptId);
+    const requirement = JSON.parse((await mcpRequest('tools/call', { name: 'skill_session_require', arguments: { sessionId: receiptId, roots: [{ logicalId: rootPackage.logicalId, contentId: rootContentId }] } })).content[0].text);
+    assert.equal(requirement.plan.status, 'resolved');
+    assert.equal(requirement.requirements.registered, true);
+    assert.equal(requirement.plan.packageTotal, 8);
+    const rootRead = JSON.parse((await mcpRequest('tools/call', { name: 'skill_load_v1', arguments: { id: rootContentId, logicalId: rootPackage.logicalId, sessionId: receiptId } })).content[0].text);
+    assert.equal(rootRead.name, 'portable-smoke');
+    const partialStatus = JSON.parse((await mcpRequest('tools/call', { name: 'skill_session_status', arguments: { sessionId: receiptId, section: 'summary' } })).content[0].text);
+    assert.equal(partialStatus.requirementsComplete, false);
+    assert.equal(partialStatus.requirements.completePackageCount, 1);
+    const dependencyRead = JSON.parse((await mcpRequest('tools/call', { name: 'skill_load_v1', arguments: { id: dependencyContentId, logicalId: dependencyPackage.logicalId, sessionId: receiptId } })).content[0].text);
+    assert.equal(dependencyRead.name, 'portable-dep1');
+    for (const required of resolved.packages.filter(item => item.logicalId !== rootPackage.logicalId && item.logicalId !== dependencyPackage.logicalId)) {
+      const packageRead = JSON.parse((await mcpRequest('tools/call', { name: 'skill_load_v1', arguments: { id: required.contentId, logicalId: required.logicalId, sessionId: receiptId } })).content[0].text);
+      assert.equal(packageRead.id, required.contentId);
+    }
+    const metadataReply = await mcpRequest('tools/call', { name: 'skill_read_resource', arguments: { id: rootContentId, logicalId: rootPackage.logicalId, path: 'references/metadata.json', sessionId: receiptId } });
+    assert.equal(metadataReply.content[0].text, metadataResource);
+    let resourcePage = JSON.parse((await mcpRequest('tools/call', { name: 'skill_read_resource', arguments: { id: rootContentId, logicalId: rootPackage.logicalId, path: 'references/large-unicode.md', sessionId: receiptId } })).content[0].text);
+    assert.equal(resourcePage.complete, false);
+    let resourceText = resourcePage.chunk;
+    while (!resourcePage.complete) {
+      resourcePage = JSON.parse((await mcpRequest('tools/call', { name: 'skill_read_resource', arguments: { id: rootContentId, logicalId: rootPackage.logicalId, path: 'references/large-unicode.md', sessionId: receiptId, offset: resourcePage.nextOffset } })).content[0].text);
+      resourceText += resourcePage.chunk;
+    }
+    assert.equal(resourceText, largeUnicodeResource);
+    const deniedExecutable = await mcpRequest('tools/call', { name: 'skill_read_resource', arguments: { id: rootContentId, logicalId: rootPackage.logicalId, path: 'scripts/check.sh', sessionId: receiptId } });
+    assert.equal(deniedExecutable.isError, true);
+    assert.equal(deniedExecutable.structuredContent.error.code, 'PERMISSION_DENIED');
+    const completeStatus = JSON.parse((await mcpRequest('tools/call', { name: 'skill_session_status', arguments: { sessionId: receiptId, section: 'summary' } })).content[0].text);
+    assert.equal(completeStatus.requirementsComplete, true);
+    assert.equal(completeStatus.allReadsComplete, true);
+    const readStatus = JSON.parse((await mcpRequest('tools/call', { name: 'skill_session_status', arguments: { sessionId: receiptId, section: 'reads' } })).content[0].text);
+    const metadataRead = readStatus.reads.find(item => item.path === 'references/metadata.json');
+    assert.equal(metadataRead.sha256, createHash('sha256').update(metadataResource).digest('hex'));
+    assert.equal(metadataRead.totalCharacters, metadataResource.length);
+    const revoke = spawnSync(process.execPath, [cli, 'policy', 'set', dependencyContentId, 'instructionLoading', 'deny', '--json'], { encoding: 'utf8', env: guidedEnv });
+    assert.equal(revoke.status, 0, revoke.stderr);
+    const revokedRead = await mcpRequest('tools/call', { name: 'skill_load_v1', arguments: { id: dependencyContentId, logicalId: dependencyPackage.logicalId, sessionId: receiptId } });
+    assert.equal(revokedRead.isError, true);
+    assert.equal(revokedRead.structuredContent.error.code, 'RUNTIME_TRUST_REQUIRED');
+    const revokedStatus = JSON.parse((await mcpRequest('tools/call', { name: 'skill_session_status', arguments: { sessionId: receiptId, section: 'summary' } })).content[0].text);
+    assert.equal(revokedStatus.requirements.state, 'permission-revoked');
+    await mcpRequest('tools/call', { name: 'skill_session_close', arguments: { sessionId: receiptId } });
+    const closedStatus = JSON.parse((await mcpRequest('tools/call', { name: 'skill_session_status', arguments: { sessionId: receiptId, section: 'summary' } })).content[0].text);
+    assert.equal(closedStatus.state, 'closed');
+  } finally {
+    mcp.stdin.end();
+    outputLines.close();
+    if (mcp.exitCode === null) mcp.kill('SIGTERM');
+  }
+  const managedRetrievalWorkflow = { packedCliScopedReads: true, mcpExactRequirement: true, dependencyCount: resolved.packages.length, rootOnlyLeavesClosureIncomplete: true, allPagesVerified: true, jsonResourceRecordedAsBytes: true, executableResourceDenied: true, revocationRechecked: true, sessionClosed: true };
+  const alternativesHome = join(temp, 'alternatives-data');
+  const alternativesEnv = { ...env, SKILL_MANAGER_HOME: alternativesHome };
+  const alternativeIds = [];
+  for (const [namespace, instruction] of [['source-alpha', 'Use alpha-specific guidance.'], ['source-beta', 'Use beta-specific guidance.']]) {
+    const sourceRoot = join(temp, namespace);
+    const packageRoot = join(sourceRoot, 'shared-skill');
+    mkdirSync(packageRoot, { recursive: true });
+    writeFileSync(join(packageRoot, 'SKILL.md'), `---\nname: shared-skill\ndescription: Relevant guidance for the same-name source identity acceptance task.\n---\n\n${instruction}\n`);
+    const addedSource = spawnSync(process.execPath, [cli, 'sources', 'add', sourceRoot, '--json'], { encoding: 'utf8', env: alternativesEnv });
+    assert.equal(addedSource.status, 0, addedSource.stderr);
+    const sourceId = JSON.parse(addedSource.stdout).id;
+    const sourceSearch = spawnSync(process.execPath, [cli, 'sources', 'search', 'same-name source identity guidance', '--json'], { encoding: 'utf8', env: alternativesEnv });
+    assert.equal(sourceSearch.status, 0, sourceSearch.stderr);
+    const candidate = JSON.parse(sourceSearch.stdout).candidates.find(item => item.sourceId === sourceId);
+    assert.ok(candidate, `missing candidate from ${namespace}`);
+    const installed = spawnSync(process.execPath, [cli, 'sources', 'install', sourceId, candidate.id, '--json'], { encoding: 'utf8', env: alternativesEnv });
+    assert.equal(installed.status, 0, installed.stderr);
+    const id = JSON.parse(installed.stdout).id;
+    const trusted = spawnSync(process.execPath, [cli, 'review', id, '--trust', '--json'], { encoding: 'utf8', env: alternativesEnv });
+    assert.equal(trusted.status, 0, trusted.stderr);
+    alternativeIds.push(id);
+  }
+  const alternativeResolve = spawnSync(process.execPath, [cli, 'resolve', 'use the shared-skill source identity guidance', '--json'], { encoding: 'utf8', env: alternativesEnv });
+  assert.equal(alternativeResolve.status, 0, alternativeResolve.stderr);
+  const alternativeResult = JSON.parse(alternativeResolve.stdout);
+  const sameNameCandidates = alternativeResult.candidates.filter(item => item.name === 'shared-skill');
+  assert.equal(sameNameCandidates.length, 2);
+  assert.equal(new Set(sameNameCandidates.map(item => item.logicalId)).size, 2);
+  assert.equal(new Set(sameNameCandidates.map(item => item.namespace)).size, 2);
+  assert.equal(sameNameCandidates.every(item => item.runtimeEligible), true);
+  assert.equal(alternativeResult.skills.some(item => alternativeIds.includes(item.id)), false, 'same-name alternatives must remain choices, not be auto-loaded');
+  const exactAlternative = spawnSync(process.execPath, [cli, 'get', alternativeIds[0], '--logical-id', sameNameCandidates.find(item => item.contentId === alternativeIds[0]).logicalId, '--json'], { encoding: 'utf8', env: alternativesEnv });
+  assert.equal(exactAlternative.status, 0, exactAlternative.stderr);
+  assert.match(JSON.parse(exactAlternative.stdout).content, /alpha-specific guidance/);
+  managedRetrievalWorkflow.sameNameAlternatives = sameNameCandidates.length;
+  managedRetrievalWorkflow.alternativesNotAutoLoaded = true;
+  managedRetrievalWorkflow.exactScopedAlternativeSelected = true;
   const conflictId = importedPackages.packages.find(item => item.name === 'portable-conflict').logicalId;
   const conflict = spawnSync(process.execPath, [cli, 'dependencies', 'resolve', conflictId, '--json'], { encoding: 'utf8', env: guidedEnv });
   assert.equal(JSON.parse(conflict.stdout).status, 'conflict');
@@ -262,14 +394,14 @@ try {
   timings.projectConfigurationMs = Date.now() - timingStart;
   timingStart = Date.now();
   const status = spawnSync(process.execPath, [cli, 'status', '--json'], { encoding: 'utf8', env: guidedEnv });
-  assert.equal(JSON.parse(status.stdout).contentCount, 3);
+  assert.equal(JSON.parse(status.stdout).contentCount, 9);
   timings.diagnosticsMs = Date.now() - timingStart;
   const registryPath = join(env.SKILL_MANAGER_HOME, 'registry.json');
   const unsupported = '{"version":99,"skills":[]}\n';
   writeFileSync(registryPath, unsupported);
   const failedRead = spawnSync(process.execPath, [cli, 'search', 'smoke', '--json'], { encoding: 'utf8', env });
   assert.equal(failedRead.status, 1);
-  assert.equal(JSON.parse(failedRead.stdout).error.code, 'UNSUPPORTED_SCHEMA');
+  assert.equal(JSON.parse(failedRead.stdout).error.code, 'UNSUPPORTED_SCHEMA', failedRead.stdout);
   assert.equal(readFileSync(registryPath, 'utf8'), unsupported, 'unsupported schema was modified');
   const failedMcp = spawnSync(process.execPath, [cli, 'mcp', 'serve'], {
     encoding: 'utf8', env,
@@ -297,5 +429,5 @@ try {
   assert.equal(JSON.parse(failedSourceRead.stdout).error.code, 'UNSUPPORTED_SCHEMA');
   assert.equal(readFileSync(sourcePath, 'utf8'), unsupportedSource, 'unsupported source registry was modified');
   assert.ok(readFileSync(join(prefix, 'node_modules', 'skill-manager', 'dist', 'core.js'), 'utf8'));
-  console.log(JSON.stringify({ packedInstall: pack.filename, buildId: JSON.parse(versionJson.stdout).buildId, productionDependencyContainsCodexSdk: serialized.includes('@openai/codex-sdk'), packageCount: importedPackages.packages.length, dependencyClosure: resolved.packages.length, updateVersions: versionsAfter.length, recoveryJournalPreserved: true, referenceRuntime: process.version, environment: `${process.platform}-${process.arch}`, timings, workflowElapsedMs: Date.now() - workflowStarted }));
+  console.log(JSON.stringify({ packedInstall: pack.filename, buildId: JSON.parse(versionJson.stdout).buildId, productionDependencyContainsCodexSdk: serialized.includes('@openai/codex-sdk'), packageCount: importedPackages.packages.length, dependencyClosure: resolved.packages.length, managedRetrievalWorkflow, updateVersions: versionsAfter.length, recoveryJournalPreserved: true, referenceRuntime: process.version, environment: `${process.platform}-${process.arch}`, timings, workflowElapsedMs: Date.now() - workflowStarted }));
 } finally { rmSync(temp, { recursive: true, force: true }); }

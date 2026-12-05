@@ -2,15 +2,14 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import type { ApprovalMode, SandboxMode } from '@openai/codex-sdk';
 import { resolveSkills } from './resolver.js';
-import { resolveDependencyPlan } from './dependency_service.js';
 import type { DependencyRoot } from './dependencies.js';
-import { loadTrustedSkill, readTrustedSkillResource, trustedSkill, trustedSkillDirectoryExposure, trustedSkillResourcePaths } from './skills.js';
-import { dataHome, estimateTokens, recordSkillToolTrace, registryRevision, searchIndex, skillToolTraceDetails, type SkillToolTrace } from './store.js';
+import { loadTrustedSkill, trustedSkill, trustedSkillDirectoryExposure, trustedSkillResourcePaths } from './skills.js';
+import { dataHome, estimateTokens, recordSkillToolTrace, skillToolTraceDetails, type SkillToolTrace } from './store.js';
 import { resolve } from 'node:path';
-import { searchSkillBatch } from './routing.js';
 import { activeAssistantRule, retrievalWorkflow } from './guidance.js';
 import { dynamicToolDefinitions, dynamicToolNames, validateToolArguments } from './tool_catalog.js';
 import { SkillSessions } from './skill_sessions.js';
+import { RetrievalError, SkillRetrievalService } from './retrieval_service.js';
 import { projectStatus } from './project.js';
 import { PRODUCT_VERSION } from './product.js';
 
@@ -95,6 +94,7 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
   const waiters = new Set<{ method: string; threadId: string; resolve(params: Record<string, unknown>): void; reject(error: Error): void; timer: NodeJS.Timeout }>();
   const toolBudget = toolLimits ? new DynamicToolBudget(toolLimits.budget, toolLimits.maxCalls, toolLimits.initialTokens) : undefined;
   const skillSessions = new SkillSessions();
+  const retrieval = new SkillRetrievalService(dataHome(), skillSessions);
   const send = (message: unknown): void => { child.stdin.write(`${JSON.stringify(message)}\n`); };
   const failAll = (error: Error): void => {
     for (const request of pending.values()) { clearTimeout(request.timer); request.reject(error); }
@@ -179,8 +179,8 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
       if (argumentError) throw new Error(`Invalid tool arguments: ${argumentError}.`);
       toolBudget?.beginCall();
       if (tool === 'skill_search') {
-        if (typeof args.query === 'string' && args.queries === undefined) return respond(JSON.stringify(searchIndex(query, 20, dataHome(), true)));
-        if (args.query === undefined && Array.isArray(args.queries)) return respond(JSON.stringify({ results: searchSkillBatch(args.queries, dataHome()) }));
+        if (typeof args.query === 'string' && args.queries === undefined) return respond(JSON.stringify(retrieval.search(query, 20)));
+        if (args.query === undefined && Array.isArray(args.queries)) return respond(JSON.stringify(retrieval.searchBatch(args.queries)));
         throw new Error('Provide either one query or a batch of focused queries.');
       }
       if (tool === 'skill_resolve') {
@@ -188,8 +188,8 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
         let resolveBudget = available;
         let response: string;
         while (true) {
-          const resolved = resolveSkills(query, { budget: resolveBudget });
-          response = JSON.stringify({ skills: resolved.skills.map(({ id, logicalId, name, score, estimatedTokens, reasons, dependencies, dependencyEdges, resourcePaths }) => ({ id, logicalId, name, score, estimatedTokens, reasons, dependencies, dependencyEdges, resourcePaths })), stages: resolved.stages, dependencyPlan: resolved.dependencyPlan });
+          const resolved = retrieval.resolve(query, resolveBudget);
+          response = JSON.stringify({ candidates: resolved.candidates, candidatesTruncated: resolved.candidatesTruncated, ambiguities: resolved.ambiguities, skills: resolved.skills.map(({ id, logicalId, namespace, version, contentHash, name, score, estimatedTokens, reasons, dependencies, dependencyEdges, resourcePaths, role, selected, pinned }) => ({ id, logicalId, namespace, version, contentHash, name, score, estimatedTokens, reasons, dependencies, dependencyEdges, resourcePaths, role, selected, pinned })), stages: resolved.stages, dependencyPlan: resolved.dependencyPlan });
           const reserved = estimateTokens(response) + resolved.skills.reduce((total, skill) => total + estimateTokens(JSON.stringify(loadTrustedSkill(skill.id, dataHome(), skill.logicalId))), 0);
           if (reserved <= available) break;
           const nextBudget = Math.min(resolveBudget - 1, resolved.estimatedTokens - (reserved - available));
@@ -205,55 +205,40 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
         return respond(JSON.stringify(skillSessions.start(projectId, args.sessionId as string | undefined)));
       }
       if (tool === 'skill_session_status') {
-        const verified = new Map<string, ReturnType<typeof trustedSkill>>();
-        return respond(JSON.stringify(skillSessions.status(args.sessionId, typeof args.offset === 'number' ? args.offset : 0, typeof args.limit === 'number' ? args.limit : 20, read => {
-          try {
-            const key = `${read.skillId}\0${read.logicalId ?? ''}`;
-            const skill = verified.get(key) ?? trustedSkill(read.skillId, dataHome(), read.logicalId);
-            verified.set(key, skill);
-            if (read.kind === 'package') return createHash('sha256').update(JSON.stringify(loadTrustedSkill(read.skillId, dataHome(), read.logicalId))).digest('hex') === read.sha256 ? 'authorized' : 'identity-changed';
-            if (read.kind === 'instructions') return createHash('sha256').update(skill.content).digest('hex') === read.sha256 ? 'authorized' : 'identity-changed';
-            const metadata = skill.skill.files.find(file => file.path === read.path);
-            return loadTrustedSkill(read.skillId, dataHome(), read.logicalId).resourcePaths.includes(read.path ?? '') && metadata?.sha256 === read.sha256 ? 'authorized' : 'revoked';
-          } catch (error) { return error instanceof Error && /integrity|changed|hash/i.test(error.message) ? 'identity-changed' : 'revoked'; }
-        }, registryRevision(dataHome()), pkg => {
-          try { return trustedSkill(pkg.contentId, dataHome(), pkg.logicalId).skill.sha256 === pkg.contentHash ? 'authorized' : 'identity-changed'; }
-          catch { return 'revoked'; }
-        })));
+        return respond(JSON.stringify(retrieval.status(args.sessionId, typeof args.offset === 'number' ? args.offset : 0, typeof args.limit === 'number' ? args.limit : 20, args.section === 'summary' || args.section === 'requirements' || args.section === 'edges' ? args.section : 'reads')));
       }
       if (tool === 'skill_session_require') {
-        const plan = resolveDependencyPlan(args.roots as DependencyRoot[], dataHome(), { maxInstructionTokens: 20_000 });
-        const requirements = plan.status === 'resolved' ? skillSessions.registerRequirements(args.sessionId, plan) : { registered: false, reason: plan.reason?.reason ?? plan.conflicts[0]?.kind ?? plan.status };
-        return respond(JSON.stringify({ plan, requirements }));
+        const available = Math.max(1, (toolBudget?.limitTokens ?? toolLimits?.budget ?? 6000) - (toolBudget?.usedTokens ?? 0));
+        return respond(JSON.stringify(retrieval.require(args.sessionId, Array.isArray(args.roots) ? args.roots as DependencyRoot[] : undefined, available, typeof args.continuationId === 'string' ? args.continuationId : undefined, typeof args.packageOffset === 'number' ? args.packageOffset : 0, typeof args.edgeOffset === 'number' ? args.edgeOffset : 0)));
       }
-      if (tool === 'skill_session_close') return respond(JSON.stringify(skillSessions.close(args.sessionId)));
-      if (tool === 'dependency_resolve') return respond(JSON.stringify(resolveDependencyPlan(args.roots as DependencyRoot[], dataHome())));
+      if (tool === 'skill_session_close') return respond(JSON.stringify(retrieval.close(args.sessionId)));
+      if (tool === 'dependency_resolve') {
+        const available = Math.max(1, (toolBudget?.limitTokens ?? toolLimits?.budget ?? 6000) - (toolBudget?.usedTokens ?? 0));
+        return respond(JSON.stringify(retrieval.resolveDependencies(Array.isArray(args.roots) ? args.roots as DependencyRoot[] : [], typeof args.continuationId === 'string' ? args.continuationId : undefined, typeof args.packageOffset === 'number' ? args.packageOffset : 0, typeof args.edgeOffset === 'number' ? args.edgeOffset : 0, available)));
+      }
       const id = typeof args.id === 'string' ? args.id : '';
       if (['skill_load', 'skill_load_v1', 'skill_read_resource'].includes(tool)) skillSessions.require(args.sessionId);
       if (tool === 'skill_load') {
-        const logicalId = typeof args.logicalId === 'string' ? args.logicalId : undefined;
-        const text = trustedSkill(id, dataHome(), logicalId).content;
-        return respond(text, () => skillSessions.record(args.sessionId as string, tool, args, text));
+        const value = retrieval.readInstructions(id, typeof args.logicalId === 'string' ? args.logicalId : undefined);
+        return respond(value.text, () => retrieval.recordDelivery(args.sessionId, args, value.delivery));
       }
       if (tool === 'skill_load_v1') {
         const logicalId = typeof args.logicalId === 'string' ? args.logicalId : undefined;
-        const packageText = JSON.stringify(loadTrustedSkill(id, dataHome(), logicalId));
-        const offset = args.offset;
-        if (offset === undefined && estimateTokens(packageText) <= (toolBudget?.limitTokens ?? 6000) - (toolBudget?.usedTokens ?? 0)) return respond(packageText, () => skillSessions.record(args.sessionId as string, tool, args, packageText));
-        if (offset !== undefined && (!Number.isSafeInteger(offset) || (offset as number) < 0)) throw new Error('Skill package offset must be a non-negative integer.');
-        const text = codexTextPage(packageText, { formatVersion: 1, id }, 'packageSha256', offset === undefined ? 0 : offset as number, (toolBudget?.limitTokens ?? 6000) - (toolBudget?.usedTokens ?? 0));
-        return respond(text, () => skillSessions.record(args.sessionId as string, tool, args, text));
+        const available = Math.max(1, (toolBudget?.limitTokens ?? 6000) - (toolBudget?.usedTokens ?? 0));
+        const value = retrieval.load(id, logicalId, typeof args.offset === 'number' ? args.offset : undefined, available);
+        return respond(value.text, () => retrieval.recordDelivery(args.sessionId, args, value.delivery));
       }
       if (tool === 'skill_read_resource') {
         const path = typeof args.path === 'string' ? args.path : '';
-        const resource = readTrustedSkillResource(id, path, dataHome(), typeof args.logicalId === 'string' ? args.logicalId : undefined);
-        const offset = args.offset;
-        if (offset === undefined && estimateTokens(resource) <= (toolBudget?.limitTokens ?? 6000) - (toolBudget?.usedTokens ?? 0)) return respond(resource, () => skillSessions.record(args.sessionId as string, tool, args, resource));
-        if (offset !== undefined && (!Number.isSafeInteger(offset) || (offset as number) < 0)) throw new Error('Resource offset must be a non-negative integer.');
-        const text = codexTextPage(resource, { formatVersion: 1, id, path }, 'resourceSha256', offset === undefined ? 0 : offset as number, (toolBudget?.limitTokens ?? 6000) - (toolBudget?.usedTokens ?? 0));
-        return respond(text, () => skillSessions.record(args.sessionId as string, tool, args, text));
+        const available = Math.max(1, (toolBudget?.limitTokens ?? 6000) - (toolBudget?.usedTokens ?? 0));
+        const value = retrieval.readResource(id, path, typeof args.logicalId === 'string' ? args.logicalId : undefined, typeof args.offset === 'number' ? args.offset : undefined, available);
+        return respond(value.text, () => retrieval.recordDelivery(args.sessionId, args, value.delivery));
       }
       throw new Error(`Unsupported Skill-Manager dynamic tool: ${tool}`);
+    } catch (error) {
+      const code = error instanceof RetrievalError ? error.code : 'CAPABILITY_UNAVAILABLE';
+      const message = (error instanceof Error ? error.message : 'Skill retrieval failed.').replaceAll(dataHome(), '<private-data-home>');
+      return { contentItems: [{ type: 'inputText', text: JSON.stringify({ schemaVersion: 1, error: { code, message } }) }], success: false };
     } finally {
       if (toolLimits) {
         const trace = {

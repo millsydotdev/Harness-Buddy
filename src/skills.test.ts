@@ -21,9 +21,11 @@ import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, c
 import { evaluateResolver, evaluateSkillUse, runSkillUseEvaluation } from './evaluation.js';
 import { routeSkillTask, searchSkillBatch } from './routing.js';
 import { SkillSessions } from './skill_sessions.js';
-import { canonicalSource, legacyPackageVersions, logicalPackageId } from './packages.js';
+import { canonicalSource, legacyPackageVersions, logicalPackageId, packageVersionFor } from './packages.js';
 import { dynamicToolDefinitions, dynamicToolNames, runtimeToolNames, tools } from './tool_catalog.js';
 import { retrievalWorkflow } from './guidance.js';
+import { SkillRetrievalService } from './retrieval_service.js';
+import { createDependencyCatalog } from './dependency_service.js';
 
 const temporaryDirectories: string[] = [];
 const temp = (): string => {
@@ -205,7 +207,7 @@ test('bounds symlink traversal to the configured root and avoids cycles', () => 
   const home = join(temp(), 'data');
   const result = importSkills(scan, home);
   assert.equal(result.imported, 0);
-  assert.throws(() => getSkill('../../outside', home), /Invalid skill id/);
+  assert.throws(() => getSkill('../../outside', home), /Skill content ID is invalid/);
 });
 
 test('marks skills from project Git repositories for review before sync', () => {
@@ -336,12 +338,38 @@ test('CLI get refuses untrusted instructions while inspect remains administrativ
   const resource = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'resource', skill.id, 'references/notes.md', '--json'], { encoding: 'utf8', env });
   assert.equal(resource.status, 0, resource.stderr);
   assert.equal(JSON.parse(resource.stdout).content, 'Supporting notes.');
+  const registry = readRegistry(home);
+  const alias = packageVersionFor(skill, { sourceType: 'npm', canonicalSource: 'npm:archived-alias', contentHash: skill.sha256, acquiredAt: new Date().toISOString(), verification: 'content-hash' });
+  registry.packageVersions.push(alias);
+  registry.packageLifecycle = { version: 1, packages: { [alias.logicalId]: { selectionManaged: true, archivedContentIds: [skill.id] } }, history: [] };
+  writeRegistry(registry, home);
+  const scopedArchived = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'get', skill.id, '--logical-id', alias.logicalId, '--json'], { encoding: 'utf8', env });
+  assert.equal(scopedArchived.status, 1);
+  const scopedResource = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'resource', skill.id, 'references/notes.md', '--logical-id', alias.logicalId, '--json'], { encoding: 'utf8', env });
+  assert.equal(scopedResource.status, 1);
+  const compatibleUnscoped = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'get', skill.id, '--json'], { encoding: 'utf8', env });
+  assert.equal(compatibleUnscoped.status, 0, compatibleUnscoped.stderr);
   setSkillPermission(skill.id, 'supportingResources', false, home);
   const revokedResource = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'resource', skill.id, 'references/notes.md', '--json'], { encoding: 'utf8', env });
   assert.equal(revokedResource.status, 1);
   setSkillPermission(skill.id, 'supportingResources', true, home);
   setSkillPermission(skill.id, 'executableResources', true, home);
   assert.equal(trustedSkillDirectoryExposure(trustedSkill(skill.id, home), home), true);
+});
+
+test('retrieval service returns stable trust, permission, unknown-package, and integrity errors', () => {
+  const root = temp();
+  createSkill(root, 'typed-errors', 'typed-errors', 'A typed retrieval error fixture.', { 'references/notes.md': 'Private notes.' });
+  const home = join(temp(), 'typed-errors-data');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  const service = new SkillRetrievalService(home);
+  assert.throws(() => service.getPackage('missing--0000000000000000'), { code: 'UNKNOWN_PACKAGE' });
+  assert.throws(() => service.readInstructions(skill.id), { code: 'RUNTIME_TRUST_REQUIRED' });
+  trustSkill(skill.id, home);
+  assert.throws(() => service.readResource(skill.id, 'references/notes.md'), { code: 'PERMISSION_DENIED' });
+  setSkillPermission(skill.id, 'supportingResources', true, home);
+  writeFileSync(join(home, 'library', skill.id, skill.name, 'SKILL.md'), 'changed after trust');
+  assert.throws(() => service.readInstructions(skill.id), { code: 'INTEGRITY_FAILURE' });
 });
 
 test('Codex workspace-write mode keeps on-request approvals and read-only remains the default', () => {
@@ -404,20 +432,21 @@ test('skill receipt sessions reject untracked reads and report gaps until every 
   sessions.start('project-id', testSessionId);
   assert.throws(() => sessions.start(undefined, testSessionId), /new UUID/);
   const args = { id: 'sample--1234567890abcdef', sessionId: testSessionId };
-  const packagePage = (offset: number, chunk: string) => JSON.stringify({ id: args.id, packageSha256: 'a'.repeat(64), offset, totalCharacters: 12, chunk });
-  sessions.record(testSessionId, 'skill_load_v1', args, packagePage(0, 'abcd'));
-  sessions.record(testSessionId, 'skill_load_v1', args, packagePage(8, 'ijkl'));
+  const packageDelivery = (offset: number, deliveredCharacters: number) => ({ kind: 'package' as const, skillId: args.id, sha256: 'a'.repeat(64), totalCharacters: 12, offset, deliveredCharacters });
+  sessions.recordDelivery(testSessionId, args, packageDelivery(0, 4));
+  sessions.recordDelivery(testSessionId, args, packageDelivery(8, 4));
   const incomplete = sessions.status(testSessionId) as { allReadsComplete: boolean; reads: { receivedCharacters: number; complete: boolean }[] };
   assert.equal(incomplete.allReadsComplete, false);
   assert.equal(incomplete.reads[0]?.receivedCharacters, 8);
-  sessions.record(testSessionId, 'skill_load_v1', args, packagePage(4, 'efgh'));
+  sessions.recordDelivery(testSessionId, args, packageDelivery(4, 4));
   const complete = sessions.status(testSessionId) as { allReadsComplete: boolean; reads: { calls: number; complete: boolean }[] };
   assert.equal(complete.allReadsComplete, true);
   assert.equal(complete.reads[0]?.calls, 3);
   assert.equal((sessions.status(testSessionId, 0, 20, () => 'revoked') as { state: string }).state, 'revoked');
   assert.equal((sessions.status(testSessionId, 0, 20, () => 'identity-changed') as { state: string }).state, 'identity-changed');
   const resourceSession = sessions.start(undefined, '123e4567-e89b-42d3-a456-426614174001').sessionId;
-  sessions.record(resourceSession, 'skill_read_resource', { id: args.id, path: 'private/guide.md' }, JSON.stringify({ id: args.id, path: 'private/guide.md', resourceSha256: 'b'.repeat(64), offset: 0, totalCharacters: 4, chunk: 'text' }));
+  const jsonResource = JSON.stringify({ resourceSha256: 'b'.repeat(64), packageSha256: 'c'.repeat(64), offset: 17, complete: false });
+  sessions.recordDelivery(resourceSession, { id: args.id, path: 'private/guide.md' }, { kind: 'resource', skillId: args.id, path: 'private/guide.md', sha256: createHash('sha256').update(jsonResource).digest('hex'), totalCharacters: jsonResource.length, offset: 0, deliveredCharacters: jsonResource.length });
   const deniedPage = sessions.status(resourceSession, 0, 20, () => 'revoked') as { reads: { path?: string; authorization: string }[] };
   assert.equal(deniedPage.reads[0]?.authorization, 'revoked');
   assert.equal('path' in deniedPage.reads[0]!, false);
@@ -428,24 +457,40 @@ test('receipt requirements distinguish exact closure completion, revision stalen
   const sessionId = sessions.start().sessionId;
   const dependency = { logicalId: `pkg--${'3'.repeat(32)}`, contentId: `receipt-leaf--${'4'.repeat(16)}`, contentHash: 'd'.repeat(64), dependencies: [] };
   const pkg = { logicalId: `pkg--${'1'.repeat(32)}`, contentId: `receipt-root--${'2'.repeat(16)}`, contentHash: 'a'.repeat(64), dependencies: [{ logicalId: dependency.logicalId, contentId: dependency.contentId }] };
-  const plan = { status: 'resolved', registryRevision: 'b'.repeat(64), packages: [pkg, dependency] };
-  assert.deepEqual(sessions.registerRequirements(sessionId, plan), { registered: true, changed: false, packageCount: 2, registryRevision: plan.registryRevision });
+  const plan = { status: 'resolved', registryRevision: 'b'.repeat(64), roots: [{ logicalId: pkg.logicalId, contentId: pkg.contentId }], packages: [pkg, dependency] };
+  assert.deepEqual(sessions.registerRequirements(sessionId, plan), { registered: true, changed: false, attempt: 0, roots: plan.roots, packageCount: 2, registryRevision: plan.registryRevision });
   assert.equal((sessions.status(sessionId) as { state: string; requirements: { state: string } }).requirements.state, 'required-package-missing');
   const args = { id: pkg.contentId, logicalId: pkg.logicalId, sessionId };
-  sessions.record(sessionId, 'skill_load_v1', args, JSON.stringify({ id: pkg.contentId, packageSha256: 'c'.repeat(64), offset: 0, totalCharacters: 5, chunk: 'whole' }));
+  sessions.recordDelivery(sessionId, args, { kind: 'package', skillId: pkg.contentId, logicalId: pkg.logicalId, sha256: 'c'.repeat(64), totalCharacters: 5, offset: 0, deliveredCharacters: 5 });
   const partial = sessions.status(sessionId, 0, 20, () => 'authorized', plan.registryRevision, () => 'authorized') as { requirements: { state: string; completePackageCount: number } };
   assert.equal(partial.requirements.state, 'partial-closure');
   assert.equal(partial.requirements.completePackageCount, 1);
-  sessions.record(sessionId, 'skill_load_v1', { ...args, id: dependency.contentId, logicalId: dependency.logicalId }, JSON.stringify({ id: dependency.contentId, packageSha256: 'e'.repeat(64), offset: 0, totalCharacters: 4, chunk: 'leaf' }));
-  const complete = sessions.status(sessionId, 0, 20, () => 'authorized', plan.registryRevision, () => 'authorized') as { state: string; requirements: { state: string; completePackageCount: number; packages: { dependencies: { logicalId: string }[] }[] } };
+  sessions.recordDelivery(sessionId, { ...args, id: dependency.contentId, logicalId: dependency.logicalId }, { kind: 'package', skillId: dependency.contentId, logicalId: dependency.logicalId, sha256: 'e'.repeat(64), totalCharacters: 4, offset: 0, deliveredCharacters: 4 });
+  const complete = sessions.status(sessionId, 0, 20, () => 'authorized', plan.registryRevision, () => 'authorized') as { state: string; requirements: { state: string; completePackageCount: number } };
   assert.equal(complete.state, 'complete-closure');
   assert.equal(complete.requirements.completePackageCount, 2);
-  assert.equal(complete.requirements.packages[0]?.dependencies[0]?.logicalId, dependency.logicalId);
+  const edgePage = sessions.status(sessionId, 0, 20, () => 'authorized', plan.registryRevision, () => 'authorized', 'edges') as { total: number; edges: { fromLogicalId: string; logicalId: string }[] };
+  assert.equal(edgePage.total, 1);
+  assert.equal(edgePage.edges[0]?.logicalId, dependency.logicalId);
+  assert.equal(edgePage.edges[0]?.fromLogicalId, pkg.logicalId);
   assert.equal((sessions.status(sessionId, 0, 20, () => 'authorized', 'd'.repeat(64), () => 'authorized') as { requirements: { state: string } }).requirements.state, 'stale-plan');
   assert.equal((sessions.status(sessionId, 0, 20, () => 'authorized', plan.registryRevision, () => 'identity-changed') as { requirements: { state: string } }).requirements.state, 'identity-changed');
   assert.equal((sessions.status(sessionId, 0, 20, () => 'authorized', plan.registryRevision, () => 'revoked') as { requirements: { state: string } }).requirements.state, 'permission-revoked');
+  assert.deepEqual(sessions.invalidateRequirements(sessionId), { registered: false, previousRequirements: 'invalidated', attempt: 1 });
+  assert.equal((sessions.status(sessionId) as { requirements: { state: string } }).requirements.state, 'not-registered');
   const changed = sessions.registerRequirements(sessionId, { ...plan, packages: [{ ...pkg, contentHash: 'f'.repeat(64) }, dependency] });
   assert.equal(changed.changed, true);
+  assert.equal(changed.attempt, 1);
+});
+
+test('typed receipt delivery records JSON resource bytes without parsing their contents as protocol metadata', () => {
+  const sessions = new SkillSessions();
+  const sessionId = sessions.start().sessionId;
+  const id = 'json-resource--1234567890abcdef';
+  const content = JSON.stringify({ resourceSha256: 'a'.repeat(64), packageSha256: 'b'.repeat(64), offset: 0, complete: true });
+  sessions.recordDelivery(sessionId, { id, path: 'references/metadata.json' }, { kind: 'resource', skillId: id, path: 'references/metadata.json', sha256: createHash('sha256').update(content).digest('hex'), totalCharacters: content.length, offset: 0, deliveredCharacters: content.length });
+  const status = sessions.status(sessionId) as { reads: { kind: string; sha256: string; totalCharacters: number; complete: boolean }[] };
+  assert.deepEqual(status.reads[0], { kind: 'resource', skillId: id, path: 'references/metadata.json', sha256: createHash('sha256').update(content).digest('hex'), totalCharacters: content.length, receivedCharacters: content.length, calls: 1, complete: true, authorization: 'authorized' });
 });
 
 test('skill receipt sessions do not evict live sessions and expose explicit close state', () => {
@@ -466,6 +511,57 @@ test('skill receipt sessions do not evict live sessions and expose explicit clos
   assert.equal((expiring.status(id) as { state: string }).state, 'expired');
   assert.throws(() => expiring.require(id), /closed or expired/);
   assert.throws(() => expiring.start(undefined, id), /not been used before/);
+});
+
+test('receipt terminal metadata stays bounded while closed and expired IDs cannot be reused', () => {
+  const sessions = new SkillSessions();
+  for (let index = 0; index < 1000; index++) {
+    const id = `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`;
+    sessions.start(undefined, id);
+    sessions.close(id);
+    sessions.status(id);
+  }
+  const diagnostics = sessions.diagnostics();
+  assert.equal(diagnostics.activeSessions, 0);
+  assert.ok(diagnostics.retainedTerminalSessions <= 64);
+  assert.equal(diagnostics.tombstoneBytes, 128 * 1024);
+  assert.throws(() => sessions.start(undefined, '00000000-0000-4000-8000-000000000000'), /new UUID/);
+});
+
+test('retrieval service pages large requirement closures and binds continuation to session and registry revision', () => {
+  const root = temp();
+  for (let index = 0; index < 12; index++) {
+    const name = `paged-chain-${String(index).padStart(2, '0')}`;
+    const dir = createSkill(root, name, name, index === 0 ? 'Run the pagination workflow.' : `Required workflow reference ${index}.`);
+    if (index < 11) writeFileSync(join(dir, 'SKILL.md'), `---\nname: ${name}\ndescription: Required workflow reference ${index}.\ndependencies: [paged-chain-${String(index + 1).padStart(2, '0')}]\n---\n\n${name}\n`);
+  }
+  const home = join(temp(), 'data');
+  const imported = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills;
+  imported.forEach(skill => trustSkill(skill.id, home));
+  const rootPackage = createDependencyCatalog(home).candidates.find(pkg => pkg.name === 'paged-chain-00')!;
+  const sessions = new SkillSessions();
+  const sessionId = sessions.start().sessionId;
+  const service = new SkillRetrievalService(home, sessions);
+  let value = service.require(sessionId, [{ logicalId: rootPackage.logicalId, contentId: rootPackage.contentId }], 1200);
+  assert.equal(value.plan.status, 'resolved');
+  assert.equal(value.requirements.registered, true);
+  assert.equal(value.plan.packageTotal, 12);
+  assert.equal(value.plan.complete, false);
+  assert.ok(value.plan.continuationId);
+  const otherSession = sessions.start().sessionId;
+  assert.throws(() => service.require(otherSession, undefined, 1200, value.plan.continuationId, value.plan.nextPackageOffset!, value.plan.nextEdgeOffset ?? 0), { code: 'INVALID_CONTINUATION' });
+  const packageIds = [...value.plan.packages.map(pkg => pkg.contentId)];
+  while (!value.plan.complete) {
+    value = service.require(sessionId, undefined, 1200, value.plan.continuationId, value.plan.nextPackageOffset ?? value.plan.packageOffset, value.plan.nextEdgeOffset ?? value.plan.edgeOffset);
+    packageIds.push(...value.plan.packages.map(pkg => pkg.contentId));
+  }
+  assert.equal(new Set(packageIds).size, 12);
+  assert.equal(value.requirements.registered, true);
+
+  const dependencyPage = service.resolveDependencies([{ logicalId: rootPackage.logicalId, contentId: rootPackage.contentId }], undefined, 0, 0, 1200);
+  assert.equal(dependencyPage.complete, false);
+  quarantineSkill(imported[1]!.id, home); // A registry publication invalidates the old dependency cursor.
+  assert.throws(() => service.resolveDependencies([], dependencyPage.continuationId, dependencyPage.nextPackageOffset ?? 0, dependencyPage.nextEdgeOffset ?? 0, 1200), { code: 'STALE_PLAN' });
 });
 
 test('package ingestion rejects oversized resources with an explicit exclusion reason', () => {
@@ -1201,6 +1297,9 @@ test('retrieval guidance mentions only tools in its supplied capability subset',
   assert.doesNotMatch(installOnly, /source_search/);
   const empty = retrievalWorkflow([]);
   assert.doesNotMatch(empty, /skill_resolve|skill_search|skill_load|sessionId/);
+  const managed = retrievalWorkflow(runtimeToolNames);
+  for (const phrase of ['logicalId', 'contentId', 'skill_session_require', 'complete=true', 'requirementsComplete', 'allReadsComplete']) assert.match(managed, new RegExp(phrase));
+  assert.match(managed, /complete single response/);
 });
 
 test('bundled Skill-Manager skill uses exact receipts and the narrow CLI resource fallback', () => {
@@ -1208,7 +1307,13 @@ test('bundled Skill-Manager skill uses exact receipts and the narrow CLI resourc
   for (const name of ['skill_session_start', 'skill_session_require', 'skill_session_status', 'skill_load_v1', 'skill_read_resource']) assert.match(instructions, new RegExp(name));
   assert.match(instructions, /skill-manager resource/);
   assert.match(instructions, /dependencies resolve/);
+  assert.match(instructions, /A complete single response needs no continuation/);
+  assert.match(instructions, /requirementsComplete/);
+  assert.match(instructions, /--logical-id/);
   assert.match(instructions, /never execute imported scripts/);
+  const sdkExample = readFileSync('examples/openai-agents-sdk/skill_manager_agent.py', 'utf8');
+  assert.match(sdkExample, /requirementsComplete/);
+  assert.match(sdkExample, /A complete single response needs no continuation/);
 });
 
 test('runtime and Codex dynamic profiles are subsets of the shared schema catalogue', () => {
@@ -1850,6 +1955,42 @@ test('resolver ranks exact task matches, excludes untrusted skills, and respects
   assert.equal(result.skills[0]?.name, 'python-security');
   assert.deepEqual(resolveSkills('Use python-security to inspect Python security issues', { home, budget: 1 }).skills, []);
   assert.ok(result.skills.every(skill => skill.name !== 'rust-security'));
+});
+
+test('resolver keeps relevant same-name logical packages as exact candidates and does not load every alternative', () => {
+  const root = temp();
+  const north = createSkill(root, 'north/code-check', 'code-check', 'Review secure TypeScript code formatting and repository rules.');
+  const south = createSkill(root, 'south/code-check', 'code-check', 'Review secure TypeScript code formatting and repository rules.');
+  writeFileSync(join(north, 'SKILL.md'), `${readFileSync(join(north, 'SKILL.md'), 'utf8')}\nNorth namespace implementation.\n`);
+  writeFileSync(join(south, 'SKILL.md'), `${readFileSync(join(south, 'SKILL.md'), 'utf8')}\nSouth namespace implementation.\n`);
+  const home = join(temp(), 'same-name-logical-candidates');
+  const provenance = (canonicalSource: string) => ({ sourceType: 'npm' as const, canonicalSource, contentHash: '', acquiredAt: '2026-12-05T00:00:00.000Z', verification: 'npm-integrity' as const });
+  const skills = importSkills(scanSkills(root, [{ path: north, harness: 'fixture', provenance: provenance('npm:@north/code-check') }, { path: south, harness: 'fixture', provenance: provenance('npm:@south/code-check') }]), home).skills;
+  skills.forEach(skill => trustSkill(skill.id, home));
+
+  const result = resolveSkills('Review secure TypeScript code formatting and repository rules.', { home });
+  assert.equal(result.candidates.filter(item => item.name === 'code-check').length, 2);
+  assert.equal(new Set(result.candidates.filter(item => item.name === 'code-check').map(item => item.logicalId)).size, 2);
+  assert.ok(result.candidates.every(item => item.runtimeEligible && item.contentHash.length === 64 && item.namespace));
+  assert.equal(result.skills.some(item => item.name === 'code-check'), false);
+  assert.ok(result.ambiguities.some(item => item.displayName === 'code-check' && item.logicalIds.length === 2));
+});
+
+test('resolver reports shared immutable content under every logical relationship without choosing one alphabetically', () => {
+  const root = temp();
+  createSkill(root, 'tool/checker', 'checker', 'Validate package identity across source namespaces and manifests.');
+  const home = join(temp(), 'shared-content-relationships');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(skill.id, home);
+  const registry = readRegistry(home);
+  registry.packageVersions.push(packageVersionFor(skill, { sourceType: 'npm', canonicalSource: 'npm:@alternate/checker', contentHash: skill.sha256, acquiredAt: '2026-12-05T00:00:00.000Z', verification: 'npm-integrity' }));
+  writeRegistry(registry, home);
+
+  const result = resolveSkills('Validate package identity across source namespaces and manifests.', { home });
+  const aliases = result.candidates.filter(item => item.contentId === skill.id);
+  assert.equal(new Set(aliases.map(item => item.logicalId)).size, 2);
+  assert.equal(result.skills.some(item => item.id === skill.id), false);
+  assert.ok(result.ambiguities.some(item => item.displayName === 'checker' && item.logicalIds.length === 2));
 });
 
 test('resolver never selects unrelated same-harness skills for provenance alone', () => {
@@ -2785,7 +2926,7 @@ test('gateway installation is idempotent and disconnect removes only its managed
   assert.equal(codexGatewayConnected(path), true);
   assert.equal(codexPromptHookConnected(hooksPath), true);
   assert.equal((readFileSync(path, 'utf8').match(/skill-manager:begin/g) ?? []).length, 1);
-  assert.match(readFileSync(path, 'utf8'), /skill_resolve first\. Treat its lexical ranking as a shortlist/);
+  assert.match(readFileSync(path, 'utf8'), /Discover candidates with skill_resolve first\. Its lexical ranking is a shortlist/);
   assert.match(readFileSync(path, 'utf8'), /skill_session_start/);
   assert.match(readFileSync(path, 'utf8'), /sessionId/);
   assert.doesNotMatch(readFileSync(path, 'utf8'), /memory_search/);
@@ -2909,7 +3050,7 @@ test('harness connect --all links the trusted gateway everywhere and is idempote
   assert.equal(firstResult.nativeLinks.links.length, 9);
   assert.equal(firstResult.nativeLinks.links.filter(link => link.state === 'linked').length, 7);
   assert.equal(firstResult.nativeLinks.links.filter(link => link.state === 'already-linked').length, 2);
-  assert.match(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8'), /skill_resolve first\. Treat its lexical ranking as a shortlist/);
+  assert.match(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8'), /Discover candidates with skill_resolve first\. Its lexical ranking is a shortlist/);
   assert.match(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8'), /skill_session_start/);
   assert.match(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8'), /skill_session_status/);
   assert.doesNotMatch(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8'), /memory_search/);
@@ -3035,7 +3176,7 @@ test('hook budget keeps dependency closure visible through bounded discovery ent
   assert.deepEqual(result?.delivered.map(item => item.mode), ['discovery', 'discovery']);
   assert.deepEqual(result?.delivered.map(item => item.id).sort(), skills.map(skill => skill.id).sort());
   assert.match(result?.context ?? '', /Trusted candidates:/);
-  assert.match(result?.context ?? '', /huge-workflow.*compact-workflow/s);
+  assert.match(result?.context ?? '', /compact-workflow.*huge-workflow/s);
 });
 
 test('prompt hook allows a skill to be loaded again later in the same session', () => {

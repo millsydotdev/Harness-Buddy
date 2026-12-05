@@ -1,25 +1,23 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
-import { resolveSkills } from './resolver.js';
-import { createAuthoredSkill, loadTrustedSkill, readTrustedSkillResource, trustedSkill } from './skills.js';
-import { dataHome, estimateTokens, readRegistry, recentSkillToolTraces, recordSkillToolTrace, registryRevision, searchIndex, skillToolTraceDetails } from './store.js';
+import { createAuthoredSkill } from './skills.js';
+import { dataHome, estimateTokens, readRegistry, recentSkillToolTraces, recordSkillToolTrace, skillToolTraceDetails } from './store.js';
 import { proposeMemory, searchMemories } from './memory.js';
 import { reviewSkill } from './review.js';
 import { diffPackageVersions } from './lifecycle.js';
-import { resolveDependencyPlan } from './dependency_service.js';
 import type { DependencyRoot } from './dependencies.js';
 import { installApprovedSkill, searchApprovedSources } from './approved_sources.js';
 import { evaluateAnswerChecks, evaluateResolver, validateAnswerChecks } from './evaluation.js';
 import { recordSkillFeedback } from './feedback.js';
-import { searchSkillBatch } from './routing.js';
 import { retrievalWorkflow } from './guidance.js';
 import { adminToolNames, availableToolNames, runtimeToolNames, tools, validateToolArguments } from './tool_catalog.js';
 import { harnessStatus } from './harness.js';
 import { capabilityStatus, searchCapabilities } from './capabilities.js';
 import { initializeProject, projectStatus } from './project.js';
-import { SkillSessions } from './skill_sessions.js';
+import { SkillSessions, type ReceiptDelivery } from './skill_sessions.js';
 import { BUILD_ID, PRODUCT_VERSION, REGISTRY_SCHEMA_VERSIONS, SOURCE_REGISTRY_SCHEMA_VERSIONS } from './product.js';
 import { compatibilityReport } from './compatibility.js';
+import { RetrievalError, SkillRetrievalService } from './retrieval_service.js';
 
 const legacyVersions = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const modernVersion = '2026-07-28';
@@ -46,6 +44,7 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
   const cancelled = new Set<string>();
   const tasks = new Set<Promise<void>>();
   const skillSessions = new SkillSessions();
+  const retrieval = new SkillRetrievalService(home, skillSessions);
   const maxInputBytes = 1024 * 1024;
   const maxConcurrentRequests = 32;
   let pending = Buffer.alloc(0);
@@ -170,8 +169,9 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
           const message = /^(?:skill_load|skill_load_v1|skill_read_resource)$/.test(toolName) && argumentError === 'arguments.sessionId is required'
             ? 'Start a skill receipt session before loading instructions or resources, then pass its sessionId.'
             : `Invalid tool arguments: ${argumentError}.`;
+          const detail = { schemaVersion: 1, error: { code: 'INVALID_ARGUMENTS', message } };
           recordToolCall(toolParams, message, false);
-          respond({ ...(modern ? { resultType: 'complete' } : {}), ...result(message), isError: true });
+          respond({ ...(modern ? { resultType: 'complete' } : {}), ...result(JSON.stringify(detail)), structuredContent: detail, isError: true });
           return;
         }
         if (toolName === 'skill_session_start') {
@@ -184,56 +184,30 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
           return;
         }
         if (toolName === 'skill_session_status') {
-          let output: string;
-          try {
-            const verified = new Map<string, ReturnType<typeof trustedSkill>>();
-            output = JSON.stringify(skillSessions.status(toolArgs.sessionId, typeof toolArgs.offset === 'number' ? toolArgs.offset : 0, typeof toolArgs.limit === 'number' ? toolArgs.limit : 20, read => {
-              try {
-                const key = `${read.skillId}\0${read.logicalId ?? ''}`;
-                const skill = verified.get(key) ?? trustedSkill(read.skillId, home, read.logicalId);
-                verified.set(key, skill);
-                if (read.kind === 'package') return createHash('sha256').update(JSON.stringify(loadTrustedSkill(read.skillId, home, read.logicalId))).digest('hex') === read.sha256 ? 'authorized' : 'identity-changed';
-                if (read.kind === 'instructions') return createHash('sha256').update(skill.content).digest('hex') === read.sha256 ? 'authorized' : 'identity-changed';
-                const metadata = skill.skill.files.find(file => file.path === read.path);
-                const allowed = loadTrustedSkill(read.skillId, home, read.logicalId).resourcePaths.includes(read.path ?? '');
-                return allowed && metadata?.sha256 === read.sha256 ? 'authorized' : 'revoked';
-              } catch (error) { return error instanceof Error && /integrity|changed|hash/i.test(error.message) ? 'identity-changed' : 'revoked'; }
-            }, registryRevision(home), pkg => {
-              try { return trustedSkill(pkg.contentId, home, pkg.logicalId).skill.sha256 === pkg.contentHash ? 'authorized' : 'identity-changed'; }
-              catch { return 'revoked'; }
-            }));
-          }
-          catch (error) {
-            const message = error instanceof Error ? error.message : 'Unknown skill session.';
-            recordToolCall(toolParams, message, false);
-            respond({ ...(modern ? { resultType: 'complete' } : {}), ...result(message), isError: true });
-            return;
-          }
+          const output = JSON.stringify(retrieval.status(toolArgs.sessionId, typeof toolArgs.offset === 'number' ? toolArgs.offset : 0, typeof toolArgs.limit === 'number' ? toolArgs.limit : 20, toolArgs.section === 'summary' || toolArgs.section === 'requirements' || toolArgs.section === 'edges' ? toolArgs.section : 'reads'));
+          recordToolCall(toolParams, output, true);
+          respond({ ...(modern ? { resultType: 'complete' } : {}), ...result(output), isError: false });
+          return;
+        }
+        if (toolName === 'dependency_resolve') {
+          const output = JSON.stringify(retrieval.resolveDependencies(Array.isArray(toolArgs.roots) ? toolArgs.roots as DependencyRoot[] : [], typeof toolArgs.continuationId === 'string' ? toolArgs.continuationId : undefined, typeof toolArgs.packageOffset === 'number' ? toolArgs.packageOffset : 0, typeof toolArgs.edgeOffset === 'number' ? toolArgs.edgeOffset : 0));
+          if (estimateTokens(output) > toolBudget) throw new RetrievalError('RESPONSE_BUDGET_EXCEEDED', 'Dependency plan page exceeds the per-call response budget.');
           recordToolCall(toolParams, output, true);
           respond({ ...(modern ? { resultType: 'complete' } : {}), ...result(output), isError: false });
           return;
         }
         if (toolName === 'skill_session_require') {
-          try {
-            const plan = resolveDependencyPlan(toolArgs.roots as DependencyRoot[], home, { maxInstructionTokens: 20_000 });
-            const requirements = plan.status === 'resolved' ? skillSessions.registerRequirements(toolArgs.sessionId, plan) : { registered: false, reason: plan.reason?.reason ?? plan.conflicts[0]?.kind ?? plan.status };
-            const output = JSON.stringify({ plan, requirements });
-            recordToolCall(toolParams, output, plan.status === 'resolved');
-            respond({ ...(modern ? { resultType: 'complete' } : {}), ...result(output), isError: plan.status !== 'resolved' });
-          } catch (error) {
-            const message = error instanceof Error ? error.message : 'Unable to register receipt requirements.';
-            recordToolCall(toolParams, message, false);
-            respond({ ...(modern ? { resultType: 'complete' } : {}), ...result(message), isError: true });
-          }
+          const value = retrieval.require(toolArgs.sessionId, Array.isArray(toolArgs.roots) ? toolArgs.roots as DependencyRoot[] : undefined, toolBudget, typeof toolArgs.continuationId === 'string' ? toolArgs.continuationId : undefined, typeof toolArgs.packageOffset === 'number' ? toolArgs.packageOffset : 0, typeof toolArgs.edgeOffset === 'number' ? toolArgs.edgeOffset : 0);
+          const output = JSON.stringify(value);
+          if (estimateTokens(output) > toolBudget) throw new RetrievalError('RESPONSE_BUDGET_EXCEEDED', 'Requirement plan page exceeds the per-call response budget.');
+          recordToolCall(toolParams, output, value.plan.status === 'resolved');
+          respond({ ...(modern ? { resultType: 'complete' } : {}), ...result(output), isError: value.plan.status !== 'resolved' });
           return;
         }
         if (toolName === 'skill_session_close') {
-          let output: string;
-          let failed = false;
-          try { output = JSON.stringify(skillSessions.close(toolArgs.sessionId)); }
-          catch (error) { output = error instanceof Error ? error.message : 'Unable to close skill receipt session.'; failed = true; }
-          recordToolCall(toolParams, output, !failed);
-          respond({ ...(modern ? { resultType: 'complete' } : {}), ...result(output), isError: failed });
+          const output = JSON.stringify(retrieval.close(toolArgs.sessionId));
+          recordToolCall(toolParams, output, true);
+          respond({ ...(modern ? { resultType: 'complete' } : {}), ...result(output), isError: false });
           return;
         }
         if (['skill_load', 'skill_load_v1', 'skill_read_resource'].includes(toolName)) {
@@ -247,7 +221,7 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
         }
         const worker = new Worker(new URL(import.meta.url), { workerData: { skillManagerMcpTool: true, params: request.params ?? {}, home, runId: traceRunId, harness, mode } });
         active.set(requestKey, worker);
-        const toolResult = await new Promise<{ content: { type: 'text'; text: string }[]; isError?: boolean }>((resolveResult, reject) => {
+        const toolResult = await new Promise<{ content: { type: 'text'; text: string }[]; isError?: boolean; delivery?: ReceiptDelivery }>((resolveResult, reject) => {
           worker.once('message', resolveResult);
           worker.once('error', reject);
           worker.once('exit', code => reject(new Error(`MCP tool worker exited before returning a result (code ${code}).`)));
@@ -265,7 +239,7 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
           recordToolCall(request.params ?? {}, output, false);
           respond({ ...(modern ? { resultType: 'complete' } : {}), content: [{ type: 'text', text: `Tool output exceeds the ${toolBudget}-token per-call context budget.` }], isError: true });
         } else {
-          if (toolResult.isError !== true && ['skill_load', 'skill_load_v1', 'skill_read_resource'].includes(toolName)) skillSessions.record(toolArgs.sessionId as string, toolName, toolArgs, output);
+          if (toolResult.isError !== true && toolResult.delivery) retrieval.recordDelivery(toolArgs.sessionId, toolArgs, toolResult.delivery);
           recordToolCall(request.params ?? {}, output, toolResult.isError !== true);
           respond({ ...(modern ? { resultType: 'complete' } : {}), ...toolResult, isError: toolResult.isError ?? false });
         }
@@ -273,49 +247,46 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
       else process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: request.id, error: { code: -32601, message: 'Method not found.' } })}\n`);
     } catch (error) {
       if (cancelled.delete(requestKey)) return;
-      if (request.method === 'tools/call') recordToolCall(request.params ?? {}, '', false);
+      if (request.method === 'tools/call') {
+        const code = error instanceof RetrievalError ? error.code : 'CAPABILITY_UNAVAILABLE';
+        const rawMessage = error instanceof RetrievalError ? error.message : 'Skill retrieval failed; recheck the exact package, session, and local registry state.';
+        const message = rawMessage.replaceAll(home, '<private-data-home>');
+        const detail = { schemaVersion: 1, error: { code, message } };
+        recordToolCall(request.params ?? {}, message, false);
+        if (hasId) {
+          const metadata = request.params?._meta as Record<string, unknown> | undefined;
+          const modern = metadata?.['io.modelcontextprotocol/protocolVersion'] === modernVersion;
+          process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { ...(modern ? { resultType: 'complete' } : {}), ...result(JSON.stringify(detail)), structuredContent: detail, isError: true } })}\n`);
+        }
+        return;
+      }
       if (hasId) process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: request.id, error: { code: -32603, message: error instanceof Error ? error.message : 'Internal error.' } })}\n`);
     }
   }
 }
 
-async function callTool(params: Record<string, unknown>, home: string, runId: string, harness: string, mode: 'runtime' | 'admin'): Promise<{ content: { type: 'text'; text: string }[]; isError?: boolean; structuredContent?: Record<string, unknown> }> {
+async function callTool(params: Record<string, unknown>, home: string, runId: string, harness: string, mode: 'runtime' | 'admin'): Promise<{ content: { type: 'text'; text: string }[]; isError?: boolean; structuredContent?: Record<string, unknown>; delivery?: ReceiptDelivery }> {
   const args = typeof params.arguments === 'object' && params.arguments !== null ? params.arguments as Record<string, unknown> : {};
+  const retrieval = new SkillRetrievalService(home);
   try {
     if (mode === 'runtime' && (typeof params.name !== 'string' || !runtimeTools.has(params.name))) return { ...result('Tool is unavailable in runtime mode.'), isError: true };
     if (params.name === 'skill_search') {
-      if (typeof args.query === 'string' && args.queries === undefined) return result(JSON.stringify(searchIndex(args.query, 20, home, true)));
-      if (args.query === undefined && Array.isArray(args.queries)) return result(JSON.stringify({ results: searchSkillBatch(args.queries, home) }));
+      if (typeof args.query === 'string' && args.queries === undefined) return result(JSON.stringify(retrieval.search(args.query, 20)));
+      if (args.query === undefined && Array.isArray(args.queries)) return result(JSON.stringify(retrieval.searchBatch(args.queries)));
       throw new Error('Provide either one query or a batch of focused queries.');
     }
-    if (params.name === 'skill_resolve' && typeof args.query === 'string') return result(JSON.stringify(resolveSkills(args.query, { budget: 6000, maxCandidates: 5, home })));
-    if (params.name === 'dependency_resolve') {
-      if (!Array.isArray(args.roots) || args.roots.length < 1 || args.roots.length > 32) throw new Error('Dependency resolution requires between 1 and 32 roots.');
-      const roots: DependencyRoot[] = args.roots.map(value => {
-        if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Each dependency root must be a package selector.');
-        const root = value as Record<string, unknown>;
-        if (typeof root.logicalId === 'string' && /^pkg--[a-f0-9]{32}$/.test(root.logicalId) && Object.keys(root).every(key => ['logicalId', 'contentId', 'range'].includes(key)) && (root.contentId === undefined || typeof root.contentId === 'string') && (root.range === undefined || typeof root.range === 'string')) return { logicalId: root.logicalId, ...(typeof root.contentId === 'string' ? { contentId: root.contentId } : {}), ...(typeof root.range === 'string' ? { range: root.range } : {}) };
-        if (typeof root.contentId === 'string' && Object.keys(root).length === 1) return { contentId: root.contentId };
-        throw new Error('Each dependency root must contain a valid logicalId or exact contentId.');
-      });
-      return result(JSON.stringify(resolveDependencyPlan(roots, home)));
+    if (params.name === 'skill_resolve' && typeof args.query === 'string') return result(JSON.stringify(retrieval.resolve(args.query, 6000)));
+    if (params.name === 'skill_load' && typeof args.id === 'string') {
+      const value = retrieval.readInstructions(args.id, typeof args.logicalId === 'string' ? args.logicalId : undefined);
+      return delivered(value.text, value.delivery);
     }
-    if (params.name === 'skill_load' && typeof args.id === 'string') return bounded(trustedSkill(args.id, home, typeof args.logicalId === 'string' ? args.logicalId : undefined).content);
     if (params.name === 'skill_load_v1' && typeof args.id === 'string') {
-      const packageText = JSON.stringify(loadTrustedSkill(args.id, home, typeof args.logicalId === 'string' ? args.logicalId : undefined));
-      if (args.offset === undefined) {
-        try { return bounded(packageText); } catch { /* Return bounded sequential pages for large trusted packages. */ }
-      }
-      if (args.offset !== undefined && (!Number.isSafeInteger(args.offset) || (args.offset as number) < 0)) throw new Error('Skill package offset must be a non-negative integer.');
-      return result(skillPackagePage(args.id, packageText, args.offset as number | undefined));
+      const value = retrieval.load(args.id, typeof args.logicalId === 'string' ? args.logicalId : undefined, typeof args.offset === 'number' ? args.offset : undefined, toolBudget);
+      return delivered(value.text, value.delivery);
     }
     if (params.name === 'skill_read_resource' && typeof args.id === 'string' && typeof args.path === 'string') {
-      const resource = readTrustedSkillResource(args.id, args.path, home, typeof args.logicalId === 'string' ? args.logicalId : undefined);
-      if (args.offset === undefined) {
-        try { return bounded(resource); } catch { /* Return bounded sequential pages for large permitted resources. */ }
-      }
-      if (args.offset !== undefined && (!Number.isSafeInteger(args.offset) || (args.offset as number) < 0)) throw new Error('Resource offset must be a non-negative integer.');
-      return result(textPage(resource, { formatVersion: 1, id: args.id, path: args.path }, 'resourceSha256', args.offset as number | undefined));
+      const value = retrieval.readResource(args.id, args.path, typeof args.logicalId === 'string' ? args.logicalId : undefined, typeof args.offset === 'number' ? args.offset : undefined, toolBudget);
+      return delivered(value.text, value.delivery);
     }
     if (params.name === 'skill_create' && typeof args.name === 'string' && typeof args.description === 'string' && typeof args.instructions === 'string') return result(JSON.stringify(createAuthoredSkill(args.name, args.description, args.instructions, home, args.resources)));
     if (params.name === 'skill_review' && typeof args.id === 'string') return result(JSON.stringify(reviewSkill(args.id, home)));
@@ -373,43 +344,16 @@ async function callTool(params: Record<string, unknown>, home: string, runId: st
     }
     throw new Error('Unknown tool or invalid arguments.');
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'Tool call failed.';
-    const code = /Unsupported.*(?:version|schema)/i.test(message) ? 'UNSUPPORTED_SCHEMA'
-      : /recovery|transaction is pending/i.test(message) ? 'RECOVERY_REQUIRED'
-      : /[Pp]ermission denied|EACCES/.test(message) ? 'PERMISSION_DENIED'
-      : /changed during|stale/i.test(message) ? 'STALE_PLAN'
-      : /conflict|already exists/i.test(message) ? 'CONFLICT'
-      : /incomplete|budget reached|limit reached/i.test(message) ? 'INCOMPLETE'
-      : /unsupported feature/i.test(message) ? 'UNSUPPORTED_FEATURE' : 'OPERATION_FAILED';
-    const detail = { schemaVersion: 1, error: { code, message, ...(code === 'UNSUPPORTED_SCHEMA' ? { remediation: 'Upgrade Skill-Manager to a version that supports the stored schema; stored data was not changed.' } : {}) } };
+    const rawMessage = error instanceof Error ? error.message : 'Tool call failed.';
+    const message = rawMessage.replaceAll(home, '<private-data-home>');
+    const code = error instanceof RetrievalError ? error.code : 'CAPABILITY_UNAVAILABLE';
+    const detail = { schemaVersion: 1, error: { code, message } };
     return { ...result(JSON.stringify(detail)), structuredContent: detail, isError: true };
   }
 }
 
 function result(text: string): { content: { type: 'text'; text: string }[] } { return { content: [{ type: 'text', text }] }; }
-function skillPackagePage(id: string, packageText: string, offset = 0): string {
-  return textPage(packageText, { formatVersion: 1, id }, 'packageSha256', offset);
-}
-function textPage(text: string, metadata: Record<string, unknown>, checksumField: string, offset = 0): string {
-  if (!Number.isSafeInteger(offset) || offset < 0 || offset >= text.length) throw new Error('Text offset is outside the content.');
-  if (offset > 0 && /[\uD800-\uDBFF]/.test(text[offset - 1]!) && /[\uDC00-\uDFFF]/.test(text[offset]!)) throw new Error('Text offset splits a Unicode character.');
-  const checksum = createHash('sha256').update(text).digest('hex');
-  const page = (end: number): string => JSON.stringify({ ...metadata, [checksumField]: checksum, offset, totalCharacters: text.length, chunk: text.slice(offset, end), nextOffset: end < text.length ? end : null, complete: end === text.length });
-  let low = offset + 1;
-  let high = text.length;
-  let best = '';
-  while (low <= high) {
-    let end = Math.floor((low + high) / 2);
-    if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1]!) && /[\uDC00-\uDFFF]/.test(text[end]!)) end--;
-    if (end < low) { low++; continue; }
-    if (end <= offset) { low = offset + 2; continue; }
-    const candidate = page(end);
-    if (estimateTokens(candidate) <= toolBudget) { best = candidate; low = end + 1; }
-    else high = end - 1;
-  }
-  if (!best) throw new Error('Could not fit a skill package page within the tool context budget.');
-  return best;
-}
+function delivered(text: string, delivery: ReceiptDelivery): ReturnType<typeof result> & { delivery: ReceiptDelivery } { return { ...result(text), delivery }; }
 function bounded(text: string): ReturnType<typeof result> {
   if (Math.ceil(Buffer.byteLength(text, 'utf8') / 4) > toolBudget) throw new Error(`Tool output exceeds the ${toolBudget}-token per-call context budget.`);
   return result(text);
