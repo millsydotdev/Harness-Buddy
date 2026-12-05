@@ -74,6 +74,15 @@ test('interactive summaries respect a narrow terminal and NO_COLOR', t => {
     const plan = JSON.parse(preview.stdout);
     const apply = spawnSync(process.execPath, [cli, 'setup', '--guided', '--library', library, '--apply', '--plan-id', plan.planId], { encoding: 'utf8', env });
     assert.equal(apply.status, 0, apply.stderr);
+    const namedShow = spawnSync(process.execPath, [cli, 'packages', 'show', 'portable-table', '--json'], { encoding: 'utf8', env });
+    assert.equal(namedShow.status, 0, namedShow.stderr);
+    const shown = JSON.parse(namedShow.stdout);
+    assert.equal(shown.name, 'portable-table');
+    const namedVersions = spawnSync(process.execPath, [cli, 'packages', 'versions', 'portable-table', '--json'], { encoding: 'utf8', env });
+    assert.equal(namedVersions.status, 0, namedVersions.stderr);
+    const exactMutation = spawnSync(process.execPath, [cli, 'packages', 'select', 'portable-table', shown.versions[0].contentId, '--dry-run', '--json'], { encoding: 'utf8', env });
+    assert.notEqual(exactMutation.status, 0);
+    assert.match(JSON.parse(exactMutation.stdout).error.message, /logical ID|Unknown|Invalid package lifecycle/);
     const script = [
       'import errno, fcntl, os, pty, struct, sys, termios',
       'pid, master = pty.fork()',
@@ -134,6 +143,124 @@ test('guided setup apply rejects a stale preview', () => {
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+test('guided project setup preserves other instructions, is idempotent, and rejects a stale file', () => {
+  const { home, runWithEnv } = fixture();
+  try {
+    const project = join(home, 'selected-project');
+    mkdirSync(project);
+    const agents = join(project, 'AGENTS.md');
+    const original = '# Owner instructions\n\nKeep this paragraph.\n';
+    writeFileSync(agents, original);
+    const env = { HOME: home };
+    const preview = runWithEnv(env, 'setup', '--guided', '--project', project);
+    const plan = JSON.parse(preview.stdout);
+    assert.equal(preview.status, 0, preview.stderr);
+    assert.equal(plan.project.root, project);
+    assert.equal(plan.project.action, 'update');
+    assert.equal(readFileSync(agents, 'utf8'), original);
+    const apply = runWithEnv(env, 'setup', '--guided', '--project', project, '--apply', '--plan-id', plan.planId);
+    assert.equal(apply.status, 0, apply.stderr);
+    const configured = readFileSync(agents, 'utf8');
+    assert.ok(configured.startsWith(original));
+    assert.equal(configured.split('<!-- skill-manager:begin -->').length - 1, 1);
+    const repeatPreview = JSON.parse(runWithEnv(env, 'setup', '--guided', '--project', project).stdout);
+    assert.equal(repeatPreview.project.action, 'unchanged');
+    const repeatApply = JSON.parse(runWithEnv(env, 'setup', '--guided', '--project', project, '--apply', '--plan-id', repeatPreview.planId).stdout);
+    assert.equal(repeatApply.applied, true);
+    assert.equal(readFileSync(agents, 'utf8'), configured);
+    const stalePreview = JSON.parse(runWithEnv(env, 'setup', '--guided', '--project', project).stdout);
+    writeFileSync(agents, `${configured}\nExternal edit.\n`);
+    const staleApply = runWithEnv(env, 'setup', '--guided', '--project', project, '--apply', '--plan-id', stalePreview.planId);
+    assert.notEqual(staleApply.status, 0);
+    assert.match(staleApply.stderr, /stale|does not match/i);
+    assert.match(readFileSync(agents, 'utf8'), /External edit/);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('guided project setup fails closed before touching the library when AGENTS.md is unavailable', () => {
+  const { home, runWithEnv } = fixture();
+  try {
+    const project = join(home, 'unavailable-project');
+    mkdirSync(join(project, 'AGENTS.md'), { recursive: true });
+    const result = runWithEnv({ HOME: home }, 'setup', '--guided', '--project', project, '--json');
+    assert.notEqual(result.status, 0);
+    assert.match(JSON.parse(result.stdout).error.message, /regular file/);
+    assert.equal(existsSync(join(home, 'registry.json')), false);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('guided setup reports a Codex MCP failure after completed steps and supports a fresh safe retry', () => {
+  if (process.platform === 'win32') return;
+  const { home, runWithEnv } = fixture();
+  try {
+    const bin = join(home, 'fault-bin');
+    const codexHome = join(home, 'fault-codex');
+    mkdirSync(bin);
+    mkdirSync(codexHome);
+    const fakeCodex = join(bin, 'codex');
+    writeFileSync(fakeCodex, '#!/bin/sh\nif [ "$1 $2" = "mcp list" ]; then printf "[]"; exit 0; fi\nif [ "$1 $2" = "mcp add" ]; then exit 73; fi\nexit 0\n');
+    chmodSync(fakeCodex, 0o755);
+    const env = { HOME: home, CODEX_HOME: codexHome, PATH: bin };
+    const preview = JSON.parse(runWithEnv(env, 'setup', '--guided', '--harness', 'codex').stdout);
+    const first = runWithEnv(env, 'setup', '--guided', '--harness', 'codex', '--apply', '--plan-id', preview.planId);
+    assert.equal(first.status, 1, `${first.stdout}\n${first.stderr}`);
+    const failure = JSON.parse(first.stdout);
+    assert.deepEqual(failure.completed, ['initialize data home', 'connect Codex gateway']);
+    assert.deepEqual(failure.incomplete, ['configure Codex MCP']);
+    assert.equal(failure.failedOperation, 'configure Codex MCP');
+    assert.equal(failure.trustChanges, 0);
+    assert.equal(existsSync(join(codexHome, 'AGENTS.md')), true);
+    assert.equal(existsSync(join(home, 'AGENTS.md')), false, 'unselected project config should remain untouched');
+    writeFileSync(fakeCodex, '#!/bin/sh\nif [ "$1 $2" = "mcp list" ]; then printf "[]"; exit 0; fi\nexit 0\n');
+    const retryPlan = JSON.parse(runWithEnv(env, 'setup', '--guided', '--harness', 'codex').stdout);
+    const retry = runWithEnv(env, 'setup', '--guided', '--harness', 'codex', '--apply', '--plan-id', retryPlan.planId);
+    assert.equal(retry.status, 0, retry.stderr);
+    const result = JSON.parse(retry.stdout);
+    assert.equal(result.applied, true);
+    assert.deepEqual(result.completed, ['initialize data home', 'connect Codex gateway', 'configure Codex MCP']);
+    assert.equal(result.trustChanges, 0);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('doctor integration diagnostics expose only the Skill-Manager Codex MCP stanza', () => {
+  const { home, runWithEnv } = fixture();
+  try {
+    const codexHome = join(home, 'diagnostic-codex');
+    mkdirSync(codexHome);
+    writeFileSync(join(codexHome, 'config.toml'), '[mcp_servers.other]\ncommand = "private-tool"\n\n[mcp_servers.skill-manager]\ncommand = "/opt/skill-manager"\nargs = ["mcp", "serve", "--token", "do-not-show"]\n\n[mcp_servers.skill-manager.env]\nAPI_KEY = "do-not-show-either"\n');
+    const result = runWithEnv({ CODEX_HOME: codexHome }, 'doctor', '--skill-manager-mcp', '--json');
+    assert.equal(result.status, 0, result.stderr);
+    const report = JSON.parse(result.stdout);
+    assert.deepEqual(report.skillManagerMcp.args, ['mcp', 'serve', '[redacted]', '[redacted]']);
+    assert.equal(report.skillManagerMcp.command, '/opt/skill-manager');
+    assert.doesNotMatch(result.stdout, /private-tool|do-not-show|API_KEY/);
+    assert.match(report.liveConnectivity, /not checked/);
+    assert.equal('integrations' in report, false);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('ambiguous package display names list exact logical and content identities', () => {
+  const { home, run } = fixture();
+  try {
+    const first = join(home, 'first-library');
+    const second = join(home, 'second-library');
+    for (const [root, instructions] of [[first, 'One.'], [second, 'Two.']] as const) {
+      mkdirSync(join(root, 'same-label'), { recursive: true });
+      writeFileSync(join(root, 'same-label', 'SKILL.md'), `---\nname: same-label\ndescription: Same display name fixture.\n---\n\n${instructions}\n`);
+    }
+    const preview = run('setup', '--guided', '--library', first, '--library', second);
+    const plan = JSON.parse(preview.stdout);
+    const apply = run('setup', '--guided', '--library', first, '--library', second, '--apply', '--plan-id', plan.planId);
+    assert.equal(apply.status, 0, apply.stderr);
+    const show = run('packages', 'show', 'same-label', '--json');
+    assert.notEqual(show.status, 0);
+    const error = JSON.parse(show.stdout).error.message;
+    assert.match(error, /Display name is ambiguous/);
+    assert.equal((error.match(/pkg--[a-f0-9]{32}/g) ?? []).length, 2);
+    assert.equal((error.match(/\([a-z0-9-]+--[a-f0-9]{16}\)/g) ?? []).length, 2);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
 test('guided setup configures only an explicitly selected harness in isolated state', () => {
   const { home, runWithEnv } = fixture();
   try {
@@ -151,11 +278,17 @@ test('guided setup configures only an explicitly selected harness in isolated st
     const plan = JSON.parse(preview.stdout);
     assert.deepEqual(plan.harnesses, ['codex']);
     assert.equal(existsSync(join(codexHome, 'AGENTS.md')), false);
-    const apply = runWithEnv(environment, 'setup', '--guided', '--harness', 'codex', '--apply', '--plan-id', plan.planId);
+    writeFileSync(join(codexHome, 'config.toml'), 'theme = "updated by owner"\n');
+    const stale = runWithEnv(environment, 'setup', '--guided', '--harness', 'codex', '--apply', '--plan-id', plan.planId);
+    assert.notEqual(stale.status, 0);
+    assert.match(stale.stderr, /stale|does not match/i);
+    assert.equal(readFileSync(join(codexHome, 'config.toml'), 'utf8'), 'theme = "updated by owner"\n');
+    const freshPlan = JSON.parse(runWithEnv(environment, 'setup', '--guided', '--harness', 'codex').stdout);
+    const apply = runWithEnv(environment, 'setup', '--guided', '--harness', 'codex', '--apply', '--plan-id', freshPlan.planId);
     assert.equal(apply.status, 0, apply.stderr);
     assert.equal(JSON.parse(apply.stdout).applied, true);
     assert.equal(existsSync(join(codexHome, 'AGENTS.md')), true);
     assert.equal(existsSync(join(codexHome, 'hooks.json')), true);
-    assert.equal(readFileSync(join(codexHome, 'config.toml'), 'utf8'), 'theme = "dark"\n');
+    assert.equal(readFileSync(join(codexHome, 'config.toml'), 'utf8'), 'theme = "updated by owner"\n');
   } finally { rmSync(home, { recursive: true, force: true }); }
 });

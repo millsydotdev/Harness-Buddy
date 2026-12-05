@@ -1,5 +1,5 @@
 #!/usr/bin/env -S node --disable-warning=ExperimentalWarning
-import { accessSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { accessSync, closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, readSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -95,6 +95,7 @@ Getting started
   init [--dry-run]                                            Legacy broad initialization
   status | doctor | compatibility                             Inspect local installation
   doctor --installations                                     Show selected CLI and PATH duplicates
+  doctor --skill-manager-mcp                                 Inspect only the configured Codex Skill-Manager MCP stanza
 
 Library and discovery
   scan [--no-report] | import --all | search <query> | resolve <task>
@@ -223,6 +224,56 @@ function setupFileFingerprint(path: string, maximumBytes = 2 * 1024 * 1024): str
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'missing';
     throw error;
+  }
+}
+
+function skillManagerMcpConfiguration(): { path: string; present: boolean; state: 'configured' | 'not-configured' | 'unreadable'; command?: string; args?: string[] } {
+  const configPath = join(codexHome(), 'config.toml');
+  const path = process.env.CODEX_HOME ? 'CODEX_HOME/config.toml' : '~/.codex/config.toml';
+  try {
+    const initial = lstatSync(configPath);
+    if (!initial.isFile() || initial.isSymbolicLink() || initial.size > 2 * 1024 * 1024) return { path, present: true, state: 'unreadable' };
+    const fd = openSync(configPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    let text: string;
+    try {
+      const opened = fstatSync(fd);
+      if (!opened.isFile() || opened.size > 2 * 1024 * 1024 || opened.dev !== initial.dev || opened.ino !== initial.ino) return { path, present: true, state: 'unreadable' };
+      const bytes = Buffer.alloc(opened.size);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
+        if (count === 0) return { path, present: true, state: 'unreadable' };
+        offset += count;
+      }
+      const current = lstatSync(configPath);
+      if (!current.isFile() || current.isSymbolicLink() || current.dev !== opened.dev || current.ino !== opened.ino) return { path, present: true, state: 'unreadable' };
+      text = bytes.toString('utf8');
+    } finally { closeSync(fd); }
+    const lines = text.split(/\r?\n/);
+    let selected = false;
+    let found = false;
+    let command: string | undefined;
+    let args: string[] | undefined;
+    for (const line of lines) {
+      const section = line.match(/^\s*\[([^\]]+)\]\s*(?:#.*)?$/);
+      if (section) {
+        selected = section[1] === 'mcp_servers.skill-manager' || section[1] === 'mcp_servers."skill-manager"';
+        found ||= selected;
+        continue;
+      }
+      if (!selected) continue;
+      const value = line.match(/^\s*(command|args)\s*=\s*(.*?)\s*(?:#.*)?$/);
+      if (!value) continue;
+      try {
+        if (value[1] === 'command') { const parsed: unknown = JSON.parse(value[2]!); if (typeof parsed === 'string') command = parsed; }
+        else { const parsed: unknown = JSON.parse(value[2]!); if (Array.isArray(parsed) && parsed.every(item => typeof item === 'string')) args = parsed; }
+      } catch { /* Report only the values we can safely parse. */ }
+    }
+    const safeArgs = args?.map((value, index) => /(?:token|secret|credential|password|api[_-]?key)/i.test(value) || /(?:token|secret|credential|password|api[_-]?key)/i.test(args[index - 1] ?? '') ? '[redacted]' : value);
+    return { path, present: true, state: found ? 'configured' : 'not-configured', ...(command === undefined ? {} : { command }), ...(safeArgs === undefined ? {} : { args: safeArgs }) };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { path, present: false, state: 'not-configured' };
+    return { path, present: true, state: 'unreadable' };
   }
 }
 
@@ -400,14 +451,20 @@ async function main(): Promise<void> {
         const result = page(packageLifecycleHistory(identity, home), rest, 100, 100);
         output({ logicalId: identity, events: result.items, total: result.total, offset: result.offset, limit: result.limit, nextOffset: result.nextOffset, truncated: result.truncated }); return;
       }
-      const rows = metadata.filter(item => item.logicalId === identity);
+      let selectedIdentity = identity;
+      let rows = metadata.filter(item => item.logicalId === identity);
       if (!rows.length) {
-        const alternatives = [...new Set(metadata.filter(item => item.name === identity).map(item => item.logicalId))].sort();
-        throw new Error(alternatives.length ? `Display name is ambiguous; use a logical ID: ${alternatives.join(', ')}` : `Unknown logical package ID: ${identity}`);
+        const alternatives = [...new Map(metadata.filter(item => item.name === identity).map(item => [item.logicalId, item.contentId])).entries()].sort(([a], [b]) => a.localeCompare(b));
+        if (alternatives.length === 1 && ['show', 'versions'].includes(action ?? '')) {
+          selectedIdentity = alternatives[0]![0];
+          rows = metadata.filter(item => item.logicalId === selectedIdentity);
+        } else if (alternatives.length) {
+          throw new Error(`Display name is ${alternatives.length > 1 ? 'ambiguous' : 'not an exact mutation identity'}; use an exact logical ID: ${alternatives.map(([logicalId, contentId]) => `${logicalId} (${contentId})`).join(', ')}`);
+        } else throw new Error(`Unknown logical package ID or display name: ${identity}`);
       }
       if (action !== 'show' && action !== 'versions') throw new Error('Usage: skill-manager packages list|show|versions|status|history|provenance|diff|select|deselect|pin|unpin|archive|unarchive|uninstall|rollback');
-      const result = page(rows.map(item => ({ version: item.version, contentId: item.contentId, contentHash: item.contentHash, sourceRevision: item.sourceRevision, runtimeTrust: registry.skills.find(skill => skill.id === item.contentId)?.runtimeTrust ?? 'unknown', selected: registry.packageLifecycle?.packages[identity]?.selectedContentId === item.contentId, pinned: registry.packageLifecycle?.packages[identity]?.pinnedContentId === item.contentId, archived: registry.packageLifecycle?.packages[identity]?.archivedContentIds.includes(item.contentId) ?? false })), rest, 100, 100);
-      output(action === 'versions' ? { logicalId: rows[0]!.logicalId, versions: result.items, total: result.total, offset: result.offset, limit: result.limit, nextOffset: result.nextOffset, truncated: result.truncated } : action === 'show' ? { logicalId: rows[0]!.logicalId, name: rows[0]!.name, namespace: rows[0]!.namespace, publisherDeclared: rows[0]!.publisherDeclared, selectionMode: registry.packageLifecycle?.packages[identity]?.selectionManaged ? 'explicit' : 'legacy-compatible', versions: result.items, total: result.total, offset: result.offset, limit: result.limit, nextOffset: result.nextOffset, truncated: result.truncated } : (() => { throw new Error('Usage: skill-manager packages list|show|versions|status|history|provenance|diff|select|deselect|pin|unpin|archive|unarchive|uninstall|rollback'); })()); return;
+      const result = page(rows.map(item => ({ version: item.version, contentId: item.contentId, contentHash: item.contentHash, sourceRevision: item.sourceRevision, runtimeTrust: registry.skills.find(skill => skill.id === item.contentId)?.runtimeTrust ?? 'unknown', selected: registry.packageLifecycle?.packages[selectedIdentity]?.selectedContentId === item.contentId, pinned: registry.packageLifecycle?.packages[selectedIdentity]?.pinnedContentId === item.contentId, archived: registry.packageLifecycle?.packages[selectedIdentity]?.archivedContentIds.includes(item.contentId) ?? false })), rest, 100, 100);
+      output(action === 'versions' ? { logicalId: rows[0]!.logicalId, versions: result.items, total: result.total, offset: result.offset, limit: result.limit, nextOffset: result.nextOffset, truncated: result.truncated } : action === 'show' ? { logicalId: rows[0]!.logicalId, name: rows[0]!.name, namespace: rows[0]!.namespace, publisherDeclared: rows[0]!.publisherDeclared, selectionMode: registry.packageLifecycle?.packages[selectedIdentity]?.selectionManaged ? 'explicit' : 'legacy-compatible', versions: result.items, total: result.total, offset: result.offset, limit: result.limit, nextOffset: result.nextOffset, truncated: result.truncated } : (() => { throw new Error('Usage: skill-manager packages list|show|versions|status|history|provenance|diff|select|deselect|pin|unpin|archive|unarchive|uninstall|rollback'); })()); return;
     }
     case 'sources': {
       const [action, source, candidate] = rest;
@@ -845,6 +902,7 @@ async function main(): Promise<void> {
         compatibility,
         findings,
         ...(rest.includes('--installations') ? { installations: installationDiagnostics() } : {}),
+        ...(rest.includes('--skill-manager-mcp') ? { skillManagerMcp: skillManagerMcpConfiguration(), liveConnectivity: 'not checked; configuration presence is not a running-server check' } : {}),
         ...(rest.includes('--integrations') ? { integrations: (() => {
           const sdk = createRequire(import.meta.url);
           let sdkAvailable = false;
