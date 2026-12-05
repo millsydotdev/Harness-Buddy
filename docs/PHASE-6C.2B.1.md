@@ -20,7 +20,7 @@ The source-state lock is a SQLite transaction lock, not a lock held across netwo
 ## Follow-on acceptance coverage and remaining blockers
 
 - Candidate-diff tests for restart, candidate change, binary resources, classification changes, path privacy, and zero registry/trust/activation mutation.
-- Same-location concurrent registration and the full combination matrix remain incomplete; Phase 6C.2B.2 now covers competing relocations, relocation versus destination registration, and repeated independent additions with child processes.
+- Phase 6C.2B.2 covers five repeated rounds of independent and same-location concurrent additions, competing relocations, relocation versus destination registration, and the required focused crash/recovery matrix. Broader OS-specific filesystem failure combinations remain future validation.
 - Plan expiration, storage-limit boundary, corruption, and every staging interruption need expanded process-level fixtures.
 - npm malformed URL, redirect, size-limit, and same-version conflict permutations need broader isolated tests. Live network is not used in tests.
 - Source candidate diff still needs dedicated binary/executable-classification/resource-change fixtures.

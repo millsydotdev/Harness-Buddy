@@ -19,7 +19,7 @@ This is the quality gate for Skill-Manager's wider product goal. It records evid
 
 ## Release blockers
 
-A production-quality release still requires: completed upstream lifecycle process-race and interruption matrices; deterministic dependency and compatibility resolution; independent core distribution with optional harness adapters; declared and tested OS/Node support; reproducible large-library benchmarks; practical user workflows and live harness compatibility evidence; and a documented publisher-authenticity decision. Current synthetic tests, protocol smoke checks, and hosted CI are separate evidence classes. No live harness or user study is claimed here.
+A production-quality release still requires: broader OS-specific upstream filesystem failure combinations; deterministic dependency and compatibility resolution; independent core distribution with optional harness adapters; declared and tested OS/Node support; reproducible large-library benchmarks; practical user workflows and live harness compatibility evidence; and a documented publisher-authenticity decision. The required focused Phase 6C.2B source race/recovery gate is accepted on synthetic fixtures. Current synthetic tests, protocol smoke checks, and hosted CI are separate evidence classes. No live harness or user study is claimed here.
 
 ## Evidence classes
 

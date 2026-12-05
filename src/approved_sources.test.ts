@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -9,6 +9,7 @@ import { gzipSync } from 'node:zlib';
 import { afterEach, test } from 'node:test';
 import { applyApprovedUpdate, applySourceRelocation, approveSource, approvedSources, diffApprovedUpdateCandidate, inspectApprovedUpdatePlan, installApprovedSkill, outdatedApprovedSource, outdatedApprovedSources, planApprovedUpdate, planSourceRelocation, refreshApprovedSource, revokeSource, searchApprovedSources } from './approved_sources.js';
 import { readRegistry } from './store.js';
+import { previewSource } from './skills.js';
 import { applyPackageLifecycle, planPackageLifecycle } from './lifecycle.js';
 import type { HttpsTransport } from './sources.js';
 
@@ -78,15 +79,21 @@ test('independent CLI processes preserve concurrent source registrations', async
   for (let repetition = 0; repetition < 5; repetition++) {
     const home = join(temp(), `library-${repetition}`);
     const sources = [temp(), temp()];
-    const add = (path: string) => new Promise<{ code: number | null; stderr: string }>((resolve, reject) => {
-      const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'sources', 'add', path, '--json'], { env: { ...process.env, SKILL_MANAGER_HOME: home }, stdio: ['ignore', 'ignore', 'pipe'] });
-      let stderr = '';
+    const add = (path: string) => new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+      const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'sources', 'add', path, '--json'], { env: { ...process.env, SKILL_MANAGER_HOME: home }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let stdout = ''; let stderr = '';
+      child.stdout.setEncoding('utf8').on('data', chunk => stdout += chunk);
       child.stderr.setEncoding('utf8').on('data', chunk => stderr += chunk);
-      child.once('error', reject); child.once('close', code => resolve({ code, stderr }));
+      child.once('error', reject); child.once('close', code => resolve({ code, stdout, stderr }));
     });
     const results = await Promise.all(sources.map(add));
     assert.deepEqual(results.map(result => result.code), [0, 0]);
     assert.equal(approvedSources(home).length, 2);
+    const duplicate = temp();
+    const repeats = await Promise.all([add(duplicate), add(duplicate)]);
+    assert.deepEqual(repeats.map(result => result.code), [0, 0]);
+    assert.equal(JSON.parse(repeats[0]!.stdout).id, JSON.parse(repeats[1]!.stdout).id);
+    assert.equal(approvedSources(home).length, 3);
   }
 });
 
@@ -278,18 +285,62 @@ test('source configuration changes discard a process refresh before cache public
 
 test('planned candidate diff is read-only, exact, bounded, and path-private', async () => {
   const sourcePath = temp(); makeSkill(sourcePath, 'diff-candidate', 'Compare a staged candidate.', 'First revision.');
+  const skillPath = join(sourcePath, 'diff-candidate');
+  writeFileSync(join(skillPath, 'removed.md'), 'Remove this resource.\n');
+  writeFileSync(join(skillPath, 'asset.png'), Buffer.from([0, 255, 1]));
+  writeFileSync(join(skillPath, 'tool.txt'), 'safe helper notes\n');
+  writeFileSync(join(skillPath, 'large.txt'), 'Short reference.\n');
   const home = join(temp(), 'library'); const source = approveSource(sourcePath, home);
   const original = (await searchApprovedSources('staged candidate', { home })).candidates[0]!;
   await installApprovedSkill(source.id, original.id, home);
   makeSkill(sourcePath, 'diff-candidate', 'Compare a staged candidate.', 'Second revision with changed instructions.');
+  unlinkSync(join(skillPath, 'removed.md'));
+  writeFileSync(join(skillPath, 'added.md'), 'Add this resource.\n');
+  writeFileSync(join(skillPath, 'asset.png'), Buffer.from([0, 254, 1]));
+  chmodSync(join(skillPath, 'tool.txt'), 0o755);
+  writeFileSync(join(skillPath, 'large.txt'), `${'Bounded reference content. '.repeat(1300)}\n`);
   await refreshApprovedSource(source.id, home);
   const candidate = (await searchApprovedSources('staged candidate', { home })).candidates[0]!;
   const plan = await planApprovedUpdate(source.id, candidate.id, home);
   const before = readRegistry(home);
   const diff = await diffApprovedUpdateCandidate(plan.planId, { home });
-  assert.equal((diff.files as { status: string }[]).some(file => file.status === 'modified'), true);
+  const files = diff.files as { path: string; status: string; before: { executable?: boolean } | null; after: { executable?: boolean } | null; textDiff?: { truncated: boolean } }[];
+  assert.equal(files.some(file => file.path === 'SKILL.md' && file.status === 'modified' && file.textDiff), true);
+  assert.equal(files.some(file => file.path === 'removed.md' && file.status === 'removed'), true);
+  assert.equal(files.some(file => file.path === 'added.md' && file.status === 'added'), true);
+  assert.equal(files.some(file => file.path === 'asset.png' && file.status === 'modified' && !file.textDiff), true);
+  assert.equal(files.some(file => file.path === 'large.txt' && file.status === 'modified' && !file.textDiff), true);
+  assert.equal(files.some(file => file.path === 'tool.txt' && file.status === 'modified' && !file.before?.executable && file.after?.executable), true);
+  assert.equal((diff.summary as { changedExecutableClassification: number }).changedExecutableClassification, 1);
+  const page = await diffApprovedUpdateCandidate(plan.planId, { home, offset: 1, limit: 2 });
+  assert.equal(page.offset, 1);
+  assert.equal(page.files instanceof Array && page.files.length, 2);
+  assert.equal(page.truncated, true);
+  assert.equal(page.nextOffset, 3);
   assert.equal(JSON.stringify(diff).includes(sourcePath), false);
   assert.deepEqual(readRegistry(home), before);
+  const restartedDiff = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'packages', 'update-diff', '--plan-id', plan.planId, '--json'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home } });
+  assert.equal(restartedDiff.status, 0, restartedDiff.stderr);
+  assert.equal(JSON.parse(restartedDiff.stdout).candidateId, candidate.id);
+  assert.deepEqual(readRegistry(home), before);
+
+  const planPath = join(home, 'package-update-plans.json');
+  const expiredPlans = JSON.parse(readFileSync(planPath, 'utf8')) as { version: number; plans: Record<string, any>[] };
+  expiredPlans.plans.find(item => item.planId === plan.planId)!.expiresAt = new Date(Date.now() - 1000).toISOString();
+  writeFileSync(planPath, JSON.stringify(expiredPlans));
+  await assert.rejects(diffApprovedUpdateCandidate(plan.planId, { home }), /expired/);
+
+  const stalePlan = await planApprovedUpdate(source.id, candidate.id, home);
+  const destination = temp();
+  makeSkill(destination, 'diff-candidate', 'Compare a staged candidate.', 'Second revision with changed instructions.');
+  writeFileSync(join(destination, 'diff-candidate', 'added.md'), 'Add this resource.\n');
+  writeFileSync(join(destination, 'diff-candidate', 'asset.png'), Buffer.from([0, 254, 1]));
+  writeFileSync(join(destination, 'diff-candidate', 'large.txt'), `${'Bounded reference content. '.repeat(1300)}\n`);
+  writeFileSync(join(destination, 'diff-candidate', 'tool.txt'), 'safe helper notes\n');
+  chmodSync(join(destination, 'diff-candidate', 'tool.txt'), 0o755);
+  const relocation = await planSourceRelocation(source.id, destination, home);
+  await applySourceRelocation(source.id, destination, relocation.planId, home);
+  await assert.rejects(diffApprovedUpdateCandidate(stalePlan.planId, { home }), /stale/);
 });
 
 test('approved source entries reject unapproved remote forms, revoke cleanly, and reject stale candidate hashes', async () => {
@@ -442,6 +493,7 @@ test('approved update plans bind exact candidate and registry state without sele
   assert.equal(JSON.parse(restarted.stdout).state, 'prepared');
   const updated = await applyApprovedUpdate(source.id, secondCandidate.id, plan.planId, home, plan.logicalId);
   assert.equal(inspectApprovedUpdatePlan(plan.planId, home).state, 'applied');
+  await assert.rejects(applyApprovedUpdate(source.id, secondCandidate.id, plan.planId, home, plan.logicalId), /applied/);
   const registry = readRegistry(home);
   assert.notEqual(updated.sha256, first.sha256);
   assert.equal(updated.runtimeTrust, 'untrusted');
@@ -467,6 +519,52 @@ test('a matching package installed outside its update plan is stale, not reconci
   assert.equal(inspectApprovedUpdatePlan(plan.planId, home).state, 'stale');
 });
 
+test('update-plan expiry, corruption, count, and byte limits fail closed', async () => {
+  const sourcePath = temp(); makeSkill(sourcePath, 'plan-limits', 'Update plan bounds fixture.', 'Exact source.');
+  const home = join(temp(), 'library'); const source = approveSource(sourcePath, home);
+  const candidateId = (await searchApprovedSources('update plan bounds fixture', { home })).candidates[0]!.id;
+  const expired = await planApprovedUpdate(source.id, candidateId, home);
+  const path = join(home, 'package-update-plans.json');
+  const saved = JSON.parse(readFileSync(path, 'utf8')) as { version: number; plans: Record<string, unknown>[] };
+  saved.plans[0]!.expiresAt = new Date(Date.now() - 1000).toISOString();
+  writeFileSync(path, JSON.stringify(saved));
+  assert.equal(inspectApprovedUpdatePlan(expired.planId, home).state, 'expired');
+  await assert.rejects(applyApprovedUpdate(source.id, candidateId, expired.planId, home), /expired/);
+
+  const recoveryHome = join(temp(), 'recovery-library'); const recoverySource = approveSource(sourcePath, recoveryHome);
+  const recoveryPlan = await planApprovedUpdate(recoverySource.id, candidateId, recoveryHome);
+  const recoveryPath = join(recoveryHome, 'package-update-plans.json');
+  const recovery = JSON.parse(readFileSync(recoveryPath, 'utf8')) as { version: number; plans: Record<string, unknown>[] };
+  recovery.plans[0]!.state = 'recovery-required';
+  writeFileSync(recoveryPath, JSON.stringify(recovery));
+  assert.equal(inspectApprovedUpdatePlan(recoveryPlan.planId, recoveryHome).state, 'recovery-required');
+  await assert.rejects(applyApprovedUpdate(recoverySource.id, candidateId, recoveryPlan.planId, recoveryHome), /recovery-required/);
+
+  const corruptedHome = join(temp(), 'corrupted-library'); const corruptedSource = approveSource(sourcePath, corruptedHome);
+  const corruptedPlan = await planApprovedUpdate(corruptedSource.id, candidateId, corruptedHome);
+  const corruptedPath = join(corruptedHome, 'package-update-plans.json');
+  const corrupted = JSON.parse(readFileSync(corruptedPath, 'utf8')) as { version: number; plans: Record<string, unknown>[] };
+  corrupted.plans[0]!.sha256 = '0'.repeat(64);
+  writeFileSync(corruptedPath, JSON.stringify(corrupted));
+  assert.throws(() => inspectApprovedUpdatePlan(corruptedPlan.planId, corruptedHome), /Invalid update plan store/);
+
+  const boundedHome = join(temp(), 'bounded-library'); const boundedSource = approveSource(sourcePath, boundedHome);
+  const boundedPlan = await planApprovedUpdate(boundedSource.id, candidateId, boundedHome);
+  const base = (JSON.parse(readFileSync(join(boundedHome, 'package-update-plans.json'), 'utf8')) as { plans: Record<string, any>[] }).plans[0]!;
+  const plans = Array.from({ length: 101 }, (_, index) => {
+    const candidate = `${base.name}--${index.toString(16).padStart(16, '0')}`;
+    const sha256 = index.toString(16).padStart(64, '0');
+    const row: Record<string, any> = { ...base, candidateId: candidate, sha256 };
+    const body = { version: 1, sourceId: row.sourceId, generation: row.generation, source: row.source, acquisitionSource: row.acquisitionSource, namespace: row.namespace, configRevision: row.configRevision, expectedRegistryRevision: row.expectedRegistryRevision, candidateId: row.candidateId, sha256: row.sha256, declaredVersion: row.declaredVersion, sourceRevision: row.sourceRevision, npmIntegrity: row.npmIntegrity, logicalId: row.logicalId, currentContentIds: row.currentContentIds, selectedContentId: row.selectedContentId, pinnedContentId: row.pinnedContentId };
+    row.planId = `update--${createHash('sha256').update(JSON.stringify(body)).digest('hex').slice(0, 24)}`;
+    return row;
+  });
+  writeFileSync(join(boundedHome, 'package-update-plans.json'), JSON.stringify({ version: 1, plans }));
+  assert.throws(() => inspectApprovedUpdatePlan(boundedPlan.planId, boundedHome), /Invalid update plan store/);
+  writeFileSync(join(boundedHome, 'package-update-plans.json'), Buffer.alloc(2 * 1024 * 1024 + 1));
+  assert.throws(() => inspectApprovedUpdatePlan(boundedPlan.planId, boundedHome), /2 MiB limit/);
+});
+
 test('outdated reports preserve unavailable status and never infer missing packages from a failed refresh', async () => {
   const sourcePath = temp();
   makeSkill(sourcePath, 'cache-notes', 'Cache lifecycle notes.', 'Initial content.');
@@ -486,6 +584,11 @@ test('large-source reporting separates scan, index-cap, and page truncation at t
     const sourcePath = temp();
     for (let i = 0; i < count; i++) makeSkill(sourcePath, `candidate-${String(i).padStart(4, '0')}`, `Synthetic candidate ${i}.`, `Instructions for candidate ${i}.`);
     const home = join(temp(), `library-${count}`); const source = approveSource(sourcePath, home);
+    if (count === 1001) {
+      const beyondIndex = (await previewSource(sourcePath)).valid.find(candidate => candidate.name === 'candidate-1000')!;
+      await installApprovedSkill(source.id, beyondIndex.id, home);
+      assert.ok(readRegistry(home).packageVersions.some(item => item.name === 'candidate-1000'), JSON.stringify(readRegistry(home).packageVersions.slice(-2)));
+    }
     const report = await outdatedApprovedSource(source.id, { home, limit: 3 });
     assert.equal(report.scanComplete, true, `${count} scan`);
     assert.equal(report.indexComplete, count <= 1000, `${count} index`);
@@ -496,6 +599,13 @@ test('large-source reporting separates scan, index-cap, and page truncation at t
     assert.equal(report.status, count > 1000 ? 'incomplete' : 'available');
     assert.equal(report.cacheFreshness, 'live');
     assert.equal(report.scanOutcome, 'complete');
+    if (count === 1001) {
+      const beyondIndexReports = [];
+      for (let offset = 0; offset < report.total; offset += 100) beyondIndexReports.push(await outdatedApprovedSource(source.id, { home, offset, limit: 100 }));
+      const visibleInstalled = beyondIndexReports.flatMap(page => page.packages).find(item => item.name === 'candidate-1000');
+      assert.ok(visibleInstalled);
+      assert.equal(visibleInstalled.status, 'incomplete-discovery');
+    }
   }
 });
 
@@ -575,15 +685,17 @@ test('exact mocked npm acquisition applies through a durable plan without changi
   process.env.SKILL_MANAGER_TESTING = '1';
   const name = '@scope/demo-skill';
   const archiveFor = (version: string) => tarSkill(`---\nname: npm-demo\ndescription: Mocked npm skill.\n---\n\nInstructions ${version}.\n`);
+  const conflictingArchive = tarSkill('---\nname: npm-demo\ndescription: Mocked npm skill.\n---\n\nDifferent bytes for the same declared version.\n');
+  let conflictSameVersion = false;
   const transport: HttpsTransport = {
     lookup: async () => [{ address: '93.184.216.34', family: 4 }] as never,
     request: async url => {
       if (url.pathname.endsWith('.tgz')) {
         const version = url.pathname.split('/').at(-1)!.replace('.tgz', '');
-        return { status: 200, location: undefined, bytes: archiveFor(version) };
+        return { status: 200, location: undefined, bytes: version === '1.0.0' && conflictSameVersion ? conflictingArchive : archiveFor(version) };
       }
       const version = url.pathname.split('/').at(-1)!;
-      const archive = archiveFor(version);
+      const archive = version === '1.0.0' && conflictSameVersion ? conflictingArchive : archiveFor(version);
       const integrity = `sha512-${createHash('sha512').update(archive).digest('base64')}`;
       return { status: 200, location: undefined, bytes: Buffer.from(JSON.stringify({ name, version, dist: { tarball: `https://registry.npmjs.org/${name}/-/${version}.tgz`, integrity } })) };
     }
@@ -601,6 +713,12 @@ test('exact mocked npm acquisition applies through a durable plan without changi
       const intent = { operation, logicalId, contentId: installed.id };
       applyPackageLifecycle(intent, planPackageLifecycle(intent, home).planId, home);
     }
+    conflictSameVersion = true;
+    const beforeConflictReport = readRegistry(home);
+    const conflictReport = await outdatedApprovedSource(initialSource.id, { home, transport });
+    assert.equal(conflictReport.packages[0]?.status, 'conflicting-declared-version');
+    assert.deepEqual(readRegistry(home), beforeConflictReport);
+    conflictSameVersion = false;
     const tracked = approveSource(`npm-track:${name}`, home);
     const plan = await planApprovedUpdate(tracked.id, '', home, '1.2.0', transport);
     const beforeDiff = readRegistry(home);

@@ -29,6 +29,11 @@ const maxSourceIndexBytes = 32 * 1024 * 1024;
 const maxPlanBytes = 2 * 1024 * 1024;
 const planTtlMs = 7 * 24 * 60 * 60 * 1000;
 
+function currentRegistryRevision(home: string): string | undefined {
+  try { return registryRevision(home); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
+}
+
 function withSourceLock<T>(home: string, operation: () => T): T {
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(sourceLockPath(home));
@@ -285,7 +290,7 @@ export async function planApprovedUpdate(sourceIdValue: string, candidateId: str
   const logicalId = logicalPackageId(source.canonicalNamespace, candidate.name);
   const currentContentIds = registry.packageVersions.filter(item => item.logicalId === logicalId).map(item => item.contentId).sort();
   const lifecycle = registry.packageLifecycle?.packages[logicalId];
-  const expectedRegistryRevision = registryRevision(home) ?? 'empty';
+  const expectedRegistryRevision = currentRegistryRevision(home) ?? 'empty';
   const body = { version: 1, sourceId: source.id, generation: source.generation, source: source.source, acquisitionSource, namespace: source.canonicalNamespace, configRevision: source.configRevision, expectedRegistryRevision, candidateId: candidate.id, sha256: candidate.sha256, declaredVersion: candidate.declaredVersion, sourceRevision: candidate.sourceRevision, npmIntegrity: candidate.npmIntegrity, logicalId, currentContentIds, selectedContentId: lifecycle?.selectedContentId, pinnedContentId: lifecycle?.pinnedContentId };
   const planId = `update--${createHash('sha256').update(JSON.stringify(body)).digest('hex').slice(0, 24)}`;
   const plan: UpdatePlan = { version: 1, planId, state: 'prepared', createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + planTtlMs).toISOString(), sourceId: source.id, generation: source.generation, configRevision: source.configRevision, namespace: source.canonicalNamespace, source: source.source, acquisitionSource, logicalId, name: candidate.name, candidateId: candidate.id, sha256: candidate.sha256, ...(candidate.declaredVersion ? { declaredVersion: candidate.declaredVersion } : {}), ...(candidate.sourceRevision ? { sourceRevision: candidate.sourceRevision } : {}), ...(candidate.npmIntegrity ? { npmIntegrity: candidate.npmIntegrity } : {}), expectedRegistryRevision, currentContentIds, ...(lifecycle?.selectedContentId ? { selectedContentId: lifecycle.selectedContentId } : {}), ...(lifecycle?.pinnedContentId ? { pinnedContentId: lifecycle.pinnedContentId } : {}) };
@@ -308,7 +313,7 @@ export function inspectApprovedUpdatePlan(planId: string, home = dataHome()): Up
     if (plan.state === 'prepared') {
       const source = readApprovedSources(home).find(item => item.id === plan.sourceId);
       const installed = readRegistry(home).packageVersions.some(item => item.logicalId === plan.logicalId && item.contentId === plan.candidateId && item.contentHash === plan.sha256 && item.provenance.some(source => source.updatePlanId === plan.planId));
-      const stale = !source || source.generation !== plan.generation || source.configRevision !== plan.configRevision || (registryRevision(home) ?? 'empty') !== plan.expectedRegistryRevision;
+      const stale = !source || source.generation !== plan.generation || source.configRevision !== plan.configRevision || (currentRegistryRevision(home) ?? 'empty') !== plan.expectedRegistryRevision;
       if (installed) { const updated = { ...plan, state: 'applied' as const }; writePlans(plans.map(item => item.planId === planId ? updated : item), home); return updated; }
       const state: UpdatePlan['state'] = Date.parse(plan.expiresAt) <= Date.now() ? 'expired' : stale ? 'stale' : 'prepared';
       if (state !== plan.state) { const updated = { ...plan, state }; writePlans(plans.map(item => item.planId === planId ? updated : item), home); return updated; }
@@ -385,10 +390,10 @@ export async function outdatedApprovedSource(sourceIdValue: string, options: { h
     const state = registry.packageLifecycle?.packages[logicalId];
     rows.set(`${logicalId}\0invalid`, { logicalId, name, installedContentIds: installed.map(item => item.contentId).sort(), selectedContentId: state?.selectedContentId ?? null, pinnedContentId: state?.pinnedContentId ?? null, verification: 'unknown', status: 'invalid-source-content' });
   }
-  if (preview.complete && indexComplete) for (const [name, installed] of installedByName) if (!candidateNames.has(name)) {
+  if (preview.complete) for (const [name, installed] of installedByName) if (!candidateNames.has(name)) {
     const logicalId = logicalPackageId(source.canonicalNamespace, name);
     const state = registry.packageLifecycle?.packages[logicalId];
-    rows.set(`${logicalId}\0missing`, { logicalId, name, installedContentIds: installed.map(item => item.contentId).sort(), selectedContentId: state?.selectedContentId ?? null, pinnedContentId: state?.pinnedContentId ?? null, verification: 'unknown', status: 'missing-upstream' });
+    rows.set(`${logicalId}\0missing`, { logicalId, name, installedContentIds: installed.map(item => item.contentId).sort(), selectedContentId: state?.selectedContentId ?? null, pinnedContentId: state?.pinnedContentId ?? null, verification: 'unknown', status: indexComplete ? 'missing-upstream' : 'incomplete-discovery' });
   }
   const sorted = [...rows.values()].sort((a, b) => a.name.localeCompare(b.name) || a.logicalId.localeCompare(b.logicalId));
   const packages = sorted.slice(offset, offset + limit);
@@ -436,7 +441,7 @@ export async function applyApprovedUpdate(sourceIdValue: string, candidateId: st
       const plans = readPlans(home);
       const currentPlan = plans.find(item => item.planId === planId);
       if (!currentPlan || currentPlan.state !== 'prepared' || Date.parse(currentPlan.expiresAt) <= Date.now()) throw new Error('Update plan is no longer prepared.');
-      if ((registryRevision(home) ?? 'empty') !== plan.expectedRegistryRevision) throw new Error('Registry changed after update planning; prepare a new plan.');
+      if ((currentRegistryRevision(home) ?? 'empty') !== plan.expectedRegistryRevision) throw new Error('Registry changed after update planning; prepare a new plan.');
       const result = importSkills(scan, home, plan.expectedRegistryRevision === 'empty' ? null : plan.expectedRegistryRevision);
       const skill = result.skills.find(item => item.id === plan.candidateId);
       if (!skill) throw new Error('Candidate publication did not register the exact planned content.');

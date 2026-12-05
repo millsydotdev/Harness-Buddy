@@ -47,7 +47,7 @@ Dependencies: Phase 6C.1 identity and version model.
 
 See [Phase 6C.2A](PHASE-6C.2A.md) and [Package Lifecycle](PACKAGE-LIFECYCLE.md). This phase does not implement upstream updates or dependency version solving.
 
-## Phase 6C.2B — Source management and upstream updates (partial)
+## Phase 6C.2B — Source management and upstream updates (accepted)
 
 Dependencies: Phase 6C.1 identity model and Phase 6C.2A transaction/lifecycle foundation.
 
@@ -57,12 +57,12 @@ Dependencies: Phase 6C.1 identity model and Phase 6C.2A transaction/lifecycle fo
 - Bind one-candidate update plans to exact content, source configuration, and registry state; install without selection, pin, or trust transfer.
 - Allow an explicit stable identity for subsequent authored package revisions.
 
-See [Phase 6C.2B](PHASE-6C.2B.md), [Source Management](SOURCE-MANAGEMENT.md), [Package Updates](PACKAGE-UPDATES.md), and [Phase 6C.2B.2 evidence](PHASE-6C.2B.2.md). npm catalog discovery, bounded all-source reports, durable update plans, source writer locking, and exact npm/Git acquisition have implementation and synthetic evidence. Exhaustive interruption/contention acceptance and publisher authentication remain incomplete.
+See [Phase 6C.2B](PHASE-6C.2B.md), [Source Management](SOURCE-MANAGEMENT.md), [Package Updates](PACKAGE-UPDATES.md), and [Phase 6C.2B.2 evidence](PHASE-6C.2B.2.md). Required upstream lifecycle acceptance passed with synthetic, mocked, protocol, and hosted-CI evidence. Publisher authentication, cross-platform runs, and live harness workflows remain product-quality work; they are not implied by this phase gate.
 
 ## Remaining Phase 6C.2 work
 
 - Add lock data, dependency constraints, richer conflict reports, and closure limits based on bytes/count with explicit incomplete outcomes.
-- Complete the remaining source-type-aware contention/interruption test matrix and make a product decision on publisher authenticity.
+- Extend platform-specific crash coverage as supported operating systems are declared, and make a product decision on publisher authenticity.
 - Add safe offline bundles and orphan cleanup after transaction semantics are established.
 - Add project/profile-scoped preferences, alternative candidates, structured no-match evidence, categories/tags, and metadata-quality checks.
 
@@ -102,4 +102,4 @@ Acceptance: reproducible benchmarks and documented resource budgets guide change
 
 Inference, mandatory embeddings, an autonomous agent, script execution, hosted service, and GUI remain outside the current core. Phase 6B.2 completes journaled package mutation and process-kill recovery coverage. Backup restore remains disabled, suspected orphan stages are diagnostic-only, and resumable scanning remains incomplete. See [Phase 6B.2 status and evidence](PHASE-6B.2.md).
 
-Phase 6C.2B.1 hardens approved-source writers, persists exact-candidate update plans, adds npm catalogue discovery and staged candidate diffs, and disables bulk legacy update apply. The phase remains partial pending the race, interruption, diff, and bounded-report tests listed in [its evidence record](PHASE-6C.2B.1.md).
+Phase 6C.2B.1 hardened approved-source writers, persisted exact-candidate update plans, added npm catalogue discovery and staged candidate diffs, and disabled bulk legacy update apply. Phase 6C.2B.2 completed the required focused acceptance gate; the synthetic evidence and future product-quality limits are listed in [its evidence record](PHASE-6C.2B.2.md).

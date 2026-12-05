@@ -71,3 +71,30 @@ test('mocked npm catalogue and exact acquisition retain production HTTPS and ide
     else process.env.SKILL_MANAGER_TESTING = original;
   }
 });
+
+test('unscoped npm acquisition rejects oversized metadata, invalid URLs, redirects, and transport failures', async () => {
+  const original = process.env.SKILL_MANAGER_TESTING;
+  process.env.SKILL_MANAGER_TESTING = '1';
+  const name = 'plain-demo'; const version = '2.3.4'; const archive = Buffer.from('unscoped archive');
+  const integrity = `sha512-${createHash('sha512').update(archive).digest('base64')}`;
+  const transport: HttpsTransport = {
+    lookup: async () => [{ address: '93.184.216.34', family: 4 }] as never,
+    request: async url => url.pathname.endsWith('.tgz')
+      ? { status: 200, location: undefined, bytes: archive }
+      : { status: 200, location: undefined, bytes: Buffer.from(JSON.stringify({ name, version, dist: { tarball: `https://registry.npmjs.org/${name}/-/${version}.tgz`, integrity } })) }
+  };
+  try {
+    assert.deepEqual(await fetchNpmArchiveWithIntegrity(`npm:${name}@${version}`, transport), { archive, integrity, version });
+    const oversized: HttpsTransport = { ...transport, request: async () => ({ status: 200, location: undefined, bytes: Buffer.alloc(2_000_001) }) };
+    await assert.rejects(fetchNpmCatalogue(name, oversized), /size limit/);
+    const invalidUrl: HttpsTransport = { ...transport, request: async () => ({ status: 200, location: undefined, bytes: Buffer.from(JSON.stringify({ name, version, dist: { tarball: 'http://127.0.0.1/package.tgz', integrity } })) }) };
+    await assert.rejects(fetchNpmArchiveWithIntegrity(`npm:${name}@${version}`, invalidUrl), /public HTTPS/);
+    const redirect: HttpsTransport = { ...transport, request: async () => ({ status: 302, location: 'https://localhost/redirect' }) };
+    await assert.rejects(fetchNpmCatalogue(name, redirect), /public HTTPS/);
+    const failed: HttpsTransport = { ...transport, request: async () => { throw new Error('fixture network failure'); } };
+    await assert.rejects(fetchNpmCatalogue(name, failed), /fixture network failure/);
+  } finally {
+    if (original === undefined) delete process.env.SKILL_MANAGER_TESTING;
+    else process.env.SKILL_MANAGER_TESTING = original;
+  }
+});
