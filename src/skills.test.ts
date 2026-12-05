@@ -745,17 +745,23 @@ test('a trust writer racing an import fails stale without losing the accepted im
   const incomingRoot = temp();
   createSkill(incomingRoot, 'incoming', 'incoming', 'Incoming concurrent fixture.');
   const importer = `import {scanSkills,importSkills} from ${JSON.stringify(new URL('./skills.js', import.meta.url).href)}; importSkills(scanSkills(process.env.FIXTURE_ROOT,[{path:process.env.FIXTURE_ROOT,harness:'fixture'}]),process.env.SKILL_MANAGER_HOME);`;
-  const trust = `import {trustSkill} from ${JSON.stringify(new URL('./skills.js', import.meta.url).href)}; trustSkill(process.env.PACKAGE_ID,process.env.SKILL_MANAGER_HOME);`;
+  const ready = join(home, 'trust-snapshot-ready'); const release = join(home, 'trust-writer-release');
+  const trust = `import {existsSync,writeFileSync} from 'node:fs'; import {readRegistry,writeRegistry} from ${JSON.stringify(new URL('./store.js', import.meta.url).href)}; const home=process.env.SKILL_MANAGER_HOME; const registry=readRegistry(home); const skill=registry.skills.find(item=>item.id===process.env.PACKAGE_ID); skill.runtimeTrust='trusted'; skill.trustHash=skill.sha256; registry.trustPolicy??={version:1,skills:{}}; registry.trustPolicy.skills[skill.id]={sha256:skill.sha256,permissions:{instructionLoading:true,supportingResources:false,executableResources:false,privateGithubBackup:false}}; writeFileSync(process.env.SNAPSHOT_READY,'ready'); while(!existsSync(process.env.RELEASE_WRITE)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10); writeRegistry(registry,home);`;
   const run = (script: string, env: Record<string, string>): Promise<{ code: number | null; stderr: string }> => new Promise(resolve => {
     const child = spawn(process.execPath, ['--input-type=module', '-e', script], { env: { ...process.env, SKILL_MANAGER_HOME: home, ...env }, stdio: ['ignore', 'ignore', 'pipe'] });
     let stderr = ''; child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
     child.on('close', code => resolve({ code, stderr }));
   });
-  const first = run(importer, { FIXTURE_ROOT: incomingRoot, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_PAUSE_AT: 'after-staging', SKILL_MANAGER_TEST_DELAY_MS: '700' });
-  await new Promise(resolve => setTimeout(resolve, 120));
-  const second = run(trust, { PACKAGE_ID: existing.id });
-  const [importResult, trustResult] = await Promise.all([first, second]);
+  const second = run(trust, { PACKAGE_ID: existing.id, SNAPSHOT_READY: ready, RELEASE_WRITE: release });
+  const deadline = Date.now() + 10_000;
+  while (!existsSync(ready) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+  const captured = existsSync(ready);
+  if (!captured) writeFileSync(release, 'write');
+  assert.equal(captured, true, 'trust writer should capture its snapshot before import');
+  const importResult = await run(importer, { FIXTURE_ROOT: incomingRoot });
   assert.equal(importResult.code, 0, importResult.stderr);
+  writeFileSync(release, 'write');
+  const trustResult = await second;
   assert.notEqual(trustResult.code, 0);
   assert.match(trustResult.stderr, /Registry changed during this operation/);
   const registry = readRegistry(home);
@@ -1423,6 +1429,23 @@ test('source update checks report new hashes without changing package trust or r
   assert.equal(proposal.updates[0]?.trustChanges, false);
   assert.equal(readRegistry(home).skills[0]?.id, imported.id);
   assert.equal(readRegistry(home).skills[0]?.runtimeTrust, 'trusted');
+});
+
+test('explicit authored identity keeps deliberate revisions together and separates unrelated packages', async () => {
+  const firstRoot = temp();
+  const firstDir = createSkill(firstRoot, 'authored-notes', 'authored-notes', 'Revision one.');
+  const home = join(temp(), 'authored-identity-home');
+  const stableIdentity = `authored:${'a'.repeat(64)}`;
+  await installSource(firstRoot, home, true, stableIdentity);
+  writeFileSync(join(firstDir, 'SKILL.md'), '---\nname: authored-notes\ndescription: authored-notes\n---\n\nRevision two.\n');
+  await installSource(firstRoot, home, true, stableIdentity);
+  const same = readRegistry(home).packageVersions.filter(record => record.namespace === stableIdentity);
+  assert.equal(same.length, 2);
+  const otherRoot = temp();
+  createSkill(otherRoot, 'authored-notes', 'authored-notes', 'Unrelated authored package.');
+  await installSource(otherRoot, home, true, `authored:${'b'.repeat(64)}`);
+  const identities = new Set(readRegistry(home).packageVersions.filter(record => record.name === 'authored-notes').map(record => record.logicalId));
+  assert.equal(identities.size, 2);
 });
 
 test('GitHub and nested GitLab tree URLs resolve to repository subpaths', () => {

@@ -15,7 +15,7 @@ import { initializeProject } from './project.js';
 import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, discoverPlugins, importCapability, inspectCapability, nativeCapabilityTarget, nativeSkillLinked, knownNativeSkillPublications, pluginStatus, restoreWiring, searchCapabilities, setPluginEnabled, trustCapability, wireCapability, type NativeHarness } from './capabilities.js';
 import { approveMemory, deleteMemory, listMemories, proposeMemory, rejectMemory, searchMemories, type MemoryScope } from './memory.js';
 import { evaluateResolverFile, evaluateSkillUseFiles } from './evaluation.js';
-import { approveSource, approvedSources, installApprovedSkill, revokeSource, searchApprovedSources } from './approved_sources.js';
+import { applyApprovedUpdate, applySourceRelocation, approveSource, approvedSources, installApprovedSkill, outdatedApprovedSource, planApprovedUpdate, planSourceRelocation, refreshApprovedSource, revokeSource, searchApprovedSources } from './approved_sources.js';
 import { createLocalBackup, listLocalBackups, restoreLocalBackup, runMaintenance, verifyLocalBackup } from './maintenance.js';
 import { deleteSkillFeedback, recentSkillFeedback } from './feedback.js';
 import { normalizeRegistry } from './packages.js';
@@ -150,7 +150,7 @@ function linkPersonalGateway(targets: NativeHarness[] = nativeHarnesses, dryRun 
 
 async function main(): Promise<void> {
   if (!command || ['help', '--help', '-h'].includes(command)) {
-    output('skill-manager init [--project [path]] [--dry-run]|scan|import --all|packages list|show|versions|status|history [--offset N --limit N]|provenance|diff <old-content-id> <new-content-id>|select|deselect|pin|unpin|archive|unarchive|uninstall|rollback <logical-id> [content-id] --dry-run|--apply --plan-id <id>|migrate --dry-run|--apply|sources approve|list|revoke|search|install ...|memory ...|feedback list|delete <id>|maintenance run|backup|backups|verify <id>|stages|restore <id> (disabled)|capability ...|plugin ...|create <name> --description <text> --instructions <file>|install <source> [--dry-run]|updates <source> [--apply]|eval <cases.json>|eval-use <cases.json> <traces.json>|activity [tools] [limit]|migrate ...|sync ...');
+    output('skill-manager init [--project [path]] [--dry-run]|scan|import --all|packages list|show|versions|status|history|outdated --source <source-id> [--offset N --limit N]|update <logical-id> --source <source-id> --candidate <content-id> --dry-run|--apply --plan-id <id>|provenance|diff <old-content-id> <new-content-id>|select|deselect|pin|unpin|archive|unarchive|uninstall|rollback <logical-id> [content-id] --dry-run|--apply --plan-id <id>|migrate --dry-run|--apply|sources list|add|show|relocate|refresh|revoke|search|install ...|memory ...|feedback list|delete <id>|maintenance run|backup|backups|verify <id>|stages|restore <id> (disabled)|capability ...|plugin ...|create <name> --description <text> --instructions <file> [--identity <key>]|install <source> [--dry-run]|updates <source> [--apply]|eval <cases.json>|eval-use <cases.json> <traces.json>|activity [tools] [limit]|migrate ...|sync ...');
     return;
   }
   switch (command) {
@@ -178,6 +178,26 @@ async function main(): Promise<void> {
         const offset = Number(flagValue('--offset', '0'));
         const limit = Number(flagValue('--limit', '20'));
         output(diffPackageVersions(identity, contentId, home, offset, limit)); return;
+      }
+      if (action === 'outdated') {
+        const sourceId = flagValue('--source', '');
+        if (!sourceId) throw new Error('Usage: skill-manager packages outdated --source <source-id> [--offset N --limit N]');
+        output(await outdatedApprovedSource(sourceId, { home, offset: Number(flagValue('--offset', '0')), limit: Number(flagValue('--limit', '50')) })); return;
+      }
+      if (action === 'update' && identity) {
+        const sourceId = flagValue('--source', '');
+        const candidateId = flagValue('--candidate', '');
+        const planId = flagValue('--plan-id', '');
+        if (!sourceId || !candidateId) throw new Error('Usage: skill-manager packages update <logical-id> --source <source-id> --candidate <candidate-id> --dry-run|--apply [--plan-id <id>]');
+        if (rest.includes('--apply')) {
+          if (!planId) throw new Error('Applying an update requires --plan-id from its dry run.');
+          const installed = await applyApprovedUpdate(sourceId, candidateId, planId, home, identity);
+          output(installed); return;
+        }
+        if (!rest.includes('--dry-run')) throw new Error('Update mutations require --dry-run or --apply with --plan-id.');
+        const plan = await planApprovedUpdate(sourceId, candidateId, home);
+        if (plan.logicalId !== identity) throw new Error(`Candidate belongs to ${plan.logicalId}, not ${identity}.`);
+        output(plan); return;
       }
       if (!identity) throw new Error('Usage: skill-manager packages list|show <logical-id>|versions <logical-id>|provenance <content-id>');
       if (action === 'provenance') {
@@ -218,12 +238,27 @@ async function main(): Promise<void> {
     }
     case 'sources': {
       const [action, source, candidate] = rest;
-      if (action === 'list') { output(approvedSources(home)); return; }
-      if (action === 'approve' && source) { output(approveSource(source, home)); return; }
+      if (action === 'list') { output(approvedSources(home).map(({ id, label, type, configRevision, approvedAt }) => ({ id, label, type, configRevision, approvedAt }))); return; }
+      if ((action === 'add' || action === 'approve') && source) { output(approveSource(source, home)); return; }
+      if (action === 'show' && source) {
+        const entry = approvedSources(home).find(item => item.id === source);
+        if (!entry) throw new Error(`Approved source not found: ${source}`);
+        output(entry); return;
+      }
       if (action === 'revoke' && source) { output({ revoked: revokeSource(source, home) }); return; }
+      if (action === 'refresh' && source) { output(await refreshApprovedSource(source, home)); return; }
+      if (action === 'relocate' && source && candidate) {
+        const plan = await planSourceRelocation(source, candidate, home);
+        if (rest.includes('--apply')) {
+          const planId = flagValue('--plan-id', '');
+          if (!planId) throw new Error('Apply requires the exact --plan-id returned by the relocation preview.');
+          output({ relocated: await applySourceRelocation(source, candidate, planId, home) }); return;
+        }
+        output(plan); return;
+      }
       if (action === 'search') { output(await searchApprovedSources(taskText(rest.slice(1)), { home })); return; }
       if (action === 'install' && source && candidate) { output(await installApprovedSkill(source, candidate, home)); return; }
-      throw new Error('Usage: skill-manager sources approve <local-directory|public-https-source>|list|revoke <source-id>|search <query>|install <source-id> <candidate-id>');
+      throw new Error('Usage: skill-manager sources list|add <source>|show <source-id>|relocate <source-id> <new-location> [--apply --plan-id <id>]|refresh <source-id>|revoke <source-id>|search <query>|install <source-id> <candidate-id>');
     }
     case 'memory': {
       const [action, first] = rest;
@@ -512,11 +547,13 @@ async function main(): Promise<void> {
       const name = rest[0] ?? '';
       const description = flagValue('--description', '');
       const instructionsPath = flagValue('--instructions', '');
-      if (!name || !description || !instructionsPath) throw new Error('Usage: skill-manager create <name> --description <text> --instructions <markdown-file> [--output <directory>]');
+      if (!name || !description || !instructionsPath) throw new Error('Usage: skill-manager create <name> --description <text> --instructions <markdown-file> [--output <directory>] [--identity <stable-package-key>]');
       const instructionsInfo = lstatSync(resolve(instructionsPath));
       if (!instructionsInfo.isFile() || instructionsInfo.isSymbolicLink() || instructionsInfo.size > 100_000) throw new Error('Instructions must be a regular, non-symlink file no larger than 100 KB.');
       const source = createSkillSource(name, description, readFileSync(instructionsPath, 'utf8'), flagValue('--output', join(process.cwd(), name)));
-      const result = await installSource(source, home, true);
+      const authoredIdentity = flagValue('--identity', '');
+      if (authoredIdentity && (authoredIdentity.length > 128 || /[\0\r\n]/.test(authoredIdentity))) throw new Error('Authored package identity must contain 1–128 characters without control characters.');
+      const result = await installSource(source, home, true, authoredIdentity ? `authored:${createHash('sha256').update(authoredIdentity).digest('hex')}` : undefined);
       const skill = result.skills.find(item => item.name === name && item.sources.some(sourceRecord => sourceRecord.path === source));
       output({ source, imported: result.imported, skill: skill ? { id: skill.id, name: skill.name, sha256: skill.sha256, runtimeTrust: skill.runtimeTrust } : undefined, next: 'Review and explicitly approve the new content hash before runtime use.' });
       return;

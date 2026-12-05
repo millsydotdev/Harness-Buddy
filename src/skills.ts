@@ -695,6 +695,8 @@ async function withScannedSource<T>(source: string, consume: (scan: ScanResult) 
     }
     if (!provenance) provenance = { sourceType: authored ? 'authored' : 'local', canonicalSource: `${authored ? 'authored' : 'local'}:${hash(resolve(root))}`, contentHash: '', acquiredAt: new Date().toISOString(), verification: 'content-hash' };
     const scan = scanSkills(process.cwd(), [{ path: root, harness, provenance }]);
+    const unavailableRoots = scan.roots.filter(item => !item.exists || !item.accessible).map(item => `Source root is unavailable: ${item.path}`);
+    if (unavailableRoots.length) { scan.complete = false; scan.incompleteReasons = [...new Set([...scan.incompleteReasons, ...unavailableRoots])]; }
     for (const skill of scan.skills) if (skill.provenance) skill.provenance = { ...skill.provenance, contentHash: skill.sha256 };
     return consume(scan);
   } finally { if (temporary) removeTree(temporary, { recursive: true, force: true }); }
@@ -737,18 +739,20 @@ export async function applySourceUpdates(source: string, home = dataHome()): Pro
   });
 }
 
-export async function installSource(source: string, home = dataHome(), authored = false): Promise<ReturnType<typeof importSkills>> {
+export async function installSource(source: string, home = dataHome(), authored = false, canonicalNamespace?: string): Promise<ReturnType<typeof importSkills>> {
   return withScannedSource(source, scan => {
     if (!scan.complete) throw new Error(`Source scan is incomplete: ${scan.incompleteReasons.join('; ')}`);
     if (!scan.skills.length) throw new Error('Source contains no Agent Skills package with a SKILL.md.');
+    if (canonicalNamespace) for (const skill of scan.skills) if (skill.provenance) skill.provenance = { ...skill.provenance, canonicalSource: canonicalNamespace };
     return importSkills(scan, home);
   }, authored);
 }
 
-export async function installSourceSkill(source: string, candidateId: string, home = dataHome()): Promise<SkillRecord> {
+export async function installSourceSkill(source: string, candidateId: string, home = dataHome(), canonicalNamespace?: string): Promise<SkillRecord> {
   return withScannedSource(source, scan => {
     const candidate = scan.skills.find(skill => skill.valid && `${skill.name}--${skill.sha256.slice(0, 16)}` === candidateId);
     if (!candidate) throw new Error(`Skill candidate changed or no longer available: ${candidateId}`);
+    if (canonicalNamespace && candidate.provenance) candidate.provenance = { ...candidate.provenance, canonicalSource: canonicalNamespace };
     const result = importSkills({ ...scan, skills: [candidate], invalid: 0, duplicates: 0 }, home);
     const installed = result.skills.find(skill => skill.id === candidateId);
     if (!installed) throw new Error(`Skill candidate could not be registered: ${candidateId}`);
@@ -756,11 +760,11 @@ export async function installSourceSkill(source: string, candidateId: string, ho
   });
 }
 
-export async function previewSource(source: string): Promise<{ discovered: number; valid: { id: string; name: string; description: string; sha256: string; files: number; reviewReasons: string[] }[]; excluded: { name: string; reasons: string[] }[] }> {
+export async function previewSource(source: string): Promise<{ discovered: number; valid: { id: string; name: string; description: string; sha256: string; files: number; reviewReasons: string[]; declaredVersion?: string; sourceRevision?: string; verification?: PackageProvenance['verification'] }[]; excluded: { name: string; reasons: string[] }[]; complete: boolean; incompleteReasons: string[] }> {
   return withScannedSource(source, scan => ({
     discovered: scan.skills.length,
-    valid: scan.skills.filter(skill => skill.valid).map(skill => ({ id: `${skill.name}--${skill.sha256.slice(0, 16)}`, name: skill.name, description: skill.description, sha256: skill.sha256, files: skill.files.length, reviewReasons: skill.reviewReasons })),
-    excluded: scan.skills.filter(skill => !skill.valid).map(skill => ({ name: skill.name, reasons: skill.errors }))
+    valid: scan.skills.filter(skill => skill.valid).map(skill => ({ id: `${skill.name}--${skill.sha256.slice(0, 16)}`, name: skill.name, description: skill.description, sha256: skill.sha256, files: skill.files.length, reviewReasons: skill.reviewReasons, ...(skill.provenance?.declaredVersion ? { declaredVersion: skill.provenance.declaredVersion } : {}), ...(skill.provenance?.sourceRevision ? { sourceRevision: skill.provenance.sourceRevision } : {}), ...(skill.provenance?.verification ? { verification: skill.provenance.verification } : {}) })),
+    excluded: scan.skills.filter(skill => !skill.valid).map(skill => ({ name: skill.name, reasons: skill.errors })), complete: scan.complete, incompleteReasons: scan.incompleteReasons
   }));
 }
 

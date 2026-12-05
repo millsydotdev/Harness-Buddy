@@ -4,8 +4,9 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, w
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
-import { approveSource, approvedSources, installApprovedSkill, revokeSource, searchApprovedSources } from './approved_sources.js';
+import { applyApprovedUpdate, applySourceRelocation, approveSource, approvedSources, installApprovedSkill, outdatedApprovedSource, planApprovedUpdate, planSourceRelocation, refreshApprovedSource, revokeSource, searchApprovedSources } from './approved_sources.js';
 import { readRegistry } from './store.js';
+import { applyPackageLifecycle, planPackageLifecycle } from './lifecycle.js';
 
 const temporaryDirectories: string[] = [];
 const temp = (): string => {
@@ -72,6 +73,99 @@ test('approved source search reuses a private metadata index and purges it on re
   assert.equal(cached.candidates[0]?.id, first.candidates[0]?.id);
   assert.equal(revokeSource(approved.id, home), true);
   assert.deepEqual(JSON.parse(readFileSync(cachedIndex, 'utf8')), { version: 1, entries: [] });
+});
+
+test('source relocation preserves stable source and package identities while clearing discovery cache', async () => {
+  const original = temp();
+  makeSkill(original, 'portable-notes', 'Keep portable notes.', 'Original instructions.');
+  const destination = `${original}-moved`;
+  const home = join(temp(), 'relocation-library');
+  const source = approveSource(original, home);
+  const first = await searchApprovedSources('portable notes', { home });
+  const installed = await installApprovedSkill(source.id, first.candidates[0]!.id, home);
+  const namespace = readRegistry(home).packageVersions[0]!.namespace;
+  renameSync(original, destination);
+  const stalePlan = await planSourceRelocation(source.id, destination, home);
+  makeSkill(destination, 'portable-notes', 'Keep portable notes.', 'Changed during relocation preview.');
+  await assert.rejects(applySourceRelocation(source.id, destination, stalePlan.planId, home), /stale/);
+  const plan = await planSourceRelocation(source.id, destination, home);
+  const relocated = await applySourceRelocation(source.id, destination, plan.planId, home);
+  assert.equal(relocated.id, source.id);
+  assert.equal(relocated.configRevision, source.configRevision + 1);
+  assert.equal(relocated.canonicalNamespace, namespace);
+  assert.deepEqual(JSON.parse(readFileSync(join(home, 'approved-source-index.json'), 'utf8')), { version: 1, entries: [] });
+  await assert.rejects(applySourceRelocation(source.id, destination, plan.planId, home), /stale/);
+  makeSkill(destination, 'portable-notes', 'Keep portable notes.', 'Changed instructions.');
+  const refreshed = await searchApprovedSources('portable notes', { home });
+  const next = await installApprovedSkill(source.id, refreshed.candidates[0]!.id, home);
+  assert.notEqual(next.sha256, installed.sha256);
+  assert.deepEqual(new Set(readRegistry(home).packageVersions.map(item => item.namespace)), new Set([namespace]));
+  assert.equal(next.runtimeTrust, 'untrusted');
+  assert.equal(readRegistry(home).packageLifecycle, undefined);
+});
+
+test('approved update plans bind exact candidate and registry state without selecting or trusting it', async () => {
+  const sourcePath = temp();
+  makeSkill(sourcePath, 'release-notes', 'Summarize release notes.', 'Version one.');
+  const home = join(temp(), 'update-library');
+  const source = approveSource(sourcePath, home);
+  const firstCandidate = (await searchApprovedSources('release notes', { home })).candidates[0]!;
+  const first = await installApprovedSkill(source.id, firstCandidate.id, home);
+  const logicalId = readRegistry(home).packageVersions[0]!.logicalId;
+  const select = { operation: 'select' as const, logicalId, contentId: first.id };
+  applyPackageLifecycle(select, planPackageLifecycle(select, home).planId, home);
+  const pin = { operation: 'pin' as const, logicalId, contentId: first.id };
+  applyPackageLifecycle(pin, planPackageLifecycle(pin, home).planId, home);
+  makeSkill(sourcePath, 'release-notes', 'Summarize release notes.', 'Version two.');
+  await refreshApprovedSource(source.id, home);
+  const secondCandidate = (await searchApprovedSources('release notes', { home })).candidates[0]!;
+  const stalePlan = await planApprovedUpdate(source.id, secondCandidate.id, home);
+  makeSkill(sourcePath, 'release-notes', 'Summarize release notes.', 'Version changed after preview.');
+  await assert.rejects(applyApprovedUpdate(source.id, secondCandidate.id, stalePlan.planId, home, stalePlan.logicalId), /changed|stale/);
+  makeSkill(sourcePath, 'release-notes', 'Summarize release notes.', 'Version two.');
+  const unpin = { operation: 'unpin' as const, logicalId };
+  applyPackageLifecycle(unpin, planPackageLifecycle(unpin, home).planId, home);
+  applyPackageLifecycle(pin, planPackageLifecycle(pin, home).planId, home);
+  await assert.rejects(applyApprovedUpdate(source.id, secondCandidate.id, stalePlan.planId, home, stalePlan.logicalId), /stale/);
+  const plan = await planApprovedUpdate(source.id, secondCandidate.id, home);
+  const updated = await applyApprovedUpdate(source.id, secondCandidate.id, plan.planId, home, plan.logicalId);
+  const registry = readRegistry(home);
+  assert.notEqual(updated.sha256, first.sha256);
+  assert.equal(updated.runtimeTrust, 'untrusted');
+  assert.equal(registry.packageVersions.filter(item => item.logicalId === plan.logicalId).length, 2);
+  assert.equal(registry.packageLifecycle?.packages[plan.logicalId]?.selectedContentId, first.id);
+  assert.equal(registry.packageLifecycle?.packages[plan.logicalId]?.pinnedContentId, first.id);
+  assert.equal(registry.skills.find(item => item.id === first.id)?.runtimeTrust, 'untrusted');
+  const outdated = await outdatedApprovedSource(source.id, { home, limit: 10 });
+  assert.equal(outdated.complete, true);
+  assert.equal(outdated.packages[0]?.status, 'up-to-date');
+});
+
+test('outdated reports preserve unavailable status and never infer missing packages from a failed refresh', async () => {
+  const sourcePath = temp();
+  makeSkill(sourcePath, 'cache-notes', 'Cache lifecycle notes.', 'Initial content.');
+  const home = join(temp(), 'outdated-library');
+  const source = approveSource(sourcePath, home);
+  const candidate = (await searchApprovedSources('cache lifecycle', { home })).candidates[0]!;
+  await installApprovedSkill(source.id, candidate.id, home);
+  renameSync(sourcePath, `${sourcePath}-offline`);
+  const report = await outdatedApprovedSource(source.id, { home });
+  assert.equal(report.status, 'unavailable');
+  assert.equal(report.complete, false);
+  assert.equal(report.packages[0]?.status, 'source-unavailable');
+});
+
+test('legacy approved-source records migrate deterministically without changing their IDs', () => {
+  const sourcePath = temp();
+  const home = join(temp(), 'migration-library');
+  const source = approveSource(sourcePath, home);
+  writeFileSync(join(home, 'approved-sources.json'), JSON.stringify({ version: 1, sources: [{ id: source.id, source: source.source, approvedAt: source.approvedAt }] }));
+  const migrated = approvedSources(home)[0]!;
+  assert.equal(migrated.id, source.id);
+  assert.equal(migrated.configRevision, 1);
+  assert.equal(migrated.canonicalNamespace, source.canonicalNamespace);
+  assert.equal(approveSource(sourcePath, home).id, source.id);
+  assert.equal(JSON.parse(readFileSync(join(home, 'approved-sources.json'), 'utf8')).version, 1);
 });
 
 test('MCP exposes approved-source search and exact-candidate import without source paths', () => {
