@@ -29,9 +29,9 @@ No actual installation change or registry mutation was made. The original error 
 - Packed update acceptance now covers source discovery, exact plan inspection and diff, acquisition without selection/trust changes, explicit review and instruction-only trust, exact version selection, runtime resolution, and rollback. The earlier immutable content and both packages' trust state remain intact.
 - The pack test checks production dependencies for the optional Codex SDK and records stage durations for the synthetic Linux x64 / Node 24.15.0 workflow. These maintainer fixture measurements are not novice onboarding or production-performance claims.
 
-Latest packed run: Linux x64 on Node `24.15.0`, total `6,512 ms`; installation `474 ms`; first core operation `90 ms`; initial library setup `206 ms`; package discovery/inspection `752 ms`; dependency resolution `101 ms`; content review/approval `180 ms`; update acquisition `865 ms`; selection and rollback `769 ms`; selected Codex configuration `187 ms`; project configuration `165 ms`; diagnostics `85 ms`. These are maintainer-run synthetic fixture timings, not novice onboarding or production-performance claims.
+Latest detached-checkout packed run at `b52e0c9`: Linux x64 on Node `24.15.0`, total `6,487 ms`; installation `447 ms`; first core operation `111 ms`; initial library setup `208 ms`; package discovery/inspection `746 ms`; dependency resolution `101 ms`; content review/approval `170 ms`; update acquisition `864 ms`; selection and rollback `762 ms`; selected Codex configuration `173 ms`; project configuration `164 ms`; diagnostics `84 ms`. These are maintainer-run synthetic fixture timings, not novice onboarding or production-performance claims.
 
-The Node 24.15.0 regression run passed `249/249` tests. The isolated packed install passed and found no mandatory Codex SDK. `npm ci` completed, `npm audit --audit-level=high` found zero vulnerabilities, and `npm pack --dry-run --json` passed with the new phase report included. Current-final-SHA hosted CI and detached-checkout evidence are recorded after publication below.
+The clean detached checkout at `b52e0c9` passed `npm ci`, `npm test` (`249/249`), and `npm run test:package`; the tarball contained no mandatory Codex SDK. `npm audit --audit-level=high` found zero vulnerabilities, and `npm pack --dry-run --json` passed with the new phase report included. Current-final-SHA hosted CI and PR review remain the publication gate.
 
 ## Safe upgrade plan
 
@@ -55,7 +55,7 @@ The actual upgrade and MCP restart require a separate explicit authorization. Th
 | Partial setup failure and retry | Passed deterministic synthetic test |
 | Packed update/review/select/rollback | Passed isolated tarball workflow |
 | Supported hosted OS/Node combinations | Await current final SHA checks |
-| Detached clean-checkout validation | Await final committed SHA run |
+| Detached clean-checkout validation | Passed at `b52e0c9`: clean install, 249 tests, packed acceptance |
 | PR | Existing PR #3 will be updated; no merge or release |
 
 Shell completion, Windows certification, live server observation, novice user research, and real-install remediation remain outside this acceptance evidence.
