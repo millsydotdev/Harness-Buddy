@@ -85,10 +85,12 @@ test('interactive summaries respect a narrow terminal and NO_COLOR', t => {
       'fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 42, 0, 0))',
       'output = bytearray()',
       'while True:',
-      '    try: output.extend(os.read(master, 4096))',
+      '    try: chunk = os.read(master, 4096)',
       '    except OSError as error:',
       '        if error.errno == errno.EIO: break',
       '        raise',
+      '    if not chunk: break',
+      '    output.extend(chunk)',
       '_, status = os.waitpid(pid, 0)',
       'sys.stdout.buffer.write(output)',
       'sys.exit(os.waitstatus_to_exitcode(status))'
