@@ -12,10 +12,11 @@ export function retrievalWorkflow(available: Iterable<string>, fallback?: string
   if (tools.has('skill_resolve')) steps.push('Call skill_resolve first. Treat its lexical ranking as a shortlist and compare domain and intended outcome.');
   if (tools.has('skill_search')) steps.push('If results are weak or the task spans domains, use skill_search with one query for up to 20 trusted candidates or batch up to four focused queries with up to five candidates each; no match is a valid outcome.');
   if (tools.has('dependency_resolve')) steps.push('For declared dependencies, resolve the complete closure and use the returned exact logical/content IDs; do not repeat name-based searches or omit conflicts.');
+  if (tools.has('skill_session_require')) steps.push('After selecting exact roots, call skill_session_require with sessionId and those roots; only a resolved plan registers a requirement, and every package in its closure must be read completely.');
   if (tools.has('skill_load_v1')) steps.push('Call skill_load_v1 only for selected exact IDs that are currently trusted, pass sessionId, and follow offset and nextOffset in order until complete is true.');
   else if (tools.has('skill_load')) steps.push('Call skill_load only for selected exact IDs that are currently trusted and pass sessionId.');
   if (tools.has('skill_read_resource')) steps.push('Read only a listed resource that the instructions need, pass sessionId, and fetch all pages in order; denied resources stay unavailable.');
-  if (tools.has('skill_session_status')) steps.push('Call skill_session_status through every receipt page and finish any incomplete reads. Receipts prove transfer coverage, not comprehension or task success.');
+  if (tools.has('skill_session_status')) steps.push('Call skill_session_status through every receipt page and finish any incomplete reads; confirm the required closure is complete when registered. Receipts prove transfer coverage, not comprehension or task success.');
   if (tools.has('skill_session_close')) steps.push('Close the receipt session when retrieval is complete.');
   if (tools.has('source_search')) steps.push('Use source_search only for locally approved sources.');
   if (tools.has('source_install')) steps.push('source_install imports an exact candidate as untrusted and never grants approval.');

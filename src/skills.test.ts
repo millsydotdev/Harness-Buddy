@@ -423,6 +423,31 @@ test('skill receipt sessions reject untracked reads and report gaps until every 
   assert.equal('path' in deniedPage.reads[0]!, false);
 });
 
+test('receipt requirements distinguish exact closure completion, revision staleness, identity change, and permission loss', () => {
+  const sessions = new SkillSessions();
+  const sessionId = sessions.start().sessionId;
+  const dependency = { logicalId: `pkg--${'3'.repeat(32)}`, contentId: `receipt-leaf--${'4'.repeat(16)}`, contentHash: 'd'.repeat(64), dependencies: [] };
+  const pkg = { logicalId: `pkg--${'1'.repeat(32)}`, contentId: `receipt-root--${'2'.repeat(16)}`, contentHash: 'a'.repeat(64), dependencies: [{ logicalId: dependency.logicalId, contentId: dependency.contentId }] };
+  const plan = { status: 'resolved', registryRevision: 'b'.repeat(64), packages: [pkg, dependency] };
+  assert.deepEqual(sessions.registerRequirements(sessionId, plan), { registered: true, changed: false, packageCount: 2, registryRevision: plan.registryRevision });
+  assert.equal((sessions.status(sessionId) as { state: string; requirements: { state: string } }).requirements.state, 'required-package-missing');
+  const args = { id: pkg.contentId, logicalId: pkg.logicalId, sessionId };
+  sessions.record(sessionId, 'skill_load_v1', args, JSON.stringify({ id: pkg.contentId, packageSha256: 'c'.repeat(64), offset: 0, totalCharacters: 5, chunk: 'whole' }));
+  const partial = sessions.status(sessionId, 0, 20, () => 'authorized', plan.registryRevision, () => 'authorized') as { requirements: { state: string; completePackageCount: number } };
+  assert.equal(partial.requirements.state, 'partial-closure');
+  assert.equal(partial.requirements.completePackageCount, 1);
+  sessions.record(sessionId, 'skill_load_v1', { ...args, id: dependency.contentId, logicalId: dependency.logicalId }, JSON.stringify({ id: dependency.contentId, packageSha256: 'e'.repeat(64), offset: 0, totalCharacters: 4, chunk: 'leaf' }));
+  const complete = sessions.status(sessionId, 0, 20, () => 'authorized', plan.registryRevision, () => 'authorized') as { state: string; requirements: { state: string; completePackageCount: number; packages: { dependencies: { logicalId: string }[] }[] } };
+  assert.equal(complete.state, 'complete-closure');
+  assert.equal(complete.requirements.completePackageCount, 2);
+  assert.equal(complete.requirements.packages[0]?.dependencies[0]?.logicalId, dependency.logicalId);
+  assert.equal((sessions.status(sessionId, 0, 20, () => 'authorized', 'd'.repeat(64), () => 'authorized') as { requirements: { state: string } }).requirements.state, 'stale-plan');
+  assert.equal((sessions.status(sessionId, 0, 20, () => 'authorized', plan.registryRevision, () => 'identity-changed') as { requirements: { state: string } }).requirements.state, 'identity-changed');
+  assert.equal((sessions.status(sessionId, 0, 20, () => 'authorized', plan.registryRevision, () => 'revoked') as { requirements: { state: string } }).requirements.state, 'permission-revoked');
+  const changed = sessions.registerRequirements(sessionId, { ...plan, packages: [{ ...pkg, contentHash: 'f'.repeat(64) }, dependency] });
+  assert.equal(changed.changed, true);
+});
+
 test('skill receipt sessions do not evict live sessions and expose explicit close state', () => {
   const sessions = new SkillSessions();
   for (let index = 0; index < 32; index++) sessions.start(undefined, `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`);
@@ -1053,7 +1078,7 @@ test('MCP exposes read-only harness state, capability state, and skill-use trace
 test('MCP receipts verify complete paged skill and resource delivery and project registration', async () => {
   const root = temp();
   const source = createSkill(root, 'receipt-skill', 'receipt-skill', 'Large receipt test instructions.', { 'references/large.md': 'Reference text 🙂 漢字 '.repeat(5000) });
-  writeFileSync(join(source, 'SKILL.md'), `---\nname: receipt-skill\ndescription: Large receipt test instructions.\n---\n\n${'Apply every instruction before completing the task. 🙂 漢字 '.repeat(2800)}`);
+  writeFileSync(join(source, 'SKILL.md'), `---\nname: receipt-skill\ndescription: Large receipt test instructions.\n---\n\n${'Apply every instruction before completing the task. 🙂 漢字 '.repeat(800)}`);
   const home = join(temp(), 'mcp-receipt-home');
   const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
   trustSkill(skill.id, home);
@@ -1092,17 +1117,23 @@ test('MCP receipts verify complete paged skill and resource delivery and project
 
     const session = JSON.parse((await request('tools/call', { name: 'skill_session_start', arguments: {} }))!.content![0]!.text!) as { sessionId: string; projectId: string };
     assert.equal(session.projectId, projectBefore.projectId);
-    let packagePage = JSON.parse((await request('tools/call', { name: 'skill_load_v1', arguments: { id: skill.id, sessionId: session.sessionId } }))!.content![0]!.text!) as { chunk: string; nextOffset: number | null; complete: boolean };
+    const logicalId = readRegistry(home).packageVersions.find(item => item.contentId === skill.id)!.logicalId;
+    const required = JSON.parse((await request('tools/call', { name: 'skill_session_require', arguments: { sessionId: session.sessionId, roots: [{ logicalId, contentId: skill.id }] } }))!.content![0]!.text!) as { plan: { status: string }; requirements: { registered: boolean } };
+    assert.equal(required.plan.status, 'resolved');
+    assert.equal(required.requirements.registered, true);
+    let packagePage = JSON.parse((await request('tools/call', { name: 'skill_load_v1', arguments: { id: skill.id, logicalId, sessionId: session.sessionId } }))!.content![0]!.text!) as { chunk: string; nextOffset: number | null; complete: boolean };
     while (!packagePage.complete) {
-      packagePage = JSON.parse((await request('tools/call', { name: 'skill_load_v1', arguments: { id: skill.id, sessionId: session.sessionId, offset: packagePage.nextOffset } }))!.content![0]!.text!) as typeof packagePage;
+      packagePage = JSON.parse((await request('tools/call', { name: 'skill_load_v1', arguments: { id: skill.id, logicalId, sessionId: session.sessionId, offset: packagePage.nextOffset } }))!.content![0]!.text!) as typeof packagePage;
     }
-    let resourcePage = JSON.parse((await request('tools/call', { name: 'skill_read_resource', arguments: { id: skill.id, path: 'references/large.md', sessionId: session.sessionId } }))!.content![0]!.text!) as { chunk: string; nextOffset: number | null; complete: boolean };
+    let resourcePage = JSON.parse((await request('tools/call', { name: 'skill_read_resource', arguments: { id: skill.id, logicalId, path: 'references/large.md', sessionId: session.sessionId } }))!.content![0]!.text!) as { chunk: string; nextOffset: number | null; complete: boolean };
     while (!resourcePage.complete) {
-      resourcePage = JSON.parse((await request('tools/call', { name: 'skill_read_resource', arguments: { id: skill.id, path: 'references/large.md', sessionId: session.sessionId, offset: resourcePage.nextOffset } }))!.content![0]!.text!) as typeof resourcePage;
+      resourcePage = JSON.parse((await request('tools/call', { name: 'skill_read_resource', arguments: { id: skill.id, logicalId, path: 'references/large.md', sessionId: session.sessionId, offset: resourcePage.nextOffset } }))!.content![0]!.text!) as typeof resourcePage;
     }
-    const receipt = JSON.parse((await request('tools/call', { name: 'skill_session_status', arguments: { sessionId: session.sessionId } }))!.content![0]!.text!) as { readCount: number; allReadsComplete: boolean; reads: { kind: string; complete: boolean; calls: number; path?: string }[] };
+    const receipt = JSON.parse((await request('tools/call', { name: 'skill_session_status', arguments: { sessionId: session.sessionId } }))!.content![0]!.text!) as { state: string; requirements: { state: string }; readCount: number; allReadsComplete: boolean; reads: { kind: string; complete: boolean; calls: number; path?: string }[] };
     assert.equal(receipt.readCount, 2);
     assert.equal(receipt.allReadsComplete, true);
+    assert.equal(receipt.state, 'complete-closure');
+    assert.equal(receipt.requirements.state, 'complete-closure');
     assert.ok(receipt.reads.every(read => read.complete && read.calls > 1));
     assert.ok(receipt.reads.some(read => read.kind === 'resource' && read.path === 'references/large.md'));
   } finally {
@@ -1172,6 +1203,14 @@ test('retrieval guidance mentions only tools in its supplied capability subset',
   assert.doesNotMatch(empty, /skill_resolve|skill_search|skill_load|sessionId/);
 });
 
+test('bundled Skill-Manager skill uses exact receipts and the narrow CLI resource fallback', () => {
+  const instructions = readFileSync('skills/skill-manager/SKILL.md', 'utf8');
+  for (const name of ['skill_session_start', 'skill_session_require', 'skill_session_status', 'skill_load_v1', 'skill_read_resource']) assert.match(instructions, new RegExp(name));
+  assert.match(instructions, /skill-manager resource/);
+  assert.match(instructions, /dependencies resolve/);
+  assert.match(instructions, /never execute imported scripts/);
+});
+
 test('runtime and Codex dynamic profiles are subsets of the shared schema catalogue', () => {
   const names = new Set(tools.map(tool => tool.name));
   assert.equal(names.size, tools.length);
@@ -1207,9 +1246,9 @@ test('MCP reports exact runtime and administrative tool availability and matchin
   const replies = result.stdout.trim().split('\n').map(line => JSON.parse(line) as { id?: number; result?: { tools?: { name: string }[]; instructions?: string; content?: { text?: string }[] } });
   const runtimeTools = replies.find(item => item.id === 2)?.result?.tools ?? [];
   const report = JSON.parse(replies.find(item => item.id === 3)?.result?.content?.[0]?.text ?? '{}') as { toolAvailability: { name: string; available: boolean; requiredMode: string }[] };
-  assert.equal(runtimeTools.length, 13);
-  assert.equal(report.toolAvailability.length, 24);
-  assert.equal(report.toolAvailability.filter(item => item.available).length, 13);
+  assert.equal(runtimeTools.length, 14);
+  assert.equal(report.toolAvailability.length, 25);
+  assert.equal(report.toolAvailability.filter(item => item.available).length, 14);
   assert.equal(report.toolAvailability.filter(item => !item.available).length, 11);
   assert.ok(!report.toolAvailability.filter(item => !item.available).some(item => runtimeTools.some(tool => tool.name === item.name)));
   const instructions = replies.find(item => item.id === 1)?.result?.instructions ?? '';

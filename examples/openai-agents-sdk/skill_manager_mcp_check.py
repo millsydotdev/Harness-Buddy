@@ -14,6 +14,7 @@ ALLOWED_TOOLS = [
     "skill_read_resource",
     "dependency_resolve",
     "skill_session_start",
+    "skill_session_require",
     "skill_session_status",
     "skill_session_close",
     "capability_status",

@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 
 type Read = { kind: 'instructions' | 'package' | 'resource'; skillId: string; logicalId?: string; path?: string; sha256: string; totalCharacters: number; ranges: [number, number][]; calls: number };
-type Session = { projectId?: string; startedAt: string; startedMs: number; reads: Map<string, Read>; calls: number; closed?: boolean };
+type RequiredPackage = { logicalId: string; contentId: string; contentHash: string; dependencies: { logicalId: string; contentId: string; range?: string }[] };
+type Session = { projectId?: string; startedAt: string; startedMs: number; reads: Map<string, Read>; calls: number; closed?: boolean; requirements?: { registryRevision: string; packages: RequiredPackage[]; changes: number } };
 type ReadAuthorization = 'authorized' | 'revoked' | 'identity-changed';
 
 export const SESSION_LIMITS = { sessions: 32, ageMs: 30 * 60_000, reads: 128, ranges: 512, calls: 512, pageSize: 20 } as const;
@@ -89,13 +90,38 @@ export class SkillSessions {
     session.reads.set(key, read);
   }
 
+  registerRequirements(sessionId: unknown, plan: { status: string; registryRevision: string; packages: RequiredPackage[] }): Record<string, unknown> {
+    const id = this.require(sessionId);
+    if (plan.status !== 'resolved' || typeof plan.registryRevision !== 'string' || !plan.registryRevision.length || plan.registryRevision.length > 256 || /[\u0000-\u001f\u007f]/.test(plan.registryRevision) || !Array.isArray(plan.packages) || !plan.packages.length || plan.packages.length > 128) throw new Error('Only a complete resolved dependency plan can become a receipt requirement.');
+    const identities = new Set<string>();
+    let edgeCount = 0;
+    const packages = plan.packages.map(pkg => {
+      if (!pkg || !/^pkg--[a-f0-9]{32}$/.test(pkg.logicalId) || !/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(pkg.contentId) || !/^[a-f0-9]{64}$/.test(pkg.contentHash) || !Array.isArray(pkg.dependencies) || pkg.dependencies.length > 128) throw new Error('Dependency plan contains an invalid exact package identity.');
+      const key = `${pkg.logicalId}\0${pkg.contentId}`;
+      if (identities.has(key)) throw new Error('Dependency plan contains duplicate package identities.');
+      identities.add(key);
+      const dependencies = pkg.dependencies.map(edge => {
+        if (!edge || !/^pkg--[a-f0-9]{32}$/.test(edge.logicalId) || !/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(edge.contentId) || edge.range !== undefined && (typeof edge.range !== 'string' || edge.range.length > 128)) throw new Error('Dependency plan contains an invalid exact edge.');
+        if (++edgeCount > 256) throw new Error('Dependency plan exceeds the receipt edge limit.');
+        return { logicalId: edge.logicalId, contentId: edge.contentId, ...(edge.range === undefined ? {} : { range: edge.range }) };
+      });
+      return { logicalId: pkg.logicalId, contentId: pkg.contentId, contentHash: pkg.contentHash, dependencies };
+    });
+    for (const pkg of packages) for (const edge of pkg.dependencies) if (!packages.some(target => target.logicalId === edge.logicalId && target.contentId === edge.contentId)) throw new Error('Dependency plan omits a package required by its exact closure.');
+    const session = this.sessions.get(id)!;
+    const previous = session.requirements;
+    const changed = previous && JSON.stringify(previous.packages) !== JSON.stringify(packages);
+    session.requirements = { registryRevision: plan.registryRevision, packages, changes: (previous?.changes ?? 0) + (changed ? 1 : 0) };
+    return { registered: true, changed: Boolean(changed), packageCount: packages.length, registryRevision: plan.registryRevision };
+  }
+
   close(sessionId: unknown): { closed: true } {
     const session = this.sessions.get(this.require(sessionId))!;
     session.closed = true;
     return { closed: true };
   }
 
-  status(sessionId: unknown, offset = 0, limit: number = SESSION_LIMITS.pageSize, authorize?: (read: Read) => ReadAuthorization): Record<string, unknown> {
+  status(sessionId: unknown, offset = 0, limit: number = SESSION_LIMITS.pageSize, authorize?: (read: Read) => ReadAuthorization, currentRegistryRevision?: string, authorizeRequirement?: (pkg: RequiredPackage) => ReadAuthorization): Record<string, unknown> {
     this.expire();
     if (isSessionId(sessionId) && this.expired.has(sessionId)) return { state: 'expired', readCount: 0, allReadsComplete: false, offset: 0, nextOffset: null, reads: [] };
     if (isSessionId(sessionId) && this.closed.has(sessionId)) return { state: 'closed', readCount: 0, allReadsComplete: false, offset: 0, nextOffset: null, reads: [] };
@@ -115,7 +141,16 @@ export class SkillSessions {
       return { kind: read.kind, skillId: read.skillId, ...(read.logicalId ? { logicalId: read.logicalId } : {}), ...(read.path && read.authorization === 'authorized' ? { path: read.path } : {}), sha256: read.sha256, totalCharacters: read.totalCharacters, receivedCharacters, calls: read.calls, complete, authorization: read.authorization };
     });
     const denied = all.some(read => read.authorization !== 'authorized');
-    return { ...(session.projectId ? { projectId: session.projectId } : {}), startedAt: session.startedAt, state: session.closed ? 'closed' : denied ? all.some(read => read.authorization === 'identity-changed') ? 'identity-changed' : 'revoked' : all.length === 0 ? 'no-reads' : all.every(read => read.ranges.length === 1 && read.ranges[0]![0] === 0 && read.ranges[0]![1] === read.totalCharacters) ? 'completed' : 'partial', readCount: all.length, allReadsComplete: all.length > 0 && !denied && all.every(read => read.totalCharacters === 0 || (read.ranges.length === 1 && read.ranges[0]![0] === 0 && read.ranges[0]![1] === read.totalCharacters)), offset, nextOffset: offset + reads.length < all.length ? offset + reads.length : null, reads };
+    const completeReads = (read: Read): boolean => read.totalCharacters === 0 || (read.ranges.length === 1 && read.ranges[0]![0] === 0 && read.ranges[0]![1] === read.totalCharacters);
+    const requirements = session.requirements;
+    const requirementPackages = requirements?.packages.map(pkg => ({
+      logicalId: pkg.logicalId, contentId: pkg.contentId, contentHash: pkg.contentHash, dependencies: pkg.dependencies,
+      authorization: authorizeRequirement?.(pkg) ?? 'authorized',
+      complete: all.some(read => read.kind === 'package' && read.skillId === pkg.contentId && read.logicalId === pkg.logicalId && read.sha256 && completeReads(read) && (authorize?.(read) ?? 'authorized') === 'authorized')
+    }));
+    const requirementState = !requirements ? 'not-registered' : requirementPackages?.some(pkg => pkg.authorization !== 'authorized') ? requirementPackages.some(pkg => pkg.authorization === 'identity-changed') ? 'identity-changed' : 'permission-revoked' : currentRegistryRevision !== undefined && currentRegistryRevision !== requirements.registryRevision ? 'stale-plan' : requirementPackages?.every(pkg => pkg.complete) ? 'complete-closure' : requirementPackages?.some(pkg => pkg.complete) ? 'partial-closure' : 'required-package-missing';
+    const state = session.closed ? 'closed' : denied ? all.some(read => read.authorization === 'identity-changed') ? 'identity-changed' : 'revoked' : requirements ? requirementState : all.length === 0 ? 'no-reads' : all.every(completeReads) ? 'completed' : 'partial';
+    return { ...(session.projectId ? { projectId: session.projectId } : {}), startedAt: session.startedAt, state, ...(requirements ? { requirements: { state: requirementState, registryRevision: requirements.registryRevision, packageCount: requirements.packages.length, completePackageCount: requirementPackages?.filter(pkg => pkg.complete).length ?? 0, changes: requirements.changes, packages: requirementPackages } } : { requirements: { state: 'not-registered', packageCount: 0, completePackageCount: 0 } }), readCount: all.length, allReadsComplete: all.length > 0 && !denied && all.every(completeReads), offset, nextOffset: offset + reads.length < all.length ? offset + reads.length : null, reads };
   }
 
   private expire(): void {

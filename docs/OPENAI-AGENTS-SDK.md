@@ -15,4 +15,4 @@ The `skill_manager_mcp_check.py` script connects over stdio, applies a static to
 
 Both examples use the SDK's `MCPServerStdio` client and a static tool allowlist. See the [official MCP integration guide](https://openai.github.io/openai-agents-python/mcp/) for transport, filtering, approval, and lifecycle details. The SDK is intentionally not a dependency of the Skill-Manager package.
 
-The static allowlist contains only the 13 runtime tools available from the default `mcp serve` profile. Administrative draft, memory, source, evaluation, feedback, and project-registration tools require `mcp serve --admin` and are intentionally excluded. No model session is started by the check example.
+The static allowlist contains only the 14 runtime tools available from the default `mcp serve` profile, including exact receipt-requirement registration. Administrative draft, memory, source, evaluation, feedback, and project-registration tools require `mcp serve --admin` and are intentionally excluded. No model session is started by the check example.

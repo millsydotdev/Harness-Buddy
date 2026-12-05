@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import { resolveSkills } from './resolver.js';
 import { createAuthoredSkill, loadTrustedSkill, readTrustedSkillResource, trustedSkill } from './skills.js';
-import { dataHome, estimateTokens, readRegistry, recentSkillToolTraces, recordSkillToolTrace, searchIndex, skillToolTraceDetails } from './store.js';
+import { dataHome, estimateTokens, readRegistry, recentSkillToolTraces, recordSkillToolTrace, registryRevision, searchIndex, skillToolTraceDetails } from './store.js';
 import { proposeMemory, searchMemories } from './memory.js';
 import { reviewSkill } from './review.js';
 import { diffPackageVersions } from './lifecycle.js';
@@ -198,6 +198,9 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
                 const allowed = loadTrustedSkill(read.skillId, home, read.logicalId).resourcePaths.includes(read.path ?? '');
                 return allowed && metadata?.sha256 === read.sha256 ? 'authorized' : 'revoked';
               } catch (error) { return error instanceof Error && /integrity|changed|hash/i.test(error.message) ? 'identity-changed' : 'revoked'; }
+            }, registryRevision(home), pkg => {
+              try { return trustedSkill(pkg.contentId, home, pkg.logicalId).skill.sha256 === pkg.contentHash ? 'authorized' : 'identity-changed'; }
+              catch { return 'revoked'; }
             }));
           }
           catch (error) {
@@ -208,6 +211,20 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
           }
           recordToolCall(toolParams, output, true);
           respond({ ...(modern ? { resultType: 'complete' } : {}), ...result(output), isError: false });
+          return;
+        }
+        if (toolName === 'skill_session_require') {
+          try {
+            const plan = resolveDependencyPlan(toolArgs.roots as DependencyRoot[], home, { maxInstructionTokens: 20_000 });
+            const requirements = plan.status === 'resolved' ? skillSessions.registerRequirements(toolArgs.sessionId, plan) : { registered: false, reason: plan.reason?.reason ?? plan.conflicts[0]?.kind ?? plan.status };
+            const output = JSON.stringify({ plan, requirements });
+            recordToolCall(toolParams, output, plan.status === 'resolved');
+            respond({ ...(modern ? { resultType: 'complete' } : {}), ...result(output), isError: plan.status !== 'resolved' });
+          } catch (error) {
+            const message = error instanceof Error ? error.message : 'Unable to register receipt requirements.';
+            recordToolCall(toolParams, message, false);
+            respond({ ...(modern ? { resultType: 'complete' } : {}), ...result(message), isError: true });
+          }
           return;
         }
         if (toolName === 'skill_session_close') {

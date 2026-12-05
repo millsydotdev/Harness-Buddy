@@ -5,7 +5,7 @@ import { resolveSkills } from './resolver.js';
 import { resolveDependencyPlan } from './dependency_service.js';
 import type { DependencyRoot } from './dependencies.js';
 import { loadTrustedSkill, readTrustedSkillResource, trustedSkill, trustedSkillDirectoryExposure, trustedSkillResourcePaths } from './skills.js';
-import { dataHome, estimateTokens, recordSkillToolTrace, searchIndex, skillToolTraceDetails, type SkillToolTrace } from './store.js';
+import { dataHome, estimateTokens, recordSkillToolTrace, registryRevision, searchIndex, skillToolTraceDetails, type SkillToolTrace } from './store.js';
 import { resolve } from 'node:path';
 import { searchSkillBatch } from './routing.js';
 import { activeAssistantRule, retrievalWorkflow } from './guidance.js';
@@ -216,7 +216,15 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
             const metadata = skill.skill.files.find(file => file.path === read.path);
             return loadTrustedSkill(read.skillId, dataHome(), read.logicalId).resourcePaths.includes(read.path ?? '') && metadata?.sha256 === read.sha256 ? 'authorized' : 'revoked';
           } catch (error) { return error instanceof Error && /integrity|changed|hash/i.test(error.message) ? 'identity-changed' : 'revoked'; }
+        }, registryRevision(dataHome()), pkg => {
+          try { return trustedSkill(pkg.contentId, dataHome(), pkg.logicalId).skill.sha256 === pkg.contentHash ? 'authorized' : 'identity-changed'; }
+          catch { return 'revoked'; }
         })));
+      }
+      if (tool === 'skill_session_require') {
+        const plan = resolveDependencyPlan(args.roots as DependencyRoot[], dataHome(), { maxInstructionTokens: 20_000 });
+        const requirements = plan.status === 'resolved' ? skillSessions.registerRequirements(args.sessionId, plan) : { registered: false, reason: plan.reason?.reason ?? plan.conflicts[0]?.kind ?? plan.status };
+        return respond(JSON.stringify({ plan, requirements }));
       }
       if (tool === 'skill_session_close') return respond(JSON.stringify(skillSessions.close(args.sessionId)));
       if (tool === 'dependency_resolve') return respond(JSON.stringify(resolveDependencyPlan(args.roots as DependencyRoot[], dataHome())));

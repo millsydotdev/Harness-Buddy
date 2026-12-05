@@ -2,7 +2,7 @@
 
 Current state: the repository has a local package manager, deterministic catalogue, CLI, MCP server, Codex adapter, and harness configuration services. This target describes boundaries to preserve and interfaces to complete; it is not a claim that every box is a stable public API. See the [Phase 6A.1 audit](PHASE-6A.1.md) and the granular [feature matrix](FEATURE-MATRIX.md).
 
-Phase 6D.2A.1 adds `src/tool_catalog.ts` as the shared schema/profile authority and keeps `src/skills.ts` as the managed resource authorization boundary. CLI, MCP and Codex adapters still have transport-specific control flow; the complete transport-independent service layer, dependency-aware receipts, common paging/error contracts and independently packed protocol acceptance remain open. See [Phase 6D.2A.1](PHASE-6D.2A.1.md).
+Phase 6D.2A.1 adds `src/tool_catalog.ts` as the shared schema/profile authority, keeps `src/skills.ts` as the managed resource authorization boundary, and adds exact closure registration to receipts. CLI, MCP and Codex adapters still have transport-specific control flow; the complete transport-independent service layer, common paging/error contracts and independently packed protocol acceptance remain open. See [Phase 6D.2A.1](PHASE-6D.2A.1.md).
 
 ## Shape
 

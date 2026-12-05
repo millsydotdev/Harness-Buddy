@@ -54,7 +54,8 @@
     "docs",
     "!docs/INVENTORY.md",
     "!docs/MIGRATION.md",
-    "examples"
+    "examples",
+    "skills"
   ],
   "engines": {
     "node": "^24.15.0 || ^26.0.0"

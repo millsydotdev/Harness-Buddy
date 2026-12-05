@@ -15,6 +15,7 @@ ALLOWED_TOOLS = [
     "skill_read_resource",
     "dependency_resolve",
     "skill_session_start",
+    "skill_session_require",
     "skill_session_status",
     "skill_session_close",
     "capability_status",
@@ -43,7 +44,8 @@ async def main() -> None:
             instructions=(
                 "Use Skill-Manager MCP tools to find and load trusted skills. At task start, "
                 "check project_status and call skill_session_start. Pass its sessionId to "
-                "each skill_load_v1 and skill_read_resource call. Fetch every page in order "
+                "each skill_load_v1 and skill_read_resource call. After selecting exact roots, "
+                "register their closure with skill_session_require. Fetch every page in order "
                 "through complete=true, then call skill_session_status before answering. "
                 "A complete receipt proves transfer coverage only, not comprehension. "
                 "Resolve declared dependencies to their complete exact closure. If no trusted "

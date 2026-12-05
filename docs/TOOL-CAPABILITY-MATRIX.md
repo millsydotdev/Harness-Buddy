@@ -1,6 +1,6 @@
 # MCP tool capability matrix
 
-The source of truth is the schema catalogue and runtime/admin profiles in `src/tool_catalog.ts`. `product_status` reports the same availability list in machine-readable form. The default `mcp serve` profile exposes 13 tools; `mcp serve --admin` exposes all 24. Admin mode is explicit and must not be enabled by routine harness setup.
+The source of truth is the schema catalogue and runtime/admin profiles in `src/tool_catalog.ts`. `product_status` reports the same availability list in machine-readable form. The default `mcp serve` profile exposes 14 tools; `mcp serve --admin` exposes all 25. Admin mode is explicit and must not be enabled by routine harness setup.
 
 | Tool | Profile | Permission / effect | Handler and output boundary |
 | --- | --- | --- | --- |
@@ -11,6 +11,7 @@ The source of truth is the schema catalogue and runtime/admin profiles in `src/t
 | `skill_load_v1` | Runtime | Requires active receipt and runtime trust | Format-versioned package envelope; pages large instructions and keeps exact identity. |
 | `skill_read_resource` | Runtime | Requires active receipt, current resource permission, integrity and valid path | Authorized UTF-8 resource; pages large content; executable/binary/unknown files are denied under policy. |
 | `skill_session_start` | Runtime | Creates process-local receipt | UUID and optional project context. Project failure is now non-blocking. |
+| `skill_session_require` | Runtime | Registers validated exact requirements | Resolves selected roots and stores the complete exact dependency closure; does not authorize or install it. |
 | `skill_session_status` | Runtime | Read-only receipt check | Paged transfer coverage plus current authorization; does not prove comprehension. |
 | `skill_session_close` | Runtime | Closes receipt | Process-local state. |
 | `capability_status` | Runtime | Read-only local status | Paged skill/capability trust and harness support. |
@@ -31,6 +32,6 @@ The source of truth is the schema catalogue and runtime/admin profiles in `src/t
 
 All tools define `inputSchema`; MCP and Codex dynamic boundaries validate types, required fields, additional properties, enums, ranges, patterns, UUIDs, arrays, object maps, `oneOf`, and `not` before dispatch. This validator implements the catalogue's currently used schema subset. `src/mcp.ts` still contains handler-level checks, which remain defense in depth. Output errors are text `isError` payloads and are not yet a uniform versioned error object for every tool.
 
-The actual availability sets are regression-tested: 13 runtime and 11 admin-only tools. Unknown names and admin-only names in runtime mode are returned as unavailable without dispatch. Profile descriptions are generated from `src/guidance.ts`. Bundled skill, SDK example and CLI fallback guidance are not all generated from the catalogue yet.
+The actual availability sets are regression-tested: 14 runtime and 11 admin-only tools. Unknown names and admin-only names in runtime mode are returned as unavailable without dispatch. Profile descriptions are generated from `src/guidance.ts`. Bundled skill and CLI fallback guidance are not all generated from the catalogue yet.
 
 Phase 6D.2A.1: the MCP stdio reader enforces a 1 MiB line limit before JSON parse and caps concurrent requests at 32. See [Phase 6D.2A.1](PHASE-6D.2A.1.md).

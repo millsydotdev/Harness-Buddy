@@ -1,6 +1,6 @@
 # Phase 6D.2A — Full integration audit and unified runtime correctness
 
-## Status: implementation in progress; acceptance gate not passed
+## Status: historical pre-follow-up snapshot; see [Phase 6D.2A.1](PHASE-6D.2A.1.md) for current evidence and acceptance status
 
 Starting revision: `491ac3d8fd1222b6865f45e0fe8e455aaf1f8f61`.
 

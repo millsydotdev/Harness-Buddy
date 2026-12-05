@@ -37,6 +37,7 @@ try {
   assert.equal(serialized.includes('@openai/codex-sdk'), false, 'core install unexpectedly contains the optional SDK');
   const cli = join(prefix, 'node_modules', 'skill-manager', 'dist', 'cli.js');
   assert.ok(existsSync(join(prefix, 'node_modules', '.bin', process.platform === 'win32' ? 'skill-manager.cmd' : 'skill-manager')));
+  assert.ok(existsSync(join(prefix, 'node_modules', 'skill-manager', 'skills', 'skill-manager', 'SKILL.md')), 'packed runtime is missing its Skill-Manager gateway skill');
   timingStart = Date.now();
   const initialized = spawnSync(process.execPath, [cli, 'init', '--json'], { encoding: 'utf8', env, timeout: 30_000 });
   assert.equal(initialized.status, 0, initialized.stderr);
