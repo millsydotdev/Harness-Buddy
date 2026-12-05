@@ -6,6 +6,7 @@ import semver from 'semver';
 
 const maxCatalogBytes = 2_000_000;
 const maxArchiveBytes = 25_000_000;
+export type HttpsTransport = { lookup: typeof lookupDns; request: typeof requestBytes };
 
 function isPublicAddress(address: string): boolean {
   const version = isIP(address);
@@ -23,11 +24,11 @@ function isPublicAddress(address: string): boolean {
   return (first & 0xe000) === 0x2000 && (first & 0xff00) !== 0x2000 && !value.startsWith('2001:db8:') && !value.startsWith('2002:');
 }
 
-async function checkPublicHost(url: URL): Promise<string[]> {
+async function checkPublicHost(url: URL, lookup: typeof lookupDns): Promise<string[]> {
   const hostname = url.hostname.replace(/^\[|\]$/g, '');
   if (url.protocol !== 'https:' || url.username || url.password || hostname === 'localhost' || hostname.endsWith('.localhost')) throw new Error('Remote sources must use a public HTTPS URL without credentials.');
   const literal = isIP(hostname);
-  const addresses = literal ? [{ address: hostname }] : await lookupDns(hostname, { all: true, verbatim: true });
+  const addresses = literal ? [{ address: hostname }] : await lookup(hostname, { all: true, verbatim: true });
   if (!addresses.length || addresses.some(result => !isPublicAddress(result.address))) throw new Error('Remote source host must resolve only to public IP addresses.');
   return addresses.map(result => result.address);
 }
@@ -64,24 +65,27 @@ function requestBytes(url: URL, addresses: string[], maxBytes: number): Promise<
   });
 }
 
-export async function fetchPublicHttps(urlText: string, maxBytes = maxArchiveBytes): Promise<Buffer> {
+export async function fetchPublicHttps(urlText: string, maxBytes = maxArchiveBytes, transport: HttpsTransport = { lookup: lookupDns, request: requestBytes }): Promise<Buffer> {
+  if ((transport.lookup !== lookupDns || transport.request !== requestBytes) && process.env.SKILL_MANAGER_TESTING !== '1') throw new Error('Custom HTTPS transports are available only to isolated tests.');
   let url: URL;
   try { url = new URL(urlText); } catch { throw new Error('Invalid remote source URL.'); }
   for (let redirects = 0; redirects <= 4; redirects++) {
-    const addresses = await checkPublicHost(url);
-    const response = await requestBytes(url, addresses, maxBytes);
+    const addresses = await checkPublicHost(url, transport.lookup);
+    const response = await transport.request(url, addresses, maxBytes);
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       const location = response.location;
       if (!location || redirects === 4) throw new Error('Remote source has too many or invalid redirects.');
       url = new URL(location, url);
       continue;
     }
-    return response.bytes!;
+    if (response.status !== 200 || !response.bytes) throw new Error(`Remote source returned HTTP ${response.status}.`);
+    if (response.bytes.byteLength > maxBytes) throw new Error('Remote source exceeds its size limit.');
+    return response.bytes;
   }
   throw new Error('Remote source redirect limit exceeded.');
 }
 
-export async function fetchNpmArchiveWithIntegrity(spec: string): Promise<{ archive: Buffer; integrity: string; version: string }> {
+export async function fetchNpmArchiveWithIntegrity(spec: string, transport?: HttpsTransport): Promise<{ archive: Buffer; integrity: string; version: string }> {
   if (!spec.startsWith('npm:')) throw new Error('Invalid npm package source.');
   const requested = spec.slice(4);
   const versionSeparator = requested.lastIndexOf('@');
@@ -89,17 +93,18 @@ export async function fetchNpmArchiveWithIntegrity(spec: string): Promise<{ arch
   const version = requested.slice(versionSeparator + 1);
   if (versionSeparator < 1 || !/^(?:@[a-z0-9._-]+\/)?[a-z0-9][a-z0-9._-]*$/i.test(name) || !semver.valid(version)) throw new Error('Npm sources require an exact package version using SemVer, for example npm:@scope/name@1.2.3.');
   const metadataUrl = `https://registry.npmjs.org/${encodeURIComponent(name)}/${encodeURIComponent(version)}`;
-  const metadataBytes = await fetchPublicHttps(metadataUrl, maxCatalogBytes);
-  let metadata: { dist?: { tarball?: string; integrity?: string } };
+  const metadataBytes = await fetchPublicHttps(metadataUrl, maxCatalogBytes, transport);
+  let metadata: { name?: unknown; version?: unknown; dist?: { tarball?: string; integrity?: string } };
   try { metadata = JSON.parse(metadataBytes.toString('utf8')) as typeof metadata; } catch { throw new Error('Npm registry returned invalid package metadata.'); }
+  if (metadata.name !== name || metadata.version !== version) throw new Error(`Npm registry returned metadata for a different package than ${name}@${version}.`);
   const dist = metadata.dist;
-  if (!dist?.tarball || !dist.integrity?.startsWith('sha512-')) throw new Error(`Npm registry has no SHA-512 verified archive for ${name}@${version}.`);
-  const archive = await fetchPublicHttps(dist.tarball);
+  if (!dist?.tarball || typeof dist.integrity !== 'string' || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(dist.integrity)) throw new Error(`Npm registry has no valid SHA-512 verified archive for ${name}@${version}.`);
+  const archive = await fetchPublicHttps(dist.tarball, maxArchiveBytes, transport);
   if (!verifyNpmIntegrity(archive, dist.integrity)) throw new Error('Npm package archive failed its registry SHA-512 integrity check.');
   return { archive, integrity: dist.integrity, version };
 }
 
-export async function fetchNpmArchive(spec: string): Promise<Buffer> { return (await fetchNpmArchiveWithIntegrity(spec)).archive; }
+export async function fetchNpmArchive(spec: string, transport?: HttpsTransport): Promise<Buffer> { return (await fetchNpmArchiveWithIntegrity(spec, transport)).archive; }
 
 export type NpmCatalogue = { name: string; versions: { version: string; stable: boolean; tarball: string; integrity: string }[]; distTags: Record<string, string> };
 
@@ -130,8 +135,8 @@ export function parseNpmCatalogue(name: string, bytes: Buffer): NpmCatalogue {
   return { name, versions, distTags };
 }
 
-export async function fetchNpmCatalogue(name: string): Promise<NpmCatalogue> {
+export async function fetchNpmCatalogue(name: string, transport?: HttpsTransport): Promise<NpmCatalogue> {
   if (!/^(?:@[a-z0-9._-]+\/)?[a-z0-9][a-z0-9._-]*$/i.test(name)) throw new Error('Invalid npm package name.');
-  const bytes = await fetchPublicHttps(`https://registry.npmjs.org/${encodeURIComponent(name)}`, maxCatalogBytes);
+  const bytes = await fetchPublicHttps(`https://registry.npmjs.org/${encodeURIComponent(name)}`, maxCatalogBytes, transport);
   return parseNpmCatalogue(name, bytes);
 }

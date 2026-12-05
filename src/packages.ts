@@ -35,7 +35,8 @@ export function validPackageProvenance(source: PackageProvenance, contentHash: s
       && (source.subdirectory === undefined || (!source.subdirectory.startsWith('/') && !source.subdirectory.includes('\\') && !source.subdirectory.split('/').some(part => part === '..' || part === '.')))
       && (source.branchOrTag === undefined || /^[A-Za-z0-9._/-]{1,256}$/.test(source.branchOrTag))
       && (source.declaredVersion === undefined || semver.valid(source.declaredVersion) !== null)
-      && (source.npmIntegrity === undefined || /^sha512-[A-Za-z0-9+/]{86}==$/.test(source.npmIntegrity));
+      && (source.npmIntegrity === undefined || /^sha512-[A-Za-z0-9+/]{86}==$/.test(source.npmIntegrity))
+      && (source.updatePlanId === undefined || /^update--[a-f0-9]{24}$/.test(source.updatePlanId));
   } catch { return false; }
 }
 
@@ -64,7 +65,7 @@ export function mergePackageVersion(records: PackageVersionRecord[], incoming: P
   const existing = records.find(item => item.logicalId === candidate.logicalId && item.version === candidate.version && (candidate.version !== null || item.contentId === candidate.contentId));
   if (existing) {
     if (existing.contentId !== candidate.contentId || existing.contentHash !== candidate.contentHash) throw new Error(`Package version conflict for ${candidate.logicalId}@${candidate.version ?? candidate.contentId}.`);
-    for (const provenance of candidate.provenance) if (!existing.provenance.some(item => item.canonicalSource === provenance.canonicalSource && item.sourceRevision === provenance.sourceRevision && item.contentHash === provenance.contentHash)) existing.provenance.push(provenance);
+    for (const provenance of candidate.provenance) if (!existing.provenance.some(item => item.canonicalSource === provenance.canonicalSource && item.sourceRevision === provenance.sourceRevision && item.contentHash === provenance.contentHash && item.updatePlanId === provenance.updatePlanId)) existing.provenance.push(provenance);
     return;
   }
   records.push(candidate);

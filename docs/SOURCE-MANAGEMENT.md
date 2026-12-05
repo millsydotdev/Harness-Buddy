@@ -17,6 +17,7 @@ skill-manager sources show <source-id>
 skill-manager sources relocate <source-id> <new-location> --dry-run
 skill-manager sources relocate <source-id> <new-location> --apply --plan-id <plan-id>
 skill-manager sources refresh <source-id>
+skill-manager packages outdated --all [--offset N --limit N]
 skill-manager sources versions <source-id> [--include-prerelease]
 skill-manager sources revoke <source-id>
 ```
@@ -27,10 +28,10 @@ Relocation is limited to local sources of the same type. Preview scans and valid
 
 Revocation blocks future source lookup/install and removes that source's cached candidates. Installed packages, provenance observations, selection, pins, and trust remain unchanged. Source mutations, cache publication, and plan invalidation share a SQLite `BEGIN IMMEDIATE` lock; registration generations prevent revoke/re-register ABA. Refresh and search acquire outside the lock, then recheck generation and config revision before publishing. Source-state lock precedes the package registry lock; network operations never hold either publication lock. A plan tied to a revoked source cannot be applied. Relocating or re-registering a source does not transfer approvals to different hashes.
 
-Source JSON/index updates use private temporary files, `fsync`, atomic rename, and parent-directory sync. Cache data is derived and generation/config-bound; it cannot authorize acquisition. The lock is recoverable after abrupt process exit because SQLite rolls back an abandoned transaction. Cross-process source addition and durable plan restart have regression tests; more relocation/revocation race and source-writer interruption tests remain required (see [Phase 6C.2B.1](PHASE-6C.2B.1.md)).
+Source JSON/index updates use private temporary files, `fsync`, atomic rename, and parent-directory sync. Cache data is derived and generation/config-bound; it cannot authorize acquisition. Refresh attempts carry their start timestamp; an older completed scan cannot replace a newer accepted cache entry. The lock is recoverable after abrupt process exit because SQLite rolls back an abandoned transaction. Child-process tests cover repeated independent registrations, competing relocations, relocation versus destination registration, revoke-versus-install/apply/refresh publication, older refresh ordering, and selected registry/relocation/revocation/cache interruption boundaries. Same-location concurrent registration and exhaustive crash combinations remain recorded in [Phase 6C.2B.2](PHASE-6C.2B.2.md).
 
 ## Refresh cache
 
-Refresh is user-initiated. The private metadata index retains at most 1,000 candidates per source and expires after 15 minutes for source search. Explicit refresh reports attempted/successful/failed times, source config revision, completeness, count, and whether retained candidates are stale. A failed or incomplete refresh is not evidence that no update exists. Update reports separately indicate scan and index completeness; index truncation never yields a missing-upstream conclusion. Cached metadata is never proof that upstream bytes remain available and never grants trust.
+Refresh is user-initiated. The private metadata index retains at most 1,000 candidates per source and expires after 15 minutes for source search. Explicit refresh reports attempted/successful/failed times, source config revision, completeness, count, and whether retained candidates are stale. A failed or incomplete refresh is not evidence that no update exists. Per-source update reports distinguish scan completeness, index completeness, index-cap truncation, and page truncation. `packages outdated --all` pages over the bounded set of at most 20 approved sources and returns an explicit outcome for every source in that page. Tracked npm sources are labelled `catalogue-only`; they require an exact version choice before planning. Cached metadata is never proof that upstream bytes remain available and never grants trust.
 
 The current source scanner and transport enforce package/archive bounds. Pagination beyond the 1,000-candidate index cap, resumable scans, and background refresh are not implemented.

@@ -2,6 +2,20 @@
 
 The canonical implementation ledger is the [Feature Matrix](FEATURE-MATRIX.md); current status and evidence are in [Phase 6C.2B](PHASE-6C.2B.md). Earlier phase reports are historical.
 
+## Product priorities
+
+1. Complete upstream lifecycle verification and its release gate.
+2. Deterministic dependency and compatibility resolution.
+3. Independent core distribution and optional harness adapters.
+4. Onboarding, CLI usability, and diagnostics.
+5. Universal harness compatibility.
+6. Discovery and large-library performance.
+7. Profiles, lockfiles, portability, and recovery.
+8. Authoring and source ecosystem.
+9. Practical product validation and release acceptance.
+
+Acceptance dimensions, evidence classes, proposed performance targets, and release blockers are defined in [Product Quality](PRODUCT-QUALITY.md).
+
 ## Phase 6B — Integrity, bounds, and recovery (P0)
 
 Dependencies: reconciled 6A.1 baseline.
@@ -43,12 +57,12 @@ Dependencies: Phase 6C.1 identity model and Phase 6C.2A transaction/lifecycle fo
 - Bind one-candidate update plans to exact content, source configuration, and registry state; install without selection, pin, or trust transfer.
 - Allow an explicit stable identity for subsequent authored package revisions.
 
-See [Phase 6C.2B](PHASE-6C.2B.md), [Source Management](SOURCE-MANAGEMENT.md), and [Package Updates](PACKAGE-UPDATES.md). Full npm catalog discovery, consolidated paginated reports, durable plans, source registry locking, and publisher authentication remain incomplete.
+See [Phase 6C.2B](PHASE-6C.2B.md), [Source Management](SOURCE-MANAGEMENT.md), [Package Updates](PACKAGE-UPDATES.md), and [Phase 6C.2B.2 evidence](PHASE-6C.2B.2.md). npm catalog discovery, bounded all-source reports, durable update plans, source writer locking, and exact npm/Git acquisition have implementation and synthetic evidence. Exhaustive interruption/contention acceptance and publisher authentication remain incomplete.
 
 ## Remaining Phase 6C.2 work
 
 - Add lock data, dependency constraints, richer conflict reports, and closure limits based on bytes/count with explicit incomplete outcomes.
-- Complete source-type-aware update discovery, source transaction locking/recovery, and publisher authenticity as separately scoped features.
+- Complete the remaining source-type-aware contention/interruption test matrix and make a product decision on publisher authenticity.
 - Add safe offline bundles and orphan cleanup after transaction semantics are established.
 - Add project/profile-scoped preferences, alternative candidates, structured no-match evidence, categories/tags, and metadata-quality checks.
 

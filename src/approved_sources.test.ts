@@ -1,12 +1,16 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { gzipSync } from 'node:zlib';
 import { afterEach, test } from 'node:test';
-import { applyApprovedUpdate, applySourceRelocation, approveSource, approvedSources, diffApprovedUpdateCandidate, inspectApprovedUpdatePlan, installApprovedSkill, outdatedApprovedSource, planApprovedUpdate, planSourceRelocation, refreshApprovedSource, revokeSource, searchApprovedSources } from './approved_sources.js';
+import { applyApprovedUpdate, applySourceRelocation, approveSource, approvedSources, diffApprovedUpdateCandidate, inspectApprovedUpdatePlan, installApprovedSkill, outdatedApprovedSource, outdatedApprovedSources, planApprovedUpdate, planSourceRelocation, refreshApprovedSource, revokeSource, searchApprovedSources } from './approved_sources.js';
 import { readRegistry } from './store.js';
 import { applyPackageLifecycle, planPackageLifecycle } from './lifecycle.js';
+import type { HttpsTransport } from './sources.js';
 
 const temporaryDirectories: string[] = [];
 const temp = (): string => {
@@ -16,10 +20,37 @@ const temp = (): string => {
 };
 afterEach(() => { for (const path of temporaryDirectories.splice(0)) rmSync(path, { recursive: true, force: true }); });
 
+async function waitForMarker(path: string): Promise<void> {
+  const deadline = Date.now() + 10_000;
+  while (!existsSync(path)) {
+    if (Date.now() >= deadline) throw new Error(`Timed out waiting for deterministic child-process barrier: ${path}`);
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+
+function runChild(code: string, env: NodeJS.ProcessEnv): Promise<{ code: number | null; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', code], { env: { ...process.env, ...env }, stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '';
+    child.stderr.setEncoding('utf8').on('data', chunk => stderr += chunk);
+    child.once('error', reject);
+    child.once('close', code => resolve({ code, stderr }));
+  });
+}
+
 function makeSkill(root: string, name: string, description: string, instructions: string): void {
   const directory = join(root, name);
   mkdirSync(directory, { recursive: true });
   writeFileSync(join(directory, 'SKILL.md'), `---\nname: ${name}\ndescription: ${description}\n---\n\n${instructions}\n`);
+}
+
+function tarSkill(content: string): Buffer {
+  const name = 'package/npm-demo/SKILL.md'; const bytes = Buffer.from(content); const header = Buffer.alloc(512);
+  header.write(name, 0, 100, 'utf8'); header.write('0000644\0', 100, 8); header.write('0000000\0', 108, 8); header.write('0000000\0', 116, 8);
+  header.write(`${bytes.length.toString(8).padStart(11, '0')}\0`, 124, 12); header.write('00000000000\0', 136, 12); header.fill(32, 148, 156); header[156] = 48; header.write('ustar\0', 257, 6); header.write('00', 263, 2);
+  let checksum = 0; for (const byte of header) checksum += byte; header.write(`${checksum.toString(8).padStart(6, '0')}\0 `, 148, 8);
+  const padded = Buffer.alloc(Math.ceil(bytes.length / 512) * 512); bytes.copy(padded);
+  return gzipSync(Buffer.concat([header, padded, Buffer.alloc(1024)]));
 }
 
 test('harness source search only scans approved sources and installs only the selected exact hash', async () => {
@@ -44,17 +75,140 @@ test('harness source search only scans approved sources and installs only the se
 });
 
 test('independent CLI processes preserve concurrent source registrations', async () => {
+  for (let repetition = 0; repetition < 5; repetition++) {
+    const home = join(temp(), `library-${repetition}`);
+    const sources = [temp(), temp()];
+    const add = (path: string) => new Promise<{ code: number | null; stderr: string }>((resolve, reject) => {
+      const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'sources', 'add', path, '--json'], { env: { ...process.env, SKILL_MANAGER_HOME: home }, stdio: ['ignore', 'ignore', 'pipe'] });
+      let stderr = '';
+      child.stderr.setEncoding('utf8').on('data', chunk => stderr += chunk);
+      child.once('error', reject); child.once('close', code => resolve({ code, stderr }));
+    });
+    const results = await Promise.all(sources.map(add));
+    assert.deepEqual(results.map(result => result.code), [0, 0]);
+    assert.equal(approvedSources(home).length, 2);
+  }
+});
+
+test('source registry interruption before atomic rename leaves the previous authoritative state intact', async () => {
   const home = join(temp(), 'library');
-  const sources = [temp(), temp()];
-  const add = (path: string) => new Promise<{ code: number | null; stderr: string }>((resolve, reject) => {
-    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'sources', 'add', path, '--json'], { env: { ...process.env, SKILL_MANAGER_HOME: home }, stdio: ['ignore', 'ignore', 'pipe'] });
-    let stderr = '';
-    child.stderr.setEncoding('utf8').on('data', chunk => stderr += chunk);
-    child.once('error', reject); child.once('close', code => resolve({ code, stderr }));
+  const sourcePath = temp(); makeSkill(sourcePath, 'atomic-source', 'Atomic source fixture.', 'Safe instructions.');
+  const moduleUrl = pathToFileURL(join(process.cwd(), 'dist/approved_sources.js')).href;
+  const child = await runChild(`const { approveSource } = await import(${JSON.stringify(moduleUrl)}); approveSource(process.env.FIXTURE_SOURCE, process.env.SKILL_MANAGER_HOME);`, {
+    SKILL_MANAGER_HOME: home, FIXTURE_SOURCE: sourcePath, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_KILL_AT: 'source-registry-before-rename'
   });
-  const results = await Promise.all(sources.map(add));
-  assert.deepEqual(results.map(result => result.code), [0, 0]);
-  assert.equal(approvedSources(home).length, 2);
+  assert.notEqual(child.code, 0);
+  assert.deepEqual(approvedSources(home), []);
+  assert.equal(approveSource(sourcePath, home).source, sourcePath);
+  assert.equal(approvedSources(home).length, 1);
+});
+
+test('relocation and revocation interruptions preserve the last complete source registry', async () => {
+  const original = temp(); const moved = `${original}-moved`;
+  makeSkill(original, 'crash-source', 'Source transaction fixture.', 'Safe instructions.');
+  makeSkill(moved, 'crash-source', 'Source transaction fixture.', 'Safe instructions.');
+  const home = join(temp(), 'library'); const source = approveSource(original, home);
+  const relocation = await planSourceRelocation(source.id, moved, home);
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', `const { applySourceRelocation } = await import(${JSON.stringify(pathToFileURL(join(process.cwd(), 'dist/approved_sources.js')).href)}); await applySourceRelocation(process.env.FIXTURE_SOURCE_ID, process.env.FIXTURE_DESTINATION, process.env.FIXTURE_PLAN, process.env.SKILL_MANAGER_HOME);`], {
+      env: { ...process.env, SKILL_MANAGER_HOME: home, FIXTURE_SOURCE_ID: source.id, FIXTURE_DESTINATION: moved, FIXTURE_PLAN: relocation.planId, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_KILL_AT: 'source-relocation-before-rename' },
+      stdio: 'ignore'
+    });
+    child.once('error', reject); child.once('close', () => resolve());
+  });
+  assert.equal(approvedSources(home)[0]?.configRevision, source.configRevision);
+  assert.equal(approvedSources(home)[0]?.source, original);
+
+  const readySource = temp(); makeSkill(readySource, 'revoke-cache', 'Cache invalidation crash fixture.', 'Safe instructions.');
+  const second = approveSource(readySource, home); await searchApprovedSources('cache invalidation', { home });
+  const killed = await runChild(`const { revokeSource } = await import(${JSON.stringify(pathToFileURL(join(process.cwd(), 'dist/approved_sources.js')).href)}); revokeSource(process.env.FIXTURE_SOURCE_ID, process.env.SKILL_MANAGER_HOME);`, {
+    SKILL_MANAGER_HOME: home, FIXTURE_SOURCE_ID: second.id, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_KILL_AT: 'source-index-before-rename'
+  });
+  assert.notEqual(killed.code, 0);
+  assert.equal(approvedSources(home).some(item => item.id === second.id), false);
+  assert.ok((JSON.parse(readFileSync(join(home, 'approved-source-index.json'), 'utf8')) as { entries: unknown[] }).entries.length >= 1);
+  assert.equal((await searchApprovedSources('cache invalidation', { home })).candidates.some(item => item.sourceId === second.id), false);
+});
+
+test('revocation winning the deterministic admin-install race prevents package publication', async () => {
+  const sourcePath = temp(); makeSkill(sourcePath, 'admin-race', 'Fixture for revocation race.', 'Safe instructions.');
+  const home = join(temp(), 'library'); const source = approveSource(sourcePath, home);
+  const candidateId = (await searchApprovedSources('Fixture for revocation race', { home })).candidates[0]!.id;
+  const ready = join(temp(), 'ready'); const release = join(temp(), 'release');
+  const moduleUrl = pathToFileURL(join(process.cwd(), 'dist/approved_sources.js')).href;
+  const childPromise = runChild(`const { installApprovedSkill } = await import(${JSON.stringify(moduleUrl)}); await installApprovedSkill(process.env.FIXTURE_SOURCE_ID, process.env.FIXTURE_CANDIDATE, process.env.SKILL_MANAGER_HOME);`, {
+    SKILL_MANAGER_HOME: home, FIXTURE_SOURCE_ID: source.id, FIXTURE_CANDIDATE: candidateId, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_PAUSE_AT: 'admin-install-before-package-publication', SKILL_MANAGER_TEST_READY_FILE: ready, SKILL_MANAGER_TEST_RELEASE_FILE: release
+  });
+  await waitForMarker(ready);
+  assert.equal(revokeSource(source.id, home), true);
+  writeFileSync(release, 'continue');
+  const child = await childPromise;
+  assert.notEqual(child.code, 0);
+  assert.match(child.stderr, /authorization changed before package publication/);
+  assert.equal(readRegistry(home).skills.length, 0);
+});
+
+test('revocation winning the deterministic update-plan race prevents package publication', async () => {
+  const sourcePath = temp(); makeSkill(sourcePath, 'planned-revoke', 'Fixture for planned revocation.', 'Version one.');
+  const home = join(temp(), 'library'); const source = approveSource(sourcePath, home);
+  let candidateId = (await searchApprovedSources('planned revocation', { home })).candidates[0]!.id;
+  await installApprovedSkill(source.id, candidateId, home);
+  makeSkill(sourcePath, 'planned-revoke', 'Fixture for planned revocation.', 'Version two.');
+  await refreshApprovedSource(source.id, home);
+  candidateId = (await searchApprovedSources('planned revocation', { home })).candidates[0]!.id;
+  const plan = await planApprovedUpdate(source.id, candidateId, home);
+  const ready = join(temp(), 'ready'); const release = join(temp(), 'release');
+  const moduleUrl = pathToFileURL(join(process.cwd(), 'dist/approved_sources.js')).href;
+  const childPromise = runChild(`const { applyApprovedUpdate } = await import(${JSON.stringify(moduleUrl)}); await applyApprovedUpdate(process.env.FIXTURE_SOURCE_ID, process.env.FIXTURE_CANDIDATE, process.env.FIXTURE_PLAN_ID, process.env.SKILL_MANAGER_HOME);`, {
+    SKILL_MANAGER_HOME: home, FIXTURE_SOURCE_ID: source.id, FIXTURE_CANDIDATE: candidateId, FIXTURE_PLAN_ID: plan.planId, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_PAUSE_AT: 'update-plan-before-package-publication', SKILL_MANAGER_TEST_READY_FILE: ready, SKILL_MANAGER_TEST_RELEASE_FILE: release
+  });
+  await waitForMarker(ready);
+  assert.equal(revokeSource(source.id, home), true);
+  writeFileSync(release, 'continue');
+  const child = await childPromise;
+  assert.notEqual(child.code, 0);
+  assert.match(child.stderr, /Source authorization changed before update publication/);
+  assert.equal(readRegistry(home).packageVersions.some(item => item.contentId === candidateId), false);
+});
+
+test('restart reconciles a package commit interrupted before its update plan records applied', async () => {
+  const sourcePath = temp(); makeSkill(sourcePath, 'recover-update', 'Fixture for update recovery.', 'Version one.');
+  const home = join(temp(), 'library'); const source = approveSource(sourcePath, home);
+  const firstCandidateId = (await searchApprovedSources('Fixture for update recovery', { home })).candidates[0]!.id;
+  const installed = await installApprovedSkill(source.id, firstCandidateId, home);
+  makeSkill(sourcePath, 'recover-update', 'Fixture for update recovery.', 'Version two with a changed instruction.');
+  await refreshApprovedSource(source.id, home);
+  const candidateId = (await searchApprovedSources('Fixture for update recovery', { home })).candidates[0]!.id;
+  const plan = await planApprovedUpdate(source.id, candidateId, home);
+  const moduleUrl = pathToFileURL(join(process.cwd(), 'dist/approved_sources.js')).href;
+  const applyCode = `const { applyApprovedUpdate } = await import(${JSON.stringify(moduleUrl)}); await applyApprovedUpdate(process.env.FIXTURE_SOURCE_ID, process.env.FIXTURE_CANDIDATE, process.env.FIXTURE_PLAN_ID, process.env.SKILL_MANAGER_HOME);`;
+  const childEnv = {
+    SKILL_MANAGER_HOME: home, FIXTURE_SOURCE_ID: source.id, FIXTURE_CANDIDATE: candidateId, FIXTURE_PLAN_ID: plan.planId, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_KILL_AT: 'update-plan-after-package-publication'
+  };
+  const staged = await runChild(applyCode, { ...childEnv, SKILL_MANAGER_TEST_KILL_AT: 'update-plan-before-package-publication' });
+  assert.notEqual(staged.code, 0);
+  assert.equal(readRegistry(home).packageVersions.some(item => item.contentId === candidateId), false);
+  assert.equal(inspectApprovedUpdatePlan(plan.planId, home).state, 'prepared');
+  const child = await runChild(applyCode, childEnv);
+  assert.notEqual(child.code, 0);
+  const registry = readRegistry(home);
+  assert.equal(registry.skills.some(skill => skill.id === installed.id), true);
+  assert.equal(registry.packageVersions.some(item => item.contentId === candidateId && item.provenance.some(item => item.updatePlanId === plan.planId)), true);
+  assert.equal(inspectApprovedUpdatePlan(plan.planId, home).state, 'applied');
+  assert.equal(inspectApprovedUpdatePlan(plan.planId, home).state, 'applied');
+});
+
+test('interrupted durable plan-file publication leaves no partial prepared plan', async () => {
+  const sourcePath = temp(); makeSkill(sourcePath, 'plan-file-crash', 'Update plan file crash fixture.', 'Exact source content.');
+  const home = join(temp(), 'library'); const source = approveSource(sourcePath, home);
+  const candidateId = (await searchApprovedSources('update plan file crash', { home })).candidates[0]!.id;
+  const moduleUrl = pathToFileURL(join(process.cwd(), 'dist/approved_sources.js')).href;
+  const child = await runChild(`const { planApprovedUpdate } = await import(${JSON.stringify(moduleUrl)}); await planApprovedUpdate(process.env.FIXTURE_SOURCE_ID, process.env.FIXTURE_CANDIDATE, process.env.SKILL_MANAGER_HOME);`, {
+    SKILL_MANAGER_HOME: home, FIXTURE_SOURCE_ID: source.id, FIXTURE_CANDIDATE: candidateId, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_KILL_AT: 'update-plan-before-rename'
+  });
+  assert.notEqual(child.code, 0);
+  assert.equal(existsSync(join(home, 'package-update-plans.json')), false);
+  assert.deepEqual(readRegistry(home).skills, []);
 });
 
 test('revocation racing source refresh discards the stale refresh result', async () => {
@@ -63,6 +217,62 @@ test('revocation racing source refresh discards the stale refresh result', async
   const refresh = refreshApprovedSource(source.id, home);
   assert.equal(revokeSource(source.id, home), true);
   await assert.rejects(refresh, /changed during refresh/);
+  assert.deepEqual(JSON.parse(readFileSync(join(home, 'approved-source-index.json'), 'utf8')), { version: 1, entries: [] });
+});
+
+test('revocation in another process rejects a refresh paused before cache publication', async () => {
+  const sourcePath = temp(); makeSkill(sourcePath, 'process-refresh-revoke', 'Process refresh revocation fixture.', 'Safe instructions.');
+  const home = join(temp(), 'library'); const source = approveSource(sourcePath, home);
+  const ready = join(temp(), 'ready'); const release = join(temp(), 'release');
+  const moduleUrl = pathToFileURL(join(process.cwd(), 'dist/approved_sources.js')).href;
+  const childPromise = runChild(`const { refreshApprovedSource } = await import(${JSON.stringify(moduleUrl)}); await refreshApprovedSource(process.env.FIXTURE_SOURCE_ID, process.env.SKILL_MANAGER_HOME);`, {
+    SKILL_MANAGER_HOME: home, FIXTURE_SOURCE_ID: source.id, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_PAUSE_AT: 'source-refresh-before-cache-publication', SKILL_MANAGER_TEST_READY_FILE: ready, SKILL_MANAGER_TEST_RELEASE_FILE: release
+  });
+  await waitForMarker(ready);
+  assert.equal(revokeSource(source.id, home), true);
+  writeFileSync(release, 'continue');
+  const child = await childPromise;
+  assert.notEqual(child.code, 0);
+  assert.match(child.stderr, /Source changed during refresh/);
+  assert.deepEqual(JSON.parse(readFileSync(join(home, 'approved-source-index.json'), 'utf8')), { version: 1, entries: [] });
+});
+
+test('an older process refresh cannot overwrite a newer source cache publication', async () => {
+  const sourcePath = temp(); makeSkill(sourcePath, 'ordered-refresh', 'Fixture for refresh ordering.', 'Stable content.');
+  const home = join(temp(), 'library'); const source = approveSource(sourcePath, home);
+  const ready = join(temp(), 'ready'); const release = join(temp(), 'release');
+  const moduleUrl = pathToFileURL(join(process.cwd(), 'dist/approved_sources.js')).href;
+  const childPromise = runChild(`const { refreshApprovedSource } = await import(${JSON.stringify(moduleUrl)}); await refreshApprovedSource(process.env.FIXTURE_SOURCE_ID, process.env.SKILL_MANAGER_HOME);`, {
+    SKILL_MANAGER_HOME: home, FIXTURE_SOURCE_ID: source.id, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_PAUSE_AT: 'source-refresh-before-cache-publication', SKILL_MANAGER_TEST_READY_FILE: ready, SKILL_MANAGER_TEST_RELEASE_FILE: release
+  });
+  await waitForMarker(ready);
+  const newer = await refreshApprovedSource(source.id, home);
+  const cache = readFileSync(join(home, 'approved-source-index.json'), 'utf8');
+  writeFileSync(release, 'continue');
+  const child = await childPromise;
+  assert.notEqual(child.code, 0);
+  assert.match(child.stderr, /newer source refresh already published/);
+  assert.equal(JSON.parse(readFileSync(join(home, 'approved-source-index.json'), 'utf8')).entries[0].attemptedAt, newer.attemptedAt);
+  assert.equal(readFileSync(join(home, 'approved-source-index.json'), 'utf8'), cache);
+});
+
+test('source configuration changes discard a process refresh before cache publication', async () => {
+  const original = temp(); const destination = temp();
+  makeSkill(original, 'config-refresh', 'Config race fixture.', 'Original instructions.');
+  makeSkill(destination, 'config-refresh', 'Config race fixture.', 'Relocated instructions.');
+  const home = join(temp(), 'library'); const source = approveSource(original, home);
+  const ready = join(temp(), 'ready'); const release = join(temp(), 'release');
+  const moduleUrl = pathToFileURL(join(process.cwd(), 'dist/approved_sources.js')).href;
+  const childPromise = runChild(`const { refreshApprovedSource } = await import(${JSON.stringify(moduleUrl)}); await refreshApprovedSource(process.env.FIXTURE_SOURCE_ID, process.env.SKILL_MANAGER_HOME);`, {
+    SKILL_MANAGER_HOME: home, FIXTURE_SOURCE_ID: source.id, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_PAUSE_AT: 'source-refresh-before-cache-publication', SKILL_MANAGER_TEST_READY_FILE: ready, SKILL_MANAGER_TEST_RELEASE_FILE: release
+  });
+  await waitForMarker(ready);
+  const plan = await planSourceRelocation(source.id, destination, home);
+  await applySourceRelocation(source.id, destination, plan.planId, home);
+  writeFileSync(release, 'continue');
+  const child = await childPromise;
+  assert.notEqual(child.code, 0);
+  assert.match(child.stderr, /Source changed during refresh/);
   assert.deepEqual(JSON.parse(readFileSync(join(home, 'approved-source-index.json'), 'utf8')), { version: 1, entries: [] });
 });
 
@@ -153,6 +363,55 @@ test('source relocation preserves stable source and package identities while cle
   assert.equal(readRegistry(home).packageLifecycle, undefined);
 });
 
+test('relocation rejects a destination registered after preview and re-registration gets a new generation', async () => {
+  const original = temp(); const destination = temp();
+  makeSkill(original, 'relocation-race', 'Relocation collision fixture.', 'Instructions.');
+  const home = join(temp(), 'library'); const source = approveSource(original, home);
+  const plan = await planSourceRelocation(source.id, destination, home);
+  const ready = join(temp(), 'ready'); const release = join(temp(), 'release');
+  const moduleUrl = pathToFileURL(join(process.cwd(), 'dist/approved_sources.js')).href;
+  const childPromise = runChild(`const { applySourceRelocation } = await import(${JSON.stringify(moduleUrl)}); await applySourceRelocation(process.env.FIXTURE_SOURCE_ID, process.env.FIXTURE_DESTINATION, process.env.FIXTURE_PLAN, process.env.SKILL_MANAGER_HOME);`, {
+    SKILL_MANAGER_HOME: home, FIXTURE_SOURCE_ID: source.id, FIXTURE_DESTINATION: destination, FIXTURE_PLAN: plan.planId, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_PAUSE_AT: 'source-relocation-before-publication', SKILL_MANAGER_TEST_READY_FILE: ready, SKILL_MANAGER_TEST_RELEASE_FILE: release
+  });
+  await waitForMarker(ready);
+  const destinationSource = approveSource(destination, home);
+  writeFileSync(release, 'continue');
+  const child = await childPromise;
+  assert.notEqual(child.code, 0);
+  assert.match(child.stderr, /already registered/);
+  assert.equal(revokeSource(destinationSource.id, home), true);
+  assert.equal(approveSource(destination, home).generation === destinationSource.generation, false);
+});
+
+test('two competing relocation processes commit only the first source configuration', async () => {
+  const original = temp(); const firstDestination = temp(); const secondDestination = temp();
+  makeSkill(original, 'competing-relocation', 'Competing relocation fixture.', 'Original.');
+  makeSkill(firstDestination, 'competing-relocation', 'Competing relocation fixture.', 'Destination one.');
+  makeSkill(secondDestination, 'competing-relocation', 'Competing relocation fixture.', 'Destination two.');
+  const home = join(temp(), 'library'); const source = approveSource(original, home);
+  const firstPlan = await planSourceRelocation(source.id, firstDestination, home);
+  const secondPlan = await planSourceRelocation(source.id, secondDestination, home);
+  const moduleUrl = pathToFileURL(join(process.cwd(), 'dist/approved_sources.js')).href;
+  const launch = (destination: string, planId: string, ready: string, release: string) => runChild(`const { applySourceRelocation } = await import(${JSON.stringify(moduleUrl)}); await applySourceRelocation(process.env.FIXTURE_SOURCE_ID, process.env.FIXTURE_DESTINATION, process.env.FIXTURE_PLAN, process.env.SKILL_MANAGER_HOME);`, {
+    SKILL_MANAGER_HOME: home, FIXTURE_SOURCE_ID: source.id, FIXTURE_DESTINATION: destination, FIXTURE_PLAN: planId, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_PAUSE_AT: 'source-relocation-before-publication', SKILL_MANAGER_TEST_READY_FILE: ready, SKILL_MANAGER_TEST_RELEASE_FILE: release
+  });
+  const readyOne = join(temp(), 'ready-one'); const releaseOne = join(temp(), 'release-one');
+  const readyTwo = join(temp(), 'ready-two'); const releaseTwo = join(temp(), 'release-two');
+  const firstRun = launch(firstDestination, firstPlan.planId, readyOne, releaseOne);
+  const secondRun = launch(secondDestination, secondPlan.planId, readyTwo, releaseTwo);
+  await Promise.all([waitForMarker(readyOne), waitForMarker(readyTwo)]);
+  writeFileSync(releaseOne, 'commit first');
+  const first = await firstRun;
+  assert.equal(first.code, 0, first.stderr);
+  writeFileSync(releaseTwo, 'commit second');
+  const second = await secondRun;
+  assert.notEqual(second.code, 0);
+  assert.match(second.stderr, /plan is stale/);
+  const final = approvedSources(home).find(item => item.id === source.id)!;
+  assert.equal(final.source, firstDestination);
+  assert.equal(final.configRevision, source.configRevision + 1);
+});
+
 test('approved update plans bind exact candidate and registry state without selecting or trusting it', async () => {
   const sourcePath = temp();
   makeSkill(sourcePath, 'release-notes', 'Summarize release notes.', 'Version one.');
@@ -193,6 +452,19 @@ test('approved update plans bind exact candidate and registry state without sele
   const outdated = await outdatedApprovedSource(source.id, { home, limit: 10 });
   assert.equal(outdated.complete, true);
   assert.equal(outdated.packages[0]?.status, 'up-to-date');
+  assert.equal(revokeSource(source.id, home), true);
+  assert.equal(readRegistry(home).skills.some(skill => skill.id === updated.id), true);
+});
+
+test('a matching package installed outside its update plan is stale, not reconciled as applied', async () => {
+  const sourcePath = temp(); makeSkill(sourcePath, 'other-install', 'Other install recovery fixture.', 'Version one.');
+  const home = join(temp(), 'library'); const source = approveSource(sourcePath, home);
+  await installApprovedSkill(source.id, (await searchApprovedSources('other install recovery', { home })).candidates[0]!.id, home);
+  makeSkill(sourcePath, 'other-install', 'Other install recovery fixture.', 'Version two.'); await refreshApprovedSource(source.id, home);
+  const candidate = (await searchApprovedSources('other install recovery', { home })).candidates[0]!;
+  const plan = await planApprovedUpdate(source.id, candidate.id, home);
+  await installApprovedSkill(source.id, candidate.id, home);
+  assert.equal(inspectApprovedUpdatePlan(plan.planId, home).state, 'stale');
 });
 
 test('outdated reports preserve unavailable status and never infer missing packages from a failed refresh', async () => {
@@ -207,6 +479,45 @@ test('outdated reports preserve unavailable status and never infer missing packa
   assert.equal(report.status, 'unavailable');
   assert.equal(report.complete, false);
   assert.equal(report.packages[0]?.status, 'source-unavailable');
+});
+
+test('large-source reporting separates scan, index-cap, and page truncation at the 1,000-candidate boundary', async () => {
+  for (const count of [999, 1000, 1001, 1200]) {
+    const sourcePath = temp();
+    for (let i = 0; i < count; i++) makeSkill(sourcePath, `candidate-${String(i).padStart(4, '0')}`, `Synthetic candidate ${i}.`, `Instructions for candidate ${i}.`);
+    const home = join(temp(), `library-${count}`); const source = approveSource(sourcePath, home);
+    const report = await outdatedApprovedSource(source.id, { home, limit: 3 });
+    assert.equal(report.scanComplete, true, `${count} scan`);
+    assert.equal(report.indexComplete, count <= 1000, `${count} index`);
+    assert.equal(report.truncated, count > 1000, `${count} index truncation`);
+    assert.equal(report.pageTruncated, true, `${count} page truncation`);
+    assert.equal(report.complete, count <= 1000, `${count} complete`);
+    assert.equal(report.packages.length, 3);
+    assert.equal(report.status, count > 1000 ? 'incomplete' : 'available');
+    assert.equal(report.cacheFreshness, 'live');
+    assert.equal(report.scanOutcome, 'complete');
+  }
+});
+
+test('all-source report is bounded, paginated, and keeps tracked npm catalogue-only outcomes explicit', async () => {
+  const home = join(temp(), 'library');
+  const local = temp(); makeSkill(local, 'all-source', 'All source report fixture.', 'Safe instructions.');
+  approveSource(local, home);
+  approveSource('npm-track:@scope/demo', home);
+  const first = await outdatedApprovedSources({ home, offset: 0, limit: 1 });
+  assert.equal(first.total, 2);
+  assert.equal(first.sources.length, 1);
+  assert.equal(first.nextOffset, 1);
+  const second = await outdatedApprovedSources({ home, offset: 1, limit: 1 });
+  assert.equal(second.sources[0]?.status, 'catalogue-only');
+  assert.equal(second.sources[0]?.complete, false);
+  assert.equal(second.sources[0]?.report?.scanOutcome, 'not-attempted');
+  assert.match(second.sources[0]?.reason ?? '', /exact version/);
+  assert.equal(second.nextOffset, null);
+  await assert.rejects(outdatedApprovedSources({ home, limit: 21 }), /paging/);
+  const cli = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'packages', 'outdated', '--all', '--limit', '1', '--json'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home } });
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.equal(JSON.parse(cli.stdout).sources.length, 1);
 });
 
 test('legacy approved-source records migrate deterministically without changing their IDs', () => {
@@ -257,4 +568,99 @@ test('MCP runtime hides administration tools and rejects direct admin dispatch',
   assert.ok(listed.some(tool => tool.name === 'skill_resolve'));
   assert.ok(!listed.some(tool => tool.name === 'source_install' || tool.name === 'memory_propose' || tool.name === 'skill_create'));
   assert.equal(replies.find(reply => reply.id === 3)?.result?.isError, true);
+});
+
+test('exact mocked npm acquisition applies through a durable plan without changing selection, pin, or trust', async () => {
+  const originalTesting = process.env.SKILL_MANAGER_TESTING;
+  process.env.SKILL_MANAGER_TESTING = '1';
+  const name = '@scope/demo-skill';
+  const archiveFor = (version: string) => tarSkill(`---\nname: npm-demo\ndescription: Mocked npm skill.\n---\n\nInstructions ${version}.\n`);
+  const transport: HttpsTransport = {
+    lookup: async () => [{ address: '93.184.216.34', family: 4 }] as never,
+    request: async url => {
+      if (url.pathname.endsWith('.tgz')) {
+        const version = url.pathname.split('/').at(-1)!.replace('.tgz', '');
+        return { status: 200, location: undefined, bytes: archiveFor(version) };
+      }
+      const version = url.pathname.split('/').at(-1)!;
+      const archive = archiveFor(version);
+      const integrity = `sha512-${createHash('sha512').update(archive).digest('base64')}`;
+      return { status: 200, location: undefined, bytes: Buffer.from(JSON.stringify({ name, version, dist: { tarball: `https://registry.npmjs.org/${name}/-/${version}.tgz`, integrity } })) };
+    }
+  };
+  try {
+    const home = join(temp(), 'npm-library');
+    const initialSource = approveSource(`npm:${name}@1.0.0`, home);
+    const { previewSource } = await import('./skills.js');
+    const preview = await previewSource(initialSource.source, transport);
+    assert.ok(preview.valid[0], JSON.stringify(preview));
+    const initial = preview.valid[0]!;
+    const installed = await installApprovedSkill(initialSource.id, initial.id, home, transport);
+    const logicalId = readRegistry(home).packageVersions[0]!.logicalId;
+    for (const operation of ['select', 'pin'] as const) {
+      const intent = { operation, logicalId, contentId: installed.id };
+      applyPackageLifecycle(intent, planPackageLifecycle(intent, home).planId, home);
+    }
+    const tracked = approveSource(`npm-track:${name}`, home);
+    const plan = await planApprovedUpdate(tracked.id, '', home, '1.2.0', transport);
+    const beforeDiff = readRegistry(home);
+    const diff = await diffApprovedUpdateCandidate(plan.planId, { home, transport });
+    assert.ok((diff.files as { status: string }[]).some(file => file.status === 'modified'));
+    assert.deepEqual(readRegistry(home), beforeDiff);
+    const updated = await applyApprovedUpdate(tracked.id, plan.candidate.id, plan.planId, home, plan.logicalId, transport);
+    const registry = readRegistry(home);
+    assert.equal(updated.runtimeTrust, 'untrusted');
+    assert.equal(inspectApprovedUpdatePlan(plan.planId, home).state, 'applied');
+    assert.equal(registry.packageVersions.some(item => item.contentId === updated.id && item.version === '1.2.0' && item.provenance.some(item => item.npmIntegrity && item.updatePlanId === plan.planId)), true);
+    assert.equal(registry.packageLifecycle?.packages[logicalId]?.selectedContentId, installed.id);
+    assert.equal(registry.packageLifecycle?.packages[logicalId]?.pinnedContentId, installed.id);
+  } finally {
+    if (originalTesting === undefined) delete process.env.SKILL_MANAGER_TESTING;
+    else process.env.SKILL_MANAGER_TESTING = originalTesting;
+  }
+});
+
+test('Git update plans retrieve the recorded commit after the tracked branch advances', async () => {
+  const originalTesting = process.env.SKILL_MANAGER_TESTING; const originalRemote = process.env.SKILL_MANAGER_TEST_GIT_REMOTE;
+  process.env.SKILL_MANAGER_TESTING = '1';
+  const root = temp(); const bare = join(root, 'remote.git'); const working = join(root, 'working');
+  const git = (...args: string[]) => {
+    const result = spawnSync('git', args, { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  try {
+    git('init', '--bare', bare);
+    git('init', '-b', 'main', working);
+    git('-C', working, 'config', 'user.email', 'fixture@example.invalid');
+    git('-C', working, 'config', 'user.name', 'Synthetic Fixture');
+    const skillDirectory = join(working, 'git-demo'); mkdirSync(skillDirectory);
+    const file = join(skillDirectory, 'SKILL.md');
+    const write = (instructions: string) => writeFileSync(file, `---\nname: git-demo\ndescription: Git source fixture.\n---\n\n${instructions}\n`);
+    write('Version one.'); git('-C', working, 'add', '.'); git('-C', working, 'commit', '-m', 'v1');
+    git('-C', working, 'remote', 'add', 'origin', bare); git('-C', working, 'push', '-u', 'origin', 'main'); git('--git-dir', bare, 'symbolic-ref', 'HEAD', 'refs/heads/main');
+    process.env.SKILL_MANAGER_TEST_GIT_REMOTE = bare;
+    const home = join(temp(), 'git-library'); const source = approveSource('https://github.com/example/synthetic.git', home);
+    const first = (await searchApprovedSources('Git source fixture', { home })).candidates[0]!;
+    await installApprovedSkill(source.id, first.id, home);
+    write('Version two.'); git('-C', working, 'add', '.'); git('-C', working, 'commit', '-m', 'v2');
+    const plannedRevision = git('-C', working, 'rev-parse', 'HEAD'); git('-C', working, 'push', 'origin', 'main');
+    await refreshApprovedSource(source.id, home);
+    const second = (await searchApprovedSources('Git source fixture', { home })).candidates[0]!;
+    const plan = await planApprovedUpdate(source.id, second.id, home);
+    assert.equal(plan.candidate.sourceRevision, plannedRevision);
+    write('Version three after the plan.'); git('-C', working, 'add', '.'); git('-C', working, 'commit', '-m', 'v3'); git('-C', working, 'push', 'origin', 'main');
+    const before = readRegistry(home);
+    const diff = await diffApprovedUpdateCandidate(plan.planId, { home });
+    assert.ok((diff.files as { status: string }[]).some(item => item.status === 'modified'));
+    assert.deepEqual(readRegistry(home), before);
+    const updated = await applyApprovedUpdate(source.id, second.id, plan.planId, home, plan.logicalId);
+    assert.equal(updated.sha256, plan.candidate.sha256);
+    const installed = readRegistry(home).packageVersions.find(item => item.contentId === updated.id)!;
+    assert.equal(installed.sourceRevision, plannedRevision);
+    assert.equal(installed.provenance.some(item => item.sourceRevision === plannedRevision), true);
+  } finally {
+    if (originalTesting === undefined) delete process.env.SKILL_MANAGER_TESTING; else process.env.SKILL_MANAGER_TESTING = originalTesting;
+    if (originalRemote === undefined) delete process.env.SKILL_MANAGER_TEST_GIT_REMOTE; else process.env.SKILL_MANAGER_TEST_GIT_REMOTE = originalRemote;
+  }
 });
