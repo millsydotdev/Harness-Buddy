@@ -1,6 +1,6 @@
 # Roadmap
 
-The canonical implementation ledger is the [Feature Matrix](FEATURE-MATRIX.md); current status and evidence are in [Phase 6C.2A](PHASE-6C.2A.md). Earlier phase reports are historical.
+The canonical implementation ledger is the [Feature Matrix](FEATURE-MATRIX.md); current status and evidence are in [Phase 6C.2B](PHASE-6C.2B.md). Earlier phase reports are historical.
 
 ## Phase 6B — Integrity, bounds, and recovery (P0)
 
@@ -33,10 +33,22 @@ Dependencies: Phase 6C.1 identity and version model.
 
 See [Phase 6C.2A](PHASE-6C.2A.md) and [Package Lifecycle](PACKAGE-LIFECYCLE.md). This phase does not implement upstream updates or dependency version solving.
 
+## Phase 6C.2B — Source management and upstream updates (partial)
+
+Dependencies: Phase 6C.1 identity model and Phase 6C.2A transaction/lifecycle foundation.
+
+- Preserve approved-source IDs through deterministic v1-to-v2 compatibility; add manager-owned source type, label, config revision, and stable canonical namespace.
+- Preview and apply local source relocation while preserving the source handle and package namespace; clear cached discovery metadata.
+- Refresh bounded source metadata and report failed/incomplete/stale discovery separately.
+- Bind one-candidate update plans to exact content, source configuration, and registry state; install without selection, pin, or trust transfer.
+- Allow an explicit stable identity for subsequent authored package revisions.
+
+See [Phase 6C.2B](PHASE-6C.2B.md), [Source Management](SOURCE-MANAGEMENT.md), and [Package Updates](PACKAGE-UPDATES.md). Full npm catalog discovery, consolidated paginated reports, durable plans, source registry locking, and publisher authentication remain incomplete.
+
 ## Remaining Phase 6C.2 work
 
 - Add lock data, dependency constraints, richer conflict reports, and closure limits based on bytes/count with explicit incomplete outcomes.
-- Add stable local source handles, upstream acquisition plans, and publisher authenticity as separately scoped features.
+- Complete source-type-aware update discovery, source transaction locking/recovery, and publisher authenticity as separately scoped features.
 - Add safe offline bundles and orphan cleanup after transaction semantics are established.
 - Add project/profile-scoped preferences, alternative candidates, structured no-match evidence, categories/tags, and metadata-quality checks.
 
@@ -68,7 +80,7 @@ Acceptance: reproducible benchmarks and documented resource budgets guide change
 
 ## Decisions requiring an explicit product choice
 
-- Whether registered local source handles should survive root moves, and what independent publisher-authentication model (if any) is required.
+- What independent publisher-authentication model (if any) is required.
 - Project/profile configuration format and preference precedence.
 - Whether to publish a library SDK and its compatibility window.
 - Local backup retention and portable bundle format.

@@ -49,3 +49,5 @@ The [OpenAI Agents SDK MCP guide](https://openai.github.io/openai-agents-python/
 ## Runtime and administration modes
 
 The default `skill-manager mcp serve` exposes only the runtime allowlist. Management tools are visible and callable only with the explicit `--admin` flag. Runtime clients must not infer tool availability from earlier combined-server versions; discover tools for the active mode on each connection. Session status is paged with `offset` and `limit` (maximum 20 reads per response); clients should close completed sessions. The exact receipt caps and expiration behavior are in [Phase 6B](PHASE-6B.md).
+
+Source registration, relocation, refresh, and package update planning remain local CLI administration operations. Runtime MCP output must not include private source paths. Existing approved-source search/import behavior remains constrained to a locally approved source and an exact candidate; it does not grant runtime trust to imported content. Update installation is not activation.

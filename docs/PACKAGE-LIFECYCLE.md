@@ -18,7 +18,7 @@ Runtime eligibility is centralized and checks quarantine, current hash-bound tru
 
 Content IDs identify bytes, not logical packages. Existing exact-ID calls remain content-addressed: when a content record has several logical relationships, an unscoped exact-ID call is eligible if at least one relationship permits that content. A caller that selected a particular logical package can pass its optional `logicalId` to exact load/resource and session receipt operations; that scoped call fails if that identity excluded the version. Resolver and dependency selection continue to work with the immutable content ID and current relationship eligibility. A deselected alias does not disable a separately selected alias that shares the same content.
 
-This controls only Skill-Manager managed paths. A native skill copy already published to another harness can remain usable until separately removed; this manager does not rewrite harness configuration as a side effect of selection or archive. A same-user process with direct filesystem access can bypass the manager's interface.
+This controls only Skill-Manager managed paths. A native skill copy already published to another harness can remain usable until separately removed; this manager does not rewrite harness configuration as a side effect of selection or archive. A same-user process with direct filesystem access can bypass the manager's interface. Approved-source relocation and exact-candidate update import are separate source operations; importing an update does not change selection, pins, or trust. See [Package Updates](PACKAGE-UPDATES.md).
 
 ## Plan and apply
 
