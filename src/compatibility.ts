@@ -1,28 +1,42 @@
-import { lstatSync, openSync, closeSync, readSync } from 'node:fs';
+import { constants, fstatSync, lstatSync, openSync, closeSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import semver from 'semver';
 import { BUILD_ID, NODE_ENGINE, PRODUCT_VERSION, REGISTRY_SCHEMA_VERSIONS, SOURCE_REGISTRY_SCHEMA_VERSIONS } from './product.js';
 
-const inspectJsonVersion = (path: string, maximum: number): { state: 'missing' | 'valid' | 'invalid'; version?: number; entryCount?: number } => {
+const readBoundedRegularFile = (path: string, maximum: number, expected?: ReturnType<typeof lstatSync>): Buffer => {
+  const initial = lstatSync(path);
+  if (!initial.isFile() || initial.isSymbolicLink() || initial.size > maximum || expected && (expected.dev !== initial.dev || expected.ino !== initial.ino)) throw new Error('Invalid bounded metadata file.');
+  const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+  const fd = openSync(path, flags);
   try {
-    const stat = lstatSync(path);
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > maximum) return { state: 'invalid' };
-    const fd = openSync(path, 'r');
-    let bytes: Buffer;
-    try {
-      const opened = lstatSync(path);
-      if (!opened.isFile() || opened.isSymbolicLink() || opened.size > maximum || opened.ino !== stat.ino || opened.dev !== stat.dev) return { state: 'invalid' };
-      bytes = Buffer.alloc(opened.size);
-      const count = readSync(fd, bytes, 0, bytes.length, 0);
-      if (count !== bytes.length) return { state: 'invalid' };
-    } finally { closeSync(fd); }
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.size > maximum || opened.ino !== initial.ino || opened.dev !== initial.dev) throw new Error('Metadata file changed during inspection.');
+    const bytes = Buffer.alloc(opened.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
+      if (count === 0) throw new Error('Short metadata read.');
+      offset += count;
+    }
+    const current = lstatSync(path);
+    if (!current.isFile() || current.isSymbolicLink() || current.ino !== opened.ino || current.dev !== opened.dev) throw new Error('Metadata file was replaced during inspection.');
+    return bytes;
+  } finally { closeSync(fd); }
+};
+
+const inspectJsonVersion = (path: string, maximum: number): { state: 'missing' | 'valid' | 'invalid'; version?: number; entryCount?: number } => {
+  let initial: ReturnType<typeof lstatSync>;
+  try { initial = lstatSync(path); }
+  catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' ? { state: 'missing' } : { state: 'invalid' }; }
+  try {
+    const bytes = readBoundedRegularFile(path, maximum, initial);
     const value = JSON.parse(bytes.toString('utf8')) as { version?: unknown; skills?: unknown; capabilities?: unknown; packageVersions?: unknown; sources?: unknown };
     if (!value || !Number.isSafeInteger(value.version) || (value.version as number) < 1) return { state: 'invalid' };
     if (path.endsWith('registry.json') && [1, 2, 3, 4].includes(value.version as number) && (!Array.isArray(value.skills) || value.version === 3 && !Array.isArray(value.capabilities) || value.version === 4 && (!Array.isArray(value.capabilities) || !Array.isArray(value.packageVersions)))) return { state: 'invalid', version: value.version as number };
     if (path.endsWith('approved-sources.json') && [1, 2, 3].includes(value.version as number) && !Array.isArray(value.sources)) return { state: 'invalid', version: value.version as number };
     return { state: 'valid', version: value.version as number, ...(Array.isArray(value.sources) ? { entryCount: value.sources.length } : {}) };
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? { state: 'missing' } : { state: 'invalid' };
+  } catch {
+    return { state: 'invalid' };
   }
 };
 
@@ -38,21 +52,23 @@ export function compatibilityReport(home: string, serverVersion?: string, server
     transactionPending = true;
     journalState = 'invalid';
     if (stat.isFile() && !stat.isSymbolicLink() && stat.size <= 34 * 1024 * 1024) {
-      const fd = openSync(journalPath, 'r');
-      try {
-        const opened = lstatSync(journalPath);
-        if (opened.isFile() && !opened.isSymbolicLink() && opened.size <= 34 * 1024 * 1024 && opened.ino === stat.ino && opened.dev === stat.dev) {
-          const bytes = Buffer.alloc(opened.size);
-          if (readSync(fd, bytes, 0, bytes.length, 0) === bytes.length) {
-            const entry = JSON.parse(bytes.toString('utf8')) as { after?: unknown };
-            if (typeof entry.after === 'string') {
-              const pending = JSON.parse(entry.after) as { version?: unknown };
-              if (Number.isSafeInteger(pending.version)) journalVersion = pending.version as number;
-            }
-            journalState = 'valid';
-          }
-        }
-      } finally { closeSync(fd); }
+      const bytes = readBoundedRegularFile(journalPath, 34 * 1024 * 1024, stat);
+      const entry = JSON.parse(bytes.toString('utf8')) as { id?: unknown; expectedRevision?: unknown; before?: unknown; after?: unknown; state?: unknown; operations?: unknown; moves?: unknown };
+      const operations = entry.operations ?? entry.moves ?? [];
+      const revisionValid = entry.expectedRevision === undefined || entry.expectedRevision === null || typeof entry.expectedRevision === 'string' && entry.expectedRevision.length <= 256;
+      const operationsValid = Array.isArray(operations) && operations.length <= 20_000 && operations.every(operation => {
+        if (!operation || typeof operation !== 'object' || Array.isArray(operation)) return false;
+        const row = operation as Record<string, unknown>;
+        if (entry.operations === undefined) return typeof row.staged === 'string' && typeof row.target === 'string';
+        if (row.kind === 'add') return typeof row.staged === 'string' && typeof row.target === 'string';
+        if (row.kind === 'replace') return typeof row.staged === 'string' && typeof row.target === 'string' && typeof row.rollback === 'string';
+        if (row.kind === 'remove') return typeof row.target === 'string' && typeof row.rollback === 'string';
+        return false;
+      });
+      if (typeof entry.id !== 'string' || !/^transaction-[a-f0-9-]{36}$/.test(entry.id) || typeof entry.after !== 'string' || Buffer.byteLength(entry.after) > 16 * 1024 * 1024 || (entry.before !== null && typeof entry.before !== 'string') || typeof entry.before === 'string' && Buffer.byteLength(entry.before) > 16 * 1024 * 1024 || !revisionValid || entry.state !== undefined && !['prepared', 'committing', 'reconciled'].includes(entry.state as string) || !operationsValid) throw new Error('Invalid transaction journal structure.');
+      const pending = JSON.parse(entry.after) as { version?: unknown };
+      if (Number.isSafeInteger(pending.version) && (pending.version as number) > 0) journalVersion = pending.version as number;
+      journalState = 'valid';
     }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { transactionPending = true; journalState = 'invalid'; }

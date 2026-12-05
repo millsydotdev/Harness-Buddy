@@ -32,7 +32,7 @@ test('compatibility reports schema, migration and server mismatch without changi
 test('an unsupported schema inside a pending transaction is diagnosed and left for a compatible reader', () => {
   const home = mkdtempSync(join(tmpdir(), 'skill-manager-journal-compat-'));
   try {
-    const journal = JSON.stringify({ state: 'committing', before: null, after: JSON.stringify({ version: 99, skills: [] }) });
+    const journal = JSON.stringify({ id: 'transaction-12345678-1234-1234-1234-123456789abc', expectedRevision: null, state: 'committing', before: null, after: JSON.stringify({ version: 99, skills: [] }), operations: [] });
     writeFileSync(join(home, 'registry-transaction.json'), journal);
     const report = compatibilityReport(home) as { detectedRegistrySchema: number; pendingRegistrySchema: number; registryCompatible: boolean; recoveryRequired: boolean };
     assert.equal(report.detectedRegistrySchema, 99);
@@ -79,4 +79,20 @@ test('compatibility rejects oversized and linked metadata without following it',
     assert.equal(report.registryCompatible, false);
     assert.equal(readFileSync(join(outside, 'registry.json'), 'utf8').includes('version'), true);
   } finally { rmSync(home, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); }
+});
+
+test('compatibility reports malformed journal structure without treating its payload as a pending registry', () => {
+  const home = mkdtempSync(join(tmpdir(), 'skill-manager-journal-shape-'));
+  try {
+    const path = join(home, 'registry-transaction.json');
+    writeFileSync(path, JSON.stringify({ after: JSON.stringify({ version: 99, skills: [] }) }));
+    let report = compatibilityReport(home) as { transactionJournalState: string; pendingRegistrySchema: number | null; recoveryRequired: boolean };
+    assert.equal(report.transactionJournalState, 'invalid');
+    assert.equal(report.pendingRegistrySchema, null);
+    assert.equal(report.recoveryRequired, true);
+    writeFileSync(path, JSON.stringify({ id: 'transaction-12345678-1234-1234-1234-123456789abc', expectedRevision: null, state: 'committing', before: null, after: JSON.stringify({ version: 99, skills: [] }), operations: [{}] }));
+    report = compatibilityReport(home) as typeof report;
+    assert.equal(report.transactionJournalState, 'invalid');
+    assert.equal(report.pendingRegistrySchema, null);
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });
