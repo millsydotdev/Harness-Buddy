@@ -3,12 +3,13 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathS
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
+import semver from 'semver';
 import { approveSkill, checkSourceUpdates, createSkillSource, getSkill, importSkills, installSource, parseManifest, previewSource, quarantineSkill, registryCounts, scanSkills, setPreferredPack, setPreferredSkill, removePreferredPack, setSkillPermission, trustSkill, trustedSkill } from './skills.js';
 import { dataHome, readRegistry, rebuildIndex, searchIndex, writeRegistry, recentHookActivity, recentSkillToolTraces, skillPermissions, isExecutableResource, transactionDiagnostics } from './store.js';
-import { CodexAdapter, codexSandboxOptions } from './codex.js';
 import { resolveSkills } from './resolver.js';
 import { approveReviewGroup, applyRuntimeTrustPlan, restoreRuntimeTrustPlan, reviewReport } from './review.js';
-import { codexConsolidateApply, codexConsolidationDryRun, codexGatewayConnected, codexPromptHookConnected, codexHome, connectCodex, connectCodexMcp, connectHarnessMcpAll, connectPromptHooksAll, connectUserGateways, disconnectCodex, disconnectCodexMcp, harnessStatus, preflightCodexMcp, recordHarnessVerification, runPromptHook, restoreCodex, writeReviewSummary } from './harness.js';
+import { codexConsolidateApply, codexConsolidationDryRun, codexGatewayConnected, codexPromptHookConnected, codexHome, connectCodex, connectCodexMcp, connectHarnessMcpAll, connectPromptHooksAll, connectUserGateways, disconnectCodex, disconnectCodexMcp, findExecutable, harnessStatus, preflightCodexMcp, recordHarnessVerification, runPromptHook, restoreCodex, writeReviewSummary } from './harness.js';
 import { syncDryRun, syncPull, syncPush } from './remote.js';
 import { runMcpServer } from './mcp.js';
 import { initializeProject } from './project.js';
@@ -23,6 +24,8 @@ import { applyPackageLifecycle, diffPackageVersions, packageLifecycleHistory, pa
 import { runtimeEligibility } from './lifecycle-state.js';
 import { resolveDependencyPlan } from './dependency_service.js';
 import type { DependencyRoot } from './dependencies.js';
+import { compatibilityReport } from './compatibility.js';
+import { NODE_ENGINE, PRODUCT_VERSION } from './product.js';
 
 const args = process.argv.slice(2);
 const json = args.includes('--json');
@@ -151,6 +154,7 @@ function linkPersonalGateway(targets: NativeHarness[] = nativeHarnesses, dryRun 
 }
 
 async function main(): Promise<void> {
+  if (command === '--version' || command === '-V' || command === 'version') { output(json ? { schemaVersion: 1, product: 'skill-manager', version: PRODUCT_VERSION } : PRODUCT_VERSION); return; }
   if (!command || ['help', '--help', '-h'].includes(command)) {
     output('skill-manager init [--project [path]] [--dry-run]|scan|import --all|dependencies resolve <logical-id|content-id> [roots...]|packages list|show|versions|status|history|outdated --source <source-id>|--all [--offset N --limit N]|update <logical-id> --source <source-id> --candidate <content-id>|--version <exact-version> --dry-run|--apply --plan-id <id>|update-plan <plan-id>|update-diff --plan-id <id>|provenance|diff <old-content-id> <new-content-id>|select|deselect|pin|unpin|archive|unarchive|uninstall|rollback <logical-id> [content-id] --dry-run|--apply --plan-id <id>|migrate --dry-run|--apply|sources list|add|show|versions|relocate|refresh|revoke|search|install ...|memory ...|feedback list|delete <id>|maintenance run|backup|backups|verify <id>|stages|restore <id> (disabled)|capability ...|plugin ...|create <name> --description <text> --instructions <file> [--identity <key>]|install <source> [--dry-run]|updates <source> (report only; --apply disabled)|eval <cases.json>|eval-use <cases.json> <traces.json>|activity [tools] [limit]|migrate ...|sync ...');
     return;
@@ -512,6 +516,7 @@ async function main(): Promise<void> {
       let native: { enabled: number; errors: unknown[] } = { enabled: 0, errors: [] };
       let appServerVerified = false;
       try {
+        const { CodexAdapter } = await import('./codex.js');
         const result = await new CodexAdapter().listSkills() as { data?: { skills?: { enabled?: boolean }[]; errors?: unknown[] }[] };
         native = { enabled: result.data?.flatMap(row => row.skills ?? []).filter(skill => skill.enabled).length ?? 0, errors: result.data?.flatMap(row => row.errors ?? []) ?? [] };
         appServerVerified = native.errors.length === 0;
@@ -602,15 +607,42 @@ async function main(): Promise<void> {
       return;
     }
     case 'doctor': {
-      const adapter = new CodexAdapter();
-      let codexSkills: unknown;
-      let appServerError: string | undefined;
-      try { codexSkills = await adapter.listSkills(); } catch (error) { appServerError = error instanceof Error ? error.message : 'App Server unavailable.'; }
-      const dbPath = join(home, 'index.sqlite');
-      const native = codexSkills as { data?: { skills?: unknown[]; errors?: unknown[] }[] } | undefined;
-      const result = { node: process.versions.node, dataHome: home, dataHomeExists: existsSync(home), sqliteIndex: existsSync(dbPath), skills: registryCounts(), codexCli: (() => { try { return execFileSync('codex', ['--version'], { encoding: 'utf8' }).trim(); } catch { return 'unavailable'; } })(), appServer: appServerError ? { available: false, error: appServerError } : { available: true, skillCount: native?.data?.reduce((sum, entry) => sum + (entry.skills?.length ?? 0), 0) ?? 0, errors: native?.data?.flatMap(entry => entry.errors ?? []) ?? [] } };
+      const compatibility = compatibilityReport(home, flagValue('--server-version', '') || undefined);
+      const requireFromPackage = createRequire(import.meta.url);
+      const coreDependenciesAvailable = ['semver', 'yaml'].every(name => { try { requireFromPackage.resolve(name); return true; } catch { return false; } });
+      const result = {
+        schemaVersion: 1,
+        productVersion: PRODUCT_VERSION,
+        node: { version: process.versions.node, required: NODE_ENGINE, supported: semver.satisfies(process.versions.node, NODE_ENGINE) },
+        dataHomeAvailable: existsSync(home),
+        coreDependenciesAvailable,
+        registry: { state: compatibility.registryState, schema: compatibility.detectedRegistrySchema, compatible: compatibility.registryCompatible, migrationRequired: compatibility.migrationRequired },
+        sourceRegistry: { state: compatibility.sourceRegistryState, schema: compatibility.detectedSourceRegistrySchema, compatible: compatibility.sourceRegistryCompatible, migrationRequired: compatibility.sourceMigrationRequired },
+        recoveryRequired: compatibility.recoveryRequired,
+        searchIndexAvailable: existsSync(join(home, 'index.sqlite')),
+        basicStorageIntegrity: {
+          registryMetadataValid: compatibility.registryState === 'missing' || compatibility.registryState === 'valid',
+          sourceMetadataValid: compatibility.sourceRegistryState === 'missing' || compatibility.sourceRegistryState === 'valid',
+          checkDepth: 'bounded-schema-header',
+          packageHashesVerified: false
+        },
+        compatibility,
+        ...(rest.includes('--integrations') ? { integrations: (() => {
+          const sdk = createRequire(import.meta.url);
+          let sdkAvailable = false;
+          try { sdk.resolve('@openai/codex-sdk'); sdkAvailable = true; } catch { /* Optional SDK is absent. */ }
+          const codexCli = findExecutable('codex');
+          let mcpConfiguration: string = 'unavailable';
+          if (codexCli) try { const status = preflightCodexMcp(); mcpConfiguration = 'alreadyConfigured' in status && status.alreadyConfigured ? 'configured' : 'not-configured'; } catch { mcpConfiguration = 'unknown-or-incompatible'; }
+          return { codex: { executable: codexCli ? 'available' : 'missing', sdk: sdkAvailable ? 'available' : 'missing', gatewayConfigured: codexGatewayConnected(), mcpConfiguration } };
+        })() } : {})
+      };
       output(result);
-      if (appServerError) process.exitCode = 1;
+      if (!result.node.supported || !compatibility.registryCompatible || !compatibility.sourceRegistryCompatible || compatibility.recoveryRequired) process.exitCode = 1;
+      return;
+    }
+    case 'compatibility': {
+      output(compatibilityReport(home, flagValue('--server-version', '') || undefined));
       return;
     }
     case 'review': {
@@ -658,13 +690,16 @@ async function main(): Promise<void> {
       return;
     }
     case 'codex': {
+      const { CodexAdapter, codexSandboxOptions } = await import('./codex.js');
       const adapter = new CodexAdapter();
       if (rest[0] === 'doctor') {
         let appServer: unknown;
         let error: string | undefined;
         try { appServer = await adapter.listSkills(); } catch (reason) { error = reason instanceof Error ? reason.message : 'App Server unavailable.'; }
         const data = appServer as { data?: { skills?: unknown[]; errors?: unknown[] }[] } | undefined;
-        output({ sdk: { available: true, operations: ['startThread', 'resumeThread'], dynamicTools: false }, appServer: error ? { available: false, error } : { available: true, dynamicTools: true, nativeSkillInputs: true, skills: data?.data?.reduce((sum, row) => sum + (row.skills?.length ?? 0), 0) ?? 0, errors: data?.data?.flatMap(row => row.errors ?? []) ?? [] }, gateway: { path: join(codexHome(), 'AGENTS.md'), connected: harnessStatus().find(item => item.id === 'codex')?.connected ?? false } });
+        let sdkAvailable = false;
+        try { createRequire(import.meta.url).resolve('@openai/codex-sdk'); sdkAvailable = true; } catch { /* Optional SDK is absent. */ }
+        output({ sdk: { available: sdkAvailable, operations: sdkAvailable ? ['runTask', 'resumeTask'] : [], optional: true }, appServer: error ? { available: false, error } : { available: true, dynamicTools: true, nativeSkillInputs: true, skills: data?.data?.reduce((sum, row) => sum + (row.skills?.length ?? 0), 0) ?? 0, errors: data?.data?.flatMap(row => row.errors ?? []) ?? [] }, gateway: { path: join(codexHome(), 'AGENTS.md'), connected: harnessStatus().find(item => item.id === 'codex')?.connected ?? false } });
         return;
       }
       if (!['run', 'resume'].includes(rest[0] ?? '')) throw new Error('Usage: skill-manager codex run <task> | codex resume <thread-id> <task> | codex doctor');
@@ -774,6 +809,20 @@ async function main(): Promise<void> {
 
 main().catch(error => {
   const message = error instanceof Error ? error.message : 'Skill Manager failed.';
-  console.error(json ? JSON.stringify({ error: message }) : message);
+  if (json) {
+    const code = /Unsupported.*(?:version|schema)/i.test(message) ? 'UNSUPPORTED_SCHEMA'
+      : /optional.*codex-sdk|requires @openai\/codex-sdk/i.test(message) ? 'OPTIONAL_ADAPTER_MISSING'
+      : /recovery|transaction is pending/i.test(message) ? 'RECOVERY_REQUIRED'
+      : /[Pp]ermission denied|EACCES/.test(message) ? 'PERMISSION_DENIED'
+      : /stale|revision changed/i.test(message) ? 'STALE_PLAN'
+      : /conflict|already exists/i.test(message) ? 'CONFLICT'
+      : /incomplete|budget reached|limit reached/i.test(message) ? 'INCOMPLETE'
+      : /unsupported feature/i.test(message) ? 'UNSUPPORTED_FEATURE'
+      : /[Uu]sage:|Invalid|must be|cannot be/i.test(message) ? 'INVALID_INPUT' : 'OPERATION_FAILED';
+    const remediation = code === 'UNSUPPORTED_SCHEMA' ? 'Upgrade Skill-Manager to a release that supports this stored schema; the registry was not changed.'
+      : code === 'OPTIONAL_ADAPTER_MISSING' ? 'Install the optional Codex SDK alongside Skill-Manager explicitly, or use a core command.'
+      : code === 'RECOVERY_REQUIRED' ? 'Run the matching Skill-Manager version to complete journal recovery before writing.' : undefined;
+    console.log(JSON.stringify({ schemaVersion: 1, error: { code, message, ...(remediation ? { remediation } : {}) } }));
+  } else console.error(message);
   process.exitCode = 1;
 });

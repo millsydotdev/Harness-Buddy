@@ -265,10 +265,35 @@ export function estimateTokens(text: string): number {
 }
 
 export function readRegistry(home = dataHome()): Registry {
+  const registryPath = join(home, 'registry.json');
+  const unsupportedSchema = (): Error => new Error('Unsupported skill registry version. Run `skill-manager compatibility --json` and upgrade Skill-Manager before accessing this registry; stored data was not changed.');
+  const assertVersion = (serialized: string | null | undefined): void => {
+    if (serialized == null) return;
+    try {
+      const value = JSON.parse(serialized) as { version?: unknown };
+      if (Number.isSafeInteger(value?.version) && ![1, 2, 3, 4].includes(value.version as number)) throw unsupportedSchema();
+    } catch (error) { if (error instanceof Error && /Unsupported skill registry version/.test(error.message)) throw error; }
+  };
+  try {
+    const stat = statSync(registryPath);
+    if (stat.size <= 16 * 1024 * 1024) assertVersion(readFileSync(registryPath, 'utf8'));
+  } catch (error) {
+    if (error instanceof Error && /Unsupported skill registry version/.test(error.message)) throw error;
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { /* Let the normal validation/recovery path report corruption or oversize data. */ }
+  }
+  try {
+    const journal = readFileSync(transactionFile(home), 'utf8');
+    if (Buffer.byteLength(journal) <= 34 * 1024 * 1024) {
+      const entry = JSON.parse(journal) as { before?: unknown; after?: unknown };
+      if (typeof entry.before === 'string') assertVersion(entry.before);
+      if (typeof entry.after === 'string') assertVersion(entry.after);
+    }
+  } catch (error) {
+    if (error instanceof Error && /Unsupported skill registry version/.test(error.message)) throw error;
+  }
   recoverRegistryTransaction(home);
   const revisionBefore = currentRegistryRevision(home);
   try {
-    const registryPath = join(home, 'registry.json');
     if (statSync(registryPath).size > 16 * 1024 * 1024) throw new Error('Skill registry exceeds its 16 MiB limit.');
     const value: unknown = JSON.parse(readFileSync(registryPath, 'utf8'));
     if (currentRegistryRevision(home) !== revisionBefore) throw new Error('Registry changed while it was being read; retry the operation.');

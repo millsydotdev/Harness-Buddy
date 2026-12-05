@@ -218,7 +218,7 @@ test('CLI JSON output stays machine-readable', () => {
   assert.equal(typeof initialized.codexMcp.connected, 'boolean');
   const error = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'unknown', '--json'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home } });
   assert.equal(error.status, 1);
-  assert.deepEqual(JSON.parse(error.stderr), { error: 'Unknown command: unknown' });
+  assert.deepEqual(JSON.parse(error.stdout), { schemaVersion: 1, error: { code: 'OPERATION_FAILED', message: 'Unknown command: unknown' } });
 });
 
 test('scan reports stay private by default and --no-report creates no project docs', () => {
@@ -265,7 +265,9 @@ test('explain reports an actionable resolver gap without granting trust', () => 
 test('migrate command rejects unsupported directions with usage', () => {
   const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'migrate', 'unsupported', '--json'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: temp() } });
   assert.equal(result.status, 1);
-  assert.match(JSON.parse(result.stderr).error, /Usage: skill-manager migrate in/);
+  assert.equal(JSON.parse(result.stdout).schemaVersion, 1);
+  assert.equal(JSON.parse(result.stdout).error.code, 'INVALID_INPUT');
+  assert.match(JSON.parse(result.stdout).error.message, /Usage: skill-manager migrate in/);
 });
 
 test('migrate imports from configured roots and exports with a reversible transaction', () => {
@@ -299,7 +301,8 @@ test('CLI get refuses untrusted instructions while inspect remains administrativ
   const env = { ...process.env, SKILL_MANAGER_HOME: home };
   const get = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'get', skill.id, '--json'], { encoding: 'utf8', env });
   assert.equal(get.status, 1);
-  assert.match(JSON.parse(get.stderr).error, /not trusted for runtime use/);
+  assert.equal(JSON.parse(get.stdout).schemaVersion, 1);
+  assert.match(JSON.parse(get.stdout).error.message, /not trusted for runtime use/);
   const inspect = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'inspect', skill.id, '--json'], { encoding: 'utf8', env });
   assert.equal(inspect.status, 0, inspect.stderr);
   assert.equal(JSON.parse(inspect.stdout).runtimeTrust, 'untrusted');
@@ -2405,7 +2408,7 @@ test('capability CLI rejects delegated agents and still imports typed MCP record
   const env = { ...process.env, SKILL_MANAGER_HOME: home };
   const blocked = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'capability', 'import', 'subagent', source, '--name', 'auditor', '--description', 'Review code', '--json'], { encoding: 'utf8', env });
   assert.notEqual(blocked.status, 0);
-  assert.match(blocked.stderr, /delegation is not supported/);
+  assert.match(JSON.parse(blocked.stdout).error.message, /delegation is not supported/);
   const imported = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'capability', 'import', 'mcp', source, '--name', 'auditor', '--description', 'Review code', '--json'], { encoding: 'utf8', env });
   assert.equal(imported.status, 0, imported.stderr);
   assert.equal(JSON.parse(imported.stdout).kind, 'mcp');

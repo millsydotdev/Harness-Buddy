@@ -1,0 +1,62 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { compatibilityReport } from './compatibility.js';
+import { PRODUCT_VERSION } from './product.js';
+import { readRegistry } from './store.js';
+
+test('compatibility reports schema, migration and server mismatch without changing registry bytes', () => {
+  const home = mkdtempSync(join(tmpdir(), 'skill-manager-compat-'));
+  try {
+    const registry = join(home, 'registry.json');
+    const original = '{"version":1,"skills":[]}\n';
+    writeFileSync(registry, original);
+    writeFileSync(join(home, 'approved-sources.json'), '{"version":8,"sources":[]}\n');
+    writeFileSync(join(home, 'registry-transaction.json'), '{}');
+    const report = compatibilityReport(home, '0.0.0') as Record<string, unknown>;
+    assert.equal(report.productVersion, PRODUCT_VERSION);
+    assert.equal(report.detectedRegistrySchema, 1);
+    assert.equal(report.migrationRequired, true);
+    assert.equal(report.registryCompatible, true);
+    assert.equal(report.sourceRegistryCompatible, false);
+    assert.equal(report.sourceRegistryState, 'unsupported-newer');
+    assert.equal(report.recoveryRequired, true);
+    assert.equal(report.cliServerMismatch, true);
+    assert.equal(readFileSync(registry, 'utf8'), original);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('an unsupported schema inside a pending transaction is diagnosed and left for a compatible reader', () => {
+  const home = mkdtempSync(join(tmpdir(), 'skill-manager-journal-compat-'));
+  try {
+    const journal = JSON.stringify({ state: 'committing', before: null, after: JSON.stringify({ version: 99, skills: [] }) });
+    writeFileSync(join(home, 'registry-transaction.json'), journal);
+    const report = compatibilityReport(home) as { detectedRegistrySchema: number; pendingRegistrySchema: number; registryCompatible: boolean; recoveryRequired: boolean };
+    assert.equal(report.detectedRegistrySchema, 99);
+    assert.equal(report.pendingRegistrySchema, 99);
+    assert.equal(report.registryCompatible, false);
+    assert.equal(report.recoveryRequired, true);
+    assert.throws(() => readRegistry(home), /Unsupported skill registry version/);
+    assert.equal(readFileSync(join(home, 'registry-transaction.json'), 'utf8'), journal);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('compatibility distinguishes unsupported and corrupt registry data', () => {
+  const home = mkdtempSync(join(tmpdir(), 'skill-manager-compat-'));
+  try {
+    const path = join(home, 'registry.json');
+    writeFileSync(path, '{"version":99,"skills":[]}');
+    assert.equal((compatibilityReport(home) as { registryCompatible: boolean }).registryCompatible, false);
+    const original = readFileSync(path, 'utf8');
+    writeFileSync(join(home, 'registry-transaction.json'), '{"pending":true}');
+    assert.throws(() => readRegistry(home), /Unsupported skill registry version/);
+    assert.equal(readFileSync(path, 'utf8'), original);
+    assert.equal(readFileSync(join(home, 'registry-transaction.json'), 'utf8'), '{"pending":true}');
+    writeFileSync(path, '{broken');
+    const corrupt = compatibilityReport(home) as { registryState: string; detectedRegistrySchema: number | null };
+    assert.equal(corrupt.registryState, 'invalid-or-corrupt');
+    assert.equal(corrupt.detectedRegistrySchema, null);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});

@@ -78,6 +78,6 @@ test('maintenance CLI snapshots and verifies backups while in-place restore fail
   quarantineSkill(skill.id, home);
   const restored = run('maintenance', 'restore', report.backup.id);
   assert.notEqual(restored.status, 0);
-  assert.match(restored.stderr, /In-place backup restore is disabled/);
+  assert.match(JSON.parse(restored.stdout).error.message, /In-place backup restore is disabled/);
   assert.equal(readRegistry(home).skills[0]?.runtimeTrust, 'quarantined');
 });

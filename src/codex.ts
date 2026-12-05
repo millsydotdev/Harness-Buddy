@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { Codex, type ApprovalMode, type SandboxMode } from '@openai/codex-sdk';
+import type { ApprovalMode, SandboxMode } from '@openai/codex-sdk';
 import { resolveSkills } from './resolver.js';
 import { loadTrustedSkill, readTrustedSkillResource, trustedSkill, trustedSkillResourcePaths } from './skills.js';
 import { dataHome, estimateTokens, recordSkillToolTrace, searchIndex, skillPermissions, isExecutableResource, skillToolTraceDetails, type SkillToolTrace } from './store.js';
@@ -9,6 +9,7 @@ import { searchSkillBatch } from './routing.js';
 import { activeAssistantRule } from './guidance.js';
 import { SkillSessions } from './skill_sessions.js';
 import { projectStatus } from './project.js';
+import { PRODUCT_VERSION } from './product.js';
 
 type RpcMessage = { id?: string | number; method?: string; params?: Record<string, unknown>; result?: unknown; error?: { message?: string } };
 type ServerCall = (method: string, params: Record<string, unknown>, timeoutMs?: number) => Promise<unknown>;
@@ -80,6 +81,14 @@ export function codexSandboxOptions(mode: string = 'read-only'): { sandboxMode: 
   return { sandboxMode: mode, approvalPolicy: mode === 'workspace-write' ? 'on-request' : 'never' };
 }
 
+async function loadCodexSdk(): Promise<typeof import('@openai/codex-sdk')> {
+  try { return await import('@openai/codex-sdk'); }
+  catch (error) {
+    if (error instanceof Error && (error as NodeJS.ErrnoException).code === 'ERR_MODULE_NOT_FOUND') throw new Error('This operation requires @openai/codex-sdk. Install it explicitly alongside Skill-Manager with `npm install --global @openai/codex-sdk@^0.172.0`; core and Codex App Server operations do not require it.');
+    throw error;
+  }
+}
+
 async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: ChildProcessWithoutNullStreams, waitNotification: WaitNotification) => Promise<T>, signal?: AbortSignal, toolLimits?: ToolLimits): Promise<T> {
   const child = spawn(process.env.CODEX_CLI_PATH ?? 'codex', ['app-server', '--stdio'], { cwd, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, SKILL_MANAGER_SKIP_PROMPT_HOOK: '1' } });
   let buffer = '';
@@ -139,7 +148,7 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
     waiters.add(waiter);
   });
   try {
-    await call('initialize', { clientInfo: { name: 'skill-manager', title: 'Skill Manager', version: '0.2.0' }, capabilities: { experimentalApi: true } });
+    await call('initialize', { clientInfo: { name: 'skill-manager', title: 'Skill Manager', version: PRODUCT_VERSION }, capabilities: { experimentalApi: true } });
     send({ method: 'initialized' });
     return await action(call, child, waitNotification);
   } finally {
@@ -266,6 +275,7 @@ export class CodexAdapter {
   }
 
   async runTask(prompt: string, cwd = process.cwd(), signal?: AbortSignal, budget = 6000, sandbox = 'read-only'): Promise<{ response: string; threadId: string | null; usage: unknown; resolved: ReturnType<typeof resolveSkills> }> {
+    const { Codex } = await loadCodexSdk();
     const resolved = resolveSkills(prompt, { budget });
     const context = renderedSkillContext(resolved);
     resolved.estimatedTokens = estimateTokens(context);
@@ -278,6 +288,7 @@ export class CodexAdapter {
   }
 
   async resumeTask(threadId: string, prompt: string, cwd = process.cwd(), signal?: AbortSignal, budget = 6000, sandbox = 'read-only'): Promise<{ response: string; threadId: string; usage: unknown; resolved: ReturnType<typeof resolveSkills> }> {
+    const { Codex } = await loadCodexSdk();
     const resolved = resolveSkills(prompt, { budget });
     const context = renderedSkillContext(resolved);
     resolved.estimatedTokens = estimateTokens(context);

@@ -1,11 +1,10 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { parse as parseYaml, parseDocument } from 'yaml';
-import { CodexAdapter } from './codex.js';
 import { readRegistry, dataHome, estimateTokens, lastHookActivityForSession, recordHookActivity, recordSkillToolTrace, skillPermissions, isExecutableResource, type HookActivity } from './store.js';
 import { runtimeEligibility } from './lifecycle-state.js';
 import { getSkill, packageMatches, parseManifest, trustedSkill } from './skills.js';
@@ -18,7 +17,25 @@ const gateway = `${start}\n## Skill-Manager (Mandatory)\n\nMANDATORY: Before pla
 const promptHookCommand = (harness = 'codex'): string => `${executable('skill-manager') ?? 'skill-manager'} hook prompt --harness ${harness}`;
 const isPromptHook = (command: unknown): boolean => typeof command === 'string' && /(?:^|\/)skill-manager hook prompt(?: --harness (?:codex|claude|gemini))?$/.test(command);
 const harnesses = ['codex', 'claude', 'gemini', 'antigravity', 'melvu', 'openai-agents-sdk', 'custom'];
-const executable = (name: string): string | undefined => { try { return execFileSync('which', [name], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || undefined; } catch { return undefined; } };
+export function findExecutable(name: string, env: NodeJS.ProcessEnv = process.env, platform = process.platform): string | undefined {
+  const configured = name === 'codex' ? env.CODEX_CLI_PATH : undefined;
+  const candidates = configured ? [configured] : (env.PATH ?? '').split(delimiter).filter(Boolean).flatMap(directory => {
+    const base = join(directory, name);
+    if (platform !== 'win32' || /\.[^\\/]+$/.test(name)) return [base];
+    return (env.PATHEXT ?? '.COM;.EXE;.BAT;.CMD').split(';').map(extension => `${base}${extension.toLowerCase()}`);
+  });
+  for (const candidate of candidates) {
+    try {
+      const info = statSync(candidate);
+      if (!info.isFile()) continue;
+      if (platform !== 'win32') accessSync(candidate, constants.X_OK);
+      return candidate;
+    } catch { /* Keep searching PATH. */ }
+  }
+  return undefined;
+}
+const executable = (name: string): string | undefined => findExecutable(name);
+const codexAdapter = async (): Promise<typeof import('./codex.js')> => import('./codex.js');
 
 export function codexHome(): string { return process.env.CODEX_HOME ?? join(process.env.HOME ?? homedir(), '.codex'); }
 export function codexGatewayPath(): string { return join(codexHome(), 'AGENTS.md'); }
@@ -649,11 +666,13 @@ export function codexConsolidationPlan(skills: NativeSkill[], cwd = process.cwd(
 }
 
 export async function codexConsolidationDryRun(cwd = process.cwd()): Promise<ConsolidationItem[]> {
+  const { CodexAdapter } = await codexAdapter();
   const response = await new CodexAdapter().listSkills(cwd) as { data?: { skills?: NativeSkill[] }[] };
   return codexConsolidationPlan(response.data?.flatMap(item => item.skills ?? []) ?? [], cwd);
 }
 
 export async function codexConsolidateApply(items: ConsolidationItem[]): Promise<{ transaction: string; backup: string; changed: number }> {
+  const { CodexAdapter } = await codexAdapter();
   const changes = items.filter(item => item.action === 'disable');
   const transaction = `${new Date().toISOString().replaceAll(':', '-')}-${Math.random().toString(36).slice(2, 8)}`;
   const backup = join(dataHome(), 'backups', `codex-consolidation-${transaction}.json`);
@@ -673,6 +692,7 @@ export async function restoreCodex(transaction?: string): Promise<{ transaction:
   if (!latest || !names.includes(latest)) throw new Error('No matching Codex consolidation backup exists.');
   const manifest = JSON.parse(readFileSync(join(backupDir, latest), 'utf8')) as { version: number; transaction?: string; changes: { path: string; enabled: boolean }[] };
   if (![1, 2].includes(manifest.version) || (manifest.version === 2 && manifest.transaction !== latest.slice('codex-consolidation-'.length, -'.json'.length)) || !Array.isArray(manifest.changes) || manifest.changes.some(item => typeof item.path !== 'string' || typeof item.enabled !== 'boolean')) throw new Error('Invalid Codex restoration manifest.');
+  const { CodexAdapter } = await codexAdapter();
   const adapter = new CodexAdapter();
   for (const enabled of new Set(manifest.changes.map(item => item.enabled))) await adapter.setSkillsEnabled(manifest.changes.filter(item => item.enabled === enabled).map(item => item.path), enabled);
   return { transaction: manifest.transaction ?? latest.slice('codex-consolidation-'.length, -'.json'.length), restored: manifest.changes.length };
