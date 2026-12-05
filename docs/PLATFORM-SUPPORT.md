@@ -7,9 +7,9 @@ The declared minimum is Node.js 24.15.0. The supported release lines are Node 24
 | Ubuntu 24.04 | x64 | Required CI job | Required CI job |
 | macOS 15 | arm64 | Required CI job | Required CI job |
 | macOS 15 Intel | x64 | Required CI job | Required CI job |
-| Windows 2025 | x64 | Required CI job | Required CI job |
+| Windows 2025 | x64 | Unsupported | Unsupported |
 
-These combinations are supported only when all corresponding jobs in `.github/workflows/ci.yml` pass. The workflow runs install, TypeScript build, the complete regression suite, high-severity audit, pack dry run, and isolated packed-install/CLI/MCP checks. Do not treat an unrun, skipped, or failed matrix entry as certified. Other OS versions and architectures are not yet verified. Windows ARM64 and Linux ARM64 are not in the current support claim.
+Ubuntu 24.04 x64 and macOS 15 arm64/x64 on Node 24 and 26 are supported only when all corresponding jobs in `.github/workflows/ci.yml` pass. The workflow runs install, TypeScript build, the complete regression suite, high-severity audit, pack dry run, and isolated packed-install/CLI/MCP checks. Do not treat an unrun, skipped, or failed matrix entry as certified. Windows is unsupported: its current full regression run fails on archive path handling, POSIX process-kill and permission assumptions, and native harness command shims. Synthetic tests exercise Windows PATH delimiters and PATHEXT lookup, but that is not Windows platform certification. Other OS versions and architectures are not yet verified. Windows ARM64 and Linux ARM64 are outside the current support claim.
 
 The package requires Git for Git-backed source acquisition and private repository synchronization. Harness-specific operations additionally require that harness executable or SDK. Neither is required for package storage, search, dependency resolution, or MCP serving. Native harness wiring is platform-dependent; test only the harness/platform combinations listed by the capability status.
 

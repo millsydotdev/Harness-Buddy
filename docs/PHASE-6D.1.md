@@ -8,7 +8,7 @@
 - Compatibility: read-only schema probe supports registry v1–v4 and source registry v1–v3, detects corrupt/unknown schema, migration state, pending recovery, and CLI/server mismatch. It does not call `readRegistry` or recover/migrate data.
 - Executable search: PATH-based, checks executable permission on POSIX, uses PATHEXT on Windows, and honors `CODEX_CLI_PATH`.
 - Packed-install verifier: packs the built tree, installs into a temporary prefix without lifecycle scripts, checks the production tree for the SDK, runs the installed CLI/core import, and negotiates runtime/admin MCP.
-- CI matrix: Ubuntu 24.04 x64, macOS 15 arm64, macOS 15 Intel, and Windows 2025 x64 on Node 24 and 26.
+- CI matrix: Ubuntu 24.04 x64 and macOS 15 arm64/Intel on Node 24 and 26. Windows was evaluated and is explicitly unsupported because its full regression suite currently exposes platform-specific failures; see [platform support](PLATFORM-SUPPORT.md).
 
 ## Evidence and acceptance
 

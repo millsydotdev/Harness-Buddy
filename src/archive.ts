@@ -15,8 +15,7 @@ function safePath(name: string): string {
   return parts.join(sep);
 }
 
-function writeEntry(root: string, name: string, bytes?: Buffer): void {
-  const relativePath = safePath(name);
+function writeEntry(root: string, relativePath: string, bytes?: Buffer): void {
   const target = resolve(root, relativePath);
   if (!target.startsWith(`${resolve(root)}${sep}`)) throw new Error('Archive entry escapes its extraction directory.');
   if (bytes) {
