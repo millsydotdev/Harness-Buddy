@@ -64,7 +64,7 @@ test('dependency lock reports missing, incompatible, ambiguous, cyclic, and boun
   const deep = candidate('deep', logical('7'), '7', null, [{ name: 'middle' }]);
   assert.equal(resolveDependencyLock([{ logicalId: deep.logicalId }], [deep, middle, leaf], { maxDepth: 1 }).reason?.reason, 'depth-limit');
   assert.equal(resolveDependencyLock([{ logicalId: deep.logicalId }], [deep, middle, leaf], { maxEdges: 1 }).reason?.reason, 'edge-limit');
-  assert.equal(resolveDependencyLock([{ logicalId: solo.logicalId }], [solo], { maxInstructionTokens: 1 }).reason?.reason, 'instruction-token-limit');
+  assert.equal(resolveDependencyLock([{ logicalId: solo.logicalId }], [{ ...solo, instructionTokens: 2 }], { maxInstructionTokens: 1 }).reason?.reason, 'instruction-token-limit');
 });
 
 test('dependency lock rejects incompatible constraints on one logical package', () => {
