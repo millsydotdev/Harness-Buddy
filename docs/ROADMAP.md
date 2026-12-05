@@ -1,13 +1,13 @@
 # Roadmap
 
-The canonical implementation ledger is the [Feature Matrix](FEATURE-MATRIX.md); current usability evidence is in [Phase 6UX.1.1](PHASE-6UX.1.1.md), with broader product work in [Phase 6C.2B](PHASE-6C.2B.md). Earlier phase reports are historical.
+The canonical implementation ledger is the [Feature Matrix](FEATURE-MATRIX.md); current usability evidence is in [Phase 6UX.1.1](PHASE-6UX.1.1.md) and operational work is tracked in [Phase 6UX.2](PHASE-6UX.2.md), with broader product work in [Phase 6C.2B](PHASE-6C.2B.md). Earlier phase reports are historical.
 
 ## Product priorities
 
 1. Complete upstream lifecycle verification and its release gate.
 2. Deterministic dependency and compatibility resolution.
 3. Independent core distribution and optional harness adapters.
-4. Broader ergonomics, progress reporting, and shell completion after the focused Phase 6UX.1.1 acceptance.
+4. Complete Phase 6UX.2 review and authorized operational acceptance before expanding harness scope.
 5. Universal harness compatibility.
 6. Discovery and large-library performance.
 7. Profiles, lockfiles, portability, and recovery.
@@ -104,6 +104,10 @@ Acceptance: reproducible benchmarks and documented resource budgets guide change
 ## Phase 6UX.1 — Installation, onboarding, and everyday usability
 
 **Focused implementation is complete; see [Phase 6UX.1.1](PHASE-6UX.1.1.md) for test and publication evidence.** The installed owner's old CLI/schema mismatch is diagnosed, but the real CLI and Codex MCP configuration remain unchanged pending separate authorization. Shell completion and broader usability research remain deferred.
+
+## Phase 6UX.2 — Review closure and operational acceptance
+
+Two CLI review findings have targeted regressions. Current-head review, exact-reviewed-commit package rehearsal, and real owner-runtime operation are tracked separately in [Phase 6UX.2](PHASE-6UX.2.md). No real backup or configuration change is authorized by the implementation request. Keep Phase 6D.2 deferred until the operational outcome is documented.
 
 ## Decisions requiring an explicit product choice
 

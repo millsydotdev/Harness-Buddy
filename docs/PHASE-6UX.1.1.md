@@ -2,7 +2,7 @@
 
 ## Status
 
-**Implementation work complete; final hosted checks and PR review pending.** This milestone closes the Phase 6UX.1 project-setup, package-lifecycle, diagnostic, and packed-install gaps. It does not change the owner's existing CLI, registry, Node installation, or Codex configuration.
+**Implementation work complete.** This milestone closes the Phase 6UX.1 project-setup, package-lifecycle, diagnostic, and packed-install gaps. PR #3's two follow-up terminal-output findings and operational gates are tracked in [Phase 6UX.2](PHASE-6UX.2.md). It does not change the owner's existing CLI, registry, Node installation, or Codex configuration.
 
 ## Owner installation diagnosis
 
@@ -31,7 +31,7 @@ No actual installation change or registry mutation was made. The original error 
 
 Latest detached-checkout packed run at `b52e0c9`: Linux x64 on Node `24.15.0`, total `6,487 ms`; installation `447 ms`; first core operation `111 ms`; initial library setup `208 ms`; package discovery/inspection `746 ms`; dependency resolution `101 ms`; content review/approval `170 ms`; update acquisition `864 ms`; selection and rollback `762 ms`; selected Codex configuration `173 ms`; project configuration `164 ms`; diagnostics `84 ms`. These are maintainer-run synthetic fixture timings, not novice onboarding or production-performance claims.
 
-The clean detached checkout at `b52e0c9` passed `npm ci`, `npm test` (`249/249`), and `npm run test:package`; the tarball contained no mandatory Codex SDK. `npm audit --audit-level=high` found zero vulnerabilities, and `npm pack --dry-run --json` passed with the new phase report included. Current-final-SHA hosted CI and PR review remain the publication gate.
+The clean detached checkout at `b52e0c9` passed `npm ci`, `npm test` (`249/249`), and `npm run test:package`; the tarball contained no mandatory Codex SDK. `npm audit --audit-level=high` found zero vulnerabilities, and `npm pack --dry-run --json` passed with the new phase report included. At `1adf44e`, both push and PR hosted CI workflows completed all six supported jobs; Phase 6UX.2 review-closure changes require validation at their own final SHA.
 
 ## Safe upgrade plan
 
@@ -54,7 +54,7 @@ The actual upgrade and MCP restart require a separate explicit authorization. Th
 | Guided project setup, stale plan, idempotence | Passed synthetic tests |
 | Partial setup failure and retry | Passed deterministic synthetic test |
 | Packed update/review/select/rollback | Passed isolated tarball workflow |
-| Supported hosted OS/Node combinations | Await current final SHA checks |
+| Supported hosted OS/Node combinations at `1adf44e` | Both push and PR workflows passed all six supported jobs; see Phase 6UX.2 for later commit validation |
 | Detached clean-checkout validation | Passed at `b52e0c9`: clean install, 249 tests, packed acceptance |
 | PR | Existing PR #3 will be updated; no merge or release |
 

@@ -59,11 +59,16 @@ test('opt-in installation diagnostics report duplicate PATH entries without runn
     assert.equal(report.duplicateCount, 1);
     assert.match(report.runningCli, /dist[\\/]cli\.js$/);
     if (process.platform !== 'win32') {
-      const linked = join(home, 'linked-bin');
-      mkdirSync(linked);
-      symlinkSync(join(first, 'skill-manager'), join(linked, 'skill-manager'));
-      const linkedReport = JSON.parse(runWithEnv({ PATH: linked }, 'doctor', '--installations', '--json').stdout).installations;
-      assert.deepEqual(linkedReport.pathCandidates, [realpathSync(join(first, 'skill-manager'))]);
+      const linkedA = join(home, 'linked-a');
+      const linkedB = join(home, 'linked-b');
+      const alias = join(home, 'linked-alias');
+      for (const directory of [linkedA, linkedB, alias]) mkdirSync(directory);
+      symlinkSync(join(first, 'skill-manager'), join(linkedA, 'skill-manager'));
+      symlinkSync(join(second, 'skill-manager'), join(linkedB, 'skill-manager'));
+      symlinkSync(join(first, 'skill-manager'), join(alias, 'skill-manager'));
+      const linkedReport = JSON.parse(runWithEnv({ PATH: [linkedA, linkedB, alias].join(delimiter) }, 'doctor', '--installations', '--json').stdout).installations;
+      assert.deepEqual(linkedReport.pathCandidates, [realpathSync(join(first, 'skill-manager')), realpathSync(join(second, 'skill-manager'))]);
+      assert.equal(linkedReport.duplicateCount, 1);
     }
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
@@ -85,11 +90,12 @@ test('interactive summaries respect a narrow terminal and NO_COLOR', t => {
     assert.equal(namedShow.status, 0, namedShow.stderr);
     const shown = JSON.parse(namedShow.stdout);
     assert.equal(shown.name, 'portable-table');
+    const logicalId = shown.logicalId as string;
+    const contentId = shown.versions[0].contentId as string;
     const namedVersions = spawnSync(process.execPath, [cli, 'packages', 'versions', 'portable-table', '--json'], { encoding: 'utf8', env });
     assert.equal(namedVersions.status, 0, namedVersions.stderr);
-    const exactMutation = spawnSync(process.execPath, [cli, 'packages', 'select', 'portable-table', shown.versions[0].contentId, '--dry-run', '--json'], { encoding: 'utf8', env });
-    assert.notEqual(exactMutation.status, 0);
-    assert.match(JSON.parse(exactMutation.stdout).error.message, /logical ID|Unknown|Invalid package lifecycle/);
+    const exactMutation = spawnSync(process.execPath, [cli, 'packages', 'select', logicalId, contentId, '--dry-run', '--json'], { encoding: 'utf8', env });
+    assert.equal(exactMutation.status, 0, exactMutation.stderr);
     const script = [
       'import errno, fcntl, os, pty, struct, sys, termios',
       'pid, master = pty.fork()',
@@ -97,8 +103,8 @@ test('interactive summaries respect a narrow terminal and NO_COLOR', t => {
       '    env = os.environ.copy()',
       '    env["SKILL_MANAGER_HOME"] = sys.argv[3]',
       '    env["NO_COLOR"] = "1"',
-      '    os.execve(sys.argv[1], [sys.argv[1], sys.argv[2], "packages", "versions", "portable-table"], env)',
-      'fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 42, 0, 0))',
+      '    os.execve(sys.argv[1], [sys.argv[1], sys.argv[2], *sys.argv[4:]], env)',
+      'fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, int(os.environ.get("PTY_COLUMNS", "42")), 0, 0))',
       'output = bytearray()',
       'while True:',
       '    try: chunk = os.read(master, 4096)',
@@ -111,14 +117,20 @@ test('interactive summaries respect a narrow terminal and NO_COLOR', t => {
       'sys.stdout.buffer.write(output)',
       'sys.exit(os.waitstatus_to_exitcode(status))'
     ].join('\n');
-    const result = spawnSync('python3', ['-c', script, process.execPath, cli, home], { encoding: 'utf8', env });
-    if ((result.error as NodeJS.ErrnoException | null)?.code === 'ENOENT') return t.skip('Python PTY helper is unavailable.');
-    assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /versions: 1/);
-    assert.match(result.stdout, /portable-table/);
-    assert.ok(result.stdout.replace(/\s+/g, '').includes(shown.versions[0].contentId), 'full content ID should be recoverable from wrapped terminal output');
-    assert.doesNotMatch(result.stdout, /\u001b\[/);
-    assert.ok(result.stdout.split(/\r?\n/).every(line => line.length <= 42), 'output exceeded the configured terminal width');
+    const lifecyclePreview = JSON.parse(exactMutation.stdout);
+    for (const [width, args, identifiers] of [
+      [42, ['packages', 'show', 'portable-table'], [logicalId, contentId]],
+      [100, ['packages', 'show', 'portable-table'], [logicalId, contentId]],
+      [42, ['packages', 'select', logicalId, contentId, '--dry-run'], [logicalId, contentId, lifecyclePreview.planId]],
+      [100, ['packages', 'select', logicalId, contentId, '--dry-run'], [logicalId, contentId, lifecyclePreview.planId]],
+    ] as const) {
+      const result = spawnSync('python3', ['-c', script, process.execPath, cli, home, ...args], { encoding: 'utf8', env: { ...env, PTY_COLUMNS: String(width) } });
+      if ((result.error as NodeJS.ErrnoException | null)?.code === 'ENOENT') return t.skip('Python PTY helper is unavailable.');
+      assert.equal(result.status, 0, result.stderr);
+      for (const identifier of identifiers) assert.ok(result.stdout.replace(/\s+/g, '').includes(identifier), `full ${identifier} should be recoverable at ${width} columns`);
+      assert.doesNotMatch(result.stdout, /\u001b\[/);
+      assert.ok(result.stdout.split(/\r?\n/).every(line => line.length <= width), `output exceeded ${width} columns`);
+    }
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 

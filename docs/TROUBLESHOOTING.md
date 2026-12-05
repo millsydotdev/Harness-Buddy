@@ -25,6 +25,8 @@ The read-only check of the environment that reported the error found one PATH-se
 
 This reproduces the cause: the selected old CLI does not support the registry's schema. Node 22 is an additional unsupported runtime. The connected environment did not provide an observed running-server `product_status` response, so the live MCP process identity remains unverified. The real installation, registry, and harness configuration were not changed. Follow the staged procedure in [Upgrade and Compatibility](UPGRADE-AND-COMPATIBILITY.md) only after separately authorizing the real installation update.
 
+The old global installation must not create the real backup because it cannot parse the registry. The compatible built-in backup is partial: it covers the registry, immutable package store, approved-source metadata and supported sidecars, plus memory export. It omits the whole data home, active update-plan/transaction state, Codex configuration, and external project metadata; verification hashes every package file. Do not use it on a real library where that could inspect excluded package contents. Before a real change, obtain approval for a private, byte-preserving snapshot of the complete data home and the exact affected external configuration files. Do not restore a backup in place.
+
 To check whether an already-running MCP server is stale, compare the selected CLI build ID from `skill-manager --version --json` with the running server's `product_status` response. Pass that CLI build ID as `clientBuildId`; `cliServerBuildMismatch: true` means the server process is serving a different build. Restarting the harness is a separate owner action.
 
 ## Node runtime mismatch
