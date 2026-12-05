@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 const root = process.cwd();
-const temp = mkdtempSync(join(tmpdir(), 'skill-manager-packed-'));
+const temp = realpathSync(mkdtempSync(join(tmpdir(), 'skill-manager-packed-')));
 const npmCli = process.env.npm_execpath;
 assert.ok(npmCli, 'run this verifier with npm run');
 const inheritedEnv = { ...process.env };
