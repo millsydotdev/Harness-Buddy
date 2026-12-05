@@ -62,10 +62,10 @@ See [Phase 6C.2B](PHASE-6C.2B.md), [Source Management](SOURCE-MANAGEMENT.md), [P
 ## Phase 6C.3 — Deterministic dependency locks
 
 - Parse legacy names and exact IDs plus structured logical-package/content selectors and SemVer ranges.
-- Produce deterministic, hash-bound locks from trusted installed packages, with explicit missing, ambiguous, incompatible, cycle, and incomplete outcomes.
-- Keep planning read-only and bounded by candidate count, closure package count, and manifest bytes.
+- Produce deterministic, hash-bound plans from installed runtime-eligible packages, with backtracking and explicit missing, ambiguous, incompatible, conflict, cycle, unavailable, integrity, and incomplete outcomes.
+- Use the same solver in explicit planning and normal runtime resolution, with independent closure, graph, package/resource byte, instruction-token, and solver-work limits.
 
-See [Phase 6C.3](PHASE-6C.3.md). Persistent locks, profiles, and runtime resolver replacement remain deferred.
+See [Phase 6C.3](PHASE-6C.3.md), [Phase 6C.3.1 acceptance](PHASE-6C.3.1.md), and [Dependency Resolution](DEPENDENCY-RESOLUTION.md). Persistent locks, profiles, capability dependency syntax, and remote acquisition remain deferred.
 
 ## Remaining Phase 6C.2 work
 
@@ -73,7 +73,7 @@ See [Phase 6C.3](PHASE-6C.3.md). Persistent locks, profiles, and runtime resolve
 - Add safe offline bundles and orphan cleanup after transaction semantics are established.
 - Add project/profile-scoped preferences, alternative candidates, structured no-match evidence, categories/tags, and metadata-quality checks.
 
-Acceptance: deterministic lock planning operates only on locally installed trusted candidates and preserves trust bindings and unrelated packages.
+Acceptance: deterministic plans resolve complete closures only from locally installed runtime-eligible candidates and preserve current trust, permission, integrity, and lifecycle checks at delivery.
 
 ## Phase 6D — Stable interfaces and portability (P1)
 

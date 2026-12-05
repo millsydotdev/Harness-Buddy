@@ -35,6 +35,8 @@ The library defaults to `~/.local/share/skill-manager`. Set `SKILL_MANAGER_HOME`
 
 `skill-manager` supports repeatable `setup`, `init`, `scan`, `import --all`, `list`, `search`, `resolve`, `explain`, resolver evaluation with `eval`, harness-neutral skill-use evaluation with `eval-use`, local hook and tool-call traces with `activity`, approval-gated `memory`, integrity-checked `get`, `validate`, static review, trust controls, Codex SDK execution, harness management, local maintenance snapshots, and portable GitHub sync. Add `--json` for machine-readable output.
 
+Declared local package dependencies are solved through `skill-manager dependencies resolve <logical-id|content-id> [additional-root ...] --json`; regular runtime resolution uses the same bounded planner for dependency closure. Plans are read-only and never grant trust, selection, or install permission. See [dependency resolution and limits](docs/DEPENDENCY-RESOLUTION.md).
+
 Use `skill-manager eval resolver-eval.json --top 5` to measure resolver top-1, top-k, precision@k, and recall@k against a labeled set. Each case can name one expected skill or an array of relevant skills; use `null` when no skill should match:
 
 ```json
@@ -85,7 +87,7 @@ npm run benchmark
 
 `npm run benchmark` creates and removes a synthetic SQLite catalogue under the system temporary directory; see [the measurements and limits](docs/CATALOGUE-BENCHMARK.md).
 
-See the [install and workflow rating](docs/INSTALL-AND-FLOW-RATING.md), [project roadmap](ROADMAP.md), [architecture](ARCHITECTURE.md), [Phase 2](docs/PHASE-2.md), [Phase 5](docs/PHASE-5.md), [harness plan](docs/PHASE6-HARNESSES.md), [resolver](docs/RESOLVER.md), [trust review](docs/TRUST-REVIEW.md), [consolidation](docs/CONSOLIDATION.md), [harness compatibility](docs/HARNESS-COMPATIBILITY.md), [maintenance](docs/MAINTENANCE.md), and [progress](docs/PROGRESS.md).
+See the [install and workflow rating](docs/INSTALL-AND-FLOW-RATING.md), [project roadmap](ROADMAP.md), [architecture](ARCHITECTURE.md), [dependency resolution](docs/DEPENDENCY-RESOLUTION.md), [Phase 6C.3.1 acceptance](docs/PHASE-6C.3.1.md), [Phase 2](docs/PHASE-2.md), [Phase 5](docs/PHASE-5.md), [harness plan](docs/PHASE6-HARNESSES.md), [resolver](docs/RESOLVER.md), [trust review](docs/TRUST-REVIEW.md), [consolidation](docs/CONSOLIDATION.md), [harness compatibility](docs/HARNESS-COMPATIBILITY.md), [maintenance](docs/MAINTENANCE.md), and [progress](docs/PROGRESS.md).
 # Current project status
 
 Phase 6C.2B.1 adds serialized source state, durable exact-candidate plans, npm catalogue lookup, and staged candidate comparison; full acceptance remains partial pending additional concurrency, interruption, and reporting tests. See [Phase 6C.2B.1 status and evidence](docs/PHASE-6C.2B.1.md). Phase 6B.2 package recovery remains journaled and in-place backup restore remains disabled; `maintenance stages` reports suspected abandoned stages without deleting them. Local package reads have explicit limits; MCP defaults to a read-only runtime allowlist, with management tools available through `skill-manager mcp serve --admin`. Scan/import reports stay under the private data home unless disabled or redirected. Configure `SKILL_MANAGER_GITHUB_REPOSITORY` before using sync.

@@ -54,4 +54,4 @@ The apply form uses the same operation and target with `--apply --plan-id <plan-
 
 ## Limits
 
-Pins identify content IDs; they do not solve versioned dependencies. Dependency references are checked conservatively by exact content ID or declared skill name. The package manager does not discover or acquire upstream updates, authenticate publishers, collect orphan trees generally, control prior native copies, or support multi-store backup restore in this phase. Package inspection exposes logical IDs and path-free provenance, not private local roots.
+Pins identify content IDs; the separate shared dependency planner resolves required package ranges and closure for runtime use. Persistent lockfiles and profile-specific dependency constraints are deferred. The package manager does not acquire remote dependencies as part of resolution, authenticate publishers, collect orphan trees generally, control prior native copies, or support multi-store backup restore in this phase. Package inspection exposes logical IDs and path-free provenance, not private local roots. See [Dependency Resolution](DEPENDENCY-RESOLUTION.md).

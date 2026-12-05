@@ -16,6 +16,7 @@ Harness adapters are optional clients of Skill-Manager's local infrastructure. T
 
 1. **Discover:** request service/version/capability metadata; do not assume all clients implement the same operations.
 2. **Search or resolve:** send a task description only through the local configured transport. Receive a bounded shortlist and selection evidence. Resolver output is a recommendation, not an instruction to execute.
+   The normal resolver may include a schema-versioned `dependencyPlan` containing the complete locally satisfiable closure and dependency edges. `dependency_resolve` is also available as a read-only MCP plan operation; it does not install, select, trust, or activate packages. A plan is not an authorization token, and every later package/resource delivery rechecks current state.
 3. **Load:** request an exact package ID and active transfer session. Verify the package ID, content hash, offset sequence, total character count, and completion marker.
 4. **Read a resource:** request an exact relative resource path using the session. The server rechecks trust, permission, path membership, executable policy, and file hash for every read.
 5. **Finish:** inspect transfer receipt status. A complete receipt proves character coverage only; it does not prove the harness understood or followed the skill.

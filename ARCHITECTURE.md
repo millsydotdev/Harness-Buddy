@@ -28,7 +28,7 @@ local package library ──► versioned registry + SQLite FTS5 index
 
 Approved acquisition locations are held in the separate private source registry. Its v2 records preserve existing manager source IDs while adding source type, label, config revision, and stable canonical namespace. Relocation is an explicit preview/apply operation and never changes installed package records or exact-hash approvals. Source refresh data is rebuildable metadata; exact update apply reacquires and validates one selected candidate. See [Source Management](docs/SOURCE-MANAGEMENT.md) and [Package Updates](docs/PACKAGE-UPDATES.md).
 
-The SQLite database is a rebuildable search index. Resolution filters for exact-hash runtime trust, ranks relevant candidates, follows bounded dependencies, and enforces context budgets. Package loading verifies the complete registered file set before returning instructions or permitted supporting resources. Executable resources require their own permission and are never run by import, static review, resolution, or synchronization.
+The SQLite database is a rebuildable search index. Resolution filters for exact-hash runtime trust, ranks relevant roots, then uses the shared bounded dependency planner for complete package closure and context budgets. Plans distinguish manifest, package, permitted supporting-resource, executable-resource, and instruction-token usage. Package delivery verifies the complete registered file set and rechecks current permission and lifecycle state. Supporting resources remain demand-loaded through the broker. Executable resources require their own permission and are never run by import, static review, resolution, or synchronization. See [Dependency Resolution](docs/DEPENDENCY-RESOLUTION.md).
 
 Current modules:
 
@@ -36,7 +36,8 @@ Current modules:
 - `src/store.ts`: local registry, SQLite FTS5 index, search, and trust policy.
 - `src/packages.ts`: canonical source identity, SemVer version records, and deterministic registry migration.
 - `src/lifecycle.ts` and `src/lifecycle-state.ts`: shared runtime eligibility, exact-version lifecycle plans, bounded package comparison, and selection/archive/uninstall operations.
-- `src/resolver.ts`: deterministic ranking, trust filtering, dependency closure, cycle detection, and token budgets.
+- `src/dependencies.ts` and `src/dependency_service.ts`: bounded deterministic solving, registry snapshots, integrity-checked candidate loading, and read-only lock plans.
+- `src/resolver.ts`: lexical root ranking and shared-planner runtime closure with stage and token budgets.
 - `src/review.ts`: read-only static checks, review groups, and explicit hash-bound approvals.
 - `src/harness.ts`: harness detection, Codex gateway, consolidation plans, and backup-based restore.
 - `src/remote.ts`: canonical private repository checks, dry run, approved portable push, and verified restore.
@@ -55,7 +56,7 @@ The initial 1,610-package library was a local prototype, not the scale limit. Th
 - Keep searchable metadata for remote entries; download package contents only when a user installs or activates one.
 - Address immutable package versions by content hash. A manifest binds metadata, source provenance, and each file hash to that version.
 - Incrementally update indexed records on import, update, removal, and source refresh. Full rebuilds remain a recovery operation.
-- Use indexed database queries, bounded result counts, and bounded ranking/dependency expansion. No resolver or harness adapter may enumerate the entire catalogue to answer a task.
+- Use indexed database queries for relevance search and bounded result counts for ranking. The dependency planner currently snapshots package-version metadata from the size-capped registry, but loads and verifies package content only for candidates it explores; an indexed dependency catalog is a scale-phase improvement.
 - Cache metadata and verified package reads with hash-keyed invalidation.
 - Apply explicit context budgets after ranking; only selected instructions and permission-checked resources enter the active session.
 - `npm run benchmark` measures 10,000, 100,000, and 1,000,000 synthetic entries with 20 warmed trusted FTS5 searches and a 25-result cap. The result is a search stress check; full registry ingestion, memory, cache, and context measurements remain future work. See [catalogue benchmark](CATALOGUE-BENCHMARK.md).
