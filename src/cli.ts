@@ -43,7 +43,9 @@ function humanOutput(value: unknown): string {
   if (typeof value === 'string') return value;
   const lines: string[] = [];
   const terminalWidth = process.stdout.columns || 100;
+  const terminalText = (text: string): string => text.replace(/[\u0000-\u001f\u007f-\u009f]/g, character => `\\x${character.charCodeAt(0).toString(16).padStart(2, '0')}`);
   const wrappedLine = (line: string, continuation: string): void => {
+    line = terminalText(line);
     const width = Math.max(1, terminalWidth - continuation.length);
     for (let start = 0; start < line.length; start += start ? width : terminalWidth) lines.push(`${start ? continuation : ''}${line.slice(start, start + (start ? width : terminalWidth))}`);
   };
@@ -69,9 +71,9 @@ function humanOutput(value: unknown): string {
         }
         const availableWidth = Math.max(4, terminalWidth - pad.length - 2);
         const maxCellWidth = Math.max(4, Math.floor((availableWidth - (columns.length - 1) * 2) / columns.length));
-        const widths = columns.map(key => Math.min(maxCellWidth, Math.max(4, key.length, ...rows.map(row => String(row[key] ?? '').length))));
+        const widths = columns.map(key => Math.min(maxCellWidth, Math.max(4, key.length, ...rows.map(row => terminalText(String(row[key] ?? '')).length))));
         const cell = (value: unknown, width: number): string => {
-          const raw = String(value ?? '');
+          const raw = terminalText(String(value ?? ''));
           return raw.length <= width ? raw.padEnd(width) : `${raw.slice(0, Math.max(1, width - 1))}…`;
         };
         lines.push(`${pad}  ${columns.map((key, index) => cell(key, widths[index]!)).join('  ')}`);
