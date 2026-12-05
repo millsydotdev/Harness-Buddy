@@ -3,7 +3,7 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathS
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { approveSkill, applySourceUpdates, checkSourceUpdates, createSkillSource, getSkill, importSkills, installSource, parseManifest, previewSource, quarantineSkill, registryCounts, scanSkills, setPreferredPack, setPreferredSkill, removePreferredPack, setSkillPermission, trustSkill, trustedSkill } from './skills.js';
+import { approveSkill, checkSourceUpdates, createSkillSource, getSkill, importSkills, installSource, parseManifest, previewSource, quarantineSkill, registryCounts, scanSkills, setPreferredPack, setPreferredSkill, removePreferredPack, setSkillPermission, trustSkill, trustedSkill } from './skills.js';
 import { dataHome, readRegistry, rebuildIndex, searchIndex, writeRegistry, recentHookActivity, recentSkillToolTraces, skillPermissions, isExecutableResource, transactionDiagnostics } from './store.js';
 import { CodexAdapter, codexSandboxOptions } from './codex.js';
 import { resolveSkills } from './resolver.js';
@@ -15,7 +15,7 @@ import { initializeProject } from './project.js';
 import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, discoverPlugins, importCapability, inspectCapability, nativeCapabilityTarget, nativeSkillLinked, knownNativeSkillPublications, pluginStatus, restoreWiring, searchCapabilities, setPluginEnabled, trustCapability, wireCapability, type NativeHarness } from './capabilities.js';
 import { approveMemory, deleteMemory, listMemories, proposeMemory, rejectMemory, searchMemories, type MemoryScope } from './memory.js';
 import { evaluateResolverFile, evaluateSkillUseFiles } from './evaluation.js';
-import { applyApprovedUpdate, applySourceRelocation, approveSource, approvedSources, installApprovedSkill, outdatedApprovedSource, planApprovedUpdate, planSourceRelocation, refreshApprovedSource, revokeSource, searchApprovedSources } from './approved_sources.js';
+import { applyApprovedUpdate, applySourceRelocation, approveSource, approvedSourceVersions, approvedSources, diffApprovedUpdateCandidate, inspectApprovedUpdatePlan, installApprovedSkill, outdatedApprovedSource, planApprovedUpdate, planSourceRelocation, refreshApprovedSource, revokeSource, searchApprovedSources } from './approved_sources.js';
 import { createLocalBackup, listLocalBackups, restoreLocalBackup, runMaintenance, verifyLocalBackup } from './maintenance.js';
 import { deleteSkillFeedback, recentSkillFeedback } from './feedback.js';
 import { normalizeRegistry } from './packages.js';
@@ -150,13 +150,15 @@ function linkPersonalGateway(targets: NativeHarness[] = nativeHarnesses, dryRun 
 
 async function main(): Promise<void> {
   if (!command || ['help', '--help', '-h'].includes(command)) {
-    output('skill-manager init [--project [path]] [--dry-run]|scan|import --all|packages list|show|versions|status|history|outdated --source <source-id> [--offset N --limit N]|update <logical-id> --source <source-id> --candidate <content-id> --dry-run|--apply --plan-id <id>|provenance|diff <old-content-id> <new-content-id>|select|deselect|pin|unpin|archive|unarchive|uninstall|rollback <logical-id> [content-id] --dry-run|--apply --plan-id <id>|migrate --dry-run|--apply|sources list|add|show|relocate|refresh|revoke|search|install ...|memory ...|feedback list|delete <id>|maintenance run|backup|backups|verify <id>|stages|restore <id> (disabled)|capability ...|plugin ...|create <name> --description <text> --instructions <file> [--identity <key>]|install <source> [--dry-run]|updates <source> [--apply]|eval <cases.json>|eval-use <cases.json> <traces.json>|activity [tools] [limit]|migrate ...|sync ...');
+    output('skill-manager init [--project [path]] [--dry-run]|scan|import --all|packages list|show|versions|status|history|outdated --source <source-id> [--offset N --limit N]|update <logical-id> --source <source-id> --candidate <content-id>|--version <exact-version> --dry-run|--apply --plan-id <id>|update-plan <plan-id>|update-diff --plan-id <id>|provenance|diff <old-content-id> <new-content-id>|select|deselect|pin|unpin|archive|unarchive|uninstall|rollback <logical-id> [content-id] --dry-run|--apply --plan-id <id>|migrate --dry-run|--apply|sources list|add|show|versions|relocate|refresh|revoke|search|install ...|memory ...|feedback list|delete <id>|maintenance run|backup|backups|verify <id>|stages|restore <id> (disabled)|capability ...|plugin ...|create <name> --description <text> --instructions <file> [--identity <key>]|install <source> [--dry-run]|updates <source> (report only; --apply disabled)|eval <cases.json>|eval-use <cases.json> <traces.json>|activity [tools] [limit]|migrate ...|sync ...');
     return;
   }
   switch (command) {
     case 'packages': {
       const [action, identity, contentArg] = rest;
       const contentId = ['deselect', 'unpin', 'status', 'history'].includes(action ?? '') ? undefined : contentArg;
+      if (action === 'update-plan' && identity) { output(inspectApprovedUpdatePlan(identity, home)); return; }
+      if (action === 'update-diff') { output(await diffApprovedUpdateCandidate(flagValue('--plan-id', ''), { home, offset: Number(flagValue('--offset', '0')), limit: Number(flagValue('--limit', '20')) })); return; }
       if (action === 'migrate') {
         const path = join(home, 'registry.json');
         if (!existsSync(path)) { output({ currentVersion: 4, migrated: 0, action: 'no-registry' }); return; }
@@ -188,14 +190,17 @@ async function main(): Promise<void> {
         const sourceId = flagValue('--source', '');
         const candidateId = flagValue('--candidate', '');
         const planId = flagValue('--plan-id', '');
-        if (!sourceId || !candidateId) throw new Error('Usage: skill-manager packages update <logical-id> --source <source-id> --candidate <candidate-id> --dry-run|--apply [--plan-id <id>]');
+        const version = flagValue('--version', '');
+        if (!sourceId) throw new Error('Usage: skill-manager packages update <logical-id> --source <source-id> --candidate <candidate-id>|--version <exact-version> --dry-run|--apply [--plan-id <id>]');
         if (rest.includes('--apply')) {
           if (!planId) throw new Error('Applying an update requires --plan-id from its dry run.');
-          const installed = await applyApprovedUpdate(sourceId, candidateId, planId, home, identity);
+          const plan = inspectApprovedUpdatePlan(planId, home);
+          const installed = await applyApprovedUpdate(sourceId, plan.candidateId, planId, home, identity);
           output(installed); return;
         }
+        if (!candidateId && !version) throw new Error('Preparing an update requires --candidate <content-id> or --version <exact-version>.');
         if (!rest.includes('--dry-run')) throw new Error('Update mutations require --dry-run or --apply with --plan-id.');
-        const plan = await planApprovedUpdate(sourceId, candidateId, home);
+        const plan = await planApprovedUpdate(sourceId, candidateId, home, version || undefined);
         if (plan.logicalId !== identity) throw new Error(`Candidate belongs to ${plan.logicalId}, not ${identity}.`);
         output(plan); return;
       }
@@ -247,6 +252,7 @@ async function main(): Promise<void> {
       }
       if (action === 'revoke' && source) { output({ revoked: revokeSource(source, home) }); return; }
       if (action === 'refresh' && source) { output(await refreshApprovedSource(source, home)); return; }
+      if (action === 'versions' && source) { output(await approvedSourceVersions(source, { home, includePrerelease: rest.includes('--include-prerelease') })); return; }
       if (action === 'relocate' && source && candidate) {
         const plan = await planSourceRelocation(source, candidate, home);
         if (rest.includes('--apply')) {
@@ -258,7 +264,7 @@ async function main(): Promise<void> {
       }
       if (action === 'search') { output(await searchApprovedSources(taskText(rest.slice(1)), { home })); return; }
       if (action === 'install' && source && candidate) { output(await installApprovedSkill(source, candidate, home)); return; }
-      throw new Error('Usage: skill-manager sources list|add <source>|show <source-id>|relocate <source-id> <new-location> [--apply --plan-id <id>]|refresh <source-id>|revoke <source-id>|search <query>|install <source-id> <candidate-id>');
+      throw new Error('Usage: skill-manager sources list|add <source>|show <source-id>|versions <source-id> [--include-prerelease]|relocate <source-id> <new-location> [--apply --plan-id <id>]|refresh <source-id>|revoke <source-id>|search <query>|install <source-id> <candidate-id>');
     }
     case 'memory': {
       const [action, first] = rest;
@@ -560,7 +566,8 @@ async function main(): Promise<void> {
     }
     case 'updates': {
       if (!rest[0]) throw new Error('Usage: skill-manager updates <source> [--apply]');
-      output(rest.includes('--apply') ? await applySourceUpdates(rest[0]) : await checkSourceUpdates(rest[0]));
+      if (rest.includes('--apply')) throw new Error('Bulk source update application is disabled. Use packages outdated, then prepare and explicitly apply one exact-candidate update plan.');
+      output(await checkSourceUpdates(rest[0]));
       return;
     }
     case 'eval': {

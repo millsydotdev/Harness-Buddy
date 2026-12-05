@@ -1455,7 +1455,7 @@ test('GitHub and nested GitLab tree URLs resolve to repository subpaths', () => 
   assert.equal(parseGitSource('https://example.com/repo'), undefined);
 });
 
-test('applying source updates imports only changed versions without inheriting trust', async () => {
+test('legacy bulk update application is disabled in favor of exact-candidate plans', async () => {
   const root = temp();
   const skillDir = createSkill(root, 'update-candidate', 'update-candidate', 'Existing source package for update comparison.');
   const home = join(temp(), 'updates-data');
@@ -1464,14 +1464,10 @@ test('applying source updates imports only changed versions without inheriting t
   writeFileSync(join(skillDir, 'SKILL.md'), '---\nname: update-candidate\ndescription: Revised source package with better instructions.\n---\n\nUse the revised workflow.\n');
   createSkill(root, 'new-skill', 'new-skill', 'New packages are not included in an update apply.');
 
-  const result = await applySourceUpdates(root, home);
+  await assert.rejects(applySourceUpdates(root, home), /Bulk source update application is disabled/);
   const registry = readRegistry(home);
-  const updated = registry.skills.find(skill => skill.id === result.updates[0]?.candidateId);
-  assert.equal(result.imported, 1);
-  assert.equal(result.new.length, 1);
   assert.equal(registry.skills.find(skill => skill.id === imported.id)?.runtimeTrust, 'trusted');
-  assert.equal(updated?.runtimeTrust, 'untrusted');
-  assert.equal(updated?.trustHash, undefined);
+  assert.equal(registry.skills.length, 1);
   assert.equal(registry.skills.some(skill => skill.name === 'new-skill'), false);
 });
 

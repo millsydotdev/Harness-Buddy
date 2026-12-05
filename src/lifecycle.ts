@@ -5,7 +5,7 @@ import semver from 'semver';
 import { getSkill, skillDependenciesFromContent } from './skills.js';
 import { dataHome, readRegistry, registryRevision, skillPermissions, writeRegistry } from './store.js';
 import { runtimeEligibility } from './lifecycle-state.js';
-import type { PackageLifecycle, PackageLifecycleEntry, PackageLifecycleEvent, PackageVersionRecord, Registry, SkillRecord } from './types.js';
+import type { DiscoveredSkill, PackageLifecycle, PackageLifecycleEntry, PackageLifecycleEvent, PackageVersionRecord, Registry, SkillRecord } from './types.js';
 
 export type LifecycleOperation = PackageLifecycleEvent['operation'];
 export type LifecycleIntent = { operation: LifecycleOperation; logicalId: string; contentId?: string };
@@ -264,6 +264,35 @@ export function diffPackageVersions(oldContentId: string, newContentId: string, 
   const files = rows.slice(offset, offset + limit);
   const nextOffset = offset + files.length < rows.length ? offset + files.length : null;
   return { oldContentId, newContentId, files, totalFiles: rows.length, offset, limit, nextOffset, truncated: nextOffset !== null || offset > 0, summary: { added: rows.filter(row => row.status === 'added').length, removed: rows.filter(row => row.status === 'removed').length, modified: rows.filter(row => row.status === 'modified').length, unchanged: rows.filter(row => row.status === 'unchanged').length, changedInstructions: rows.filter(row => row.status !== 'unchanged' && (row.path === 'SKILL.md' || row.before?.classification === 'instructions' || row.after?.classification === 'instructions')).length, changedSupportingResources: rows.filter(row => row.status !== 'unchanged' && row.path !== 'SKILL.md').length, changedExecutableClassification: rows.filter(row => row.status === 'modified' && row.before?.executable !== row.after?.executable).length }, metadata: { old: metadata(oldContentId), new: metadata(newContentId) } };
+}
+
+export function diffPackageCandidate(oldContentId: string, candidate: DiscoveredSkill, home = dataHome(), offset = 0, limit = 20): Record<string, unknown> {
+  if (!validContentId(oldContentId) || !candidate.valid || !/^[a-f0-9]{64}$/.test(candidate.sha256)) throw new Error('Candidate diff requires a verified package and an installed exact content ID.');
+  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new Error('Package diff pages require offset >= 0 and limit from 1 to 100.');
+  const registry = readRegistry(home);
+  const oldResult = getSkill(oldContentId, home, registry);
+  const oldFiles = new Map(oldResult.skill.files.map(file => [file.path, file]));
+  const newFiles = new Map(candidate.files.map(file => [file.path, file]));
+  let textDiffs = 0;
+  const rows = [...new Set([...oldFiles.keys(), ...newFiles.keys()])].sort().map(path => {
+    const before = oldFiles.get(path); const after = newFiles.get(path);
+    const status = !before ? 'added' : !after ? 'removed' : before.sha256 === after.sha256 && before.mode === after.mode && before.classification === after.classification ? 'unchanged' : 'modified';
+    const item: Record<string, unknown> = { path: redactPackagePath(path), status, before: before ? { size: before.size, sha256: before.sha256, classification: before.classification ?? 'unknown', executable: before.classification === 'executable' || Boolean(before.mode) } : null, after: after ? { size: after.size, sha256: after.sha256, classification: after.classification ?? 'unknown', executable: after.classification === 'executable' || Boolean(after.mode) } : null };
+    if (status === 'modified' && before && after && (path === 'SKILL.md' || (textual.has(before.classification ?? '') && textual.has(after.classification ?? ''))) && textDiffs < 5) {
+      try {
+        const oldText = new TextDecoder('utf-8', { fatal: true }).decode(readDiffText(oldResult.path, path, before));
+        const newText = new TextDecoder('utf-8', { fatal: true }).decode(readDiffText(candidate.path, path, after));
+        const difference = boundedTextDiff(oldText, newText);
+        if (difference) { item.textDiff = difference; textDiffs++; }
+      } catch { /* Binary and invalid UTF-8 data are summarized by hash and size only. */ }
+    }
+    return item;
+  });
+  const files = rows.slice(offset, offset + limit);
+  const nextOffset = offset + files.length < rows.length ? offset + files.length : null;
+  const installed = registry.packageVersions.find(item => item.contentId === oldContentId);
+  const state = installed ? registry.packageLifecycle?.packages[installed.logicalId] : undefined;
+  return { oldContentId, candidateId: `${candidate.name}--${candidate.sha256.slice(0, 16)}`, candidateSha256: candidate.sha256, files, totalFiles: rows.length, offset, limit, nextOffset, truncated: nextOffset !== null || offset > 0, summary: { added: rows.filter(row => row.status === 'added').length, removed: rows.filter(row => row.status === 'removed').length, modified: rows.filter(row => row.status === 'modified').length, unchanged: rows.filter(row => row.status === 'unchanged').length, changedInstructions: rows.filter(row => row.status !== 'unchanged' && row.path === 'SKILL.md').length, changedSupportingResources: rows.filter(row => row.status !== 'unchanged' && row.path !== 'SKILL.md').length, changedExecutableClassification: rows.filter(row => row.status === 'modified' && (row.before as { executable?: boolean } | null)?.executable !== (row.after as { executable?: boolean } | null)?.executable).length }, metadata: { old: { version: installed?.version ?? null, sourceRevision: installed?.sourceRevision, selected: state?.selectedContentId === oldContentId, pinned: state?.pinnedContentId === oldContentId, provenance: installed?.provenance.map(source => ({ sourceType: source.sourceType, sourceRevision: source.sourceRevision, declaredVersion: source.declaredVersion, verification: source.verification })), trust: trustSummary(registry, oldResult.skill) }, candidate: { version: candidate.provenance?.declaredVersion ?? null, sourceRevision: candidate.provenance?.sourceRevision, sourceType: candidate.provenance?.sourceType ?? 'unknown', verification: candidate.provenance?.verification ?? 'unknown', trustChanges: false, permissionImplications: 'No trust or resource permissions are granted by comparison.', trust: 'untrusted until explicitly approved' } } };
 }
 
 function redactPackagePath(path: string): string {
