@@ -34,7 +34,8 @@ export function validPackageProvenance(source: PackageProvenance, contentHash: s
       && (source.repository === undefined || canonicalSource(source.repository) === source.repository)
       && (source.subdirectory === undefined || (!source.subdirectory.startsWith('/') && !source.subdirectory.includes('\\') && !source.subdirectory.split('/').some(part => part === '..' || part === '.')))
       && (source.branchOrTag === undefined || /^[A-Za-z0-9._/-]{1,256}$/.test(source.branchOrTag))
-      && (source.declaredVersion === undefined || semver.valid(source.declaredVersion) !== null);
+      && (source.declaredVersion === undefined || semver.valid(source.declaredVersion) !== null)
+      && (source.npmIntegrity === undefined || /^sha512-[A-Za-z0-9+/]{86}==$/.test(source.npmIntegrity));
   } catch { return false; }
 }
 

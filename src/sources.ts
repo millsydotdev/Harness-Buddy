@@ -81,7 +81,7 @@ export async function fetchPublicHttps(urlText: string, maxBytes = maxArchiveByt
   throw new Error('Remote source redirect limit exceeded.');
 }
 
-export async function fetchNpmArchive(spec: string): Promise<Buffer> {
+export async function fetchNpmArchiveWithIntegrity(spec: string): Promise<{ archive: Buffer; integrity: string; version: string }> {
   if (!spec.startsWith('npm:')) throw new Error('Invalid npm package source.');
   const requested = spec.slice(4);
   const versionSeparator = requested.lastIndexOf('@');
@@ -96,5 +96,42 @@ export async function fetchNpmArchive(spec: string): Promise<Buffer> {
   if (!dist?.tarball || !dist.integrity?.startsWith('sha512-')) throw new Error(`Npm registry has no SHA-512 verified archive for ${name}@${version}.`);
   const archive = await fetchPublicHttps(dist.tarball);
   if (!verifyNpmIntegrity(archive, dist.integrity)) throw new Error('Npm package archive failed its registry SHA-512 integrity check.');
-  return archive;
+  return { archive, integrity: dist.integrity, version };
+}
+
+export async function fetchNpmArchive(spec: string): Promise<Buffer> { return (await fetchNpmArchiveWithIntegrity(spec)).archive; }
+
+export type NpmCatalogue = { name: string; versions: { version: string; stable: boolean; tarball: string; integrity: string }[]; distTags: Record<string, string> };
+
+export function parseNpmCatalogue(name: string, bytes: Buffer): NpmCatalogue {
+  if (!/^(?:@[a-z0-9._-]+\/)?[a-z0-9][a-z0-9._-]*$/i.test(name) || bytes.byteLength > maxCatalogBytes) throw new Error('Invalid or oversized npm catalogue.');
+  let metadata: { name?: unknown; versions?: unknown; 'dist-tags'?: unknown };
+  try { metadata = JSON.parse(bytes.toString('utf8')) as typeof metadata; } catch { throw new Error('Npm registry returned invalid catalogue metadata.'); }
+  if (metadata.name !== name || !metadata.versions || typeof metadata.versions !== 'object' || Array.isArray(metadata.versions)) throw new Error('Npm registry catalogue identity or versions are invalid.');
+  const entries = Object.entries(metadata.versions as Record<string, unknown>);
+  if (entries.length > 10_000) throw new Error('Npm catalogue has too many versions.');
+  const versions = entries.map(([version, raw]) => {
+    const parsed = semver.parse(version);
+    if (!parsed || parsed.raw !== version || !raw || typeof raw !== 'object') throw new Error('Npm catalogue contains an invalid version record.');
+    const item = raw as { name?: unknown; version?: unknown; dist?: { tarball?: unknown; integrity?: unknown } };
+    if (item.name !== name || item.version !== version || typeof item.dist?.tarball !== 'string' || typeof item.dist.integrity !== 'string' || !/^sha512-[A-Za-z0-9+/]{86}==$/.test(item.dist.integrity)) throw new Error('Npm catalogue contains invalid package identity or integrity metadata.');
+    let tarball: URL;
+    try { tarball = new URL(item.dist.tarball); } catch { throw new Error('Npm catalogue contains an invalid tarball URL.'); }
+    if (tarball.protocol !== 'https:' || tarball.username || tarball.password || tarball.search || tarball.hash) throw new Error('Npm catalogue tarballs must use public HTTPS URLs without credentials or query data.');
+    return { version, stable: !semver.prerelease(version), tarball: tarball.toString(), integrity: item.dist.integrity };
+  }).sort((a, b) => semver.rcompare(a.version, b.version) || a.version.localeCompare(b.version));
+  const distTagsRaw = metadata['dist-tags'];
+  if (!distTagsRaw || typeof distTagsRaw !== 'object' || Array.isArray(distTagsRaw)) throw new Error('Npm registry catalogue has invalid dist-tags.');
+  const distTags: Record<string, string> = {};
+  for (const [tag, version] of Object.entries(distTagsRaw as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b))) {
+    if (!/^[a-z0-9._-]{1,64}$/i.test(tag) || typeof version !== 'string' || !versions.some(item => item.version === version)) throw new Error('Npm registry catalogue has an invalid mutable dist-tag.');
+    distTags[tag] = version;
+  }
+  return { name, versions, distTags };
+}
+
+export async function fetchNpmCatalogue(name: string): Promise<NpmCatalogue> {
+  if (!/^(?:@[a-z0-9._-]+\/)?[a-z0-9][a-z0-9._-]*$/i.test(name)) throw new Error('Invalid npm package name.');
+  const bytes = await fetchPublicHttps(`https://registry.npmjs.org/${encodeURIComponent(name)}`, maxCatalogBytes);
+  return parseNpmCatalogue(name, bytes);
 }
