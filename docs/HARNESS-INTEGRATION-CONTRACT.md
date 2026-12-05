@@ -54,3 +54,9 @@ The current OS/Node support policy and per-combination CI gate are in [Platform 
 The default `skill-manager mcp serve` exposes only the runtime allowlist. Management tools are visible and callable only with the explicit `--admin` flag. Runtime clients must not infer tool availability from earlier combined-server versions; discover tools for the active mode on each connection. Session status is paged with `offset` and `limit` (maximum 20 reads per response); clients should close completed sessions. The exact receipt caps and expiration behavior are in [Phase 6B](PHASE-6B.md).
 
 Source registration, relocation, refresh, and package update planning remain local CLI administration operations. Runtime MCP output must not include private source paths. Existing approved-source search/import behavior remains constrained to a locally approved source and an exact candidate; it does not grant runtime trust to imported content. Update installation is not activation.
+
+## Phase 6D.2A integration evidence
+
+The current 13-tool runtime and 24-tool admin catalogue, permission effects, and output limits are recorded in the [tool capability matrix](TOOL-CAPABILITY-MATRIX.md). Runtime/project/gateway guidance uses shared workflow v1. Default runtime does not advertise memory, source installation, draft creation, review/evaluation, feedback, or project-registration tools. Native skill publication copies only currently authorized resources; a previously copied file remains independent and cannot be revoked through MCP.
+
+Configuration fixtures prove selected parser and preservation behavior, not current-version compatibility. See the [adapter contract](HARNESS-ADAPTER-CONTRACT.md) for harness-specific limits and outstanding official-version/live-discovery verification.

@@ -22,6 +22,7 @@ import { evaluateResolver, evaluateSkillUse, runSkillUseEvaluation } from './eva
 import { routeSkillTask, searchSkillBatch } from './routing.js';
 import { SkillSessions } from './skill_sessions.js';
 import { canonicalSource, legacyPackageVersions, logicalPackageId } from './packages.js';
+import { runtimeToolNames } from './guidance.js';
 
 const temporaryDirectories: string[] = [];
 const temp = (): string => {
@@ -1094,6 +1095,85 @@ test('MCP receipts verify complete paged skill and resource delivery and project
   } finally {
     lines.close();
     child.kill();
+  }
+});
+
+test('malformed project guidance does not block MCP skill retrieval', () => {
+  const root = temp();
+  createSkill(root, 'retrieval-survives-project-error', 'retrieval-survives-project-error', 'Available despite malformed project guidance.');
+  const home = join(temp(), 'malformed-project-mcp-home');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(skill.id, home);
+  const cwd = temp();
+  writeFileSync(join(cwd, 'AGENTS.md'), '<!-- skill-manager:begin -->\n');
+  const messages = [
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'skill_session_start', arguments: { sessionId: testSessionId } } },
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'skill_load_v1', arguments: { id: skill.id, sessionId: testSessionId } } }
+  ];
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', join(process.cwd(), 'dist/cli.js'), 'mcp', 'serve'], {
+    encoding: 'utf8', input: `${messages.map(message => JSON.stringify(message)).join('\n')}\n`, cwd,
+    env: { ...process.env, SKILL_MANAGER_HOME: home }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const reply = result.stdout.trim().split('\n').map(line => JSON.parse(line) as { id?: number; result?: { content?: { text?: string }[]; isError?: boolean } }).find(item => item.id === 2);
+  assert.equal(reply?.result?.isError, false);
+  assert.match(reply?.result?.content?.[0]?.text ?? '', /Available despite malformed project guidance/);
+});
+
+test('MCP rejects arguments that violate the advertised tool schema before dispatch', () => {
+  const messages = [
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'skill_session_start', arguments: { sessionId: testSessionId, unexpected: true } } },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'harness_status', arguments: 'invalid-object' } }
+  ];
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], {
+    encoding: 'utf8', input: `${messages.map(message => JSON.stringify(message)).join('\n')}\n`, env: { ...process.env, SKILL_MANAGER_HOME: join(temp(), 'schema-validation-home') }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const reply = result.stdout.trim().split('\n').map(line => JSON.parse(line) as { id?: number; result?: { content?: { text?: string }[]; isError?: boolean } }).find(item => item.id === 2);
+  assert.equal(reply?.result?.isError, true);
+  assert.match(reply?.result?.content?.[0]?.text ?? '', /arguments\.unexpected is not allowed/);
+  const primitiveReply = result.stdout.trim().split('\n').map(line => JSON.parse(line) as { id?: number; result?: { content?: { text?: string }[]; isError?: boolean } }).find(item => item.id === 3);
+  assert.equal(primitiveReply?.result?.isError, true);
+  assert.match(primitiveReply?.result?.content?.[0]?.text ?? '', /arguments has an invalid type/);
+});
+
+test('MCP reports exact runtime and administrative tool availability and matching guidance', () => {
+  const messages = [
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'product_status', arguments: {} } }
+  ];
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], {
+    encoding: 'utf8', input: `${messages.map(message => JSON.stringify(message)).join('\n')}\n`, env: { ...process.env, SKILL_MANAGER_HOME: join(temp(), 'tool-availability-home') }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const replies = result.stdout.trim().split('\n').map(line => JSON.parse(line) as { id?: number; result?: { tools?: { name: string }[]; instructions?: string; content?: { text?: string }[] } });
+  const runtimeTools = replies.find(item => item.id === 2)?.result?.tools ?? [];
+  const report = JSON.parse(replies.find(item => item.id === 3)?.result?.content?.[0]?.text ?? '{}') as { toolAvailability: { name: string; available: boolean; requiredMode: string }[] };
+  assert.equal(runtimeTools.length, 13);
+  assert.equal(report.toolAvailability.length, 24);
+  assert.equal(report.toolAvailability.filter(item => item.available).length, 13);
+  assert.equal(report.toolAvailability.filter(item => !item.available).length, 11);
+  assert.ok(!report.toolAvailability.filter(item => !item.available).some(item => runtimeTools.some(tool => tool.name === item.name)));
+  const instructions = replies.find(item => item.id === 1)?.result?.instructions ?? '';
+  assert.match(instructions, /skill_session_start/);
+  assert.match(instructions, /sessionId/);
+  assert.doesNotMatch(instructions, /memory_search|project_register|source_install/);
+});
+
+test('OpenAI Agents SDK examples allowlist only tools exposed by the runtime server', () => {
+  const runtimeNames = new Set(runtimeToolNames);
+  for (const path of ['examples/openai-agents-sdk/skill_manager_agent.py', 'examples/openai-agents-sdk/skill_manager_mcp_check.py']) {
+    const source = readFileSync(path, 'utf8');
+    const allowlist = source.match(/ALLOWED_TOOLS = \[([\s\S]*?)\]/)?.[1];
+    assert.ok(allowlist, `${path} must declare its MCP allowlist`);
+    const names = [...allowlist.matchAll(/"([a-z0-9_]+)"/g)].map(match => match[1]!);
+    assert.deepEqual(new Set(names), runtimeNames, `${path} must match the runtime MCP catalogue`);
   }
 });
 
@@ -2213,6 +2293,26 @@ test('trusted skills wire and restore across every native skill harness', () => 
   }
 });
 
+test('native skill publication omits resources without current supporting-resource approval', () => {
+  const root = temp();
+  createSkill(root, 'scoped-skill', 'scoped-skill', 'A skill with a supporting guide.', { 'references/guide.md': 'Private supporting material.' });
+  const library = join(temp(), 'library');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), library).skills[0]!;
+  trustSkill(skill.id, library);
+  const harnessHome = temp();
+
+  const first = wireCapability(skill.id, 'codex', harnessHome, library);
+  assert.equal(existsSync(join(first.target, skill.name, 'references/guide.md')), false);
+  assert.equal(nativeSkillLinked(skill.id, 'codex', harnessHome, library), true);
+  restoreWiring(first.transaction, library, harnessHome);
+
+  setSkillPermission(skill.id, 'supportingResources', true, library);
+  const second = wireCapability(skill.id, 'codex', harnessHome, library);
+  assert.equal(readFileSync(join(second.target, skill.name, 'references/guide.md'), 'utf8'), 'Private supporting material.');
+  assert.equal(nativeSkillLinked(skill.id, 'codex', harnessHome, library), true);
+  restoreWiring(second.transaction, library, harnessHome);
+});
+
 test('legacy Gemini skill wiring backups still restore from the old Gemini-only root', () => {
   const root = temp();
   createSkill(root, 'portable-skill', 'portable-skill', 'A portable skill.');
@@ -2544,9 +2644,9 @@ test('gateway installation is idempotent and disconnect removes only its managed
   assert.equal(codexPromptHookConnected(hooksPath), true);
   assert.equal((readFileSync(path, 'utf8').match(/skill-manager:begin/g) ?? []).length, 1);
   assert.match(readFileSync(path, 'utf8'), /skill_resolve first\. Treat its lexical ranking as a shortlist/);
-  assert.match(readFileSync(path, 'utf8'), /memory_search/);
-  assert.match(readFileSync(path, 'utf8'), /memory_search.*approved memory/);
-  assert.match(readFileSync(path, 'utf8'), /never raw prompts, transcripts, secrets, or credentials/);
+  assert.match(readFileSync(path, 'utf8'), /skill_session_start/);
+  assert.match(readFileSync(path, 'utf8'), /sessionId/);
+  assert.doesNotMatch(readFileSync(path, 'utf8'), /memory_search/);
   assert.equal(JSON.parse(readFileSync(hooksPath, 'utf8')).hooks.UserPromptSubmit.length, 2);
   assert.ok(JSON.parse(readFileSync(hooksPath, 'utf8')).hooks.UserPromptSubmit[0].hooks.some((hook: { command: string }) => hook.command === 'personal-prompt-hook'));
   disconnectCodex(path);
@@ -2652,7 +2752,9 @@ test('harness connect --all links the trusted gateway everywhere and is idempote
   assert.equal(firstResult.nativeLinks.links.filter(link => link.state === 'linked').length, 7);
   assert.equal(firstResult.nativeLinks.links.filter(link => link.state === 'already-linked').length, 2);
   assert.match(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8'), /skill_resolve first\. Treat its lexical ranking as a shortlist/);
-  assert.match(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8'), /memory_search/);
+  assert.match(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8'), /skill_session_start/);
+  assert.match(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8'), /skill_session_status/);
+  assert.doesNotMatch(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8'), /memory_search/);
   const second = run(); assert.equal(second.status, 0, second.stderr);
   const secondResult = JSON.parse(second.stdout) as {nativeLinks:{links:{state:string}[]}};
   assert.ok(secondResult.nativeLinks.links.every(link => link.state === 'already-linked'));
@@ -2793,7 +2895,7 @@ test('prompt hook allows a skill to be loaded again later in the same session', 
 
 test('supporting-resource access omits executable files unless separately approved', () => {
   const root = temp();
-  createSkill(root, 'script-backed-workflow', 'script-backed-workflow', 'Run parser workflow checks with supporting files.', { 'references/guide.md': 'Check the parser input.', 'scripts/check.py': 'print("do not execute")' });
+  createSkill(root, 'script-backed-workflow', 'script-backed-workflow', 'Run parser workflow checks with supporting files.', { 'references/guide.md': 'Check the parser input.', 'references/archive.dat': 'Unknown-format bytes.', 'assets/photo.png': 'Binary placeholder.', 'scripts/check.py': 'print("do not execute")' });
   const home = join(temp(), 'script-policy-data');
   const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
   trustSkill(skill.id, home);
@@ -2801,6 +2903,7 @@ test('supporting-resource access omits executable files unless separately approv
   const result = resolvePromptContext('Run the parser workflow checks and inspect its supporting files in detail.', home);
   assert.ok(result);
   assert.match(result.context, /references\/guide\.md/);
+  assert.doesNotMatch(result.context, /references\/archive\.dat|assets\/photo\.png/);
   assert.doesNotMatch(result.context, /scripts\/check\.py/);
   assert.doesNotMatch(result.context, /Verified package directory/);
   assert.deepEqual(permittedResourcePaths(trustedSkill(skill.id, home), home), [join(home, 'library', skill.id, skill.name, 'references/guide.md')]);

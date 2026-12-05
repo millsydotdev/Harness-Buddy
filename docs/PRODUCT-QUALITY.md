@@ -30,3 +30,7 @@ A production-quality release still requires: broader OS-specific upstream filesy
 - **Hosted CI** proves the configured repository workflow at a commit; it does not establish behavior on every platform.
 - **Live harness tests** require declared harness/version combinations and are not supplied by synthetic protocol checks.
 - **User workflows** require observed use by people following documented tasks; repository tests do not substitute for them.
+
+## Phase 6D.2A evidence
+
+See the [Phase 6D.2A record](PHASE-6D.2A.md) for current integration findings and limits. Do not interpret the local test count as universal harness certification. The current MCP boundary has 13 runtime and 11 additional admin-only tools, schema-subset validation, generated workflow guidance, and synthetic regression coverage; full shared-service parity and current actual-client validation remain open.

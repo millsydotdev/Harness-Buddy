@@ -95,3 +95,7 @@ See the [install and workflow rating](docs/INSTALL-AND-FLOW-RATING.md), [project
 # Current project status
 
 Phase 6C.2B.1 adds serialized source state, durable exact-candidate plans, npm catalogue lookup, and staged candidate comparison; full acceptance remains partial pending additional concurrency, interruption, and reporting tests. See [Phase 6C.2B.1 status and evidence](docs/PHASE-6C.2B.1.md). Phase 6B.2 package recovery remains journaled and in-place backup restore remains disabled; `maintenance stages` reports suspected abandoned stages without deleting them. Local package reads have explicit limits; MCP defaults to a read-only runtime allowlist, with management tools available through `skill-manager mcp serve --admin`. Scan/import reports stay under the private data home unless disabled or redirected. Configure `SKILL_MANAGER_GITHUB_REPOSITORY` before using sync.
+
+## Integration status
+
+Phase 6D.2A is in progress. MCP runtime exposes 13 tools; the explicit `--admin` profile adds 11. `product_status` reports available tools and required mode. MCP, project guidance, and the universal gateway share a versioned retrieval workflow with receipt requirements. Native skill publication now omits resources that lack current approval. These changes do not certify current compatibility across every harness; see the [full integration audit](docs/FULL-INTEGRATION-AUDIT.md), [tool matrix](docs/TOOL-CAPABILITY-MATRIX.md), [runtime contract](docs/UNIFIED-RUNTIME-CONTRACT.md), and [adapter status](docs/HARNESS-ADAPTER-CONTRACT.md).

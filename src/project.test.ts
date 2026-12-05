@@ -32,8 +32,7 @@ test('project init preserves AGENTS.md, supports dry-run, and updates idempotent
   assert.match(configured, /current assistant completes the user’s task in this chat/);
   assert.match(configured, /delegation and agent dispatch are disabled/);
   assert.match(configured, /applying the complete instructions from each selected skill/);
-  assert.match(configured, /memory_propose/);
-  assert.match(configured, /never include raw prompts, transcripts, secrets, or credentials/);
+  assert.doesNotMatch(configured, /memory_search|memory_propose/);
   assert.equal(initializeProject(root).action, 'unchanged');
   assert.equal(readFileSync(file, 'utf8'), configured);
 });

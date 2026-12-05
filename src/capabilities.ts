@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { dataHome, isExecutableResource, readRegistry, skillPermissions, writeRegistry } from './store.js';
-import { classifySkillFile, getSkill } from './skills.js';
+import { classifySkillFile, getSkill, trustedSkillResourcePaths } from './skills.js';
 import { runtimeEligibility } from './lifecycle-state.js';
 import type { CapabilityKind, CapabilityRecord, Registry, SkillFile } from './types.js';
 
@@ -172,7 +172,7 @@ function readJsonObject(path: string): Record<string, unknown> {
   return record(JSON.parse(readFileSync(path, 'utf8')) as unknown, 'harness');
 }
 
-function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness, homeDir: string, packageRoot: string): { path: string; content: Buffer; mode?: number }[] {
+function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness, homeDir: string, packageRoot: string, skillResourcePaths?: Set<string>): { path: string; content: Buffer; mode?: number }[] {
   if (capability.kind === 'plugin' && harness === 'claude') {
     const manifestPath = join(packageRoot, '.claude-plugin', 'plugin.json');
     if (!existsSync(manifestPath)) throw new Error('Claude plugin packages require .claude-plugin/plugin.json.');
@@ -186,7 +186,7 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
     if (manifest.name !== capability.name) throw new Error('Gemini extension manifest name must match the capability name.');
   }
   if (capability.kind !== 'mcp' && capability.kind !== 'hook') {
-    return capability.files.map(file => {
+    return capability.files.filter(file => capability.kind !== 'skill' || file.path === 'SKILL.md' || skillResourcePaths?.has(file.path)).map(file => {
       if (capability.kind === 'skill') return { path: join(capability.name, file.path), content: readFileSync(join(packageRoot, file.path)), ...(file.mode === undefined ? {} : { mode: file.mode }) };
       if (capability.kind === 'tool') {
         if (harness !== 'opencode' || capability.files.length !== 1 || !/\.(?:ts|js)$/i.test(file.path)) throw new Error('OpenCode tool wiring requires one TypeScript or JavaScript tool module.');
@@ -280,6 +280,7 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
 export function wireCapability(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome()): { transaction: string; harness: NativeHarness; id: string; target: string; support: string } {
   let capability: CapabilityRecord;
   let packageRoot: string;
+  let skillResourcePaths: Set<string> | undefined;
   try { ({ capability, path: packageRoot } = inspectCapability(id, home)); }
   catch (error) {
     const skill = readRegistry(home).skills.find(item => item.id === id);
@@ -287,7 +288,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
     const verified = getSkill(id, home);
     const permissions = skillPermissions(skill, home);
     if (!runtimeEligibility(readRegistry(home), skill).eligible || !permissions.instructionLoading) throw new Error('Native skill activation requires current runtime eligibility.');
-    if (verified.resources.some(path => isExecutableResource(path, verified.path)) && !permissions.executableResources) throw new Error('Native skill contains executable resources; approve executable-resource use before wiring.');
+    skillResourcePaths = new Set(trustedSkillResourcePaths({ ...verified, skill, path: verified.path }, home));
     capability = { ...skill, kind: 'skill' };
     packageRoot = verified.path;
   }
@@ -301,7 +302,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
   if (target !== resolve(homeDir) && !target.startsWith(`${resolve(homeDir)}${sep}`)) throw new Error('Harness target escapes the home directory.');
   assertNoSymlinkPath(resolve(homeDir), target);
   if (existsSync(target) && lstatSync(target).isSymbolicLink()) throw new Error(`Refusing to replace a symlinked harness target: ${target}`);
-  const payloads = capabilityPayloads(capability, harness, resolve(homeDir), packageRoot);
+  const payloads = capabilityPayloads(capability, harness, resolve(homeDir), packageRoot, skillResourcePaths);
   const transaction = randomUUID();
   const backupDir = join(home, 'backups');
   mkdirSync(backupDir, { recursive: true, mode: 0o700 });
@@ -336,9 +337,12 @@ export function nativeSkillLinked(id: string, harness: NativeHarness, homeDir = 
   const target = nativeCapabilityTarget('skill', harness, homeDir);
   if (!skill || !target || !runtimeEligibility(registry, skill).eligible || !skillPermissions(skill, home, registry.trustPolicy ?? { version: 1, skills: {} }).instructionLoading) return false;
   try {
-    const verified = getSkill(id, home).skill;
+    const trusted = getSkill(id, home);
+    const verified = trusted.skill;
+    const allowed = new Set(trustedSkillResourcePaths(trusted, home));
+    const expected = verified.files.filter(file => file.path === 'SKILL.md' || allowed.has(file.path));
     const actual = packageFiles(join(target, verified.name), verified.packageFormatVersion);
-    return actual.sha256 === verified.sha256 && JSON.stringify(actual.files) === JSON.stringify(verified.files);
+    return JSON.stringify(actual.files) === JSON.stringify(expected);
   } catch { return false; }
 }
 
@@ -349,9 +353,12 @@ export function knownNativeSkillPublications(id: string, homeDir = process.env.H
     const target = nativeCapabilityTarget('skill', harness, homeDir);
     if (!target) return false;
     try {
-      const verified = getSkill(id, home).skill;
+      const trusted = getSkill(id, home);
+      const verified = trusted.skill;
+      const allowed = new Set(trustedSkillResourcePaths(trusted, home));
+      const expected = verified.files.filter(file => file.path === 'SKILL.md' || allowed.has(file.path));
       const actual = packageFiles(join(target, verified.name), verified.packageFormatVersion);
-      return actual.sha256 === verified.sha256 && JSON.stringify(actual.files) === JSON.stringify(verified.files);
+      return JSON.stringify(actual.files) === JSON.stringify(expected);
     } catch { return false; }
   });
 }
