@@ -67,8 +67,10 @@ function sourceTestPoint(point: string, home: string): void {
 }
 
 function syncPath(path: string): void {
+  const directory = statSync(path).isDirectory();
+  if (directory && process.platform === 'win32') return;
   let fd: number | undefined;
-  try { fd = openSync(path, 'r'); fstatSync(fd); fsyncSync(fd); }
+  try { fd = openSync(path, directory ? 'r' : 'r+'); fstatSync(fd); fsyncSync(fd); }
   finally { if (fd !== undefined) closeSync(fd); }
 }
 

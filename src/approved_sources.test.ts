@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -15,7 +15,7 @@ import type { HttpsTransport } from './sources.js';
 
 const temporaryDirectories: string[] = [];
 const temp = (): string => {
-  const path = mkdtempSync(join(tmpdir(), 'skill-manager-approved-source-test-'));
+  const path = realpathSync(mkdtempSync(join(tmpdir(), 'skill-manager-approved-source-test-')));
   temporaryDirectories.push(path);
   return path;
 };

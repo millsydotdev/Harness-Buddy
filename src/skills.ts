@@ -278,7 +278,10 @@ export function scanSkills(cwd = process.cwd(), rootOverrides?: { path: string; 
   const roots: { path: string; harness: string; provenance?: PackageProvenance }[] = rootOverrides ?? rootsForScan(cwd);
   const exclusionFile = join(dataHome(), 'excluded-roots.txt');
   const savedExclusions = existsSync(exclusionFile) ? readFileSync(exclusionFile, 'utf8').split(/\r?\n/).map(path => path.trim()).filter(Boolean) : [];
-  const exclusions = [...excludedPaths, ...savedExclusions, ...(process.env.SKILL_MANAGER_EXCLUDED_ROOTS ?? '').split(delimiter).filter(Boolean)].map(path => resolve(path));
+  const exclusions = [...new Set([...excludedPaths, ...savedExclusions, ...(process.env.SKILL_MANAGER_EXCLUDED_ROOTS ?? '').split(delimiter).filter(Boolean)].map(path => {
+    const absolute = resolve(path);
+    try { return realpathSync(absolute); } catch { return absolute; }
+  }))];
   const skills: DiscoveredSkill[] = [];
   const inaccessible: string[] = [];
   const incompleteReasons: string[] = [];

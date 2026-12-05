@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { gzipSync } from 'node:zlib';
@@ -25,7 +25,7 @@ import { canonicalSource, legacyPackageVersions, logicalPackageId } from './pack
 
 const temporaryDirectories: string[] = [];
 const temp = (): string => {
-  const path = mkdtempSync(join(tmpdir(), 'skill-manager-test-'));
+  const path = realpathSync(mkdtempSync(join(tmpdir(), 'skill-manager-test-')));
   temporaryDirectories.push(path);
   return path;
 };
@@ -83,6 +83,15 @@ test('does not traverse explicitly excluded skill subtrees', () => {
   createSkill(root, 'canva/private-skill', 'private-skill', 'Must not be inspected.');
   const scan = scanSkills(root, [{ path: root, harness: 'fixture' }], [join(root, 'canva')]);
   assert.deepEqual(scan.skills.map(skill => skill.name), ['keep']);
+});
+
+test('excluded-root aliases resolve to the physical traversal path', () => {
+  const root = temp();
+  createSkill(root, 'excluded-alias', 'excluded-alias', 'An excluded alias fixture.');
+  const aliasParent = temp();
+  const alias = join(aliasParent, 'root-alias');
+  symlinkSync(root, alias, 'dir');
+  assert.equal(scanSkills(process.cwd(), [{ path: root, harness: 'fixture' }], [alias]).skills.length, 0);
 });
 
 test('does not inspect skill roots excluded by local environment policy', () => {

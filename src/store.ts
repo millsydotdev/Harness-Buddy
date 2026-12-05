@@ -186,7 +186,7 @@ function reconcileOperations(home: string, operations: PackageOperation[], commi
   }
 }
 
-function syncFile(path: string): void { const fd = openSync(path, 'r'); try { fsyncSync(fd); } finally { closeSync(fd); } }
+function syncFile(path: string): void { const fd = openSync(path, 'r+'); try { fsyncSync(fd); } finally { closeSync(fd); } }
 function syncDirectory(path: string): void { try { const fd = openSync(path, 'r'); try { fsyncSync(fd); } finally { closeSync(fd); } } catch { /* Directory fsync is not supported on every platform. */ } }
 function syncAncestors(path: string, stop: string): void { let current = path; while (current === stop || !relative(stop, current).startsWith(`..${sep}`)) { syncDirectory(current); if (current === stop) break; current = dirname(current); } }
 function syncTree(path: string, budget = { entries: 0 }): void {
