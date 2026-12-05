@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
@@ -63,7 +63,7 @@ test('opt-in installation diagnostics report duplicate PATH entries without runn
       mkdirSync(linked);
       symlinkSync(join(first, 'skill-manager'), join(linked, 'skill-manager'));
       const linkedReport = JSON.parse(runWithEnv({ PATH: linked }, 'doctor', '--installations', '--json').stdout).installations;
-      assert.deepEqual(linkedReport.pathCandidates, [join(first, 'skill-manager')]);
+      assert.deepEqual(linkedReport.pathCandidates, [realpathSync(join(first, 'skill-manager'))]);
     }
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
@@ -163,7 +163,7 @@ test('guided project setup preserves other instructions, is idempotent, and reje
     const preview = runWithEnv(env, 'setup', '--guided', '--project', project);
     const plan = JSON.parse(preview.stdout);
     assert.equal(preview.status, 0, preview.stderr);
-    assert.equal(plan.project.root, project);
+    assert.equal(plan.project.root, realpathSync(project));
     assert.equal(plan.project.action, 'update');
     assert.equal(readFileSync(agents, 'utf8'), original);
     const apply = runWithEnv(env, 'setup', '--guided', '--project', project, '--apply', '--plan-id', plan.planId);
