@@ -41,7 +41,8 @@ Current modules:
 - `src/review.ts`: read-only static checks, review groups, and explicit hash-bound approvals.
 - `src/harness.ts`: harness detection, Codex gateway, consolidation plans, and backup-based restore.
 - `src/remote.ts`: canonical private repository checks, dry run, approved portable push, and verified restore.
-- `src/codex.ts`: Codex SDK start/resume and optional App Server dynamic-tool execution.
+- `src/codex.ts`: Codex SDK start/resume and optional App Server dynamic-tool execution; imported only by explicit Codex operations.
+- `src/core.ts`: SDK-independent package entry point for version, compatibility, resolver, storage, dependency, and MCP services.
 - `src/mcp.ts`: shared stdio MCP tools backed by the same resolver, package store, and hash-bound permissions.
 - `src/capabilities.ts`: typed capability imports, integrity checks, harness support reporting, explicit activation approvals, and reversible native wiring.
 - `src/archive.ts` and `src/sources.ts`: public HTTPS/npm retrieval and bounded extraction of ZIP and tar archives; archive members are never executed.
@@ -78,6 +79,8 @@ The import path does not run scripts. Symlink traversal stays inside the selecte
 Keep installed stable deployments separate from development checkouts. Development code must not grant its own trust or overwrite a stable installation without an explicit, verified release process.
 
 ## Current limits
+
+The normal production dependency tree contains no AI SDK. Codex SDK operations use an optional external dependency loaded only for explicit task execution; standard CLI, library, and MCP runtime imports do not load it. See [core and adapters](docs/CORE-AND-ADAPTERS.md), [platform support](docs/PLATFORM-SUPPORT.md), and [Phase 6D.1](docs/PHASE-6D.1.md).
 
 - Search currently uses local SQLite FTS5 lexical retrieval; remote metadata catalogues, semantic ranking, and incremental large-scale ingestion remain future work.
 - Native skill and MCP wiring is implemented for multiple harnesses, but live delivery is only recorded when a real session loads a trusted marker skill. The current machine's verification results are in [harness verification](HARNESS-VERIFICATION.md).

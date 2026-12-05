@@ -8,10 +8,12 @@ Registry v4 adds source-qualified logical package identities and immutable decla
 
 ## Requirements
 
-- Node.js 22.23.1 or newer (uses the built-in `node:sqlite` module with FTS5)
+- Node.js 24.15.0 or Node.js 26.x (uses the built-in `node:sqlite` module with FTS5)
 - Git
 - GitHub CLI only for the private GitHub `sync` command
 - Codex CLI only for optional Codex integration and SDK execution
+
+The supported runtime minimum is Node.js 24.15.0. See [the tested OS/Node matrix](docs/PLATFORM-SUPPORT.md). The SDK is not a core or peer dependency. To enable explicit Codex task execution, install `@openai/codex-sdk@^0.172.0` separately alongside a global or local Skill-Manager installation. `skill-manager --version`, `compatibility --json`, and `doctor --json` report installed runtime compatibility; see [safe upgrade guidance](docs/UPGRADE-AND-COMPATIBILITY.md).
 
 ## Start
 
@@ -77,6 +79,8 @@ The typed capability catalog tracks MCP definitions, tools, prompt and shell com
 To package authored instructions, use `skill-manager create <name> --description <text> --instructions <markdown-file> [--output <directory>]`. It writes a local `SKILL.md` and imports the package as runtime-untrusted; review and explicitly approve its content hash before use.
 
 `sync` defaults to a dry run; `sync --push` and `sync --pull` use the configured private repository (`SKILL_MANAGER_GITHUB_REPOSITORY`, default `millsydotdev/Skill-Manager`). Portable manifests omit source paths. Package files are staged only after hash verification and privacy checks.
+
+See [core and adapter boundaries](docs/CORE-AND-ADAPTERS.md), the [CLI contract](docs/CLI-CONTRACT.md), and [Phase 6D.1 evidence](docs/PHASE-6D.1.md).
 
 ## Development
 

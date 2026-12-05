@@ -77,6 +77,8 @@ Acceptance: deterministic plans resolve complete closures only from locally inst
 
 ## Phase 6D — Stable interfaces and portability (P1)
 
+Phase 6D.1 implementation adds an independent core entry point, optional lazy Codex SDK integration, compatibility diagnostics, portable executable discovery, and a required OS/Node CI matrix. See [Phase 6D.1 evidence](PHASE-6D.1.md); certification remains gated on every hosted matrix job.
+
 Dependencies: define public contracts before increasing adapter scope.
 
 - Version CLI JSON, MCP results/errors, and any supported public library API.

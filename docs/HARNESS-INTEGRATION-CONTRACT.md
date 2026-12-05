@@ -27,13 +27,13 @@ The current session receipt implementation is in-memory and is lost when the ser
 ## Contract requirements
 
 - Every response must be bounded and machine-readable where the transport supports structured data.
-- Every public payload needs a version field and stable error code before it is treated as a supported contract. Existing MCP methods are not all versioned yet.
+- CLI errors with `--json` use `schemaVersion: 1` and stable error codes; operation-specific success shapes remain compatible. MCP `product_status` reports product/server version, protocol versions, schemas, runtime/admin mode, and receipt availability without private paths.
 - IDs and SHA-256 values bind package versions; never address a package by display name alone for trust or retrieval.
 - Registry logical IDs, version/provenance fields, and the optional lifecycle overlay are management metadata. Existing clients continue to retrieve exact immutable content IDs; callers may pass `logicalId` to scope shared-content reads to a package selection. Runtime MCP does not expose package mutation or comparison tools, and provenance is never authorization.
 - Resource names are descriptive. Only a successful broker read authorizes that read.
 - Unsupported features and compatibility must be explicit. Do not silently translate an unsupported operation into a shell command or remote call.
 - Cancellation must stop work where possible; long-running imports need progress and resource-limit outcomes.
-- The core must remain usable if an adapter SDK is absent. Codex SDK integration must become optional or isolated from the core installation surface.
+- The core remains usable if an adapter SDK is absent. The Codex SDK is neither a runtime nor peer dependency; only explicit `codex run` and `codex resume` dynamically load it. Generic MCP and core package operations do not.
 - Admin-capable and read-only modes should be independently selectable and testable.
 
 ## Compatibility and testing
@@ -47,6 +47,8 @@ The 3 December 2026 local snapshot recorded live delivery and permission checks 
 Checked 4 December 2026. The [MCP 2025-06-18 tools specification](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/docs/specification/2025-06-18/server/tools.mdx) defines tool discovery and `tools/call`; the [stdio transport specification](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/docs/specification/2025-06-18/basic/transports/stdio.mdx) describes local process transport. MCP does not provide implicit application conversation continuity, so Skill-Manager uses explicit session IDs for its own transfer receipts. Pin a protocol revision for compatibility tests instead of assuming the newest revision is accepted by every client.
 
 The [OpenAI Agents SDK MCP guide](https://openai.github.io/openai-agents-python/mcp/) documents local stdio servers, tool filtering, and approval policies. Its MCP adapter is a client integration option; it does not justify making the SDK or a model a core dependency. OpenAI's [Codex platform overview](https://developers.openai.com/blog/codex-as-a-platform) describes the SDK and App Server as programmatic Codex integration layers. Keep those behind the optional Codex adapter.
+
+The current OS/Node support policy and per-combination CI gate are in [Platform Support](PLATFORM-SUPPORT.md). Installed CLI/server compatibility and the non-destructive upgrade sequence are defined in [Upgrade and Compatibility](UPGRADE-AND-COMPATIBILITY.md).
 ## Runtime and administration modes
 
 The default `skill-manager mcp serve` exposes only the runtime allowlist. Management tools are visible and callable only with the explicit `--admin` flag. Runtime clients must not infer tool availability from earlier combined-server versions; discover tools for the active mode on each connection. Session status is paged with `offset` and `limit` (maximum 20 reads per response); clients should close completed sessions. The exact receipt caps and expiration behavior are in [Phase 6B](PHASE-6B.md).

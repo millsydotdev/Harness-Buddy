@@ -1,5 +1,7 @@
 # Security threat model
 
+Phase 6D.1 adds a read-only compatibility probe that reads only bounded registry/source JSON headers and journal presence; it never invokes migration or recovery. Unknown schema versions fail closed. The production core dependency set excludes the optional Codex SDK, and missing SDK behavior is confined to explicit adapter operations. Packed-install and matrix evidence is tracked in [Phase 6D.1](PHASE-6D.1.md); this does not replace security review or platform-specific filesystem testing.
+
 This threat model was reconciled against the committed Phase 6A.1 implementation on 4 December 2026. It records code-level controls and known gaps, not a security certification or a managed external code scan.
 
 ## Scope and trust boundaries

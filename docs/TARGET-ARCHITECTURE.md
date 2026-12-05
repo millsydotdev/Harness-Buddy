@@ -51,12 +51,13 @@ CLI / public library API
 ## Interfaces and state
 
 - Keep package operations behind typed core functions; CLI, MCP, and adapters call those functions instead of implementing trust checks independently.
-- Keep `src/codex.ts` optional at the product boundary. Today `@openai/codex-sdk` is still a required npm dependency even when a user only needs core or MCP behavior.
+- Keep `src/codex.ts` optional at the product boundary. The SDK is now an optional peer and explicit Codex commands load it dynamically; core entry points and MCP do not import it.
 - Keep registry changes serialized and revision-checked. Make multi-file package replacement transactional with a recovery record and reconcile the search index after commit.
 - Keep source metadata, package identity, publisher/source identity, version, content hash, and local provenance distinct. Do not place private paths in portable manifests.
 - Make errors structured at public boundaries: invalid input, not found, untrusted, denied, stale version, conflict, resource limit, and storage failure.
 - `project_status` and managed project guidance exist; project-scoped preferences/policy do not yet. Add those behind an explicit namespace before project-specific behavior is introduced.
 - Version CLI JSON and MCP output contracts and publish compatibility tests for each supported adapter.
+- Keep the OS/Node support claim tied to every passing required job in the [platform matrix](PLATFORM-SUPPORT.md).
 
 ## Not in the core
 

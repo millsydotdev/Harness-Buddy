@@ -30,3 +30,5 @@ Skill-Manager may offer deterministic default resolution and machine-readable ex
 ## Current evidence
 
 The project has a TypeScript CLI, local package library, versioned JSON registry, SQLite FTS5 index, deterministic resolver, stdio MCP server, and harness-specific Codex integration. That is the implementation baseline, not proof that every listed workflow is mature. See the [feature matrix](FEATURE-MATRIX.md), [full audit](FULL-PROJECT-AUDIT.md), and [current phase status](PHASE-6A.1.md); [Phase 6A](PHASE-6A.md) is historical.
+
+Phase 6D.1 establishes the SDK-independent `skill-manager` package entry point and optional lazy Codex SDK peer. See [Core and Adapters](CORE-AND-ADAPTERS.md) and the evidence-gated [platform support matrix](PLATFORM-SUPPORT.md).
