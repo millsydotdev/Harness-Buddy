@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
@@ -58,6 +58,13 @@ test('opt-in installation diagnostics report duplicate PATH entries without runn
     assert.equal(report.pathCandidates.length, 2);
     assert.equal(report.duplicateCount, 1);
     assert.match(report.runningCli, /dist[\\/]cli\.js$/);
+    if (process.platform !== 'win32') {
+      const linked = join(home, 'linked-bin');
+      mkdirSync(linked);
+      symlinkSync(join(first, 'skill-manager'), join(linked, 'skill-manager'));
+      const linkedReport = JSON.parse(runWithEnv({ PATH: linked }, 'doctor', '--installations', '--json').stdout).installations;
+      assert.deepEqual(linkedReport.pathCandidates, [join(first, 'skill-manager')]);
+    }
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
@@ -90,7 +97,7 @@ test('interactive summaries respect a narrow terminal and NO_COLOR', t => {
       '    env = os.environ.copy()',
       '    env["SKILL_MANAGER_HOME"] = sys.argv[3]',
       '    env["NO_COLOR"] = "1"',
-      '    os.execve(sys.argv[1], [sys.argv[1], sys.argv[2], "packages", "list"], env)',
+      '    os.execve(sys.argv[1], [sys.argv[1], sys.argv[2], "packages", "versions", "portable-table"], env)',
       'fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 42, 0, 0))',
       'output = bytearray()',
       'while True:',
@@ -107,8 +114,9 @@ test('interactive summaries respect a narrow terminal and NO_COLOR', t => {
     const result = spawnSync('python3', ['-c', script, process.execPath, cli, home], { encoding: 'utf8', env });
     if ((result.error as NodeJS.ErrnoException | null)?.code === 'ENOENT') return t.skip('Python PTY helper is unavailable.');
     assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /packages: 1/);
+    assert.match(result.stdout, /versions: 1/);
     assert.match(result.stdout, /portable-table/);
+    assert.ok(result.stdout.replace(/\s+/g, '').includes(shown.versions[0].contentId), 'full content ID should be recoverable from wrapped terminal output');
     assert.doesNotMatch(result.stdout, /\u001b\[/);
     assert.ok(result.stdout.split(/\r?\n/).every(line => line.length <= 42), 'output exceeded the configured terminal width');
   } finally { rmSync(home, { recursive: true, force: true }); }

@@ -1,5 +1,5 @@
 #!/usr/bin/env -S node --disable-warning=ExperimentalWarning
-import { accessSync, closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, readSync, writeFileSync } from 'node:fs';
+import { accessSync, closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, readSync, statSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -44,7 +44,8 @@ function humanOutput(value: unknown): string {
   const lines: string[] = [];
   const terminalWidth = process.stdout.columns || 100;
   const wrappedLine = (line: string, continuation: string): void => {
-    for (let start = 0; start < line.length; start += terminalWidth) lines.push(`${start ? continuation : ''}${line.slice(start, start + terminalWidth)}`);
+    const width = Math.max(1, terminalWidth - continuation.length);
+    for (let start = 0; start < line.length; start += start ? width : terminalWidth) lines.push(`${start ? continuation : ''}${line.slice(start, start + (start ? width : terminalWidth))}`);
   };
   const render = (item: unknown, label: string, depth: number): void => {
     const pad = '  '.repeat(depth);
@@ -58,6 +59,14 @@ function humanOutput(value: unknown): string {
         const maxColumns = Math.max(1, Math.min(6, Math.floor((terminalWidth - pad.length) / 10)));
         const keys = preference.filter(key => rows.some(row => key in row)).slice(0, maxColumns);
         const columns = keys.length ? keys : Object.keys(rows[0]!).slice(0, maxColumns);
+        if (columns.some(key => ['id', 'logicalId', 'contentId'].includes(key))) {
+          for (const row of rows) {
+            lines.push(`${pad}  ${String(row.name ?? row.version ?? 'item')}`);
+            for (const key of columns) wrappedLine(`${pad}    ${key}: ${String(row[key] ?? 'unknown')}`, `${pad}      `);
+          }
+          if (item.length > visible.length) lines.push(`${pad}  … ${item.length - visible.length} more; use --offset ${visible.length} to continue`);
+          return;
+        }
         const availableWidth = Math.max(4, terminalWidth - pad.length - 2);
         const maxCellWidth = Math.max(4, Math.floor((availableWidth - (columns.length - 1) * 2) / columns.length));
         const widths = columns.map(key => Math.min(maxCellWidth, Math.max(4, key.length, ...rows.map(row => String(row[key] ?? '').length))));
@@ -207,7 +216,7 @@ function installationDiagnostics(): { runningCli: string; nodeExecutable: string
   for (const directory of (process.env.PATH ?? '').split(delimiter).filter(Boolean)) for (const extension of extensions) {
     const path = join(directory, `skill-manager${extension}`);
     try {
-      if (!lstatSync(path).isFile()) continue;
+      if (!statSync(path).isFile()) continue;
       if (process.platform !== 'win32') accessSync(path, constants.X_OK);
       candidates.add(realpathSync(path));
     } catch { /* Ignore missing, inaccessible, or non-executable PATH entries. */ }
