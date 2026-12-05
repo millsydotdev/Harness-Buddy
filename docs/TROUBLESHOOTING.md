@@ -9,14 +9,21 @@ Run these read-only checks in the same shell that launches the harness:
 ```sh
 command -v skill-manager
 skill-manager doctor --installations --json
+skill-manager doctor --skill-manager-mcp --json
 skill-manager --version --json
 skill-manager compatibility --json
 skill-manager doctor --json
 ```
 
-On macOS/Linux, list duplicate PATH candidates with `type -a skill-manager`; on Windows use `where.exe skill-manager`. The opt-in installation report lists PATH candidates without executing them. Inspect the MCP configuration manually for an absolute command path pinned to a different executable. Compare that executable's `--version --json`, `compatibility --json`, and `doctor --json`, then restart the harness and query MCP `product_status` to verify the running process build ID.
+On macOS/Linux, list duplicate PATH candidates with `type -a skill-manager`; on Windows use `where.exe skill-manager`. The opt-in installation report lists PATH candidates without executing them. `doctor --skill-manager-mcp` reads only the Skill-Manager command and arguments from the known Codex config file; configuration presence does not prove that an MCP process is running. Compare the configured executable's `--version --json`, `compatibility --json`, and `doctor --json`, then restart the harness and query MCP `product_status` to verify the running process build ID.
 
 These commands do not identify every external process already running or inspect arbitrary harness configuration. If the CLI sees an incompatible schema, stop writers and preserve the data home unchanged. Capture the sanitized reports and have the owner choose a compatible executable. Never downgrade a registry or restore a backup in place to make a mismatch disappear.
+
+### Diagnosed owner installation (5 December 2026)
+
+The read-only check of the environment that reported the error found one PATH-selected npm-global CLI at version `0.1.0`, with no embedded build identity and no `compatibility` or `doctor` subcommands. Under the available Node `22.23.1` runtime, it returned `Unsupported skill registry version` while reading the owner's schema-4 registry. A bounded read confirmed valid JSON metadata and schema `4`; the transaction journal was absent. The MCP configuration points to that same old executable with `mcp serve` arguments. A current source build on supported Node `24.15.0` reported schema 4 as valid and supported, with no migration or recovery required.
+
+This reproduces the cause: the selected old CLI does not support the registry's schema. Node 22 is an additional unsupported runtime. The connected environment did not provide an observed running-server `product_status` response, so the live MCP process identity remains unverified. The real installation, registry, and harness configuration were not changed. Follow the staged procedure in [Upgrade and Compatibility](UPGRADE-AND-COMPATIBILITY.md) only after separately authorizing the real installation update.
 
 To check whether an already-running MCP server is stale, compare the selected CLI build ID from `skill-manager --version --json` with the running server's `product_status` response. Pass that CLI build ID as `clientBuildId`; `cliServerBuildMismatch: true` means the server process is serving a different build. Restarting the harness is a separate owner action.
 

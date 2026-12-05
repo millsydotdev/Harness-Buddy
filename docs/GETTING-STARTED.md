@@ -40,8 +40,10 @@ The established `skill-manager init` command remains available. It has broader e
 skill-manager status
 skill-manager search "database migration"
 skill-manager packages list
-skill-manager packages show <logical-id>
+skill-manager packages show <logical-id-or-unambiguous-name>
 skill-manager doctor
 ```
 
 When stdout is a terminal, object results are presented in a readable summary. Redirected commands retain their previous output contract; object results remain JSON, while commands that historically print text keep doing so. Pass `--json` explicitly in scripts. See the [CLI user guide](CLI-USER-GUIDE.md) and [troubleshooting guide](TROUBLESHOOTING.md).
+
+For an existing installation, use `skill-manager doctor --installations --json` to check the selected CLI and duplicate PATH entries. `skill-manager doctor --skill-manager-mcp --json` reports only the configured Codex Skill-Manager command and arguments; it does not prove that an MCP server is running. Stage updates in an isolated prefix before changing any existing installation or MCP configuration. See [Upgrade and Compatibility](UPGRADE-AND-COMPATIBILITY.md).

@@ -1,13 +1,13 @@
 # Roadmap
 
-The canonical implementation ledger is the [Feature Matrix](FEATURE-MATRIX.md); current status and evidence are in [Phase 6UX.1](PHASE-6UX.1.md) and [Phase 6C.2B](PHASE-6C.2B.md). Earlier phase reports are historical.
+The canonical implementation ledger is the [Feature Matrix](FEATURE-MATRIX.md); current usability evidence is in [Phase 6UX.1.1](PHASE-6UX.1.1.md), with broader product work in [Phase 6C.2B](PHASE-6C.2B.md). Earlier phase reports are historical.
 
 ## Product priorities
 
 1. Complete upstream lifecycle verification and its release gate.
 2. Deterministic dependency and compatibility resolution.
 3. Independent core distribution and optional harness adapters.
-4. Complete installed-product onboarding, CLI usability, upgrade assistance, and diagnostics (Phase 6UX.1).
+4. Broader ergonomics, progress reporting, and shell completion after the focused Phase 6UX.1.1 acceptance.
 5. Universal harness compatibility.
 6. Discovery and large-library performance.
 7. Profiles, lockfiles, portability, and recovery.
@@ -100,6 +100,10 @@ Dependencies: transaction safety and stable public contracts.
 - Improve package author lint/format/reference checks and lifecycle reporting.
 
 Acceptance: reproducible benchmarks and documented resource budgets guide changes; diagnostics and automation have stable machine-readable results.
+
+## Phase 6UX.1 — Installation, onboarding, and everyday usability
+
+**Focused implementation is complete; see [Phase 6UX.1.1](PHASE-6UX.1.1.md) for test and publication evidence.** The installed owner's old CLI/schema mismatch is diagnosed, but the real CLI and Codex MCP configuration remain unchanged pending separate authorization. Shell completion and broader usability research remain deferred.
 
 ## Decisions requiring an explicit product choice
 

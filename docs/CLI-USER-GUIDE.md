@@ -11,10 +11,10 @@ Interactive object results receive a plain-text summary. Redirected commands ret
 ## Package workflow
 
 1. `packages list` to see logical packages, versions, selected version, and pin state.
-2. `packages show <logical-id>` and `packages versions <logical-id>` to inspect exact installed content IDs and trust state.
-3. For an update, use `packages outdated --all`, prepare `packages update <logical-id> --source <source-id> --candidate <content-id> --dry-run`, inspect the candidate with `packages update-plan <plan-id>` and `packages update-diff --plan-id <plan-id>`, then apply the exact plan.
-4. Review newly acquired content explicitly. Acquisition does not transfer trust or switch the selected version.
-5. Plan lifecycle changes with `--dry-run`; apply only with the matching `--plan-id`.
+2. `packages show <logical-id-or-unambiguous-name>` and `packages versions <logical-id-or-unambiguous-name>` to inspect exact installed content IDs and trust state. If a display name matches multiple logical packages, choose one of the exact IDs listed in the error.
+3. For an update, use `packages outdated --all`, prepare `packages update <logical-id> --source <source-id> --candidate <content-id> --dry-run`, inspect the candidate with `packages update-plan <plan-id>` and `packages update-diff --plan-id <plan-id>`, then apply using `--apply --plan-id <plan-id>`.
+4. Review newly acquired content explicitly with `review <content-id>`, then grant only intended permissions. Acquisition does not transfer trust or switch the selected version.
+5. Preview lifecycle changes with `--dry-run`; apply only with the matching `--plan-id`. `packages rollback <logical-id> <older-content-id>` also requires a preview and exact plan ID.
 
 Display names may be ambiguous. Mutating lifecycle commands require exact logical/content identities and never guess which package to change.
 
@@ -24,13 +24,13 @@ Use `review report` to see review groups and `review <content-id>` to inspect on
 
 ## Diagnostics and local status
 
-`status` reads bounded local registry metadata and reports content/version/trust/lifecycle counts, source registration count, index presence, and pending recovery. Cached or unknown values are labeled; status performs no network requests or full package hash scan. `doctor` reports Node and registry compatibility, bounded metadata shape, and whether package hashes were checked (they are not checked by doctor). Run `maintenance run` for package integrity validation.
+`status` reads bounded local registry metadata and reports content/version/trust/lifecycle counts, source registration count, index presence, and pending recovery. Cached or unknown values are labeled; status performs no network requests or full package hash scan. `doctor` reports Node and registry compatibility, bounded metadata shape, and whether package hashes were checked (they are not checked by doctor). Its read-only journal check validates the bounded transaction envelope, not the full package transaction. Run `maintenance run` for package integrity validation.
 
-`compatibility --server-version <version> --server-build-id <build-id>` compares known client metadata with this installation. `doctor --installations` explicitly shows the running CLI path and all PATH candidates without executing them. It does not inspect harness config files; compare absolute MCP command paths manually. `doctor --integrations` is optional and reads selected harness integration state; it does not launch an external model process.
+`compatibility --server-version <version> --server-build-id <build-id>` compares known client metadata with this installation. `doctor --installations` explicitly shows the running CLI path and all PATH candidates without executing them. `doctor --skill-manager-mcp` reads only the configured Codex Skill-Manager MCP command and argument list; it redacts secret-like arguments and does not establish live connectivity. `doctor --integrations` reports broader optional Codex integration status.
 
 ## Onboarding
 
-`setup --guided` previews core-only setup by default. Add `--library <path>` once per local root, `--project <path>` for managed project guidance, or `--harness codex` for that explicit integration. The output contains a plan ID; review it and repeat the same options with `--apply --plan-id <id>`. The command rejects a stale plan when registry or selected discovery content changes. Integration files are separate writes and are not one atomic transaction.
+`setup --guided` previews core-only setup by default. Add `--library <path>` once per local root, `--project <path>` for managed project guidance, or `--harness codex` for that explicit integration. The output contains a plan ID; review it and repeat the same options with `--apply --plan-id <id>`. The command rejects a stale plan when registry, selected discovery content, or selected configuration changes. If a later step fails, the result lists completed and incomplete steps; take a fresh preview before retrying. Integration files are separate writes and are not one atomic transaction.
 
 The legacy `init` command remains broad and separate. `setup` without `--guided` continues to retain the historical alias behavior for compatibility.
 
