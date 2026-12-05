@@ -2,15 +2,16 @@
 
 ## Scope and current verdict
 
-This milestone closes two CLI review findings, prepares a candidate package, and rehearses data preservation and runtime retrieval only in isolated synthetic state. It does not upgrade the owner installation, create a real data backup, edit harness configuration, restart Codex, or retrieve owner-private skill content.
+This milestone addresses PR review findings, packages a candidate, and rehearses data preservation and runtime retrieval only in isolated synthetic state. It does not upgrade the owner installation, create a real data backup, edit harness configuration, restart Codex, or retrieve owner-private skill content.
 
 | Gate | Result |
 |---|---|
-| Review finding A: symlinked executable discovery | Fix present; regression now covers two physical targets and a duplicate symlink alias. |
-| Review finding B: complete CLI identities | Fix present; PTY regression checks logical ID, content ID, and plan ID at 42 and 100 columns. |
-| Current-head Codex review | Review of `86cea78` found one additional status-count issue; fixed locally with a regression, then request review of the final pushed SHA. |
-| Hosted CI | The two prior workflows passed all six supported jobs at `1adf44e`. Changes in this milestone require fresh checks at the final SHA. |
-| Isolated supported-runtime rehearsal | To be run against the exact current-head-reviewed package. |
+| Review finding A: symlinked executable discovery | Fixed in `8f42f24`; regressions cover two physical targets and a duplicate symlink alias. |
+| Review finding B: complete CLI identities | Fixed in `8f42f24`; PTY regression checks logical ID, content ID, and plan ID at 42 and 100 columns. |
+| Additional Codex findings | Nested review evidence and pagination fixed in `86cea78`; unknown registry counts fixed in `567a2ff`; terminal control characters escaped in `0c79108`. Each thread has a reply and is resolved. |
+| Current-head Codex review | Codex reviewed `3537796adb` and reported no major issues. A final documentation-only closeout commit will receive a separate current-head review. |
+| Hosted CI | Both six-job runs for `3537796` failed before tests because GitHub reported an account spending-limit/payment block: [push](https://github.com/millsydotdev/Skill-Manager/actions/runs/47567609446), [PR](https://github.com/millsydotdev/Skill-Manager/actions/runs/47567613574). |
+| Isolated supported-runtime rehearsal | Passed on the exact packed `3537796` candidate under Node `24.15.0`; details below. |
 | Owner installation, live MCP, practical retrieval | Pending separate explicit authorization; no real changes made. |
 
 ## Review finding evidence
@@ -19,7 +20,13 @@ The executable check in `installationDiagnostics()` follows symlinks with `statS
 
 The human renderer prints identity-bearing rows vertically and wraps long fields instead of shortening them. Commit `8f42f24` contains the original renderer fix. A later current-head review found that detailed review reports still compressed nested findings into abbreviated table cells and that pagination hints ignored a requested starting offset. The renderer now recursively prints nested records and evidence, wraps the resulting lines, and derives continuation offsets from the response page metadata. Regression coverage checks review content ID, risk code, file path, executable-resource evidence, lifecycle plan IDs, and package-list continuation from offset 10 at 42 and 100 columns. The full JSON report remains the comparison source for exact identities.
 
-The two original review threads and the current-head renderer, pagination, and status-count findings should be replied to and resolved only after their regressions pass on the final pushed SHA. The newly requested Codex review must identify that exact SHA. Historical review at `350b3b9` and prior green CI do not verify this changed commit.
+The original two findings and each additional Codex finding were replied to with the fixing commit and regression evidence, then resolved. Review of `567a2ff` found control-sequence injection in package-controlled terminal text; `0c79108` escapes terminal controls before rendering. Review of `0c79108` found that doctor findings still truncated recovery guidance; `3537796` switches long-text rows to word-wrapped vertical rendering. PTY coverage checks synthetic ANSI text and complete doctor recovery commands at 42 and 100 columns. Codex completed its review of `3537796adb` with “Didn't find any major issues”; the final docs-only closeout commit will get a separate review. The latest CodeRabbit comment is a free-plan walkthrough comparing `350b3b9` to `53e97f1`, so it is stale and is not line-by-line review of this head. Historical review and prior green CI do not verify these changes.
+
+## Repository and isolated acceptance evidence
+
+A clean detached checkout of `3537796` on Linux x64 / Node `24.15.0` passed `npm ci`, `npm run build`, `npm test` (250/250), `npm run test:package`, `npm audit --audit-level=high` (0 vulnerabilities), `npm pack --dry-run --json` (96 files), and `git diff --check`. The package reports version `0.1.0`, build ID `3537796adb80-2e425743ef0e`, Node range `^24.15.0 || ^26.0.0`, and registry schemas 1–4. Its production tree contains only `semver` and `yaml`; the optional Codex SDK is absent. Packed-install workflow elapsed time was 6,427 ms in the synthetic fixture.
+
+The isolated prefix installed the exact tarball and invoked its CLI and runtime MCP server with Node `24.15.0`. On a synthetic schema-4 library, compatibility required no migration or recovery; dependency planning returned the trusted two-package closure; trusted instructions and permitted supporting notes loaded; executable resource reads stayed denied; the receipt completed; and `product_status` reported the packaged build ID. Existing project metadata and authoritative registry bytes remained unchanged during retrieval. A staged backup verified, a tampered copy failed verification, stale lifecycle plans were rejected, and in-place restore remained disabled. No imported script was executed. The tarball SHA-256 is recorded in the task handover rather than this package-included document.
 
 ## Candidate and synthetic rehearsal procedure
 
@@ -35,7 +42,7 @@ Record the final candidate's source SHA, embedded build ID, package version, tar
 
 The previously diagnosed selected executable is an old npm-global CLI, resolving through the global package's `dist/cli.js` entry point. It reports package version `0.1.0`, has no embedded build ID or compatibility command, and is selected with Node `v22.23.1`. The known Codex Skill-Manager stanza currently runs that executable with `mcp serve`. The product's data-home rule is `SKILL_MANAGER_HOME` when set, otherwise `$HOME/.local/share/skill-manager`; retain the current effective choice unchanged.
 
-Proposed candidate layout: install the reviewed tarball into a dedicated user-local versioned prefix, preserving the old global package. Configure only the Skill-Manager MCP entry to invoke the absolute supported Node 24.15.0 (or Node 26) executable with the candidate's absolute `dist/cli.js` path and `mcp serve` arguments. Do not change other MCP entries, Canva configuration, the data home, or shell PATH in this plan. Until the user chooses and approves a stable supported Node executable path, the MCP command remains a plan template, not an executable change.
+Proposed candidate layout: install the reviewed tarball into a dedicated user-local versioned prefix, preserving the old global package. Provision a supported Node runtime in a stable user-local versioned path, then configure only the Skill-Manager MCP entry with that runtime's absolute executable and the candidate's absolute `dist/cli.js` plus `mcp serve` arguments. Codex configuration does not expand `$HOME`; substitute resolved absolute paths only after approval. Do not change other MCP entries, Canva configuration, the data home, or shell PATH. The exact candidate commit/build must be rechecked against the final reviewed head before application.
 
 Before any application, recheck the exact executable, Node, selected data home, Skill-Manager MCP stanza, bounded registry schema, and pending journal state. If the schema is not 4, metadata is invalid, or a journal is pending, stop before connecting the candidate to the real home.
 

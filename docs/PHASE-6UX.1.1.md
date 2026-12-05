@@ -2,7 +2,7 @@
 
 ## Status
 
-**Implementation work complete.** This milestone closes the Phase 6UX.1 project-setup, package-lifecycle, diagnostic, and packed-install gaps. PR #3's two follow-up terminal-output findings and operational gates are tracked in [Phase 6UX.2](PHASE-6UX.2.md). It does not change the owner's existing CLI, registry, Node installation, or Codex configuration.
+**Implementation work complete.** This milestone closes the Phase 6UX.1 project-setup, package-lifecycle, diagnostic, and packed-install gaps. PR #3's follow-up review findings and separate operational acceptance gates are tracked in [Phase 6UX.2](PHASE-6UX.2.md). It does not change the owner's existing CLI, registry, Node installation, or Codex configuration.
 
 ## Owner installation diagnosis
 

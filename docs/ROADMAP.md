@@ -7,7 +7,7 @@ The canonical implementation ledger is the [Feature Matrix](FEATURE-MATRIX.md); 
 1. Complete upstream lifecycle verification and its release gate.
 2. Deterministic dependency and compatibility resolution.
 3. Independent core distribution and optional harness adapters.
-4. Complete Phase 6UX.2 review and authorized operational acceptance before expanding harness scope.
+4. Complete Phase 6UX.2 current-head review and authorized owner-runtime acceptance before expanding harness scope.
 5. Universal harness compatibility.
 6. Discovery and large-library performance.
 7. Profiles, lockfiles, portability, and recovery.
@@ -107,7 +107,7 @@ Acceptance: reproducible benchmarks and documented resource budgets guide change
 
 ## Phase 6UX.2 — Review closure and operational acceptance
 
-Two CLI review findings have targeted regressions. Current-head review, exact-reviewed-commit package rehearsal, and real owner-runtime operation are tracked separately in [Phase 6UX.2](PHASE-6UX.2.md). No real backup or configuration change is authorized by the implementation request. Keep Phase 6D.2 deferred until the operational outcome is documented.
+CLI review findings have targeted regressions and replies; the latest findings cover nested review evidence, pagination, unreadable-registry counts, terminal-control escaping, and complete diagnostic recovery guidance. Current-head review, isolated package rehearsal, hosted CI status, and real owner-runtime operation are tracked separately in [Phase 6UX.2](PHASE-6UX.2.md). No real backup or configuration change is authorized. Keep Phase 6D.2 deferred until the operational outcome is documented.
 
 ## Decisions requiring an explicit product choice
 
