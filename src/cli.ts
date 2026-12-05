@@ -358,21 +358,23 @@ async function main(): Promise<void> {
       const compatibility = compatibilityReport(home);
       let registry: ReturnType<typeof readRegistry> | undefined;
       if (compatibility.registryCompatible && compatibility.detectedRegistrySchema === 4 && !compatibility.recoveryRequired && !compatibility.migrationRequired) registry = readRegistry(home);
+      const countsAvailable = registry !== undefined || compatibility.registryState === 'missing' && !compatibility.recoveryRequired;
       const packageRows = registry?.packageVersions ?? [];
       const lifecycle = registry?.packageLifecycle?.packages ?? {};
       const skillRows = registry?.skills ?? [];
       const state = {
         productVersion: PRODUCT_VERSION, buildId: BUILD_ID, nodeVersion: process.versions.node,
         registry: compatibility.registryState, registrySchema: compatibility.detectedRegistrySchema,
-        contentCount: skillRows.length, packageCount: new Set(packageRows.map(row => row.logicalId)).size,
-        installedVersions: packageRows.length,
-        runtimeEligible: registry ? skillRows.filter(skill => runtimeEligibility(registry!, skill).eligible).length : null,
-        untrusted: skillRows.filter(skill => skill.runtimeTrust === 'untrusted').length,
-        quarantined: skillRows.filter(skill => skill.runtimeTrust === 'quarantined').length,
-        selectedVersions: Object.values(lifecycle).filter(item => item.selectedContentId).length,
-        archivedVersions: Object.values(lifecycle).reduce((sum, item) => sum + item.archivedContentIds.length, 0),
-        pinned: Object.values(lifecycle).filter(item => item.pinnedContentId).length,
-        pendingReview: registry ? registryCounts(registry, home).pendingReview : null,
+        contentCount: countsAvailable ? skillRows.length : null, packageCount: countsAvailable ? new Set(packageRows.map(row => row.logicalId)).size : null,
+        installedVersions: countsAvailable ? packageRows.length : null,
+        runtimeEligible: countsAvailable ? skillRows.filter(skill => registry && runtimeEligibility(registry, skill).eligible).length : null,
+        untrusted: countsAvailable ? skillRows.filter(skill => skill.runtimeTrust === 'untrusted').length : null,
+        quarantined: countsAvailable ? skillRows.filter(skill => skill.runtimeTrust === 'quarantined').length : null,
+        selectedVersions: countsAvailable ? Object.values(lifecycle).filter(item => item.selectedContentId).length : null,
+        archivedVersions: countsAvailable ? Object.values(lifecycle).reduce((sum, item) => sum + item.archivedContentIds.length, 0) : null,
+        pinned: countsAvailable ? Object.values(lifecycle).filter(item => item.pinnedContentId).length : null,
+        pendingReview: countsAvailable && registry ? registryCounts(registry, home).pendingReview : countsAvailable ? 0 : null,
+        migrationRequired: compatibility.migrationRequired,
         registeredSources: compatibility.sourceRegistryCompatible ? compatibility.detectedSourceCount ?? 0 : null,
         sourceCache: 'not checked; no network requested',
         index: existsSync(join(home, 'index.sqlite')) ? 'present (not integrity checked)' : 'missing',

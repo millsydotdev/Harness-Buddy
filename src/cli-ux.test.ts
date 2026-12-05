@@ -40,6 +40,26 @@ test('grouped help and version work with an unsupported registry', () => {
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+test('status reports unavailable legacy and pending-recovery counts as unknown', () => {
+  const { home, run } = fixture();
+  try {
+    writeFileSync(join(home, 'registry.json'), JSON.stringify({ version: 1, skills: [{ id: 'existing-legacy-skill', runtimeTrust: 'untrusted' }] }));
+    const legacy = run('status', '--json');
+    assert.equal(legacy.status, 0);
+    const legacyStatus = JSON.parse(legacy.stdout);
+    assert.equal(legacyStatus.migrationRequired, true);
+    for (const key of ['contentCount', 'packageCount', 'installedVersions', 'runtimeEligible', 'untrusted', 'quarantined', 'selectedVersions', 'archivedVersions', 'pinned', 'pendingReview']) assert.equal(legacyStatus[key], null, `${key} should be unknown until the registry is migrated`);
+
+    const after = JSON.stringify({ version: 4, skills: [], capabilities: [], packageVersions: [] });
+    writeFileSync(join(home, 'registry-transaction.json'), JSON.stringify({ id: 'transaction-12345678-1234-1234-1234-123456789abc', expectedRevision: null, state: 'committing', before: null, after, operations: [] }));
+    const pending = run('status', '--json');
+    assert.equal(pending.status, 1);
+    const pendingStatus = JSON.parse(pending.stdout);
+    assert.equal(pendingStatus.pendingRecovery, true);
+    for (const key of ['contentCount', 'packageCount', 'installedVersions', 'untrusted', 'quarantined', 'selectedVersions', 'archivedVersions', 'pinned']) assert.equal(pendingStatus[key], null, `${key} should be unknown while recovery is pending`);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
 test('opt-in installation diagnostics report duplicate PATH entries without running them', () => {
   const { home, runWithEnv } = fixture();
   try {
