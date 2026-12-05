@@ -151,6 +151,18 @@ test('interactive summaries respect a narrow terminal and NO_COLOR', t => {
       'sys.stdout.buffer.write(output)',
       'sys.exit(os.waitstatus_to_exitcode(status))'
     ].join('\n');
+    const diagnosticHome = join(home, 'diagnostic-home');
+    mkdirSync(diagnosticHome);
+    writeFileSync(join(diagnosticHome, 'registry.json'), '{"version":99,"skills":[]}');
+    for (const width of [42, 100]) {
+      const result = spawnSync('python3', ['-c', script, process.execPath, cli, diagnosticHome, 'doctor'], { encoding: 'utf8', env: { ...env, PTY_COLUMNS: String(width) } });
+      if ((result.error as NodeJS.ErrnoException | null)?.code === 'ENOENT') return t.skip('Python PTY helper is unavailable.');
+      assert.equal(result.status, 1, result.stderr);
+      assert.ok(result.stdout.includes('unsupported-newer'), 'doctor should identify the unsupported registry schema');
+      assert.ok(result.stdout.replace(/\s/g, '').includes('indexrebuild'), `doctor should retain the complete index recovery command:\n${result.stdout}`);
+      assert.doesNotMatch(result.stdout, /\u001b/);
+      assert.ok(result.stdout.split(/\r?\n/).every(line => line.length <= width), `doctor output exceeded ${width} columns`);
+    }
     const lifecyclePreview = JSON.parse(exactMutation.stdout);
     for (const [width, args, identifiers] of [
       [42, ['packages', 'show', 'portable-table'], [logicalId, contentId]],

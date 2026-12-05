@@ -46,8 +46,16 @@ function humanOutput(value: unknown): string {
   const terminalText = (text: string): string => text.replace(/[\u0000-\u001f\u007f-\u009f]/g, character => `\\x${character.charCodeAt(0).toString(16).padStart(2, '0')}`);
   const wrappedLine = (line: string, continuation: string): void => {
     line = terminalText(line);
-    const width = Math.max(1, terminalWidth - continuation.length);
-    for (let start = 0; start < line.length; start += start ? width : terminalWidth) lines.push(`${start ? continuation : ''}${line.slice(start, start + (start ? width : terminalWidth))}`);
+    let first = true;
+    while (line.length) {
+      const prefix = first ? '' : continuation;
+      const width = Math.max(1, terminalWidth - prefix.length);
+      let end = line.length <= width ? line.length : line.lastIndexOf(' ', width);
+      if (end < 1) end = width;
+      lines.push(`${prefix}${line.slice(0, end)}`);
+      line = line.slice(end).trimStart();
+      first = false;
+    }
   };
   const render = (item: unknown, label: string, depth: number, page?: { offset: number; total: number }): void => {
     const pad = '  '.repeat(depth);
@@ -61,7 +69,9 @@ function humanOutput(value: unknown): string {
         const maxColumns = Math.max(1, Math.min(6, Math.floor((terminalWidth - pad.length) / 10)));
         const keys = preference.filter(key => rows.some(row => key in row)).slice(0, maxColumns);
         const columns = keys.length ? keys : Object.keys(rows[0]!).slice(0, maxColumns);
-        if (rows.some(row => ['id', 'logicalId', 'contentId'].some(key => key in row) || Object.values(row).some(child => child !== null && typeof child === 'object'))) {
+        const availableWidth = Math.max(4, terminalWidth - pad.length - 2);
+        const maxCellWidth = Math.max(4, Math.floor((availableWidth - (columns.length - 1) * 2) / columns.length));
+        if (rows.some(row => ['id', 'logicalId', 'contentId'].some(key => key in row) || Object.values(row).some(child => child !== null && typeof child === 'object' || typeof child === 'string' && child.length > maxCellWidth))) {
           for (const row of rows) {
             lines.push(`${pad}  ${String(row.name ?? row.version ?? 'item')}`);
             for (const [key, child] of Object.entries(row)) if (key !== 'name') render(child, key, depth + 2);
@@ -69,8 +79,6 @@ function humanOutput(value: unknown): string {
           appendTruncation(item.length, visible.length, depth, page);
           return;
         }
-        const availableWidth = Math.max(4, terminalWidth - pad.length - 2);
-        const maxCellWidth = Math.max(4, Math.floor((availableWidth - (columns.length - 1) * 2) / columns.length));
         const widths = columns.map(key => Math.min(maxCellWidth, Math.max(4, key.length, ...rows.map(row => terminalText(String(row[key] ?? '')).length))));
         const cell = (value: unknown, width: number): string => {
           const raw = terminalText(String(value ?? ''));
