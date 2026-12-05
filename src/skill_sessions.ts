@@ -16,7 +16,7 @@ export class SkillSessions {
   start(projectId?: string, requestedId?: string): { sessionId: string; projectId?: string } {
     const sessionId = requestedId ?? randomUUID();
     this.expire();
-    if (!isSessionId(sessionId) || this.sessions.has(sessionId)) throw new Error('Skill session ID must be a new UUID.');
+    if (!isSessionId(sessionId) || this.sessions.has(sessionId) || this.closed.has(sessionId) || this.expired.has(sessionId)) throw new Error('Skill session ID must be a new UUID that has not been used before.');
     if (this.sessions.size >= SESSION_LIMITS.sessions) throw new Error('Skill receipt session capacity reached; close an existing session and retry.');
     const startedMs = this.now();
     this.sessions.set(sessionId, { ...(projectId ? { projectId } : {}), startedAt: new Date(startedMs).toISOString(), startedMs, reads: new Map(), calls: 0 });
@@ -123,8 +123,6 @@ export class SkillSessions {
     for (const [id, session] of this.sessions) if (session.closed || now - session.startedMs >= SESSION_LIMITS.ageMs) {
       this.sessions.delete(id);
       (session.closed ? this.closed : this.expired).add(id);
-      while (this.expired.size > 64) this.expired.delete(this.expired.values().next().value!);
-      while (this.closed.size > 64) this.closed.delete(this.closed.values().next().value!);
     }
   }
 }

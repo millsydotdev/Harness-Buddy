@@ -2,11 +2,14 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import type { ApprovalMode, SandboxMode } from '@openai/codex-sdk';
 import { resolveSkills } from './resolver.js';
-import { loadTrustedSkill, readTrustedSkillResource, trustedSkill, trustedSkillResourcePaths } from './skills.js';
-import { dataHome, estimateTokens, recordSkillToolTrace, searchIndex, skillPermissions, isExecutableResource, skillToolTraceDetails, type SkillToolTrace } from './store.js';
+import { resolveDependencyPlan } from './dependency_service.js';
+import type { DependencyRoot } from './dependencies.js';
+import { loadTrustedSkill, readTrustedSkillResource, trustedSkill, trustedSkillDirectoryExposure, trustedSkillResourcePaths } from './skills.js';
+import { dataHome, estimateTokens, recordSkillToolTrace, searchIndex, skillToolTraceDetails, type SkillToolTrace } from './store.js';
 import { resolve } from 'node:path';
 import { searchSkillBatch } from './routing.js';
-import { activeAssistantRule } from './guidance.js';
+import { activeAssistantRule, retrievalWorkflow } from './guidance.js';
+import { dynamicToolDefinitions, dynamicToolNames, validateToolArguments } from './tool_catalog.js';
 import { SkillSessions } from './skill_sessions.js';
 import { projectStatus } from './project.js';
 import { PRODUCT_VERSION } from './product.js';
@@ -30,16 +33,10 @@ export class DynamicToolBudget {
   get usedTokens(): number { return this.tokens; }
   get limitTokens(): number { return this.limit; }
 }
-const toolSchema = (name: string, description: string, properties: Record<string, unknown>) => ({
-  type: 'function', name, description, inputSchema: { type: 'object', properties, required: Object.keys(properties), additionalProperties: false }
-});
 export const permittedResourcePaths = (skill: ReturnType<typeof trustedSkill>, home = dataHome()): string[] => {
   return trustedSkillResourcePaths(skill, home).map(path => resolve(skill.path, path));
 };
-const canExposePackagePath = (skill: ReturnType<typeof trustedSkill>): boolean => {
-  const permissions = skillPermissions(skill.skill);
-  return permissions.supportingResources && (permissions.executableResources || !skill.resources.some(path => isExecutableResource(path, skill.path)));
-};
+const canExposePackagePath = (skill: ReturnType<typeof trustedSkill>, home = dataHome()): boolean => trustedSkillDirectoryExposure(skill, home);
 export function agentWorkflowInstruction(skillCount: number, stages: string[]): string {
   if (skillCount < 2) return '';
   const stageOrder = stages.length ? ` Follow the selected skill stages in order: ${stages.join(' → ')}.` : '';
@@ -49,7 +46,7 @@ function renderedSkillContext(resolved: ReturnType<typeof resolveSkills>): strin
   const instructions = resolved.skills.map(item => {
     const skill = trustedSkill(item.id, dataHome(), item.logicalId);
     const paths = permittedResourcePaths(skill);
-    return `## ${item.name}${item.stage ? ` — ${item.stage}` : ''}\n${canExposePackagePath(skill) ? `Package: ${skill.path}` : 'Package directory is hidden by local policy.'}\nApproved resources: ${paths.join(', ') || 'none'}\n\n${skill.content}`;
+    return `## ${item.name}${item.stage ? ` — ${item.stage}` : ''}\n${canExposePackagePath(skill, dataHome()) ? `Package: ${skill.path}` : 'Package directory is hidden by local policy.'}\nApproved resources: ${paths.join(', ') || 'none'}\n\n${skill.content}`;
   }).join('\n\n');
   const workflow = agentWorkflowInstruction(resolved.skills.length, resolved.stages.map(item => item.stage));
   return instructions ? `${activeAssistantRule} Use these trusted Agent Skills where relevant.${workflow ? `\n${workflow}` : ''}\n\n${instructions}` : '';
@@ -176,6 +173,10 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
       return { contentItems: [{ type: 'inputText', text }], success: true };
     };
     try {
+      const definition = dynamicToolDefinitions.find(item => item.name === tool);
+      if (!definition) throw new Error(`Unsupported Skill-Manager dynamic tool: ${tool}`);
+      const argumentError = validateToolArguments(params.arguments === undefined ? {} : params.arguments, definition.inputSchema as Record<string, unknown>);
+      if (argumentError) throw new Error(`Invalid tool arguments: ${argumentError}.`);
       toolBudget?.beginCall();
       if (tool === 'skill_search') {
         if (typeof args.query === 'string' && args.queries === undefined) return respond(JSON.stringify(searchIndex(query, 20, dataHome(), true)));
@@ -198,10 +199,14 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
         return respond(response);
       }
       if (tool === 'project_status') return respond(JSON.stringify(projectStatus(cwd)));
-      if (tool === 'skill_session_start') return respond(JSON.stringify(skillSessions.start(projectStatus(cwd).projectId)));
+      if (tool === 'skill_session_start') {
+        let projectId: string | undefined;
+        try { projectId = projectStatus(cwd).projectId; } catch { /* Project guidance is optional retrieval context. */ }
+        return respond(JSON.stringify(skillSessions.start(projectId, args.sessionId as string | undefined)));
+      }
       if (tool === 'skill_session_status') {
         const verified = new Map<string, ReturnType<typeof trustedSkill>>();
-        return respond(JSON.stringify(skillSessions.status(args.sessionId, 0, 20, read => {
+        return respond(JSON.stringify(skillSessions.status(args.sessionId, typeof args.offset === 'number' ? args.offset : 0, typeof args.limit === 'number' ? args.limit : 20, read => {
           try {
             const key = `${read.skillId}\0${read.logicalId ?? ''}`;
             const skill = verified.get(key) ?? trustedSkill(read.skillId, dataHome(), read.logicalId);
@@ -213,6 +218,8 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
           } catch (error) { return error instanceof Error && /integrity|changed|hash/i.test(error.message) ? 'identity-changed' : 'revoked'; }
         })));
       }
+      if (tool === 'skill_session_close') return respond(JSON.stringify(skillSessions.close(args.sessionId)));
+      if (tool === 'dependency_resolve') return respond(JSON.stringify(resolveDependencyPlan(args.roots as DependencyRoot[], dataHome())));
       const id = typeof args.id === 'string' ? args.id : '';
       if (['skill_load', 'skill_load_v1', 'skill_read_resource'].includes(tool)) skillSessions.require(args.sessionId);
       if (tool === 'skill_load') {
@@ -282,7 +289,7 @@ export class CodexAdapter {
     if (resolved.estimatedTokens > budget) throw new Error('Rendered trusted skill context exceeds the configured context budget.');
     const input = context ? `${context}\n\n--- User task ---\n${prompt}` : prompt;
     const codex = new Codex();
-    const thread = codex.startThread({ workingDirectory: cwd, skipGitRepoCheck: true, ...codexSandboxOptions(sandbox), additionalDirectories: resolved.skills.map(item => trustedSkill(item.id, dataHome(), item.logicalId)).filter(canExposePackagePath).map(skill => skill.path) });
+    const thread = codex.startThread({ workingDirectory: cwd, skipGitRepoCheck: true, ...codexSandboxOptions(sandbox), additionalDirectories: resolved.skills.map(item => trustedSkill(item.id, dataHome(), item.logicalId)).filter(skill => canExposePackagePath(skill, dataHome())).map(skill => skill.path) });
     const result = await thread.run(input, signal ? { signal } : {});
     return { response: result.finalResponse, threadId: thread.id, usage: result.usage, resolved };
   }
@@ -294,7 +301,7 @@ export class CodexAdapter {
     resolved.estimatedTokens = estimateTokens(context);
     if (resolved.estimatedTokens > budget) throw new Error('Rendered trusted skill context exceeds the configured context budget.');
     const input = context ? `${context}\n\n--- User task ---\n${prompt}` : prompt;
-    const thread = new Codex().resumeThread(threadId, { workingDirectory: cwd, skipGitRepoCheck: true, ...codexSandboxOptions(sandbox), additionalDirectories: resolved.skills.map(item => trustedSkill(item.id, dataHome(), item.logicalId)).filter(canExposePackagePath).map(skill => skill.path) });
+    const thread = new Codex().resumeThread(threadId, { workingDirectory: cwd, skipGitRepoCheck: true, ...codexSandboxOptions(sandbox), additionalDirectories: resolved.skills.map(item => trustedSkill(item.id, dataHome(), item.logicalId)).filter(skill => canExposePackagePath(skill, dataHome())).map(skill => skill.path) });
     const result = await thread.run(input, signal ? { signal } : {});
     return { response: result.finalResponse, threadId, usage: result.usage, resolved };
   }
@@ -304,18 +311,9 @@ export class CodexAdapter {
     const traceId = randomUUID();
     const toolTrace: SkillToolTrace[] = [];
     const validCaseId = caseId && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(caseId) ? caseId : undefined;
-    const workflow = `Use Skill-Manager to choose reusable instructions. At task start call project_status and skill_session_start, pass the returned sessionId to every skill_load, skill_load_v1, and skill_read_resource call, fetch every page, and check skill_session_status before finishing. Start with skill_resolve. Load one clear exact match directly; when evidence is weak or the task spans domains, split it into up to four focused queries, call skill_search once with {queries:[...]}, compare grouped candidates by domain and outcome, and load only selected exact IDs with skill_load_v1. A task may need no skill. If batch search fails, use legacy skill_search {query:"..."}; if tools fail, use the strongest clear resolver result or no skill. ${activeAssistantRule}`;
+    const workflow = retrievalWorkflow(dynamicToolNames);
     return withAppServer(cwd, async (call, _child, waitNotification) => {
-      const tools = [
-        toolSchema('project_status', 'Check whether Skill-Manager guidance is registered for the current project.', {}),
-        toolSchema('skill_session_start', 'Start a receipt session for this task. Pass its sessionId to every skill read, then check the receipt before finishing.', {}),
-        toolSchema('skill_session_status', 'Check complete character coverage of skill reads in an active receipt session.', { sessionId: { type: 'string', format: 'uuid' } }),
-        { type: 'function', name: 'skill_search', description: 'Search one legacy query (up to 20 trusted metadata candidates), or batch up to four focused queries (up to five grouped candidates per query). Compare candidates by domain and intended outcome.', inputSchema: { type: 'object', properties: { query: { type: 'string' }, queries: { type: 'array', minItems: 1, maxItems: 4, items: { type: 'string', minLength: 1, maxLength: 500 } } }, oneOf: [{ required: ['query'], not: { required: ['queries'] } }, { required: ['queries'], not: { required: ['query'] } }], additionalProperties: false } },
-        toolSchema('skill_resolve', 'First step for reusable task instructions. Treat the lexical results as a shortlist, not a confidence score; inspect names and reasons for direct task-domain and outcome coverage. A task may need no skill.', { query: { type: 'string' } }),
-        toolSchema('skill_load', 'Compatibility tool: load selected trusted instructions. Requires an active receipt sessionId. Optional logicalId enforces identity-specific selection for shared content.', { id: { type: 'string' }, logicalId: { type: 'string', pattern: '^pkg--[a-f0-9]{32}$' }, sessionId: { type: 'string', format: 'uuid' } }),
-        { type: 'function', name: 'skill_load_v1', description: 'Load a selected trusted skill by exact ID. Optional logicalId enforces identity-specific selection for shared content.', inputSchema: { type: 'object', properties: { id: { type: 'string' }, logicalId: { type: 'string', pattern: '^pkg--[a-f0-9]{32}$' }, offset: { type: 'integer', minimum: 0 }, sessionId: { type: 'string', format: 'uuid' } }, required: ['id', 'sessionId'], additionalProperties: false } },
-        { type: 'function', name: 'skill_read_resource', description: 'Read one permitted relative resourcePath returned by skill_resolve or skill_load_v1. Optional logicalId enforces identity-specific selection for shared content.', inputSchema: { type: 'object', properties: { id: { type: 'string' }, logicalId: { type: 'string', pattern: '^pkg--[a-f0-9]{32}$' }, path: { type: 'string' }, offset: { type: 'integer', minimum: 0 }, sessionId: { type: 'string', format: 'uuid' } }, required: ['id', 'path', 'sessionId'], additionalProperties: false } }
-      ];
+      const tools = dynamicToolDefinitions.map(({ name, description, inputSchema }) => ({ type: 'function', name, description, inputSchema }));
       let started: unknown;
       try { started = await call('thread/start', { cwd, approvalPolicy: 'never', sandbox: 'read-only', dynamicTools: tools }); }
       catch (error) { throw new Error(`Codex App Server thread/start failed: ${error instanceof Error ? error.message : 'invalid request'}`); }

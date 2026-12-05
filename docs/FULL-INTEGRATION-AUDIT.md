@@ -4,6 +4,8 @@
 
 Audit baseline: `491ac3d8fd1222b6865f45e0fe8e455aaf1f8f61`; current Phase 6D.2A changes are under review and are not yet an accepted release. The audit covers the complete tracked application, test, example, and documentation trees, with focused runtime tracing across MCP, native skill wiring, project guidance, and prompt hooks. This is not universal harness certification.
 
+Follow-up work from `d32ca822aafd738484b15650b15e6a3ac10348a8` is recorded in [Phase 6D.2A.1](PHASE-6D.2A.1.md); its per-finding statuses supersede summary claims below where they conflict. The follow-up remains partial and the acceptance gate remains open.
+
 Skill-Manager remains a local package manager and deterministic retrieval service. It does not own task reasoning, execute imported scripts, require a model, or make a harness SDK mandatory. Canva packages, integrations, and configuration were excluded.
 
 ## Source inventory

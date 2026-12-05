@@ -47,6 +47,7 @@
     "dist/skills.js",
     "dist/sources.js",
     "dist/store.js",
+    "dist/tool_catalog.js",
     "dist/types.js",
     "README.md",
     "ARCHITECTURE.md",

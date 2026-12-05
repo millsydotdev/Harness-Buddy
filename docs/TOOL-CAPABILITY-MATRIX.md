@@ -1,6 +1,6 @@
 # MCP tool capability matrix
 
-The source of truth is the tool catalogue and runtime allowlist in `src/mcp.ts`. `product_status` reports the same availability list in machine-readable form. The default `mcp serve` profile exposes 13 tools; `mcp serve --admin` exposes all 24. Admin mode is explicit and must not be enabled by routine harness setup.
+The source of truth is the schema catalogue and runtime/admin profiles in `src/tool_catalog.ts`. `product_status` reports the same availability list in machine-readable form. The default `mcp serve` profile exposes 13 tools; `mcp serve --admin` exposes all 24. Admin mode is explicit and must not be enabled by routine harness setup.
 
 | Tool | Profile | Permission / effect | Handler and output boundary |
 | --- | --- | --- | --- |
@@ -29,6 +29,8 @@ The source of truth is the tool catalogue and runtime allowlist in `src/mcp.ts`.
 | `project_register` | Admin | Previews by default; `apply=true` writes managed block | Applies only to server `cwd`; explicit action required. |
 | `skill_activity` | Admin | Read-only local trace inspection | Bounded trace metadata, not prompt or package content. |
 
-All tools define `inputSchema`; the MCP boundary now validates types, required fields, additional properties, enums, ranges, patterns, UUIDs, arrays, object maps, `oneOf`, and `not` before dispatch. This validator implements the catalogue's currently used schema subset. `src/mcp.ts` still contains handler-level checks, which remain defense in depth. Output errors are text `isError` payloads and are not yet a uniform versioned error object for every tool.
+All tools define `inputSchema`; MCP and Codex dynamic boundaries validate types, required fields, additional properties, enums, ranges, patterns, UUIDs, arrays, object maps, `oneOf`, and `not` before dispatch. This validator implements the catalogue's currently used schema subset. `src/mcp.ts` still contains handler-level checks, which remain defense in depth. Output errors are text `isError` payloads and are not yet a uniform versioned error object for every tool.
 
-The actual availability sets are regression-tested: 13 runtime and 11 admin-only tools. Unknown names and admin-only names in runtime mode are returned as unavailable without dispatch. The two profile descriptions are generated from `src/guidance.ts`; the MCP tool catalogue remains defined in `src/mcp.ts`.
+The actual availability sets are regression-tested: 13 runtime and 11 admin-only tools. Unknown names and admin-only names in runtime mode are returned as unavailable without dispatch. Profile descriptions are generated from `src/guidance.ts`. Bundled skill, SDK example and CLI fallback guidance are not all generated from the catalogue yet.
+
+Phase 6D.2A.1: the MCP stdio reader enforces a 1 MiB line limit before JSON parse and caps concurrent requests at 32. See [Phase 6D.2A.1](PHASE-6D.2A.1.md).

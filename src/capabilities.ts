@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { dataHome, isExecutableResource, readRegistry, skillPermissions, writeRegistry } from './store.js';
 import { classifySkillFile, getSkill, trustedSkillResourcePaths } from './skills.js';
@@ -151,7 +151,32 @@ export function capabilitySupport(kind: CapabilityKind, harness: NativeHarness):
   return 'unsupported';
 }
 
-type WiringSnapshot = { version: 1; id: string; kind: CapabilityKind; harness: NativeHarness; homeDir: string; target: string; createdAt: string; operation?: 'plugin-state'; files: { path: string; existed: boolean; content?: string; mode?: number; afterSha256: string }[] };
+type WiringSnapshot = { version: 1; id: string; kind: CapabilityKind; harness: NativeHarness; homeDir: string; target: string; createdAt: string; operation?: 'plugin-state'; publicationManifest?: { path: string; previous?: string; previousSha256?: string; afterSha256: string }; files: { path: string; existed: boolean; content?: string; mode?: number; afterSha256: string; afterExists?: boolean }[] };
+type ManagedSkillPublication = { version: 1; id: string; contentHash: string; harness: NativeHarness; homeDir: string; target: string; transaction: string; permissions: { supportingResources: boolean; executableResources: boolean }; files: { path: string; sha256: string }[] };
+
+function publicationManifestPath(id: string, harness: NativeHarness, target: string, home: string): string {
+  const key = createHash('sha256').update(`${id}\0${harness}\0${resolve(target)}`).digest('hex');
+  return join(home, 'backups', `native-skill-${key}.json`);
+}
+
+function readPublicationManifest(path: string, id: string, harness: NativeHarness, target: string, homeDir: string): { value?: ManagedSkillPublication; raw?: string } {
+  if (!existsSync(path)) return {};
+  if (lstatSync(path).isSymbolicLink() || !statSync(path).isFile() || statSync(path).size > 128 * 1024) throw new Error('Managed native publication record is unreadable; refusing to modify the target.');
+  const raw = readFileSync(path, 'utf8');
+  const value = JSON.parse(raw) as ManagedSkillPublication;
+  const safeFiles = Array.isArray(value.files) && value.files.length <= 256 && value.files.every(file => file && typeof file.path === 'string' && file.path.length <= 1024 && !file.path.includes('\\') && file.path.split('/').every(part => !!part && part !== '.' && part !== '..') && /^[a-f0-9]{64}$/.test(file.sha256));
+  if (value.version !== 1 || value.id !== id || value.harness !== harness || resolve(value.homeDir) !== resolve(homeDir) || resolve(value.target) !== resolve(target) || !/^[a-f0-9]{64}$/.test(value.contentHash) || !safeFiles || !value.permissions || typeof value.permissions.supportingResources !== 'boolean' || typeof value.permissions.executableResources !== 'boolean') throw new Error('Managed native publication record does not match the requested skill and target.');
+  return { value, raw };
+}
+
+function writePublicationManifest(path: string, value: ManagedSkillPublication): string {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const raw = `${JSON.stringify(value, null, 2)}\n`;
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  writeFileSync(temporary, raw, { mode: 0o600, flag: 'wx' });
+  renameSync(temporary, path);
+  return createHash('sha256').update(raw).digest('hex');
+}
 
 function assertNoSymlinkPath(root: string, target: string): void {
   let current = root;
@@ -281,6 +306,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
   let capability: CapabilityRecord;
   let packageRoot: string;
   let skillResourcePaths: Set<string> | undefined;
+  let skillPermissionsAtPublish: ReturnType<typeof skillPermissions> | undefined;
   try { ({ capability, path: packageRoot } = inspectCapability(id, home)); }
   catch (error) {
     const skill = readRegistry(home).skills.find(item => item.id === id);
@@ -288,6 +314,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
     const verified = getSkill(id, home);
     const permissions = skillPermissions(skill, home);
     if (!runtimeEligibility(readRegistry(home), skill).eligible || !permissions.instructionLoading) throw new Error('Native skill activation requires current runtime eligibility.');
+    skillPermissionsAtPublish = permissions;
     skillResourcePaths = new Set(trustedSkillResourcePaths({ ...verified, skill, path: verified.path }, home));
     capability = { ...skill, kind: 'skill' };
     packageRoot = verified.path;
@@ -307,7 +334,48 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
   const backupDir = join(home, 'backups');
   mkdirSync(backupDir, { recursive: true, mode: 0o700 });
   const snapshot: WiringSnapshot = { version: 1, id, kind: capability.kind, harness, homeDir: resolve(homeDir), target, createdAt: new Date().toISOString(), files: [] };
-  for (const payload of payloads) {
+  let publication: ManagedSkillPublication | undefined;
+  let publicationPath: string | undefined;
+  let previousManifest: string | undefined;
+  let publicationAfterHash: string | undefined;
+  if (capability.kind === 'skill') {
+    const skill = capability as typeof capability & { packageFormatVersion?: 1 | 2 };
+    const permissions = skillPermissionsAtPublish ?? skillPermissions(skill as never, home);
+    publicationPath = publicationManifestPath(id, harness, target, home);
+    const previous = readPublicationManifest(publicationPath, id, harness, target, resolve(homeDir));
+    previousManifest = previous.raw;
+    if (previous.value && previous.value.contentHash !== capability.sha256) throw new Error('Managed publication content identity changed; inspect the previous copy before republishing.');
+    const oldFiles = new Map((previous.value?.files ?? []).map(file => [file.path, file.sha256]));
+    const desired = new Map(payloads.map(payload => [payload.path, createHash('sha256').update(payload.content).digest('hex')]));
+    const skillRoot = join(target, capability.name);
+    if (!previous.value && existsSync(skillRoot)) throw new Error('A legacy or foreign native skill directory already exists; refusing to overwrite it. Inspect or remove it explicitly before publishing.');
+    for (const [path, oldHash] of oldFiles) {
+      const destination = resolve(target, path);
+      if (!destination.startsWith(`${resolve(skillRoot)}${sep}`)) throw new Error('Managed publication record contains a path outside its skill directory.');
+      assertNoSymlinkPath(target, destination);
+      if (existsSync(destination)) {
+        if (lstatSync(destination).isSymbolicLink() || !statSync(destination).isFile() || createHash('sha256').update(readFileSync(destination)).digest('hex') !== oldHash) throw new Error(`Managed native file was modified; refusing to overwrite or remove it: ${path}`);
+      }
+    }
+    for (const payload of payloads) {
+      const destination = resolve(target, payload.path);
+      if (!destination.startsWith(`${resolve(skillRoot)}${sep}`)) throw new Error('Capability file path escapes the skill target.');
+      assertNoSymlinkPath(target, destination);
+      const oldHash = oldFiles.get(payload.path);
+      if (existsSync(destination) && !oldHash) throw new Error(`Native skill file is not manager-owned; refusing to overwrite it: ${payload.path}`);
+      if (existsSync(destination)) snapshot.files.push({ path: payload.path, existed: true, content: readFileSync(destination).toString('base64'), mode: statSync(destination).mode & 0o777, afterSha256: desired.get(payload.path)! });
+      else snapshot.files.push({ path: payload.path, existed: false, afterSha256: desired.get(payload.path)! });
+    }
+    for (const [path, oldHash] of oldFiles) if (!desired.has(path)) {
+      const destination = resolve(target, path);
+      if (existsSync(destination)) snapshot.files.push({ path, existed: true, content: readFileSync(destination).toString('base64'), mode: statSync(destination).mode & 0o777, afterSha256: oldHash, afterExists: false });
+      else snapshot.files.push({ path, existed: false, afterSha256: oldHash, afterExists: false });
+    }
+    publication = { version: 1, id, contentHash: capability.sha256, harness, homeDir: resolve(homeDir), target, transaction, permissions: { supportingResources: permissions.supportingResources, executableResources: permissions.executableResources }, files: [...desired].map(([path, sha256]) => ({ path, sha256 })) };
+    const raw = `${JSON.stringify(publication, null, 2)}\n`;
+    publicationAfterHash = createHash('sha256').update(raw).digest('hex');
+    snapshot.publicationManifest = { path: publicationPath, ...(previousManifest === undefined ? {} : { previous: previousManifest, previousSha256: createHash('sha256').update(previousManifest).digest('hex') }), afterSha256: publicationAfterHash };
+  } else for (const payload of payloads) {
     const destination = resolve(target, payload.path);
     if (!destination.startsWith(`${target}${sep}`)) throw new Error('Capability file path escapes the harness target.');
     assertNoSymlinkPath(target, destination);
@@ -323,6 +391,17 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
       const destination = join(target, payload.path);
       mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
       writeFileSync(destination, payload.content, { mode: payload.mode ? 0o700 : 0o600 });
+    }
+    if (publication) {
+      const desired = new Set(publication.files.map(file => file.path));
+      for (const prior of readPublicationManifest(publicationPath!, id, harness, target, resolve(homeDir)).value?.files ?? []) if (!desired.has(prior.path)) {
+        const stale = resolve(target, prior.path);
+        if (existsSync(stale)) rmSync(stale);
+        let parent = dirname(stale);
+        while (parent.startsWith(`${resolve(join(target, capability.name))}${sep}`)) { try { rmdirSync(parent); } catch { break; } parent = dirname(parent); }
+      }
+      writePublicationManifest(publicationPath!, publication);
+      if (publicationAfterHash !== createHash('sha256').update(readFileSync(publicationPath!)).digest('hex')) throw new Error('Managed publication record failed its write check.');
     }
   } catch (error) {
     restoreWiring(transaction, home, resolve(homeDir));
@@ -353,12 +432,12 @@ export function knownNativeSkillPublications(id: string, homeDir = process.env.H
     const target = nativeCapabilityTarget('skill', harness, homeDir);
     if (!target) return false;
     try {
+      const manifestPath = publicationManifestPath(id, harness, target, home);
+      if (readPublicationManifest(manifestPath, id, harness, target, resolve(homeDir)).value) return true;
       const trusted = getSkill(id, home);
       const verified = trusted.skill;
-      const allowed = new Set(trustedSkillResourcePaths(trusted, home));
-      const expected = verified.files.filter(file => file.path === 'SKILL.md' || allowed.has(file.path));
       const actual = packageFiles(join(target, verified.name), verified.packageFormatVersion);
-      return JSON.stringify(actual.files) === JSON.stringify(expected);
+      return actual.sha256 === verified.sha256;
     } catch { return false; }
   });
 }
@@ -375,11 +454,21 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
   const legacyGeminiSkillTarget = snapshot.harness === 'gemini' && snapshot.kind === 'skill' ? resolve(snapshot.homeDir, '.gemini/skills') : undefined;
   if (snapshot.version !== 1 || typeof snapshot.target !== 'string' || typeof snapshot.homeDir !== 'string' || resolve(snapshot.homeDir) !== resolve(homeDir) || !expectedTarget || resolve(snapshot.target) !== expectedTarget && resolve(snapshot.target) !== legacyGeminiSkillTarget || !Array.isArray(snapshot.files) || snapshot.operation === 'plugin-state' && (snapshot.files.length !== 1 || snapshot.files[0]?.path !== 'opencode.json')) throw new Error('Invalid wiring backup.');
   assertNoSymlinkPath(resolve(snapshot.homeDir), resolve(snapshot.target));
+  const publicationChange = snapshot.publicationManifest;
+  if (publicationChange) {
+    const backupRoot = resolve(home, 'backups');
+    if (snapshot.kind !== 'skill' || !resolve(publicationChange.path).startsWith(`${backupRoot}${sep}`) || publicationChange.path.includes('..')) throw new Error('Invalid managed publication rollback record.');
+    const currentRaw = existsSync(publicationChange.path) ? readFileSync(publicationChange.path, 'utf8') : undefined;
+    const currentHash = currentRaw === undefined ? undefined : createHash('sha256').update(currentRaw).digest('hex');
+    const alreadyPrevious = publicationChange.previous === undefined ? currentRaw === undefined : currentHash === publicationChange.previousSha256;
+    if (currentHash !== publicationChange.afterSha256 && !alreadyPrevious) throw new Error('Managed publication changed after activation; rollback stopped.');
+  }
   const restoreFiles: typeof snapshot.files = [];
   for (const file of snapshot.files) {
     const target = resolve(snapshot.target, file.path);
     if (!target.startsWith(`${resolve(snapshot.target)}${sep}`)) throw new Error('Unsafe path in wiring backup.');
     if (!existsSync(target)) {
+      if (file.afterExists === false) { if (file.existed) restoreFiles.push(file); continue; }
       if (file.existed) throw new Error(`Harness file changed after activation; rollback stopped: ${target}`);
       continue;
     }
@@ -404,6 +493,14 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
     while (current.startsWith(`${resolve(snapshot.target)}${sep}`)) {
       try { rmdirSync(current); } catch { break; }
       current = dirname(current);
+    }
+  }
+  if (publicationChange) {
+    if (publicationChange.previous === undefined) rmSync(publicationChange.path, { force: true });
+    else {
+      const temporary = `${publicationChange.path}.${randomUUID()}.tmp`;
+      writeFileSync(temporary, publicationChange.previous, { mode: 0o600, flag: 'wx' });
+      renameSync(temporary, publicationChange.path);
     }
   }
   rmSync(backup, { force: true });

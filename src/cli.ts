@@ -5,7 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import semver from 'semver';
-import { approveSkill, checkSourceUpdates, createSkillSource, getSkill, importSkills, installSource, parseManifest, previewSource, quarantineSkill, registryCounts, scanSkills, setPreferredPack, setPreferredSkill, removePreferredPack, setSkillPermission, trustSkill, trustedSkill } from './skills.js';
+import { approveSkill, checkSourceUpdates, createSkillSource, getSkill, importSkills, installSource, parseManifest, previewSource, quarantineSkill, readTrustedSkillResource, registryCounts, scanSkills, setPreferredPack, setPreferredSkill, removePreferredPack, setSkillPermission, trustSkill, trustedSkill, trustedSkillDirectoryExposure, trustedSkillResourcePaths } from './skills.js';
 import { dataHome, readRegistry, rebuildIndex, searchIndex, writeRegistry, recentHookActivity, recentSkillToolTraces, skillPermissions, isExecutableResource, transactionDiagnostics } from './store.js';
 import { resolveSkills } from './resolver.js';
 import { approveReviewGroup, applyRuntimeTrustPlan, restoreRuntimeTrustPlan, reviewReport } from './review.js';
@@ -129,6 +129,7 @@ Getting started
 
 Library and discovery
   scan [--no-report] | import --all | search <query> | resolve <task>
+  get <skill-id> | resource <skill-id> <relative-path>
   packages list | packages show <logical-id> | packages versions <logical-id>
 
 Package lifecycle
@@ -827,13 +828,20 @@ async function main(): Promise<void> {
     }
     case 'get': {
       const result = trustedSkill(rest[0] ?? '');
-      const permissions = skillPermissions(result.skill, home);
-      const resources = permissions.supportingResources ? result.resources.filter(path => permissions.executableResources || !isExecutableResource(path, result.path)) : [];
-      const packagePathAllowed = permissions.supportingResources && (permissions.executableResources || !result.resources.some(path => isExecutableResource(path, result.path)));
+      const resources = trustedSkillResourcePaths(result, home);
+      const packagePathAllowed = trustedSkillDirectoryExposure(result, home);
       const { path, ...metadata } = result;
       const { sources, ...skillMetadata } = metadata.skill;
       const skill = { ...skillMetadata, files: metadata.skill.files.filter(file => file.path === 'SKILL.md' || resources.includes(file.path)) };
       output(json ? { ...metadata, skill, ...(packagePathAllowed ? { path } : {}), resources } : `${result.content}\n\nSupporting resources:\n${resources.map(path => `- ${path}`).join('\n') || 'Access denied by local trust policy.'}`);
+      return;
+    }
+    case 'resource': {
+      const id = rest[0] ?? '';
+      const path = rest[1] ?? '';
+      if (!id || !path || rest.length !== 2) throw new Error('Usage: skill-manager resource <skill-id> <relative-path>');
+      const content = readTrustedSkillResource(id, path, home);
+      output(json ? { id, path, content } : content);
       return;
     }
     case 'hook': {

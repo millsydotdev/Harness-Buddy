@@ -59,4 +59,6 @@ Source registration, relocation, refresh, and package update planning remain loc
 
 The current 13-tool runtime and 24-tool admin catalogue, permission effects, and output limits are recorded in the [tool capability matrix](TOOL-CAPABILITY-MATRIX.md). Runtime/project/gateway guidance uses shared workflow v1. Default runtime does not advertise memory, source installation, draft creation, review/evaluation, feedback, or project-registration tools. Native skill publication copies only currently authorized resources; a previously copied file remains independent and cannot be revoked through MCP.
 
+Phase 6D.2A.1 pins configured MCP and prompt-hook commands to the current CLI entry point, Node executable and data home using `runtimeLaunchDescriptor`. A same-name entry with a different command or data home is a conflict. Diagnostics, repair plans and some legacy host formats are not yet descriptor-backed; fixtures do not certify current clients. See [Runtime launch contract](RUNTIME-LAUNCH-CONTRACT.md).
+
 Configuration fixtures prove selected parser and preservation behavior, not current-version compatibility. See the [adapter contract](HARNESS-ADAPTER-CONTRACT.md) for harness-specific limits and outstanding official-version/live-discovery verification.

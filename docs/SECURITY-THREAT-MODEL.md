@@ -77,4 +77,6 @@ Approved-source paths and cache state remain in the private manager home. Source
 
 ## Phase 6D.2A boundary updates
 
+Phase 6D.2A.1 adds resource-level CLI authorization and hash-bound cleanup of prior manager-owned native files. Cleanup refuses modified files and unmanaged collisions; it is not a defense against hostile same-user processes and cannot revoke copies made outside the recorded target. Harness setup now pins managed MCP and hook launch commands to the active CLI entry point and Node executable and rejects foreign same-name records. The harness status/repair surface and arbitrary legacy client formats have not yet been reconciled to that descriptor. See [resource authorization](RESOURCE-AUTHORIZATION-CONTRACT.md) and [runtime launch](RUNTIME-LAUNCH-CONTRACT.md).
+
 Native skill publication now copies only `SKILL.md` plus supporting files allowed by current exact-hash permission, and linkage checks compare against that authorized set. MCP arguments are checked against the advertised schema subset before handler dispatch. Runtime/admin availability is exposed in `product_status`; this report is descriptive and grants no access. A native copy remains an independent filesystem copy and cannot be revoked after a harness or user moves it. See the [integration audit](FULL-INTEGRATION-AUDIT.md).

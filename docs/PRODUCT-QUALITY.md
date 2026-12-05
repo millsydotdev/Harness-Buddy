@@ -33,4 +33,4 @@ A production-quality release still requires: broader OS-specific upstream filesy
 
 ## Phase 6D.2A evidence
 
-See the [Phase 6D.2A record](PHASE-6D.2A.md) for current integration findings and limits. Do not interpret the local test count as universal harness certification. The current MCP boundary has 13 runtime and 11 additional admin-only tools, schema-subset validation, generated workflow guidance, and synthetic regression coverage; full shared-service parity and current actual-client validation remain open.
+See the [Phase 6D.2A.1 record](PHASE-6D.2A.1.md) for current integration findings and limits. Do not interpret the local test count as universal harness certification. The shared catalogue and schema-subset validator now feed MCP and Codex dynamic tools; managed CLI/Codex/native resource exposure shares current authorization; setup pins MCP and hooks to the active runtime launch descriptor. Requirement-aware receipts, identity-preserving semantic candidates, uniform paging/errors, descriptor-backed diagnostics and actual-client acceptance remain open.

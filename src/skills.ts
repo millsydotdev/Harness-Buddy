@@ -606,9 +606,15 @@ export function trustedSkillResourcePaths(skill: ReturnType<typeof trustedSkill>
 function resourceAuthorized(skill: ReturnType<typeof trustedSkill>, path: string, supporting: boolean, executable: boolean): boolean {
   if (!supporting || !skill.resources.includes(path)) return false;
   const metadata = skill.skill.files.find(file => file.path === path);
-  if (metadata?.classification === 'binary' || metadata?.classification === 'unknown') return false;
-  const isExecutable = metadata?.classification === 'executable' || isExecutableResource(path, skill.path);
+  const classification = metadata?.classification ?? classifySkillFile(path, 0);
+  if (classification === 'binary' || classification === 'unknown') return false;
+  const isExecutable = classification === 'executable' || isExecutableResource(path, skill.path);
   return !isExecutable || skill.skill.packageFormatVersion === 2 && executable;
+}
+
+export function trustedSkillDirectoryExposure(skill: ReturnType<typeof trustedSkill>, home = dataHome()): boolean {
+  const allowed = new Set(trustedSkillResourcePaths(skill, home));
+  return skill.resources.every(path => allowed.has(path));
 }
 
 export function loadTrustedSkill(id: string, home = dataHome(), logicalId?: string): { formatVersion: 1; id: string; name: string; instructions: string; resourcePaths: string[]; logicalId?: string } {
