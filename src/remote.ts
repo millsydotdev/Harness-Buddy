@@ -1,13 +1,18 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { dataHome, readRegistry, rebuildIndex, writeRegistry } from './store.js';
+import { dataHome, readRegistry, rebuildIndex, writeRegistry, skillPermissions } from './store.js';
 import { getSkill } from './skills.js';
-import { skillPermissions } from './store.js';
-import type { SkillRecord } from './types.js';
+import { inspectCapability } from './capabilities.js';
+import type { CapabilityKind, CapabilityRecord, PackageVersionRecord, SkillRecord } from './types.js';
+import { legacyPackageVersions, mergePackageVersion, logicalPackageId, canonicalSource, validPackageProvenance, normalizeSemVer } from './packages.js';
 
-const repository = (): string => process.env.SKILL_MANAGER_GITHUB_REPOSITORY ?? 'millsydotdev/Skill-Manager';
+const repository = (): string => {
+  const configured = process.env.SKILL_MANAGER_GITHUB_REPOSITORY;
+  if (!configured) throw new Error('Set SKILL_MANAGER_GITHUB_REPOSITORY to the private canonical library before using sync.');
+  return configured;
+};
 const repositoryBranch = (): string => process.env.SKILL_MANAGER_GITHUB_BRANCH ?? 'skill-library';
 function verifyRepository(): { name: string; url: string; visibility: string; defaultBranch: string } {
   const name = repository();
@@ -101,17 +106,40 @@ function matchesPortablePackage(packagePath: string, portable: PortablePackage):
     if (actual.sort((a, b) => a.localeCompare(b)).join('\n') !== expected.map(file => file.path).join('\n')) return false;
     for (const file of expected) {
       const content = readFileSync(join(packagePath, file.path));
-      if (content.byteLength !== file.size || createHash('sha256').update(content).digest('hex') !== file.sha256) return false;
+      const mode = statSync(join(packagePath, file.path)).mode & 0o111 ? 1 : 0;
+      if (content.byteLength !== file.size || createHash('sha256').update(content).digest('hex') !== file.sha256 || (file.mode !== undefined && file.mode !== mode)) return false;
     }
     return true;
   } catch { return false; }
 }
 
-type PortablePackage = { id: string; name: string; description: string; sha256: string; files: SkillRecord['files'] };
+type PortablePackage = { id: string; kind?: Exclude<CapabilityKind, 'skill'>; name: string; description: string; sha256: string; files: SkillRecord['files']; packageFormatVersion?: 2; packageVersions?: PackageVersionRecord[] };
+const portableHash = (files: SkillRecord['files'], version?: 2): string => createHash('sha256').update(files.map(file => version === 2 ? `${file.path}\0${file.sha256}\0${file.size}\0${file.mode}\0${file.classification}` : `${file.path}\0${file.sha256}\0${file.size}`).join('\n')).digest('hex');
 export function registerPortablePackage(registry: ReturnType<typeof readRegistry>, portable: PortablePackage): boolean {
-  if (registry.skills.some(skill => skill.sha256 === portable.sha256)) return false;
-  registry.skills.push({ ...portable, sources: [], reviewRequired: false, reviewReasons: [], runtimeTrust: 'untrusted', syncApprovalHash: portable.sha256, importedAt: new Date().toISOString() });
+  if (portable.kind) {
+    if (registry.capabilities.some(capability => capability.id === portable.id)) return false;
+    registry.capabilities.push({ ...portable, kind: portable.kind, sources: [], reviewRequired: false, reviewReasons: [], runtimeTrust: 'untrusted', syncApprovalHash: portable.sha256, importedAt: new Date().toISOString() });
+    return true;
+  }
+  const existing = registry.skills.find(skill => skill.id === portable.id);
+  if (existing) {
+    if (existing.sha256 !== portable.sha256 || existing.name !== portable.name || JSON.stringify(existing.files) !== JSON.stringify(portable.files)) throw new Error(`Conflicting portable package content for ${portable.id}.`);
+    mergePortableVersions(registry, existing, portable);
+    return false;
+  }
+  const { kind: _kind, packageVersions: _packageVersions, ...skill } = portable;
+  const record = { ...skill, sources: [], reviewRequired: false, reviewReasons: [], runtimeTrust: 'untrusted' as const, syncApprovalHash: portable.sha256, importedAt: new Date().toISOString() };
+  registry.skills.push(record);
+  mergePortableVersions(registry, record, portable);
   return true;
+}
+
+function mergePortableVersions(registry: ReturnType<typeof readRegistry>, record: SkillRecord, portable: PortablePackage): void {
+  const versions = portable.packageVersions?.filter(item => item.contentId === record.id && item.contentHash === record.sha256) ?? legacyPackageVersions([record]);
+  for (const version of versions) mergePackageVersion(registry.packageVersions, {
+    ...version,
+    provenance: [...version.provenance.map(source => ({ ...source, verification: 'unknown' as const })), { sourceType: 'portable', canonicalSource: `portable:${record.id}`, contentHash: record.sha256, acquiredAt: record.importedAt, verification: 'content-hash' }]
+  });
 }
 
 export function mergePortablePackages(remotePackages: unknown[], localPackages: PortablePackage[]): PortablePackage[] {
@@ -134,27 +162,38 @@ export function porcelainPaths(output: string): string[] {
 function validatePortablePackage(value: unknown): asserts value is PortablePackage {
   if (!value || typeof value !== 'object') throw new Error('Invalid portable skill entry.');
   const skill = value as Partial<PortablePackage>;
-  if (typeof skill.name !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(skill.name) || typeof skill.description !== 'string' || !skill.description.trim() || skill.description.length > 1024 || typeof skill.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(skill.sha256) || skill.id !== `${skill.name}--${skill.sha256.slice(0, 16)}` || !Array.isArray(skill.files)) throw new Error('Invalid portable skill entry.');
+  const validKind = skill.kind === undefined || ['tool', 'mcp', 'prompt-command', 'shell-command', 'agent', 'subagent', 'plugin', 'hook'].includes(skill.kind);
+  const expectedId = typeof skill.sha256 === 'string' ? `${skill.kind ? `${skill.kind}--` : ''}${skill.name}--${skill.sha256.slice(0, 16)}` : '';
+  if (!validKind || typeof skill.name !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(skill.name) || typeof skill.description !== 'string' || !skill.description.trim() || skill.description.length > 1024 || typeof skill.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(skill.sha256) || skill.id !== expectedId || !Array.isArray(skill.files)) throw new Error('Invalid portable capability entry.');
   const paths = new Set<string>();
   for (const file of skill.files) {
     if (!file || typeof file.path !== 'string' || file.path.includes('\\') || /[\0\r\n]/.test(file.path) || file.path.split('/').some(part => !part || part === '.' || part === '..') || !/^[a-f0-9]{64}$/.test(file.sha256) || !Number.isSafeInteger(file.size) || file.size < 0 || paths.has(file.path)) throw new Error('Unsafe or duplicate file in portable manifest.');
+    if ((file.mode !== undefined && ![0, 1].includes(file.mode)) || (file.classification !== undefined && !['instructions', 'documentation', 'text-reference', 'template', 'binary', 'executable', 'unknown'].includes(file.classification))) throw new Error('Invalid portable executable classification.');
     paths.add(file.path);
   }
-  if (!paths.has('SKILL.md')) throw new Error('Portable package has no SKILL.md.');
+  if (skill.packageFormatVersion !== undefined && (skill.kind !== undefined || skill.packageFormatVersion !== 2 || skill.files.some(file => file.mode === undefined || file.classification === undefined))) throw new Error('Invalid portable package format metadata.');
+  if (!skill.kind && !paths.has('SKILL.md')) throw new Error('Portable skill package has no SKILL.md.');
+  if (skill.kind && !paths.size) throw new Error('Portable capability package is empty.');
+  if (skill.packageVersions !== undefined && (skill.kind !== undefined || !Array.isArray(skill.packageVersions) || skill.packageVersions.length > 100 || skill.packageVersions.some(item => !item || item.contentId !== skill.id || item.contentHash !== skill.sha256 || item.name !== skill.name || typeof item.publisherDeclared !== 'boolean' || canonicalSource(item.namespace) !== item.namespace || item.logicalId !== logicalPackageId(item.namespace, item.name) || !validPortableVersion(item.version) || !Array.isArray(item.provenance) || !item.provenance.length || item.provenance.length > 100 || item.provenance.some(source => !validPackageProvenance(source, skill.sha256!))))) throw new Error('Invalid portable package identity metadata.');
 }
+
+function validPortableVersion(value: unknown): boolean { return value === null || (typeof value === 'string' && normalizeSemVer(value) === value); }
 
 function approvedPackages(): PortablePackage[] {
   const registry = readRegistry();
   const policy = registry.trustPolicy ?? { version: 1 as const, skills: {} };
-  return registry.skills.filter(skill => skill.syncApprovalHash === skill.sha256 && !skill.reviewRequired && skill.runtimeTrust !== 'quarantined' && skillPermissions(skill, dataHome(), policy).privateGithubBackup)
-    .map(skill => { getSkill(skill.id); return { id: skill.id, name: skill.name, description: skill.description, sha256: skill.sha256, files: skill.files }; });
+  const skills = registry.skills.filter(skill => skill.syncApprovalHash === skill.sha256 && !skill.reviewRequired && skill.runtimeTrust !== 'quarantined' && skillPermissions(skill, dataHome(), policy).privateGithubBackup)
+    .map(skill => { getSkill(skill.id); return { id: skill.id, name: skill.name, description: skill.description, sha256: skill.sha256, ...(skill.packageFormatVersion === 2 ? { packageFormatVersion: 2 as const } : {}), files: skill.files, packageVersions: registry.packageVersions.filter(item => item.contentId === skill.id) }; });
+  const capabilities = registry.capabilities.filter(item => item.syncApprovalHash === item.sha256 && !item.reviewRequired && item.runtimeTrust !== 'quarantined')
+    .map(item => { inspectCapability(item.id); return { id: item.id, kind: item.kind as Exclude<CapabilityKind, 'skill'>, name: item.name, description: item.description, sha256: item.sha256, files: item.files }; });
+  return [...skills, ...capabilities];
 }
 
-export function syncDryRun(): { repository: { name: string; url: string; visibility: string }; branch: string; approved: number; pendingReview: number; packages: { id: string; name: string; files: number }[]; action: 'dry-run' } {
+export function syncDryRun(): { repository: { name: string; url: string; visibility: string }; branch: string; approved: number; pendingReview: number; packages: { id: string; kind?: Exclude<CapabilityKind, 'skill'>; name: string; files: number }[]; action: 'dry-run' } {
   const remote = verifyRepository();
   const registry = readRegistry();
   const packages = approvedPackages();
-  return { repository: remote, branch: repositoryBranch(), approved: packages.length, pendingReview: registry.skills.length - packages.length, packages: packages.map(skill => ({ id: skill.id, name: skill.name, files: skill.files.length })), action: 'dry-run' };
+  return { repository: remote, branch: repositoryBranch(), approved: packages.length, pendingReview: registry.skills.length + registry.capabilities.length - packages.length, packages: packages.map(pkg => ({ id: pkg.id, ...(pkg.kind ? { kind: pkg.kind } : {}), name: pkg.name, files: pkg.files.length })), action: 'dry-run' };
 }
 
 export function syncPush(): { repository: string; branch: string; synced: number; files: number; pushed: boolean } {
@@ -166,20 +205,22 @@ export function syncPush(): { repository: string; branch: string; synced: number
   checkoutLibraryBranch(root, remote);
   const stagedBefore = execFileSync('git', ['-C', root, 'diff', '--cached', '--name-only'], { encoding: 'utf8' }).trim();
   if (stagedBefore) throw new Error('Sync stopped because unrelated files are already staged.');
-  const destinationRoot = join(root, 'library', 'skills');
-  mkdirSync(destinationRoot, { recursive: true });
   const allowed: string[] = [];
-  for (const skill of packages) for (const file of skill.files) {
-    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(skill.id) || file.path.includes('\\') || file.path.split('/').some(part => !part || part === '.' || part === '..')) throw new Error(`Unsafe portable package path refused: ${skill.id}/${file.path}`);
-    const source = join(dataHome(), 'library', skill.id, skill.name, file.path);
-    const target = join(destinationRoot, skill.id, skill.name, file.path);
-    safePath(root, target);
-    const bytes = readFileSync(source);
-    if (createHash('sha256').update(bytes).digest('hex') !== file.sha256 || bytes.byteLength !== file.size) throw new Error(`Package integrity check failed: ${skill.id}/${file.path}`);
-    if (existsSync(target) && !readFileSync(target).equals(bytes)) throw new Error(`Repository package path has existing, different content: ${skill.id}/${file.path}`);
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, bytes, { mode: statSync(source).mode & 0o777 });
-    allowed.push(relative(root, target).split(sep).join('/'));
+  for (const pkg of packages) {
+    const sourceRoot = join(dataHome(), 'library', ...(pkg.kind ? ['capabilities'] : ['skills']), pkg.id, pkg.name);
+    const destinationRoot = join(root, 'library', ...(pkg.kind ? ['capabilities'] : ['skills']), pkg.id, pkg.name);
+    for (const file of pkg.files) {
+      if (!/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(pkg.id) || file.path.includes('\\') || file.path.split('/').some(part => !part || part === '.' || part === '..')) throw new Error(`Unsafe portable package path refused: ${pkg.id}/${file.path}`);
+      const source = join(sourceRoot, file.path);
+      const target = join(destinationRoot, file.path);
+      safePath(root, target);
+      const bytes = readFileSync(source);
+      if (createHash('sha256').update(bytes).digest('hex') !== file.sha256 || bytes.byteLength !== file.size) throw new Error(`Package integrity check failed: ${pkg.id}/${file.path}`);
+      if (existsSync(target) && !readFileSync(target).equals(bytes)) throw new Error(`Repository package path has existing, different content: ${pkg.id}/${file.path}`);
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, bytes, { mode: statSync(source).mode & 0o777 });
+      allowed.push(relative(root, target).split(sep).join('/'));
+    }
   }
   const manifestPath = join(root, 'library', 'manifest.json');
   safePath(root, manifestPath);
@@ -190,13 +231,13 @@ export function syncPush(): { repository: string; branch: string; synced: number
     remotePackages = manifest.packages;
     for (const pkg of remotePackages) {
       validatePortablePackage(pkg);
-      const rootPath = join(root, 'library', 'skills', pkg.id, pkg.name);
+      const rootPath = join(root, 'library', ...(pkg.kind ? ['capabilities'] : ['skills']), pkg.id, pkg.name);
       for (const file of pkg.files) {
         safePath(root, join(rootPath, file.path));
         const bytes = readFileSync(join(rootPath, file.path));
         if (bytes.byteLength !== file.size || createHash('sha256').update(bytes).digest('hex') !== file.sha256) throw new Error(`Existing repository package failed hash verification: ${pkg.id}/${file.path}`);
       }
-      if (createHash('sha256').update(pkg.files.map(file => `${file.path}\0${file.sha256}\0${file.size}`).join('\n')).digest('hex') !== pkg.sha256) throw new Error(`Existing repository package tree hash failed: ${pkg.id}`);
+      if (portableHash(pkg.files, pkg.packageFormatVersion) !== pkg.sha256) throw new Error(`Existing repository package tree hash failed: ${pkg.id}`);
     }
   }
   const merged = mergePortablePackages(remotePackages, packages);
@@ -227,8 +268,8 @@ export function syncPush(): { repository: string; branch: string; synced: number
 
 export function restorePortablePackage(portable: PortablePackage, root: string, home = dataHome()): boolean {
   validatePortablePackage(portable);
-  const sourceRoot = join(root, 'library', 'skills', portable.id, portable.name);
-  const targetRoot = join(home, 'library', portable.id, portable.name);
+  const sourceRoot = join(root, 'library', ...(portable.kind ? ['capabilities'] : ['skills']), portable.id, portable.name);
+  const targetRoot = join(home, 'library', ...(portable.kind ? ['capabilities'] : []), portable.id, portable.name);
   const rows = [...portable.files].sort((a, b) => a.path.localeCompare(b.path));
   const bytesByPath = new Map<string, Buffer>();
   for (const file of rows) {
@@ -238,29 +279,59 @@ export function restorePortablePackage(portable: PortablePackage, root: string, 
     if (createHash('sha256').update(bytes).digest('hex') !== file.sha256 || bytes.byteLength !== file.size) throw new Error(`Remote package failed hash verification: ${portable.id}/${file.path}`);
     bytesByPath.set(file.path, bytes);
   }
-  if (createHash('sha256').update(rows.map(file => `${file.path}\0${file.sha256}\0${file.size}`).join('\n')).digest('hex') !== portable.sha256) throw new Error(`Remote package tree hash failed: ${portable.id}`);
+  if (portableHash(rows, portable.packageFormatVersion) !== portable.sha256) throw new Error(`Remote package tree hash failed: ${portable.id}`);
+  const registry = readRegistry(home);
+  const existing = portable.kind ? registry.capabilities.find(item => item.id === portable.id) : registry.skills.find(item => item.id === portable.id);
+  if (!existing || existing.name !== portable.name || existing.sha256 !== portable.sha256 || JSON.stringify(existing.files) !== JSON.stringify(rows) || ('kind' in existing ? existing.kind : undefined) !== portable.kind || ('packageFormatVersion' in existing ? existing.packageFormatVersion : undefined) !== portable.packageFormatVersion) throw new Error(`Portable repair is allowed only for the exact registered package identity: ${portable.id}`);
   if (matchesPortablePackage(targetRoot, portable)) return false;
-  const stagingRoot = join(home, `restore-${portable.id}-${Date.now()}`);
-  const stagedPackage = join(stagingRoot, portable.id, portable.name);
+  const transactionId = `transaction-${randomUUID()}`;
+  const stagedPackage = join(home, 'transactions', transactionId, 'staged', ...(portable.kind ? ['capabilities'] : []), portable.id, portable.name);
+  const rollbackPackage = join(home, 'transactions', transactionId, 'rollback', ...(portable.kind ? ['capabilities'] : []), portable.id, portable.name);
   mkdirSync(stagedPackage, { recursive: true, mode: 0o700 });
   for (const [path, bytes] of bytesByPath) {
     const target = join(stagedPackage, path);
     mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
-    writeFileSync(target, bytes, { mode: 0o600 });
+    writeFileSync(target, bytes, { mode: rows.find(file => file.path === path)?.mode ? 0o700 : 0o600 });
   }
-  const backup = join(home, 'backups', `restore-${Date.now()}-${portable.id}`);
-  let movedExisting = false;
-  try {
-    mkdirSync(dirname(targetRoot), { recursive: true, mode: 0o700 });
-    if (existsSync(targetRoot)) { mkdirSync(dirname(backup), { recursive: true, mode: 0o700 }); renameSync(targetRoot, backup); movedExisting = true; }
-    renameSync(stagedPackage, targetRoot);
-    if (readRegistry(home).skills.some(skill => skill.id === portable.id)) getSkill(portable.id, home);
-  } catch (error) {
-    if (existsSync(targetRoot)) rmSync(targetRoot, { recursive: true, force: true });
-    if (movedExisting && existsSync(backup)) renameSync(backup, targetRoot);
-    throw error;
-  } finally { rmSync(stagingRoot, { recursive: true, force: true }); }
+  writeRegistry(registry, home, undefined, { id: transactionId, operations: [{ kind: 'replace', staged: relative(home, stagedPackage).split(sep).join('/'), target: relative(home, targetRoot).split(sep).join('/'), rollback: relative(home, rollbackPackage).split(sep).join('/') }] });
   return true;
+}
+
+export function restorePortablePackages(packages: PortablePackage[], root: string, home = dataHome()): { restored: number; skipped: number } {
+  const registry = readRegistry(home);
+  let restored = 0;
+  let skipped = 0;
+  const transactionId = `transaction-${randomUUID()}`;
+  const moves: { staged: string; target: string }[] = [];
+  for (const portable of packages) {
+    validatePortablePackage(portable);
+    const sourceRoot = join(root, 'library', ...(portable.kind ? ['capabilities'] : ['skills']), portable.id, portable.name);
+    const stagedRoot = join(home, 'transactions', transactionId, portable.kind ? 'capabilities' : 'skills', portable.id, portable.name);
+    const rows = [...portable.files].sort((a, b) => a.path.localeCompare(b.path));
+    const alreadyRegistered = portable.kind ? registry.capabilities.some(item => item.id === portable.id) : registry.skills.some(item => item.id === portable.id);
+    if (alreadyRegistered) { skipped++; continue; }
+    try {
+      for (const file of rows) {
+        const source = join(sourceRoot, file.path);
+        safePath(root, source);
+        const bytes = readFileSync(source);
+        if (bytes.byteLength !== file.size || createHash('sha256').update(bytes).digest('hex') !== file.sha256) throw new Error(`Remote package failed hash verification: ${portable.id}/${file.path}`);
+        const target = join(stagedRoot, file.path);
+        mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+        writeFileSync(target, bytes, { mode: file.mode ? 0o700 : 0o600, flag: 'wx' });
+      }
+      if (portableHash(rows, portable.packageFormatVersion) !== portable.sha256) throw new Error(`Remote package tree hash failed: ${portable.id}`);
+      if (registerPortablePackage(registry, portable)) {
+        moves.push({ staged: relative(home, stagedRoot).split(sep).join('/'), target: `library/${portable.kind ? 'capabilities/' : ''}${portable.id}/${portable.name}` });
+        restored++;
+      }
+    } catch (error) { rmSync(join(home, 'transactions', transactionId), { recursive: true, force: true }); throw error; }
+  }
+  registry.version = 4;
+  registry.skills.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  registry.capabilities.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  writeRegistry(registry, home, undefined, moves.length ? { id: transactionId, moves } : undefined);
+  return { restored, skipped };
 }
 
 export function syncPull(): { repository: string; restored: number; skipped: number } {
@@ -273,17 +344,5 @@ export function syncPull(): { repository: string; restored: number; skipped: num
   if (!existsSync(manifestPath)) throw new Error('Private repository has no portable skill manifest.');
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { version: number; repository: string; packages: PortablePackage[] };
   if (manifest.version !== 1 || manifest.repository.toLowerCase() !== remote.name.toLowerCase() || !Array.isArray(manifest.packages)) throw new Error('Invalid portable library manifest.');
-  const registry = readRegistry();
-  let restored = 0;
-  let skipped = 0;
-  for (const portable of manifest.packages) {
-    validatePortablePackage(portable);
-    restorePortablePackage(portable, root, dataHome());
-    if (registerPortablePackage(registry, portable)) restored++;
-    else skipped++;
-  }
-  registry.version = 2;
-  registry.skills.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
-  writeRegistry(registry, dataHome()); rebuildIndex(dataHome());
-  return { repository: remote.name, restored, skipped };
+  return { repository: remote.name, ...restorePortablePackages(manifest.packages, root, dataHome()) };
 }

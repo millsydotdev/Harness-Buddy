@@ -1,41 +1,97 @@
 # Skill-Manager
 
-Local-first registry for Agent Skills packages. Canonical package files and source provenance live under `~/.local/share/skill-manager`; the Git repository contains the manager itself. Imported skills are not added to Git until reviewed and approved.
+Local-first infrastructure for managing Agent Skills packages. Skill-Manager handles package storage, deterministic discovery, integrity, trust policy, and retrieval; the consuming harness supplies reasoning and task execution. Core package-management flows do not require a model, AI service, or installed harness. Canonical package files and source provenance live under `~/.local/share/skill-manager`; the Git repository contains the manager itself. Imported skills are not added to Git until reviewed and approved. See [Project Direction](docs/PROJECT-DIRECTION.md).
+
+The current implementation ledger is the [Feature Matrix](docs/FEATURE-MATRIX.md), with lifecycle evidence in [Phase 6C.2A](docs/PHASE-6C.2A.md), findings in the [Full Project Audit](docs/FULL-PROJECT-AUDIT.md), and remaining work in the [Roadmap](docs/ROADMAP.md). Earlier phase reports are historical.
+
+Registry v4 adds source-qualified logical package identities and immutable declared-version/unversioned metadata while preserving existing hash-derived IDs and trust decisions. Inspect and manage it with `skill-manager packages list|show|versions|provenance|status|history|diff|select|pin|archive|uninstall|rollback`; mutating commands require a dry-run plan and exact plan ID to apply. See [package identity and version details](docs/PACKAGE-IDENTITY-AND-VERSIONS.md), [package lifecycle](docs/PACKAGE-LIFECYCLE.md), and the [Phase 6C.2A report](docs/PHASE-6C.2A.md). Version metadata and lifecycle selection do not activate or trust content.
 
 ## Requirements
 
-- Node.js 22.23.1 or newer (uses the built-in `node:sqlite` module with FTS5)
+- Node.js 24.15.0 or Node.js 26.x (uses the built-in `node:sqlite` module with FTS5)
 - Git
 - GitHub CLI only for the private GitHub `sync` command
-- Codex CLI for native Codex discovery and SDK execution
+- Codex CLI only for optional Codex integration and SDK execution
+
+The supported runtime minimum is Node.js 24.15.0. See [the tested OS/Node matrix](docs/PLATFORM-SUPPORT.md). The SDK is not a core or peer dependency. To enable explicit Codex task execution, install `@openai/codex-sdk@^0.172.0` separately alongside a global or local Skill-Manager installation. `skill-manager --version`, `compatibility --json`, and `doctor --json` report installed runtime compatibility; see [safe upgrade guidance](docs/UPGRADE-AND-COMPATIBILITY.md).
 
 ## Start
+
+For a stable per-user install from this checkout, build and pack the tested version, then install the archive globally:
 
 ```sh
 npm install
 npm run build
-npm link
+npm pack
+npm install --global ./skill-manager-0.1.0.tgz
+skill-manager init --dry-run
 skill-manager init
-skill-manager scan --json
-skill-manager import --all --json
+skill-manager init --project
 ```
 
-The library defaults to `~/.local/share/skill-manager`. Set `SKILL_MANAGER_HOME` to move it. Additional scan roots can be supplied with `SKILL_MANAGER_SKILL_ROOTS` using the platform path separator.
+`npm link` is for development only; it makes the global command point into this checkout and therefore follows its changes. Use the packed archive when you want a stable runtime separate from development.
+
+The library defaults to `~/.local/share/skill-manager`. Set `SKILL_MANAGER_HOME` to move it. Additional scan roots and temporary exclusions can be supplied with `SKILL_MANAGER_SKILL_ROOTS` and `SKILL_MANAGER_EXCLUDED_ROOTS`, using the platform path separator. Persistent exclusions live in the private `excluded-roots.txt` file under the data home, one path per line.
 
 ## CLI
 
-`skill-manager` supports repeatable `setup`, `init`, `scan`, `import --all`, `list`, `search`, `resolve`, `explain`, local hook `activity`, integrity-checked `get`, `validate`, static review, trust controls, Codex SDK execution, harness management, and portable GitHub sync. Add `--json` for machine-readable output.
+`skill-manager` supports repeatable `setup`, `init`, `scan`, `import --all`, `list`, `search`, `resolve`, `explain`, resolver evaluation with `eval`, harness-neutral skill-use evaluation with `eval-use`, local hook and tool-call traces with `activity`, approval-gated `memory`, integrity-checked `get`, `validate`, static review, trust controls, Codex SDK execution, harness management, local maintenance snapshots, and portable GitHub sync. Add `--json` for machine-readable output.
 
-`resolve "task" --json` returns at most five relevant runtime-trusted packages. Newly imported packages are runtime-untrusted and not sync-approved. Use `review report`, then explicitly approve a package or a reviewed hash-bound group with `review group <id> --trust` and, separately, `--sync`. `policy show <id>` displays the package's exact-hash permissions; `policy set <id> <instructionLoading|supportingResources|executableResources|privateGithubBackup> allow|deny` changes one permission. Instruction trust does not grant executable-resource or GitHub-backup approval. Use `prefer skill <id> --add` or `prefer pack <name> --add <trusted-id>...` to bias relevant results. Instruction trust does not execute imported scripts.
+Declared local package dependencies are solved through `skill-manager dependencies resolve <logical-id|content-id> [additional-root ...] --json`; regular runtime resolution uses the same bounded planner for dependency closure. Plans are read-only and never grant trust, selection, or install permission. See [dependency resolution and limits](docs/DEPENDENCY-RESOLUTION.md).
 
-Codex commands include `codex run`, `codex resume`, `codex doctor`, and an opt-in experimental `codex run --dynamic-tools`. `harness connect codex` adds a reversible managed block to `~/.codex/AGENTS.md`; this is an instruction-based gateway and selection is not guaranteed. The hook packs skills within its full rendered-context budget and logs local records without prompt text; inspect them with `activity [limit]`. `explain "task"` shows selected skills and reasons. `harness consolidate codex --dry-run` reports every proposed native skill disable. `--apply` is a separate explicit action and `harness restore codex` uses its local restoration manifest.
+Use `skill-manager eval resolver-eval.json --top 5` to measure resolver top-1, top-k, precision@k, and recall@k against a labeled set. Each case can name one expected skill or an array of relevant skills; use `null` when no skill should match:
 
-`install` accepts a local skill or skill directory, a Git repository URL, or a GitHub repository/tree URL. Install does not execute package scripts. `sync` defaults to a dry run; `sync --push` and `sync --pull` use the configured private repository (`SKILL_MANAGER_GITHUB_REPOSITORY`, default `millsydotdev/Skill-Manager`). Portable manifests omit source paths. Package files are staged only after hash verification and privacy checks.
+```json
+[
+  { "task": "Review a pull request for security and code quality", "expected": ["security-review", "code-review"] },
+  { "task": "Write a limerick about a lighthouse", "expected": null }
+]
+```
+
+Only currently runtime-trusted expected skills count toward the metrics. The report averages precision@k and recall@k across positive cases, lists unavailable expected names, marks cases with no available expected skills as `skipped-missing`, and reports false positives on `null` cases. This evaluates the local resolver; it does not measure whether a harness loads or follows the selected skill.
+
+Use `skill-manager activity tools 200` to export recent local tool traces, then `skill-manager eval-use skill-use-eval.json tool-traces.json` to check observed skill loads, supporting-resource reads, no-skill cases, and budget totals across harnesses. Tag one task run with `--case-id <id>` when using `codex run --dynamic-tools`, or set `SKILL_MANAGER_TRACE_CASE_ID=<id>` on the MCP server process used by another harness. Use a unique opaque case ID for each harness run. Traces store harness/tool names, skill IDs, relative resource paths, success, and budget totals; they do not store task text, queries, instructions, or resource contents. For in-process evaluation, adapt any harness to the shared `runSkillUseEvaluation` callback API; answers are checked in memory and are not stored. See [skill-use evaluation](docs/EVALUATION.md#observed-skill-use) for the case format.
+
+`resolver-eval.json` is a synthetic starter set, not a record of user prompts or a validated gold set. Review its expected labels and add privacy-reviewed examples from real tasks before using its scores to compare ranking changes.
+
+Run `skill-manager init` for first-time setup. It initializes the library for the current OS user, shared across that user's harnesses; this is not a system-wide or business library. It scans supported harness skill and plugin roots, imports valid packages, installs the Codex gateway, and connects the local stdio MCP server in detected supported harnesses. It also adds local prompt-context hooks for Claude Code and Gemini CLI when their user settings directories exist. The MCP tools include harness-authored skill creation and static review; restart an already-running harness after setup to refresh its tool list. Imported packages remain untrusted. Init links only an already trusted, hash-verified `skill-manager-personal` guide into supported native skill roots; it does not copy the full library. `skill-manager harness connect --all` repeats native linking, prompt-hook, and MCP setup safely. Both commands are safe to rerun. Use `skill-manager init --dry-run` to preview imports, native links, hooks, and MCP configuration changes. Add `--project [path]` to also add or refresh the managed Skill-Manager section in `AGENTS.md`; unrelated project instructions and MCP servers are preserved. Project memory is separately scoped to that project's path. Business/team libraries and shared business memory are not implemented. `skill-manager setup` remains an alias. In Melvu, invoke `/skill-manager-personal init` from the project session and [import the MCP server through its connectors hub](docs/PHASE6-HARNESSES.md#melvu-connector-setup). Initialization never grants runtime trust, executable-resource, sync, or GitHub-backup permissions.
+
+`resolve "task" --json` returns at most five relevant runtime-trusted packages. Create a named group from trusted IDs with `prefer pack <name> --add <trusted-id>...`, then use `resolve "task" --pack <name>` to prefer relevant members of that group. Skills can add optional `metadata.tags`, `metadata.stage` (`plan`, `investigate`, `implement`, `verify`), and `metadata.conflicts` in frontmatter; stages are delivered as workflow guidance and conflicts keep incompatible instructions apart. Newly imported packages are runtime-untrusted and not sync-approved. Use `review report`, then explicitly approve a package or a reviewed hash-bound group with `review group <id> --trust` and, separately, `--sync`. `policy show <id>` displays the package's exact-hash permissions; `policy set <id> <instructionLoading|supportingResources|executableResources|privateGithubBackup> allow|deny` changes one permission. Instruction trust does not grant executable-resource or GitHub-backup approval. Instruction trust does not execute imported scripts.
+
+Codex commands include `codex run`, `codex resume`, `codex doctor`, and an opt-in experimental `codex run --dynamic-tools`. `harness connect codex` adds a reversible managed block to `~/.codex/AGENTS.md`; this is an instruction-based gateway and selection is not guaranteed. The hook packs skills within its full rendered-context budget and logs local records without prompt text; inspect them with `activity [limit]`. `explain "task"` shows selected skills and reasons, and adds a remediation hint when no trusted skill is selected. `harness consolidate codex --dry-run` reports every proposed native skill disable. `--apply` is a separate explicit action and `harness restore codex` uses its local restoration manifest.
+
+`migrate in all --dry-run` inventories skills from every configured harness root; `migrate in all --apply` imports them into the local library without changing the source. Select a harness instead of `all` to narrow the import. To copy a trusted library skill back into a native skill directory, use `migrate out <codex|claude|gemini|opencode|antigravity|melvu|pi|cursor|goose> <skill-id> --dry-run`, then `--apply`. The user-level targets are `.agents/skills` (Codex, Gemini CLI, and Goose), `.claude/skills`, `.gemini/skills`, `.config/opencode/skills`, `.gemini/config/skills`, `.melvu/skills`, `.pi/agent/skills`, and `.cursor/skills`. The copy creates a rollback transaction; restore it with `migrate restore <transaction>`. Codex also supports `migrate codex --dry-run|--apply` to disable exact hash-matched trusted user copies after migration, and `migrate restore <transaction>` re-enables them.
+
+`skill-manager mcp serve` exposes the library over stdio MCP with bounded trusted search, resolution, instruction loading, permission-checked resource reads, harness-authored skill creation and static review, approved-memory search, and pending memory proposals. At task start, the harness can check `project_status`, preview project guidance with `project_register` (applying it requires `apply: true` and a user request), and start a `skill_session_start` receipt. Every managed read (`skill_load`, `skill_load_v1`, and `skill_read_resource`) requires its active `sessionId`; call `skill_session_status` before finishing to confirm every fetched package/resource has complete contiguous character coverage for its SHA-256. Receipts stay in server memory, contain no skill content, and are lost when the MCP process restarts; they verify transfer coverage, not understanding. `skill_load` remains a plain-text compatibility tool; new clients should use `skill_load_v1`, which returns a versioned JSON contract (`formatVersion: 1`) with the skill ID, name, instructions, and permitted relative resource paths. Large package and resource reads are paged with offsets and SHA-256 checksums; concatenate chunks in order through `complete` before applying a package. Use `skill_read_resource` separately for needed references. The harness AI can create a complete reusable text package with `skill_create`, including optional relative supporting files such as `references/checklist.md`; paths are validated and limited to 32 files and 100 KB total. The tool returns the package ID and hash without exposing its local storage path. `skill_review` returns static findings. New skills stay runtime-untrusted until explicitly approved locally. The harness AI compares at most 20 trusted metadata candidates by meaning, then loads selected IDs; no separate embedding or ranking model is used. Memory proposals remain invisible until approved locally. Use `skill-manager memory proposals`, then `memory approve <id>` or `memory reject <id>`; search, scope, and deletion commands are documented in [capability catalog details](docs/CAPABILITIES.md).
+
+The optional [OpenAI Agents SDK examples](docs/OPENAI-AGENTS-SDK.md) include a no-model MCP discovery check and a separate external host-side agent example; Skill-Manager itself does not run a model.
+
+Harnesses can call `skill_feedback` after the user explicitly gives a pass/fail outcome. It evaluates optional literal answer criteria in memory and stores only the case/run IDs, harness, outcome, and check counts. List or delete local records with `skill-manager feedback list` and `skill-manager feedback delete <id>`; local maintenance backups include this database.
+
+To let a harness find missing skills, explicitly approve personal sources with `skill-manager sources approve <directory-or-public-URL>`, then use MCP `source_search` and `source_install`. Search is restricted to registered sources and returns metadata without local paths; installation rechecks the selected content hash and leaves the skill runtime-untrusted. Revoke an entry with `skill-manager sources revoke <source-id>`. See [approved source discovery](docs/SOURCE-DISCOVERY.md).
+
+The typed capability catalog tracks MCP definitions, tools, prompt and shell commands, plugins, hooks, and legacy agent records. Agent and subagent import and wiring are disabled so Skill-Manager cannot enable delegation. Use `capability import`, `capability trust`, and `capability approve-activation` before `capability wire <id> <harness>`. `capability approve-sync <id>` separately permits a verified capability package in private library sync without granting runtime trust. Plugin discovery, status, installation, supported enable/disable actions, and rollback are available through `plugin`; support depends on the harness. The MCP server also exposes read-only harness, project, capability, and skill-use status, plus explicit project registration and per-session skill transfer receipts. See [capability catalog details](docs/CAPABILITIES.md).
+
+`install` accepts local directories, Git URLs, GitHub/GitLab repository or skill-tree URLs, HTTPS `.zip`/`.tar`/`.tar.gz` archives, and exact-version npm packages such as `npm:@scope/name@1.2.3`. Use `install <source> --dry-run` to inspect package names and hashes before importing. Archive extraction rejects links, traversal paths, oversized entries, and unsupported formats; npm tarballs must match the registry's SHA-512 integrity value. Imported files are read as data; package scripts are never run. Every new package remains runtime-untrusted. Register recurring acquisition locations with `sources add`, inspect and relocate them with `sources show|relocate`, and refresh their bounded metadata with `sources refresh`. Use `packages update <logical-id> --source <source-id> --candidate <content-id> --dry-run`, then apply with its exact plan ID to import one candidate without activation or trust transfer. The legacy `updates <source> --apply` remains bulk for compatibility. `eval <cases.json> --top 5` measures resolver hits against owner-labeled cases without sending task text to a model. See [source management](docs/SOURCE-MANAGEMENT.md), [package updates](docs/PACKAGE-UPDATES.md), [resolver evaluation and update recommendations](docs/EVALUATION.md), and [live source acquisition verification](docs/SOURCE-VERIFICATION.md).
+
+`maintenance run` validates package hashes, creates a local snapshot when the data changed, and rebuilds the search index only when package validation succeeds. Use `maintenance backups` to list snapshots and `maintenance verify <id>` to verify one. In-place `maintenance restore <id>` is disabled until recovery can safely cover package files, registry, memory, and sidecars. Local snapshots include trust state and scoped memory, remain unencrypted under the private data home, and do not change external harness settings. See [local maintenance and recovery](docs/MAINTENANCE.md).
+
+To package authored instructions, use `skill-manager create <name> --description <text> --instructions <markdown-file> [--output <directory>]`. It writes a local `SKILL.md` and imports the package as runtime-untrusted; review and explicitly approve its content hash before use.
+
+`sync` defaults to a dry run; `sync --push` and `sync --pull` use the configured private repository (`SKILL_MANAGER_GITHUB_REPOSITORY`, default `millsydotdev/Skill-Manager`). Portable manifests omit source paths. Package files are staged only after hash verification and privacy checks.
+
+See [core and adapter boundaries](docs/CORE-AND-ADAPTERS.md), the [CLI contract](docs/CLI-CONTRACT.md), and [Phase 6D.1 evidence](docs/PHASE-6D.1.md).
 
 ## Development
 
 ```sh
 npm test
+npm run benchmark
 ```
 
-See [ARCHITECTURE.md](ARCHITECTURE.md), [docs/PHASE-2.md](docs/PHASE-2.md), [docs/PHASE-5.md](docs/PHASE-5.md), [docs/RESOLVER.md](docs/RESOLVER.md), [docs/TRUST-REVIEW.md](docs/TRUST-REVIEW.md), [docs/CONSOLIDATION.md](docs/CONSOLIDATION.md), [docs/HARNESS-COMPATIBILITY.md](docs/HARNESS-COMPATIBILITY.md), and [docs/PROGRESS.md](docs/PROGRESS.md).
+`npm run benchmark` creates and removes a synthetic SQLite catalogue under the system temporary directory; see [the measurements and limits](docs/CATALOGUE-BENCHMARK.md).
+
+See the [install and workflow rating](docs/INSTALL-AND-FLOW-RATING.md), [project roadmap](ROADMAP.md), [architecture](ARCHITECTURE.md), [dependency resolution](docs/DEPENDENCY-RESOLUTION.md), [Phase 6C.3.1 acceptance](docs/PHASE-6C.3.1.md), [Phase 2](docs/PHASE-2.md), [Phase 5](docs/PHASE-5.md), [harness plan](docs/PHASE6-HARNESSES.md), [resolver](docs/RESOLVER.md), [trust review](docs/TRUST-REVIEW.md), [consolidation](docs/CONSOLIDATION.md), [harness compatibility](docs/HARNESS-COMPATIBILITY.md), [maintenance](docs/MAINTENANCE.md), and [progress](docs/PROGRESS.md).
+# Current project status
+
+Phase 6C.2B.1 adds serialized source state, durable exact-candidate plans, npm catalogue lookup, and staged candidate comparison; full acceptance remains partial pending additional concurrency, interruption, and reporting tests. See [Phase 6C.2B.1 status and evidence](docs/PHASE-6C.2B.1.md). Phase 6B.2 package recovery remains journaled and in-place backup restore remains disabled; `maintenance stages` reports suspected abandoned stages without deleting them. Local package reads have explicit limits; MCP defaults to a read-only runtime allowlist, with management tools available through `skill-manager mcp serve --admin`. Scan/import reports stay under the private data home unless disabled or redirected. Configure `SKILL_MANAGER_GITHUB_REPOSITORY` before using sync.

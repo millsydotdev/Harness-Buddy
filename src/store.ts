@@ -1,7 +1,248 @@
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join } from 'node:path';
-import type { Registry, SkillPermissions, SkillRecord, TrustPolicy } from './types.js';
+import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import type { CapabilityKind, Registry, SkillPermissions, SkillRecord, TrustPolicy } from './types.js';
+import { normalizeRegistry, logicalPackageId, canonicalSource, validPackageProvenance, normalizeSemVer } from './packages.js';
+import { runtimeEligibility, validPackageLifecycle } from './lifecycle-state.js';
+
+const capabilityKinds: CapabilityKind[] = ['tool', 'mcp', 'prompt-command', 'shell-command', 'agent', 'subagent', 'plugin', 'hook'];
+const registrySnapshots = new WeakMap<Registry, { home: string; revision: string | null }>();
+const transactionFile = (home: string): string => join(home, 'registry-transaction.json');
+const publishingHomes = new Set<string>();
+export type PackageOperation = { kind: 'add'; staged: string; target: string } | { kind: 'replace'; staged: string; target: string; rollback: string } | { kind: 'remove'; target: string; rollback: string };
+
+function transactionFault(point: string): void {
+  if (process.env.SKILL_MANAGER_TESTING !== '1') return;
+  if (process.env.SKILL_MANAGER_TEST_PAUSE_AT === point) {
+    const delay = Number(process.env.SKILL_MANAGER_TEST_DELAY_MS ?? 0);
+    if (Number.isSafeInteger(delay) && delay > 0 && delay <= 5_000) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+  }
+  if (process.env.SKILL_MANAGER_TEST_FAULT !== point) return;
+  if (process.env.SKILL_MANAGER_TEST_FAULT_MODE === 'kill') process.kill(process.pid, 'SIGKILL');
+  throw new Error(`Injected transaction fault at ${point}.`);
+}
+
+function operationPath(home: string, id: string, path: string, root: 'transactions' | 'library'): string {
+  const parts = path.split('/');
+  const valid = !path.includes('\\') && parts.every(part => !!part && part !== '.' && part !== '..') && path.length <= 2048 && parts[0] === root && (root !== 'transactions' || (parts[1] === id && parts.length >= 4)) && (root !== 'library' || parts.length === (parts[1] === 'capabilities' ? 4 : 3));
+  if (!valid) throw new Error('Invalid package transaction path.');
+  if (root === 'library') {
+    const packageId = parts[parts[1] === 'capabilities' ? 2 : 1]!;
+    const name = parts.at(-1)!;
+    if (!/^[a-z0-9-]+--[a-f0-9]{16}$/.test(packageId) || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)) throw new Error('Invalid package transaction target identity.');
+  }
+  const absolute = join(home, ...parts);
+  if (relative(home, absolute).startsWith(`..${sep}`)) throw new Error('Package transaction path escapes the private data home.');
+  return absolute;
+}
+
+function movePath(source: string, destination: string): void {
+  mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
+  renameSync(source, destination);
+  syncDirectory(dirname(source));
+  syncDirectory(dirname(destination));
+}
+
+function validateParents(home: string, path: string): void {
+  let current = home;
+  for (const part of relative(home, path).split(sep).slice(0, -1)) {
+    current = join(current, part);
+    try { if (lstatSync(current).isSymbolicLink()) throw new Error('Package transaction path crosses a symbolic link.'); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; else break; }
+  }
+}
+
+function validateOperations(home: string, id: string, operations: PackageOperation[]): void {
+  if (!Array.isArray(operations) || operations.length > 20_000) throw new Error('Invalid package transaction operation list.');
+  const targets = new Set<string>();
+  const ownedPaths = new Set<string>();
+  const treeBudget = { entries: 0 };
+  for (const operation of operations) {
+    if (!operation || !['add', 'replace', 'remove'].includes(operation.kind)) throw new Error('Invalid package transaction operation.');
+    const target = operationPath(home, id, operation.target, 'library');
+    if (targets.has(operation.target)) throw new Error('Package transaction contains duplicate targets.');
+    targets.add(operation.target);
+    if ('staged' in operation) {
+      operationPath(home, id, operation.staged, 'transactions');
+      if (operation.staged.split('/')[2] === 'rollback' || operation.kind === 'replace' && operation.staged.split('/')[2] !== 'staged' || ownedPaths.has(operation.staged)) throw new Error('Invalid or duplicate package staging path.');
+      ownedPaths.add(operation.staged);
+    }
+    if ('rollback' in operation) {
+      operationPath(home, id, operation.rollback, 'transactions');
+      if (operation.rollback.split('/')[2] !== 'rollback' || ownedPaths.has(operation.rollback)) throw new Error('Invalid or duplicate package rollback path.');
+      ownedPaths.add(operation.rollback);
+    }
+    if (operation.kind === 'add' && (!('staged' in operation) || 'rollback' in operation) || operation.kind === 'replace' && (!('staged' in operation) || !('rollback' in operation)) || operation.kind === 'remove' && ('staged' in operation || !('rollback' in operation))) throw new Error('Package transaction operation has invalid paths.');
+    const paths = [target, ...('staged' in operation ? [operationPath(home, id, operation.staged, 'transactions')] : []), ...('rollback' in operation ? [operationPath(home, id, operation.rollback, 'transactions')] : [])];
+    for (const path of paths) validateParents(home, path);
+    for (const path of paths) {
+      if (existsSync(path)) {
+        const stat = lstatSync(path);
+        if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Package transaction path is not a real directory.');
+        syncTree(path, treeBudget);
+      }
+    }
+  }
+}
+
+function packageRecord(registry: Registry, target: string): SkillRecord | Registry['capabilities'][number] | undefined {
+  const parts = target.split('/');
+  const capability = parts[1] === 'capabilities';
+  const id = parts[capability ? 2 : 1];
+  const name = parts[capability ? 3 : 2];
+  return (capability ? registry.capabilities : registry.skills).find(record => record.id === id && record.name === name);
+}
+
+function validatePackageTree(path: string, record: SkillRecord | Registry['capabilities'][number]): void {
+  for (const file of record.files) {
+    if (!file || typeof file.path !== 'string' || file.path.includes('\\') || file.path.startsWith('/') || file.path.split('/').some(part => !part || part === '.' || part === '..') || !/^[a-f0-9]{64}$/.test(file.sha256) || !Number.isSafeInteger(file.size) || file.size < 0 || (file.mode !== undefined && ![0, 1].includes(file.mode))) throw new Error(`Invalid package file metadata in transaction: ${record.id}`);
+  }
+  const files = new Map<string, Buffer>();
+  const visit = (directory: string): void => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const target = join(directory, entry.name);
+      if (entry.isSymbolicLink()) throw new Error('Package transaction tree contains a symbolic link.');
+      if (entry.isDirectory()) visit(target);
+      else if (entry.isFile()) files.set(relative(path, target).split(sep).join('/'), readFileSync(target));
+      else throw new Error('Package transaction tree contains a special file.');
+    }
+  };
+  visit(path);
+  if (files.size !== record.files.length) throw new Error(`Package transaction content does not match registry metadata: ${record.id}`);
+  for (const file of record.files) {
+    const bytes = files.get(file.path);
+    if (!bytes || bytes.byteLength !== file.size || createHash('sha256').update(bytes).digest('hex') !== file.sha256) throw new Error(`Package transaction file failed registry verification: ${record.id}/${file.path}`);
+    if (file.mode !== undefined && Number((statSync(join(path, ...file.path.split('/'))).mode & 0o111) !== 0) !== file.mode) throw new Error(`Package transaction mode failed registry verification: ${record.id}/${file.path}`);
+  }
+  const digest = createHash('sha256').update([...record.files].sort((a, b) => a.path.localeCompare(b.path)).map(file => 'packageFormatVersion' in record && record.packageFormatVersion === 2
+    ? `${file.path}\0${file.sha256}\0${file.size}\0${file.mode}\0${file.classification}`
+    : `${file.path}\0${file.sha256}\0${file.size}`).join('\n')).digest('hex');
+  if (digest !== record.sha256) throw new Error(`Package transaction tree hash does not match registry metadata: ${record.id}`);
+}
+
+function validateOperationContents(home: string, id: string, operations: PackageOperation[], beforeText: string | null, afterText: string, finalized = false): void {
+  const before = beforeText === null ? undefined : JSON.parse(beforeText) as Registry;
+  const after = JSON.parse(afterText) as Registry;
+  for (const operation of operations) {
+    const target = operationPath(home, id, operation.target, 'library');
+    const original = before ? packageRecord(before, operation.target) : undefined;
+    const next = packageRecord(after, operation.target);
+    const staged = 'staged' in operation ? operationPath(home, id, operation.staged, 'transactions') : undefined;
+    const rollback = 'rollback' in operation ? operationPath(home, id, operation.rollback, 'transactions') : undefined;
+    if (operation.kind === 'add') {
+      if (original || !next) throw new Error(`Package addition does not match registry snapshots: ${operation.target}`);
+      const content = staged && existsSync(staged) ? staged : target;
+      if (!existsSync(content)) throw new Error(`Package addition has no verified tree: ${operation.target}`);
+      validatePackageTree(content, next);
+    } else if (operation.kind === 'replace') {
+      if (!original || !next || original.sha256 !== next.sha256 || original.id !== next.id) throw new Error(`Package replacement changes immutable identity: ${operation.target}`);
+      const content = staged && existsSync(staged) ? staged : target;
+      if (!existsSync(content)) throw new Error(`Package replacement has no verified replacement tree: ${operation.target}`);
+      validatePackageTree(content, next);
+    } else {
+      if (!original || next) throw new Error(`Package removal does not match registry snapshots: ${operation.target}`);
+      if (finalized && !existsSync(target)) continue;
+      const content = target && existsSync(target) ? target : rollback;
+      if (!content || !existsSync(content)) throw new Error(`Package removal has no verifiable original tree: ${operation.target}`);
+      validatePackageTree(content, original);
+    }
+  }
+}
+
+function reconcileOperations(home: string, operations: PackageOperation[], commit: boolean): void {
+  for (const operation of operations) {
+    const target = operationPath(home, 'transaction-placeholder', operation.target, 'library');
+    const staged = 'staged' in operation ? operationPath(home, operation.staged.split('/')[1]!, operation.staged, 'transactions') : undefined;
+    const rollback = 'rollback' in operation ? operationPath(home, operation.rollback.split('/')[1]!, operation.rollback, 'transactions') : undefined;
+    if (operation.kind === 'add') {
+      if (commit) {
+        if (staged && existsSync(staged) && !existsSync(target)) { movePath(staged, target); transactionFault('after-package-published'); }
+        if (!existsSync(target) || (staged && existsSync(staged))) throw new Error('Cannot safely complete package addition; transaction paths conflict.');
+      } else if (staged && !existsSync(staged) && existsSync(target)) movePath(target, staged);
+      else if (staged && existsSync(staged) && existsSync(target)) throw new Error('Cannot safely roll back package addition; target is occupied.');
+      else if (staged && !existsSync(staged) && !existsSync(target)) throw new Error('Cannot safely roll back package addition; both staged and target trees are missing.');
+    } else if (operation.kind === 'replace') {
+      if (!staged || !rollback) throw new Error('Invalid package replacement operation.');
+      if (commit) {
+        if (existsSync(staged) && existsSync(target) && !existsSync(rollback)) { movePath(target, rollback); transactionFault('after-original-moved'); }
+        if (existsSync(staged) && !existsSync(target)) { movePath(staged, target); transactionFault('after-package-published'); }
+        if (!existsSync(target) || existsSync(staged)) throw new Error('Cannot safely complete package replacement; transaction paths conflict.');
+      } else {
+        if (existsSync(rollback) && existsSync(target) && !existsSync(staged)) movePath(target, staged);
+        if (existsSync(rollback) && !existsSync(target)) movePath(rollback, target);
+        if (!existsSync(target) || (!existsSync(rollback) && !existsSync(staged))) throw new Error('Cannot safely roll back package replacement; original tree is missing.');
+      }
+    } else {
+      if (!rollback) throw new Error('Invalid package removal operation.');
+      if (commit) {
+        if (existsSync(target) && !existsSync(rollback)) { movePath(target, rollback); transactionFault('after-original-moved'); }
+        if (existsSync(target) || !existsSync(rollback)) throw new Error('Cannot safely complete package removal; transaction paths conflict.');
+      } else {
+        if (existsSync(rollback) && !existsSync(target)) movePath(rollback, target);
+        if (!existsSync(target)) throw new Error('Cannot safely roll back package removal; original tree is missing.');
+      }
+    }
+  }
+}
+
+function syncFile(path: string): void { const fd = openSync(path, 'r+'); try { fsyncSync(fd); } finally { closeSync(fd); } }
+function syncDirectory(path: string): void { try { const fd = openSync(path, 'r'); try { fsyncSync(fd); } finally { closeSync(fd); } } catch { /* Directory fsync is not supported on every platform. */ } }
+function syncAncestors(path: string, stop: string): void { let current = path; while (current === stop || !relative(stop, current).startsWith(`..${sep}`)) { syncDirectory(current); if (current === stop) break; current = dirname(current); } }
+function syncTree(path: string, budget = { entries: 0 }): void {
+  const stat = lstatSync(path);
+  if (stat.isSymbolicLink()) throw new Error('Staged package contains a symbolic link.');
+  if (stat.isDirectory()) {
+    if (++budget.entries > 50_000) throw new Error('Staged package transaction exceeds its directory-entry limit.');
+    for (const name of readdirSync(path)) syncTree(join(path, name), budget);
+    syncDirectory(path);
+  } else if (stat.isFile()) { if (++budget.entries > 50_000) throw new Error('Staged package transaction exceeds its directory-entry limit.'); syncFile(path); }
+  else throw new Error('Staged package transaction contains a special file.');
+}
+
+function recoverRegistryTransaction(home: string): void {
+  if (publishingHomes.has(home)) return;
+  const journal = transactionFile(home);
+  if (!existsSync(journal)) return;
+  const lock = new DatabaseSync(join(home, 'registry-lock.sqlite'));
+  let committed = false;
+  try {
+    lock.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE;');
+    if (!existsSync(journal)) { lock.exec('COMMIT;'); committed = true; return; }
+    if (statSync(journal).size > 34 * 1024 * 1024) throw new Error('Registry transaction journal exceeds its 34 MiB limit.');
+    const entry = JSON.parse(readFileSync(journal, 'utf8')) as { id: string; expectedRevision?: string | null; before: string | null; after: string; state?: 'prepared' | 'committing' | 'reconciled'; operations?: PackageOperation[]; moves?: { staged: string; target: string }[] };
+    if (!entry || !/^transaction-[a-f0-9-]{36}$/.test(entry.id) || typeof entry.after !== 'string' || (entry.before !== null && typeof entry.before !== 'string') || Buffer.byteLength(entry.after) > 16 * 1024 * 1024 || (entry.before !== null && Buffer.byteLength(entry.before) > 16 * 1024 * 1024) || (entry.expectedRevision !== undefined && entry.expectedRevision !== null && (typeof entry.expectedRevision !== 'string' || entry.expectedRevision.length > 256)) || (entry.state !== undefined && !['prepared', 'committing', 'reconciled'].includes(entry.state)) || !Array.isArray(entry.operations ?? entry.moves ?? []) || (entry.operations ?? entry.moves ?? []).length > 20_000) throw new Error('Invalid registry transaction journal.');
+    const operations: PackageOperation[] = entry.operations ?? (entry.moves ?? []).map(move => ({ kind: 'add' as const, staged: move.staged, target: move.target }));
+    validateOperations(home, entry.id, operations);
+    const target = join(home, 'registry.json');
+    const current = existsSync(target) ? readFileSync(target, 'utf8') : null;
+    if (current !== entry.after && current !== entry.before) throw new Error('Registry transaction encountered an unrelated registry revision; recovery stopped.');
+    validateOperationContents(home, entry.id, operations, entry.before, entry.after, entry.state === 'reconciled');
+    transactionFault('during-restart-recovery');
+    const commitDecision = entry.state ? entry.state !== 'prepared' : current === entry.after;
+    const selected = commitDecision ? entry.after : entry.before;
+    if (entry.state === 'reconciled') {
+      for (const operation of operations) {
+        const targetPath = operationPath(home, entry.id, operation.target, 'library');
+        if ((operation.kind === 'remove') === existsSync(targetPath)) throw new Error('Reconciled package transaction does not match its recorded outcome.');
+      }
+    } else if (entry.state !== 'prepared') reconcileOperations(home, operations, commitDecision);
+    const temporary = `${target}.${process.pid}.${randomUUID()}.recovery.tmp`;
+    if (selected === null) rmSync(target, { force: true });
+    else if (current !== selected) { writeFileSync(temporary, selected, { mode: 0o600, flag: 'wx' }); syncFile(temporary); renameSync(temporary, target); syncDirectory(home); }
+    if (selected !== null) {
+      publishingHomes.add(home);
+      transactionFault('before-index-reconciliation');
+      try { rebuildIndex(home); } finally { publishingHomes.delete(home); }
+    }
+    transactionFault('before-transaction-cleanup');
+    rmSync(join(home, 'transactions', entry.id), { recursive: true, force: true });
+    syncDirectory(join(home, 'transactions'));
+    rmSync(journal, { force: true });
+    syncDirectory(home);
+    lock.exec('COMMIT;'); committed = true;
+  } finally { if (!committed) { try { lock.exec('ROLLBACK;'); } catch { /* Preserve recovery failure. */ } } lock.close(); }
+}
 
 function validTrustPreferences(policy: TrustPolicy): boolean {
   const validId = (id: unknown): boolean => typeof id === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id);
@@ -11,20 +252,62 @@ function validTrustPreferences(policy: TrustPolicy): boolean {
 
 export const dataHome = (): string => process.env.SKILL_MANAGER_HOME ?? join(process.env.HOME ?? '.', '.local', 'share', 'skill-manager');
 
+export function estimateTokens(text: string): number {
+  // shortcut: UTF-8/code-point ratio is approximate, use a host tokenizer if one is later made available locally.
+  let unicode = 0;
+  let codePoints = 0;
+  for (const character of text) {
+    codePoints++;
+    if (character.codePointAt(0)! > 0x7f) unicode++;
+  }
+  const ascii = codePoints - unicode;
+  return Math.ceil(Math.max(Buffer.byteLength(text, 'utf8') / 4, unicode + ascii / 4));
+}
+
 export function readRegistry(home = dataHome()): Registry {
+  const registryPath = join(home, 'registry.json');
+  const unsupportedSchema = (): Error => new Error('Unsupported skill registry version. Run `skill-manager compatibility --json` and upgrade Skill-Manager before accessing this registry; stored data was not changed.');
+  const assertVersion = (serialized: string | null | undefined): void => {
+    if (serialized == null) return;
+    try {
+      const value = JSON.parse(serialized) as { version?: unknown };
+      if (Number.isSafeInteger(value?.version) && ![1, 2, 3, 4].includes(value.version as number)) throw unsupportedSchema();
+    } catch (error) { if (error instanceof Error && /Unsupported skill registry version/.test(error.message)) throw error; }
+  };
   try {
-    const value: unknown = JSON.parse(readFileSync(join(home, 'registry.json'), 'utf8'));
+    const stat = statSync(registryPath);
+    if (stat.size <= 16 * 1024 * 1024) assertVersion(readFileSync(registryPath, 'utf8'));
+  } catch (error) {
+    if (error instanceof Error && /Unsupported skill registry version/.test(error.message)) throw error;
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { /* Let the normal validation/recovery path report corruption or oversize data. */ }
+  }
+  try {
+    const journal = readFileSync(transactionFile(home), 'utf8');
+    if (Buffer.byteLength(journal) <= 34 * 1024 * 1024) {
+      const entry = JSON.parse(journal) as { before?: unknown; after?: unknown };
+      if (typeof entry.before === 'string') assertVersion(entry.before);
+      if (typeof entry.after === 'string') assertVersion(entry.after);
+    }
+  } catch (error) {
+    if (error instanceof Error && /Unsupported skill registry version/.test(error.message)) throw error;
+  }
+  recoverRegistryTransaction(home);
+  const revisionBefore = currentRegistryRevision(home);
+  try {
+    if (statSync(registryPath).size > 16 * 1024 * 1024) throw new Error('Skill registry exceeds its 16 MiB limit.');
+    const value: unknown = JSON.parse(readFileSync(registryPath, 'utf8'));
+    if (currentRegistryRevision(home) !== revisionBefore) throw new Error('Registry changed while it was being read; retry the operation.');
     if (typeof value === 'object' && value !== null && 'version' in value && 'skills' in value && Array.isArray(value.skills)) {
       const version = value.version;
-      if (version !== 1 && version !== 2) throw new Error('Unsupported skill registry version.');
-      const migrated = version === 1 ? { version: 2, skills: value.skills.map((skill: Record<string, unknown>) => ({ ...skill, runtimeTrust: 'untrusted', ...(skill.reviewRequired === false ? { syncApprovalHash: skill.sha256 } : {}) })) } : value;
-      const registry = migrated as Registry;
+      const registry = normalizeRegistry(value as Record<string, unknown>);
+      if (!Array.isArray(registry.capabilities)) throw new Error('Invalid capability registry.');
       if (registry.trustPolicy !== undefined) {
         const policy = registry.trustPolicy;
         if (policy.version !== 1 || !policy.skills || typeof policy.skills !== 'object' || Array.isArray(policy.skills)) throw new Error('Invalid local trust policy.');
         for (const [id, entry] of Object.entries(policy.skills)) if (!/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id) || !/^[a-f0-9]{64}$/.test(entry?.sha256 ?? '') || ['instructionLoading', 'supportingResources', 'executableResources', 'privateGithubBackup'].some(key => typeof (entry?.permissions as unknown as Record<string, unknown> | undefined)?.[key] !== 'boolean')) throw new Error('Invalid local trust policy entry.');
         if (!validTrustPreferences(policy)) throw new Error('Invalid local trust preferences.');
       }
+      if (!validPackageLifecycle(registry.packageLifecycle, registry)) throw new Error('Invalid package lifecycle registry.');
       const ids = new Set<string>();
       for (const skill of registry.skills) {
         if (typeof skill.name !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(skill.name) || typeof skill.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(skill.sha256) || skill.id !== `${skill.name}--${skill.sha256.slice(0, 16)}` || typeof skill.description !== 'string' || !skill.description.trim() || skill.description.length > 1024 || !Array.isArray(skill.files) || !Array.isArray(skill.sources) || !Array.isArray(skill.reviewReasons) || skill.reviewReasons.some(reason => typeof reason !== 'string') || typeof skill.reviewRequired !== 'boolean' || !['untrusted', 'trusted', 'quarantined'].includes(skill.runtimeTrust) || (skill.trustHash !== undefined && !/^[a-f0-9]{64}$/.test(skill.trustHash)) || (skill.syncApprovalHash !== undefined && !/^[a-f0-9]{64}$/.test(skill.syncApprovalHash)) || ids.has(skill.id)) throw new Error('Invalid skill registry record.');
@@ -32,27 +315,247 @@ export function readRegistry(home = dataHome()): Registry {
         const paths = new Set<string>();
         for (const file of skill.files) {
           if (typeof file.path !== 'string' || isAbsolute(file.path) || file.path.includes('\\') || file.path.split('/').some(part => !part || part === '.' || part === '..') || typeof file.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(file.sha256) || !Number.isSafeInteger(file.size) || file.size < 0 || paths.has(file.path)) throw new Error('Unsafe or duplicate skill file path or metadata in registry.');
+          if ((file.mode !== undefined && ![0, 1].includes(file.mode)) || (file.classification !== undefined && !['instructions', 'documentation', 'text-reference', 'template', 'binary', 'executable', 'unknown'].includes(file.classification))) throw new Error('Invalid hash-bound skill file classification.');
           paths.add(file.path);
         }
+        if (skill.packageFormatVersion !== undefined && (skill.packageFormatVersion !== 2 || skill.files.some(file => file.mode === undefined || file.classification === undefined))) throw new Error('Invalid skill package format metadata.');
         if (!skill.files.some(file => file.path === 'SKILL.md')) throw new Error('Registry record has no SKILL.md package file.');
         for (const source of skill.sources) if (typeof source.path !== 'string' || typeof source.harness !== 'string' || typeof source.firstSeen !== 'string' || (source.rootPath !== undefined && (typeof source.rootPath !== 'string' || !isAbsolute(source.rootPath)))) throw new Error('Invalid skill provenance record.');
       }
-      if (version === 1) writeRegistry(registry, home);
+      for (const capability of registry.capabilities) {
+        if (!capabilityKinds.includes(capability.kind) || typeof capability.name !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(capability.name) || typeof capability.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(capability.sha256) || capability.id !== `${capability.kind}--${capability.name}--${capability.sha256.slice(0, 16)}` || typeof capability.description !== 'string' || !capability.description.trim() || capability.description.length > 1024 || !Array.isArray(capability.files) || !Array.isArray(capability.sources) || !Array.isArray(capability.reviewReasons) || capability.reviewReasons.some(reason => typeof reason !== 'string') || typeof capability.reviewRequired !== 'boolean' || !['untrusted', 'trusted', 'quarantined'].includes(capability.runtimeTrust) || [capability.trustHash, capability.activationHash, capability.syncApprovalHash].some(hash => hash !== undefined && !/^[a-f0-9]{64}$/.test(hash))) throw new Error('Invalid capability registry record.');
+        const paths = new Set<string>();
+        for (const file of capability.files) {
+          if (typeof file.path !== 'string' || isAbsolute(file.path) || file.path.includes('\\') || file.path.split('/').some(part => !part || part === '.' || part === '..') || typeof file.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(file.sha256) || !Number.isSafeInteger(file.size) || file.size < 0 || paths.has(file.path)) throw new Error('Unsafe or duplicate capability file path or metadata in registry.');
+          paths.add(file.path);
+        }
+        if (!capability.files.length || !capability.sources.every(source => typeof source.path === 'string' && typeof source.harness === 'string' && typeof source.firstSeen === 'string')) throw new Error('Invalid capability package files or provenance.');
+      }
+      const packageVersions = new Set<string>();
+      for (const item of registry.packageVersions) {
+        const skill = registry.skills.find(record => record.id === item.contentId);
+        const key = `${item.logicalId}\0${item.version ?? item.contentId}`;
+        if (!skill || item.contentHash !== skill.sha256 || item.name !== skill.name || typeof item.publisherDeclared !== 'boolean' || canonicalSource(item.namespace) !== item.namespace || item.logicalId !== logicalPackageId(item.namespace, item.name) || (item.version !== null && normalizeSemVer(item.version) !== item.version) || !Array.isArray(item.provenance) || !item.provenance.length || item.provenance.some(source => !validPackageProvenance(source, item.contentHash))) throw new Error('Invalid immutable package version record.');
+        if (packageVersions.has(key)) throw new Error('Conflicting immutable package version records.');
+        packageVersions.add(key);
+      }
+      if (registry.skills.some(skill => !registry.packageVersions.some(item => item.contentId === skill.id && item.contentHash === skill.sha256))) throw new Error('Registry skill is missing immutable package version metadata.');
+      if (version !== 4) writeRegistry(registry, home, revisionBefore);
+      else registrySnapshots.set(registry, { home, revision: revisionBefore });
       return registry;
     }
     throw new Error('Invalid skill registry format.');
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
-  return { version: 2, skills: [] };
+  const empty: Registry = { version: 4, skills: [], capabilities: [], packageVersions: [] };
+  registrySnapshots.set(empty, { home, revision: revisionBefore });
+  return empty;
 }
 
-export function writeRegistry(registry: Registry, home = dataHome()): void {
+export function transactionDiagnostics(home = dataHome()): { pendingRecovery: boolean; suspectedOrphanStages: { id: string; modifiedAt: string }[]; truncated: boolean } {
+  const pendingRecovery = existsSync(transactionFile(home));
+  if (pendingRecovery) return { pendingRecovery: true, suspectedOrphanStages: [], truncated: false };
+  const root = join(home, 'transactions');
+  if (!existsSync(root)) return { pendingRecovery: false, suspectedOrphanStages: [], truncated: false };
+  const directory = opendirSync(root);
+  const suspects: { id: string; modifiedAt: string }[] = [];
+  let truncated = false;
+  try {
+    for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
+      if (suspects.length === 256) { truncated = true; break; }
+      if (entry.isDirectory() && /^transaction-[a-f0-9-]{36}$/.test(entry.name)) suspects.push({ id: entry.name, modifiedAt: statSync(join(root, entry.name)).mtime.toISOString() });
+    }
+  } finally { directory.closeSync(); }
+  return { pendingRecovery: false, suspectedOrphanStages: suspects, truncated };
+}
+
+export function writeRegistry(registry: Registry, home = dataHome(), expectedRevision?: string | null, packageTransaction?: { id: string; moves?: { staged: string; target: string }[]; operations?: PackageOperation[] }): void {
+  if (registry.version !== 4 || !Array.isArray(registry.packageVersions)) throw new Error('Registry writes require the current versioned package schema.');
+  if (!validPackageLifecycle(registry.packageLifecycle, registry)) throw new Error('Invalid package lifecycle registry.');
+  const packageVersionKeys = new Set<string>();
+  for (const item of registry.packageVersions) {
+    const skill = registry.skills.find(record => record.id === item.contentId);
+    const key = `${item.logicalId}\0${item.version ?? item.contentId}`;
+    if (!skill || item.contentHash !== skill.sha256 || item.name !== skill.name || typeof item.publisherDeclared !== 'boolean' || canonicalSource(item.namespace) !== item.namespace || item.logicalId !== logicalPackageId(item.namespace, item.name) || (item.version !== null && normalizeSemVer(item.version) !== item.version) || !Array.isArray(item.provenance) || !item.provenance.length || item.provenance.some(source => !validPackageProvenance(source, item.contentHash))) throw new Error('Invalid immutable package version record.');
+    if (packageVersionKeys.has(key)) throw new Error('Conflicting immutable package version records.');
+    packageVersionKeys.add(key);
+  }
+  if (registry.skills.some(skill => !registry.packageVersions.some(item => item.contentId === skill.id && item.contentHash === skill.sha256))) throw new Error('Registry skill is missing immutable package version metadata.');
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const target = join(home, 'registry.json');
-  const temporary = `${target}.tmp`;
-  writeFileSync(temporary, `${JSON.stringify(registry, null, 2)}\n`, { mode: 0o600 });
-  renameSync(temporary, target);
+  const expected = expectedRevision === undefined
+    ? registrySnapshots.get(registry)?.home === home ? registrySnapshots.get(registry)!.revision : null
+    : expectedRevision;
+  const lock = new DatabaseSync(join(home, 'registry-lock.sqlite'));
+  let transaction = false;
+  const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
+  const journal = transactionFile(home);
+  try {
+    lock.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE;');
+    transaction = true;
+    if (existsSync(journal)) throw new Error('A registry transaction is pending recovery; no new transaction may overwrite its journal.');
+    if (currentRegistryRevision(home) !== expected) throw new Error('Registry changed during this operation; retry against the latest revision.');
+    const before = existsSync(target) ? readFileSync(target, 'utf8') : null;
+    const after = `${JSON.stringify(registry, null, 2)}\n`;
+    if (Buffer.byteLength(after) > 16 * 1024 * 1024) throw new Error('Registry exceeds its 16 MiB transaction limit.');
+    const transactionId = packageTransaction?.id ?? `transaction-${randomUUID()}`;
+    const operations: PackageOperation[] = packageTransaction?.operations ?? (packageTransaction?.moves ?? []).map(move => ({ kind: 'add', ...move }));
+    if (!/^transaction-[a-f0-9-]{36}$/.test(transactionId)) throw new Error('Invalid package transaction ID.');
+    validateOperations(home, transactionId, operations);
+    validateOperationContents(home, transactionId, operations, before, after);
+    for (const operation of operations) {
+      const targetPath = operationPath(home, transactionId, operation.target, 'library');
+      const stagedPath = 'staged' in operation ? operationPath(home, transactionId, operation.staged, 'transactions') : undefined;
+      const rollbackPath = 'rollback' in operation ? operationPath(home, transactionId, operation.rollback, 'transactions') : undefined;
+      if (operation.kind === 'add' && (!stagedPath || !existsSync(stagedPath) || existsSync(targetPath)) || operation.kind === 'replace' && (!stagedPath || !rollbackPath || !existsSync(stagedPath) || !existsSync(targetPath) || existsSync(rollbackPath)) || operation.kind === 'remove' && (!rollbackPath || !existsSync(targetPath) || existsSync(rollbackPath))) throw new Error(`Package ${operation.kind} precondition failed for ${operation.target}.`);
+    }
+    for (const operation of operations) if ('staged' in operation) syncAncestors(dirname(join(home, operation.staged)), join(home, 'transactions'));
+    transactionFault('after-staging');
+    const journalContents = JSON.stringify({ id: transactionId, expectedRevision: expected, before, after, state: 'prepared', operations });
+    if (Buffer.byteLength(journalContents) > 34 * 1024 * 1024) throw new Error('Registry transaction journal exceeds its 34 MiB limit.');
+    const publishJournal = (contents: string): void => {
+      const next = `${journal}.${process.pid}.${randomUUID()}.tmp`;
+      writeFileSync(next, contents, { mode: 0o600, flag: 'wx' }); syncFile(next); renameSync(next, journal); syncDirectory(home);
+    };
+    publishJournal(journalContents);
+    transactionFault('after-journal-publication');
+    publishJournal(JSON.stringify({ id: transactionId, expectedRevision: expected, before, after, state: 'committing', operations }));
+    transactionFault('before-package-moves');
+    reconcileOperations(home, operations, true);
+    transactionFault('before-registry-publication');
+    writeFileSync(temporary, after, { mode: 0o600, flag: 'wx' });
+    syncFile(temporary);
+    renameSync(temporary, target);
+    syncDirectory(home);
+    transactionFault('after-registry-publication');
+    const signature = fileSignature(target);
+    registrySnapshots.set(registry, { home, revision: signature });
+    publishingHomes.add(home);
+    try { transactionFault('during-index-reconciliation'); syncRegistryIndex(registry, home, signature); } finally { publishingHomes.delete(home); }
+    publishJournal(JSON.stringify({ id: transactionId, expectedRevision: expected, before, after, state: 'reconciled', operations }));
+    transactionFault('before-transaction-cleanup');
+    rmSync(join(home, 'transactions', transactionId), { recursive: true, force: true });
+    syncDirectory(join(home, 'transactions'));
+    transactionFault('after-transaction-cleanup');
+    rmSync(journal, { force: true });
+    syncDirectory(home);
+    lock.exec('COMMIT;');
+    transaction = false;
+  } catch (error) {
+    if (transaction) { try { lock.exec('ROLLBACK;'); } catch { /* Preserve the original write error. */ } }
+    // The registry snapshot is authoritative; a stale derived FTS index is rebuilt on the next read.
+    throw error;
+  } finally {
+    rmSync(temporary, { force: true });
+    lock.close();
+  }
+}
+
+function ensureIndexSchema(db: DatabaseSync): void {
+  db.exec('CREATE TABLE IF NOT EXISTS skills (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL, body TEXT NOT NULL, sha256 TEXT NOT NULL); CREATE VIRTUAL TABLE IF NOT EXISTS skill_search USING fts5(id UNINDEXED, name, description, body, tokenize="unicode61 remove_diacritics 2"); CREATE TABLE IF NOT EXISTS index_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);');
+  const rank = db.prepare("SELECT value FROM index_state WHERE key = 'fts_rank'").get() as { value: string } | undefined;
+  if (rank?.value !== 'bm25(0,4,2,1)') {
+    db.prepare("INSERT INTO skill_search(skill_search, rank) VALUES ('rank', 'bm25(0,4,2,1)')").run();
+    db.prepare("INSERT INTO index_state (key, value) VALUES ('fts_rank', 'bm25(0,4,2,1)') ON CONFLICT(key) DO UPDATE SET value = excluded.value").run();
+  }
+  const columns = new Set((db.prepare('PRAGMA table_info(skills)').all() as { name: string }[]).map(column => column.name));
+  if (!columns.has('record_json')) db.exec("ALTER TABLE skills ADD COLUMN record_json TEXT NOT NULL DEFAULT '{}'");
+  if (!columns.has('runtime_trusted')) db.exec('ALTER TABLE skills ADD COLUMN runtime_trusted INTEGER NOT NULL DEFAULT 0');
+  if (!columns.has('instruction_loading')) db.exec('ALTER TABLE skills ADD COLUMN instruction_loading INTEGER NOT NULL DEFAULT 0');
+  if (!columns.has('preferred')) db.exec('ALTER TABLE skills ADD COLUMN preferred INTEGER NOT NULL DEFAULT 0');
+  if (!columns.has('runtime_eligible')) {
+    db.exec('ALTER TABLE skills ADD COLUMN runtime_eligible INTEGER NOT NULL DEFAULT 0; DELETE FROM index_state WHERE key = \'registry_signature\';');
+  }
+}
+
+function fileSignature(path: string): string {
+  const file = statSync(path, { bigint: true });
+  return `${file.dev}:${file.ino}:${file.size}:${file.mtimeNs}`;
+}
+function currentRegistryRevision(home: string): string | null {
+  const path = join(home, 'registry.json');
+  return existsSync(path) ? fileSignature(path) : null;
+}
+const registrySignature = (home: string): string => fileSignature(join(home, 'registry.json'));
+export const registryRevision = (home = dataHome()): string => registrySignature(home);
+
+function preferredIds(registry: Registry): Set<string> {
+  return new Set([...(registry.trustPolicy?.preferredSkills ?? []), ...Object.values(registry.trustPolicy?.preferredPacks ?? {}).flat()]);
+}
+
+function updateIndexMetadata(db: DatabaseSync, registry: Registry, signature: string, home: string): { indexed: number; updated: number } {
+  const update = db.prepare('UPDATE skills SET record_json = ?, runtime_trusted = ?, instruction_loading = ?, preferred = ?, runtime_eligible = ? WHERE id = ?');
+  const preferred = preferredIds(registry);
+  let updated = 0;
+  for (const skill of registry.skills) {
+    const trusted = skill.runtimeTrust === 'trusted' && skill.trustHash === skill.sha256;
+    const permissions = skillPermissions(skill, home, registry.trustPolicy ?? { version: 1, skills: {} });
+    const eligible = runtimeEligibility(registry, skill).eligible;
+    updated += Number(update.run(JSON.stringify(skill), Number(trusted), Number(trusted && permissions.instructionLoading), Number(preferred.has(skill.id)), Number(eligible), skill.id).changes);
+  }
+  const indexed = Number((db.prepare('SELECT count(*) AS count FROM skills').get() as { count: number }).count);
+  if (updated === registry.skills.length && indexed === registry.skills.length) {
+    db.prepare('INSERT INTO index_state (key, value) VALUES (\'registry_signature\', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(signature);
+  }
+  db.prepare('INSERT INTO index_state (key, value) VALUES (\'registry_count\', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(String(registry.skills.length));
+  return { indexed, updated };
+}
+
+function syncRegistryIndex(registry: Registry, home: string, signature: string): void {
+  const path = join(home, 'index.sqlite');
+  if (!existsSync(path)) { rebuildIndex(home); return; }
+  const db = new DatabaseSync(path);
+  let rebuild = false;
+  try {
+    db.exec('PRAGMA busy_timeout = 5000;');
+    ensureIndexSchema(db);
+    db.exec('BEGIN IMMEDIATE;');
+    if (registrySignature(home) !== signature) { db.exec('ROLLBACK;'); return; }
+    const state = updateIndexMetadata(db, registry, signature, home);
+    rebuild = state.updated !== registry.skills.length || state.indexed !== registry.skills.length;
+    if (registrySignature(home) !== signature) { db.exec('ROLLBACK;'); rebuild = false; }
+    else if (rebuild) db.exec('ROLLBACK;');
+    else db.exec('COMMIT;');
+  } catch (error) {
+    try { db.exec('ROLLBACK;'); } catch { /* Preserve the original index error. */ }
+    throw error;
+  } finally { db.close(); }
+  if (rebuild) rebuildIndex(home);
+}
+
+function syncIndexIfStale(home: string): void {
+  const db = new DatabaseSync(join(home, 'index.sqlite'));
+  let needsRebuild = false;
+  try {
+    db.exec('PRAGMA busy_timeout = 5000;');
+    ensureIndexSchema(db);
+    const signature = registrySignature(home);
+    const current = db.prepare("SELECT value FROM index_state WHERE key = 'registry_signature'").get() as { value: string } | undefined;
+    if (current?.value !== signature) {
+      const registry = readRegistry(home);
+      if (registrySignature(home) !== signature) throw new Error('Registry changed during index refresh; retry the search.');
+      db.exec('BEGIN IMMEDIATE;');
+      if (registrySignature(home) !== signature) { db.exec('ROLLBACK;'); throw new Error('Registry changed during index refresh; retry the search.'); }
+      const state = updateIndexMetadata(db, registry, signature, home);
+      if (state.updated !== state.indexed || state.indexed > registry.skills.length) { db.exec('ROLLBACK;'); needsRebuild = true; }
+      else if (state.indexed !== registry.skills.length) { db.exec('ROLLBACK;'); throw new Error('Search index is incomplete; run `skill-manager index rebuild`.'); }
+      else {
+        if (registrySignature(home) !== signature) { db.exec('ROLLBACK;'); throw new Error('Registry changed during index refresh; retry the search.'); }
+        db.exec('COMMIT;');
+        if (registrySignature(home) !== signature) throw new Error('Registry changed during index refresh; retry the search.');
+      }
+    }
+    if (!needsRebuild) {
+      const expected = Number((db.prepare("SELECT value FROM index_state WHERE key = 'registry_count'").get() as { value: string } | undefined)?.value ?? '-1');
+      const indexed = Number((db.prepare('SELECT count(*) AS count FROM skills').get() as { count: number }).count);
+      if (indexed !== expected) throw new Error('Search index is incomplete; run `skill-manager index rebuild`.');
+    }
+  } catch (error) {
+    try { db.exec('ROLLBACK;'); } catch { /* No transaction may be active. */ }
+    throw error;
+  } finally { db.close(); }
+  if (needsRebuild) rebuildIndex(home);
 }
 
 export function readTrustPolicy(home = dataHome()): TrustPolicy {
@@ -79,30 +582,79 @@ export function skillPermissions(skill: SkillRecord, home = dataHome(), policy =
   };
 }
 
+function searchableContent(skill: SkillRecord, home: string): { body: string; searchable: string } {
+  const packagePath = join(home, 'library', skill.id, skill.name);
+  const body = readFileSync(join(packagePath, 'SKILL.md'));
+  const searchable = skill.files.filter(file => /\.(?:md|txt|json|ya?ml|toml|html?|xml|[cm]?[jt]s|py|sh)$/i.test(file.path)).map(file => {
+    const content = file.path === 'SKILL.md' ? body : readFileSync(join(packagePath, file.path));
+    return content.includes(0) ? '' : `${file.path}\n${content.toString('utf8')}`;
+  }).join('\n').slice(0, 100_000);
+  return { body: body.toString('utf8'), searchable };
+}
+
+function insertIndexedSkill(db: DatabaseSync, skill: SkillRecord, registry: Registry, home: string): void {
+  const { body, searchable } = searchableContent(skill, home);
+  const trusted = skill.runtimeTrust === 'trusted' && skill.trustHash === skill.sha256;
+  const permissions = skillPermissions(skill, home, registry.trustPolicy ?? { version: 1, skills: {} });
+  const preferred = preferredIds(registry).has(skill.id);
+  db.prepare('INSERT OR REPLACE INTO skills (id, name, description, body, sha256, record_json, runtime_trusted, instruction_loading, preferred, runtime_eligible) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(skill.id, skill.name, skill.description, body, skill.sha256, JSON.stringify(skill), Number(trusted), Number(trusted && permissions.instructionLoading), Number(preferred), Number(runtimeEligibility(registry, skill).eligible));
+  db.prepare('DELETE FROM skill_search WHERE id = ?').run(skill.id);
+  db.prepare('INSERT INTO skill_search VALUES (?, ?, ?, ?)').run(skill.id, skill.name, skill.description, searchable);
+}
+
+export function indexSkills(skills: SkillRecord[], home = dataHome()): void {
+  if (!skills.length) return;
+  const before = registrySignature(home);
+  const registry = readRegistry(home);
+  const signature = registrySignature(home);
+  if (before !== signature) throw new Error('Registry changed during incremental indexing; retry the import.');
+  const records = new Map(registry.skills.map(skill => [skill.id, skill]));
+  const db = new DatabaseSync(join(home, 'index.sqlite'));
+  let needsRebuild = false;
+  try {
+    db.exec('PRAGMA busy_timeout = 5000;');
+    ensureIndexSchema(db);
+    const indexedBefore = Number((db.prepare('SELECT count(*) AS count FROM skills').get() as { count: number }).count);
+    if (indexedBefore !== registry.skills.length - skills.length) needsRebuild = true;
+    else {
+      db.exec('BEGIN IMMEDIATE;');
+      for (const item of skills) {
+        const skill = records.get(item.id);
+        if (!skill || skill.sha256 !== item.sha256) throw new Error(`Cannot index stale package metadata: ${item.id}`);
+        insertIndexedSkill(db, skill, registry, home);
+      }
+      if (registrySignature(home) !== signature) throw new Error('Registry changed during incremental indexing; retry the import.');
+      db.prepare('INSERT INTO index_state (key, value) VALUES (\'registry_signature\', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(signature);
+      db.prepare('INSERT INTO index_state (key, value) VALUES (\'registry_count\', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(String(registry.skills.length));
+      db.exec('COMMIT;');
+    }
+  } catch (error) {
+    try { db.exec('ROLLBACK;'); } catch { /* Preserve the original index error. */ }
+    throw error;
+  } finally { db.close(); }
+  if (needsRebuild) rebuildIndex(home);
+}
+
 export function rebuildIndex(home = dataHome()): void {
   mkdirSync(dirname(join(home, 'index.sqlite')), { recursive: true, mode: 0o700 });
+  const signature = registrySignature(home);
+  const registry = readRegistry(home);
+  if (registrySignature(home) !== signature) throw new Error('Registry changed during index rebuild; retry the rebuild.');
   const db = new DatabaseSync(join(home, 'index.sqlite'));
   try {
-    db.exec('PRAGMA journal_mode = DELETE; CREATE TABLE IF NOT EXISTS skills (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL, body TEXT NOT NULL, sha256 TEXT NOT NULL); CREATE VIRTUAL TABLE IF NOT EXISTS skill_search USING fts5(id UNINDEXED, name, description, body, tokenize="unicode61 remove_diacritics 2"); BEGIN IMMEDIATE; DELETE FROM skills; DELETE FROM skill_search;');
-    const insertSkill = db.prepare('INSERT INTO skills VALUES (?, ?, ?, ?, ?)');
-    const insertSearch = db.prepare('INSERT INTO skill_search VALUES (?, ?, ?, ?)');
-    for (const skill of readRegistry(home).skills) {
-      const packagePath = join(home, 'library', skill.id, skill.name);
-      const body = readFileSync(join(packagePath, 'SKILL.md'), 'utf8');
-      const searchable = skill.files.filter(file => /\.(?:md|txt|json|ya?ml|toml|html?|xml|[cm]?[jt]s|py|sh)$/i.test(file.path)).map(file => {
-        const content = readFileSync(join(packagePath, file.path));
-        return content.includes(0) ? '' : `${file.path}\n${content.toString('utf8')}`;
-      }).join('\n').slice(0, 100_000);
-      insertSkill.run(skill.id, skill.name, skill.description, body, skill.sha256);
-      insertSearch.run(skill.id, skill.name, skill.description, searchable);
-    }
-    db.exec('COMMIT');
+    db.exec('PRAGMA busy_timeout = 5000;');
+    ensureIndexSchema(db);
+    db.exec('BEGIN IMMEDIATE; DELETE FROM skills; DELETE FROM skill_search;');
+    transactionFault('during-index-rebuild');
+    for (const skill of registry.skills) insertIndexedSkill(db, skill, registry, home);
+    db.prepare('INSERT INTO index_state (key, value) VALUES (\'registry_signature\', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(signature);
+    db.prepare('INSERT INTO index_state (key, value) VALUES (\'registry_count\', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(String(registry.skills.length));
+    if (registrySignature(home) !== signature) throw new Error('Registry changed during index rebuild; retry the rebuild.');
+    db.exec('COMMIT;');
   } catch (error) {
-    try { db.exec('ROLLBACK'); } catch { /* Schema creation can fail before the transaction starts. */ }
+    try { db.exec('ROLLBACK;'); } catch { /* Schema creation can fail before the transaction starts. */ }
     throw error;
-  } finally {
-    db.close();
-  }
+  } finally { db.close(); }
 }
 
 export type HookActivity = {
@@ -116,6 +668,70 @@ export type HookActivity = {
   error?: string;
   fallback?: string;
 };
+
+export type SkillToolTrace = {
+  id: string;
+  runId: string;
+  caseId?: string;
+  occurredAt: string;
+  harness: string;
+  tool: string;
+  skillIds: string[];
+  resourcePath?: string;
+  budgetUsedTokens: number;
+  budgetLimitTokens: number;
+  success: boolean;
+};
+
+export function skillToolTraceDetails(tool: string, args: Record<string, unknown>, output = ''): Pick<SkillToolTrace, 'skillIds' | 'resourcePath'> {
+  const skillIds = new Set<string>();
+  if (typeof args.id === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(args.id)) skillIds.add(args.id);
+  if (tool === 'skill_resolve') {
+    try {
+      const value = JSON.parse(output) as { skills?: { id?: unknown }[] };
+      for (const skill of value.skills ?? []) if (typeof skill.id === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(skill.id)) skillIds.add(skill.id);
+    } catch { /* Failed and non-JSON tool output contains no skill IDs to record. */ }
+  }
+  const resourcePath = tool === 'skill_read_resource' && typeof args.path === 'string' && args.path.length <= 240 && !args.path.includes('\\') && !args.path.startsWith('/') && !args.path.split('/').some(part => !part || part === '.' || part === '..') ? args.path : undefined;
+  return { skillIds: [...skillIds].slice(0, 20), ...(resourcePath ? { resourcePath } : {}) };
+}
+
+export function recordSkillToolTrace(trace: Omit<SkillToolTrace, 'id' | 'occurredAt'> & { id?: string; occurredAt?: string }, home = dataHome()): SkillToolTrace {
+  const validSkillId = (id: string): boolean => /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id);
+  const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+  if (!uuid.test(trace.runId) || (trace.id !== undefined && !uuid.test(trace.id)) || (trace.caseId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(trace.caseId)) || (trace.occurredAt !== undefined && !Number.isFinite(Date.parse(trace.occurredAt))) || !/^[a-z][a-z0-9-]{0,31}$/.test(trace.harness) || !/^[a-z][a-z0-9_]{0,63}$/.test(trace.tool) || !Array.isArray(trace.skillIds) || trace.skillIds.length > 20 || trace.skillIds.some(id => !validSkillId(id)) || (trace.resourcePath !== undefined && (!trace.resourcePath || trace.resourcePath.length > 240 || /[\u0000-\u001f]/.test(trace.resourcePath) || trace.resourcePath.includes('\\') || trace.resourcePath.split('/').some(part => !part || part === '.' || part === '..') || trace.resourcePath.startsWith('/'))) || !Number.isSafeInteger(trace.budgetUsedTokens) || trace.budgetUsedTokens < 0 || !Number.isSafeInteger(trace.budgetLimitTokens) || trace.budgetLimitTokens < 1 || trace.budgetUsedTokens > trace.budgetLimitTokens || typeof trace.success !== 'boolean') throw new Error('Invalid skill tool trace.');
+  const record: SkillToolTrace = { ...trace, id: trace.id ?? randomUUID(), occurredAt: trace.occurredAt ?? new Date().toISOString() };
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(join(home, 'hook-activity.sqlite'));
+  try {
+    db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS skill_tool_activity (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, case_id TEXT, occurred_at TEXT NOT NULL, harness TEXT NOT NULL, tool TEXT NOT NULL, skill_ids TEXT NOT NULL, resource_path TEXT, budget_used_tokens INTEGER NOT NULL, budget_limit_tokens INTEGER NOT NULL, success INTEGER NOT NULL CHECK(success IN (0,1))); CREATE INDEX IF NOT EXISTS skill_tool_activity_run_id ON skill_tool_activity(run_id, occurred_at); CREATE INDEX IF NOT EXISTS skill_tool_activity_case_id ON skill_tool_activity(case_id, occurred_at);');
+    db.prepare('INSERT INTO skill_tool_activity VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(record.id, record.runId, record.caseId ?? null, record.occurredAt, record.harness, record.tool, JSON.stringify(record.skillIds), record.resourcePath ?? null, record.budgetUsedTokens, record.budgetLimitTokens, record.success ? 1 : 0);
+    db.exec('DELETE FROM skill_tool_activity WHERE id NOT IN (SELECT id FROM skill_tool_activity ORDER BY occurred_at DESC LIMIT 5000); COMMIT;');
+  } catch (error) { try { db.exec('ROLLBACK;'); } catch {} throw error; }
+  finally { db.close(); }
+  return record;
+}
+
+export function recentSkillToolTraces(limit = 100, home = dataHome(), caseId?: string, offset = 0): SkillToolTrace[] {
+  const path = join(home, 'hook-activity.sqlite');
+  if (!existsSync(path)) return [];
+  const boundedLimit = Number.isSafeInteger(limit) ? Math.max(1, Math.min(limit, 2000)) : 100;
+  const boundedOffset = Number.isSafeInteger(offset) ? Math.max(0, offset) : 0;
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_tool_activity'").get()) return [];
+    const rows = caseId
+      ? db.prepare('SELECT * FROM skill_tool_activity WHERE case_id = ? ORDER BY occurred_at DESC LIMIT ? OFFSET ?').all(caseId, boundedLimit, boundedOffset)
+      : db.prepare('SELECT * FROM skill_tool_activity ORDER BY occurred_at DESC LIMIT ? OFFSET ?').all(boundedLimit, boundedOffset);
+    return (rows as { id:string;run_id:string;case_id:string|null;occurred_at:string;harness:string;tool:string;skill_ids:string;resource_path:string|null;budget_used_tokens:number;budget_limit_tokens:number;success:number }[]).flatMap(row => {
+      try {
+        const skillIds = JSON.parse(row.skill_ids) as string[];
+        if (!Array.isArray(skillIds) || skillIds.some(id => typeof id !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id))) return [];
+        return [{ id: row.id, runId: row.run_id, ...(row.case_id ? { caseId: row.case_id } : {}), occurredAt: row.occurred_at, harness: row.harness, tool: row.tool, skillIds, ...(row.resource_path ? { resourcePath: row.resource_path } : {}), budgetUsedTokens: row.budget_used_tokens, budgetLimitTokens: row.budget_limit_tokens, success: row.success === 1 }];
+      } catch { return []; }
+    });
+  } finally { db.close(); }
+}
 
 type HookActivityRow = { invoked_at: string; session_hash: string | null; selected: string; delivered: string; skipped: string; estimated_tokens: number; latency_ms: number; error: string | null; fallback: string | null };
 
@@ -177,19 +793,97 @@ export function lastHookActivityForSession(sessionHash: string, home = dataHome(
 
 export type SearchHit = Pick<SkillRecord, 'id' | 'name' | 'description' | 'sha256'> & { score: number };
 
-export function searchIndex(query: string, limit = 20, home = dataHome()): SearchHit[] {
+type IndexedSearchRow = SearchHit & { record_json: string; preferred: number; search_body: string };
+
+function searchRows(query: string, limit: number, home: string, trustedOnly: boolean, includePartialMatches = false): IndexedSearchRow[] {
   if (!query.trim()) throw new Error('Search query cannot be empty.');
+  syncIndexIfStale(home);
   const db = new DatabaseSync(join(home, 'index.sqlite'), { readOnly: true });
   try {
-    const terms = query.match(/[\p{L}\p{N}_-]+/gu) ?? [];
-    if (!terms.length) return [];
-    const phrases = terms.map(term => `"${term.replaceAll('"', '""')}"`);
-    const select = 'SELECT s.id, s.name, s.description, s.sha256, bm25(skill_search, 0, 4, 2, 1) AS score FROM skill_search JOIN skills s USING (id) WHERE skill_search MATCH ? ORDER BY score, s.name, s.id LIMIT ?';
-    const cap = Math.max(1, Math.min(limit, 100));
-    if (phrases.length > 1) {
-      const exact = db.prepare(select).all(phrases.join(' AND '), cap) as SearchHit[];
-      if (exact.length) return exact;
-    }
-    return db.prepare(select).all(phrases.join(' OR '), cap) as SearchHit[];
+    return withCurrentIndex(db, home, () => {
+      const terms = query.match(/[\p{L}\p{N}_-]+/gu) ?? [];
+      if (!terms.length) return [];
+      const phrases = terms.map(term => `"${term.replaceAll('"', '""')}"*`);
+      const trusted = trustedOnly ? ' AND s.runtime_trusted = 1 AND s.instruction_loading = 1 AND s.runtime_eligible = 1' : '';
+      const select = `SELECT s.id, s.name, s.description, s.sha256, s.record_json, s.preferred, skill_search.body AS search_body, rank AS score FROM skill_search JOIN skills s USING (id) WHERE skill_search MATCH ?${trusted} ORDER BY rank LIMIT ?`;
+      const cap = Math.max(1, Math.min(limit, 100));
+      if (phrases.length > 1) {
+        const exact = db.prepare(select).all(phrases.join(' AND '), cap) as IndexedSearchRow[];
+        if (exact.length) {
+          if (!includePartialMatches || exact.length >= cap) return exact;
+          const ids = new Set(exact.map(row => row.id));
+          const partial = db.prepare(select).all(phrases.join(' OR '), cap) as IndexedSearchRow[];
+          return [...exact, ...partial.filter(row => !ids.has(row.id))].slice(0, cap);
+        }
+      }
+      return db.prepare(select).all(phrases.join(' OR '), cap) as IndexedSearchRow[];
+    });
   } finally { db.close(); }
+}
+
+function withCurrentIndex<T>(db: DatabaseSync, home: string, query: () => T): T {
+  const signature = registrySignature(home);
+  db.exec('BEGIN;');
+  try {
+    const indexed = db.prepare("SELECT value FROM index_state WHERE key = 'registry_signature'").get() as { value: string } | undefined;
+    if (indexed?.value !== signature) throw new Error('Search index changed; retry the search.');
+    const result = query();
+    if (registrySignature(home) !== signature) throw new Error('Registry changed during search; retry the request.');
+    db.exec('COMMIT;');
+    return result;
+  } catch (error) {
+    try { db.exec('ROLLBACK;'); } catch { /* Preserve the original query error. */ }
+    throw error;
+  }
+}
+
+export function searchIndex(query: string, limit = 20, home = dataHome(), trustedOnly = false): SearchHit[] {
+  return searchRows(query, limit, home, trustedOnly).map(({ record_json: _record, preferred: _preferred, search_body: _body, ...hit }) => hit);
+}
+
+export function searchTrustedSkills(query: string, limit = 100, home = dataHome()): (SearchHit & { preferred: boolean; skill: SkillRecord; textMatches: string[]; searchText: string })[] {
+  const terms = [...new Set(query.match(/[\p{L}\p{N}_-]+/gu) ?? [])].map(term => term.toLowerCase());
+  const indexed = searchRows(query, limit, home, true, true).map(({ record_json, preferred, search_body, ...hit }) => {
+    const words = search_body.toLowerCase().match(/[\p{L}\p{N}_-]+/gu) ?? [];
+    const textMatches = terms.filter(term => words.some(word => word === term || (term.length >= 4 && word.startsWith(term))));
+    return { ...hit, preferred: preferred === 1, skill: JSON.parse(record_json) as SkillRecord, textMatches, searchText: search_body };
+  });
+  syncIndexIfStale(home);
+  const db = new DatabaseSync(join(home, 'index.sqlite'), { readOnly: true });
+  try {
+    const metadata = withCurrentIndex(db, home, () => {
+      const prefixes = [...new Set(terms.flatMap(term => term.length >= 5 ? [term, term.slice(0, -1)] : [term]).filter(term => term.length >= 2))].slice(0, 64);
+      if (!prefixes.length) return [];
+      const conditions = prefixes.flatMap(() => ['lower(s.name) LIKE ?', 'lower(s.description) LIKE ?']);
+      const rank = prefixes.flatMap(() => ['(lower(s.name) LIKE ?)', '(lower(s.description) LIKE ?)']).join(' + ');
+      const trusted = ' AND s.runtime_trusted = 1 AND s.instruction_loading = 1 AND s.runtime_eligible = 1';
+      const rows = db.prepare(`SELECT s.id, s.name, s.description, s.sha256, s.record_json, s.preferred FROM skills s WHERE (${conditions.join(' OR ')})${trusted} ORDER BY (${rank}) DESC, s.id LIMIT ?`).all(...prefixes.flatMap(term => [`%${term}%`, `%${term}%`]), ...prefixes.flatMap(term => [`%${term}%`, `%${term}%`]), Math.max(1, Math.min(limit, 100))) as (SearchHit & { record_json: string; preferred: number })[];
+      return rows.map(({ record_json, preferred, ...hit }) => ({ ...hit, score: 0, preferred: preferred === 1, skill: JSON.parse(record_json) as SkillRecord, textMatches: [], searchText: `${hit.name} ${hit.description}` }));
+    });
+    const byId = new Map<string, (typeof indexed)[number]>(metadata.map(hit => [hit.id, hit]));
+    for (const hit of indexed) if (!byId.has(hit.id)) byId.set(hit.id, hit);
+    return [...byId.values()].slice(0, Math.max(1, Math.min(limit, 100)));
+  } finally { db.close(); }
+}
+
+export function indexedTrustedSkill(id: string, home = dataHome()): SkillRecord | undefined {
+  syncIndexIfStale(home);
+  const db = new DatabaseSync(join(home, 'index.sqlite'), { readOnly: true });
+  try { return withCurrentIndex(db, home, () => {
+    const row = db.prepare('SELECT record_json FROM skills WHERE id = ? AND runtime_trusted = 1 AND instruction_loading = 1 AND runtime_eligible = 1').get(id) as { record_json: string } | undefined;
+    if (!row) return undefined;
+    const skill = JSON.parse(row.record_json) as SkillRecord;
+    return runtimeEligibility(readRegistry(home), skill).eligible ? skill : undefined;
+  }); } finally { db.close(); }
+}
+
+export function findIndexedTrustedSkill(reference: string, home = dataHome()): SkillRecord | undefined {
+  syncIndexIfStale(home);
+  const db = new DatabaseSync(join(home, 'index.sqlite'), { readOnly: true });
+  try { return withCurrentIndex(db, home, () => {
+    const row = db.prepare('SELECT record_json FROM skills WHERE (id = ? OR name = ?) AND runtime_trusted = 1 AND instruction_loading = 1 AND runtime_eligible = 1 ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, id LIMIT 1').get(reference, reference, reference) as { record_json: string } | undefined;
+    if (!row) return undefined;
+    const skill = JSON.parse(row.record_json) as SkillRecord;
+    return runtimeEligibility(readRegistry(home), skill).eligible ? skill : undefined;
+  }); } finally { db.close(); }
 }

@@ -3,4 +3,5 @@ dist/
 .skill-manager/
 library/skills/
 *.sqlite*
+*.tgz
 .DS_Store

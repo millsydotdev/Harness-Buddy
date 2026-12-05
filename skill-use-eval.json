@@ -1,0 +1,18 @@
+[
+  {
+    "caseId": "accessible-dialog-01",
+    "task": "Design keyboard-accessible behavior and focus management for a React dialog.",
+    "expectedSkills": ["accessibility", "frontend-a11y"],
+    "answerChecks": {
+      "mustContain": ["focus", "keyboard", "label"]
+    }
+  },
+  {
+    "caseId": "plain-calculation-01",
+    "task": "What is 17 multiplied by 24?",
+    "expectedSkills": [],
+    "answerChecks": {
+      "mustContain": ["408"]
+    }
+  }
+]

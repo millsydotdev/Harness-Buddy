@@ -1,17 +1,51 @@
-import { createHash } from 'node:crypto';
-import { copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readdirSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, delimiter, dirname, join, relative, resolve, sep } from 'node:path';
 import { parseDocument } from 'yaml';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdtempSync, rmSync as removeTree } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dataHome, readRegistry, rebuildIndex, writeRegistry, readTrustPolicy, skillPermissions } from './store.js';
-import type { DiscoveredSkill, Registry, ScanResult, SkillFile, SkillRecord } from './types.js';
+import { extname } from 'node:path';
+import { unpackSkillArchive } from './archive.js';
+import { fetchNpmArchiveWithIntegrity, fetchPublicHttps, type HttpsTransport } from './sources.js';
+import { dataHome, readRegistry, indexedTrustedSkill, writeRegistry, rebuildIndex, readTrustPolicy, skillPermissions, isExecutableResource } from './store.js';
+import { runtimeEligibility } from './lifecycle-state.js';
+import type { DiscoveredSkill, PackageProvenance, Registry, ScanResult, SkillFile, SkillRecord } from './types.js';
+import { mergePackageVersion, packageVersionFor } from './packages.js';
 
 const hash = (value: Buffer | string): string => createHash('sha256').update(value).digest('hex');
+const packageHash = (files: SkillFile[], version: 1 | 2 = files.some(file => file.mode !== undefined) ? 2 : 1): string => hash(files.map(file => version === 2 ? `${file.path}\0${file.sha256}\0${file.size}\0${file.mode}\0${file.classification}` : `${file.path}\0${file.sha256}\0${file.size}`).join('\n'));
 const omittedDirectory = new Set(['.git', 'node_modules', '.cache', '__pycache__']);
 const sensitivePath = /(^|\/)(\.env(?:\..*)?|credentials?(?:\..*)?|secrets?(?:\..*)?|id_(?:rsa|ed25519)|[^/]*(?:private[-_]?key|token|secret)[^/]*)$/i;
 const sensitiveContent = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{24,}|AKIA[0-9A-Z]{16})\b/;
+const executableFile = /\.(?:sh|bash|zsh|fish|py|pyw|js|mjs|cjs|ts|tsx|jsx|rb|pl|php|ps1|bat|cmd|exe|bin|jar)$/i;
+const binaryFile = /\.(?:png|jpe?g|gif|webp|ico|pdf|zip|gz|tar|mp3|wav|ogg|mp4|mov|woff2?|ttf|otf)$/i;
+export function classifySkillFile(path: string, mode: number): NonNullable<SkillFile['classification']> {
+  return executableFile.test(path) || mode ? 'executable' : path === 'SKILL.md' ? 'instructions' : binaryFile.test(path) ? 'binary' : /\.(?:md|markdown|rst|adoc|html?)$/i.test(path) ? 'documentation' : /\.(?:j2|jinja2?|tmpl|template|mustache|hbs|handlebars)$/i.test(path) ? 'template' : /\.(?:txt|json|ya?ml|toml|csv|tsv|xml|ini|cfg|conf|properties|log)$/i.test(path) ? 'text-reference' : 'unknown';
+}
+export const PACKAGE_LIMITS = { manifestBytes: 512 * 1024, fileBytes: 2 * 1024 * 1024, totalBytes: 8 * 1024 * 1024, aggregateScanBytes: 256 * 1024 * 1024, files: 256, entries: 2048, depth: 24, pathLength: 1024, scanEntries: 50_000, scanMs: 60_000 } as const;
+
+function readBounded(file: string, maximum: number, expected?: { dev: number; ino: number; size: number; mtimeMs: number }): Buffer {
+  const fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const before = fstatSync(fd);
+    if (!before.isFile() || before.size > maximum) throw new Error(`File exceeds the ${maximum}-byte ingestion limit.`);
+    if (expected && (before.dev !== expected.dev || before.ino !== expected.ino || before.size !== expected.size || before.mtimeMs !== expected.mtimeMs)) throw new Error('File changed while it was being read.');
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for (;;) {
+      const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, maximum + 1 - total));
+      const count = readSync(fd, chunk, 0, chunk.length, null);
+      if (!count) break;
+      total += count;
+      if (total > maximum) throw new Error(`File exceeds the ${maximum}-byte ingestion limit.`);
+      chunks.push(chunk.subarray(0, count));
+    }
+    const after = fstatSync(fd);
+    if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || before.mtimeMs !== after.mtimeMs || total !== before.size) throw new Error('File changed while it was being read.');
+    return Buffer.concat(chunks, total);
+  } finally { closeSync(fd); }
+}
 
 function rootsForScan(cwd = process.cwd()): { path: string; harness: string }[] {
   const home = process.env.HOME ?? '.';
@@ -20,9 +54,21 @@ function rootsForScan(cwd = process.cwd()): { path: string; harness: string }[] 
     [join(home, '.codex/skills'), 'Codex'],
     [join(home, '.claude/skills'), 'Claude Code'],
     [join(home, '.gemini/skills'), 'Gemini CLI'],
+    [join(home, '.gemini/config/plugins'), 'Gemini plugins'],
+    [join(home, '.gemini/config/skills'), 'Antigravity'],
+    [join(home, '.gemini/antigravity-cli/skills'), 'Antigravity CLI'],
     [join(home, '.gemini/antigravity/skills'), 'Antigravity'],
     [join(home, '.melvu/skills'), 'Melvu'],
+    [join(home, '.pi/agent/skills'), 'Pi'],
+    [join(home, '.cursor/skills'), 'Cursor'],
+    [join(home, '.config/opencode/skills'), 'OpenCode'],
     [join(cwd, '.agents/skills'), 'Project Agent Skills'],
+    [join(cwd, '.claude/skills'), 'Claude Code project skills'],
+    [join(cwd, '.gemini/skills'), 'Gemini CLI project skills'],
+    [join(cwd, '.pi/skills'), 'Pi project skills'],
+    [join(cwd, '.cursor/skills'), 'Cursor project skills'],
+    [join(cwd, '.opencode/skills'), 'OpenCode project skills'],
+    [join(cwd, '.config/opencode/skills'), 'OpenCode project skills'],
     [join(home, '.codex/plugins/cache'), 'Codex plugins'],
     [join(home, '.claude/plugins'), 'Claude plugins'],
     [join(home, '.gemini/extensions'), 'Gemini extensions']
@@ -32,7 +78,7 @@ function rootsForScan(cwd = process.cwd()): { path: string; harness: string }[] 
   return [...new Map(candidates.map(([path, harness]) => [resolve(path), { path: resolve(path), harness }])).values()];
 }
 
-function walk(root: string, onFile: (file: string) => void): { inaccessible: string[]; duplicateDirectories: number; circularLinks: number } {
+function walk(root: string, onFile: (file: string) => void, excludedPaths: string[] = [], budget = { started: Date.now(), entries: 0 }): { inaccessible: string[]; duplicateDirectories: number; circularLinks: number } {
   const inaccessible: string[] = [];
   let duplicateDirectories = 0;
   let circularLinks = 0;
@@ -40,32 +86,39 @@ function walk(root: string, onFile: (file: string) => void): { inaccessible: str
   try { realRoot = realpathSync(root); } catch { return { inaccessible: [root], duplicateDirectories, circularLinks }; }
   const visited = new Set<string>();
   const visit = (dir: string, active: Set<string>): void => {
+    if (Date.now() - budget.started > PACKAGE_LIMITS.scanMs || active.size > PACKAGE_LIMITS.depth) { inaccessible.push(`${root} (scan limit reached)`); return; }
+    const lexical = resolve(dir);
+    if (excludedPaths.some(path => lexical === path || lexical.startsWith(`${path}${sep}`))) return;
     let physical: string;
     try { physical = realpathSync(dir); } catch { return; }
+    if (excludedPaths.some(path => physical === path || physical.startsWith(`${path}${sep}`))) return;
     const rel = relative(realRoot, physical);
     if (rel === '..' || rel.startsWith(`..${sep}`) || resolve(physical) !== realRoot && !resolve(physical).startsWith(`${realRoot}${sep}`)) return;
     if (active.has(physical)) { circularLinks++; return; }
     if (visited.has(physical)) { duplicateDirectories++; return; }
     visited.add(physical);
     const nextActive = new Set(active).add(physical);
-    let entries;
-    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { inaccessible.push(dir); return; }
-    for (const entry of entries) {
-      if (omittedDirectory.has(entry.name)) continue;
-      const item = join(dir, entry.name);
-      try {
-        if (entry.isSymbolicLink()) {
-          const target = realpathSync(item);
-          const targetStat = statSync(target);
-          if (targetStat.isDirectory()) visit(target, nextActive);
-          else if (targetStat.isFile() && entry.name === 'SKILL.md') {
-            const relTarget = relative(realRoot, target);
-            if (relTarget !== '..' && !relTarget.startsWith(`..${sep}`)) onFile(item);
-          }
-        } else if (entry.isDirectory()) visit(item, nextActive);
-        else if (entry.isFile() && entry.name === 'SKILL.md') onFile(item);
-      } catch { /* inaccessible links are reported through the root/package scan */ }
-    }
+    let directory;
+    try { directory = opendirSync(dir); } catch { inaccessible.push(dir); return; }
+    try {
+      for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
+        if (++budget.entries > PACKAGE_LIMITS.scanEntries) { inaccessible.push(`${root} (scan entry limit reached)`); return; }
+        if (omittedDirectory.has(entry.name)) continue;
+        const item = join(dir, entry.name);
+        try {
+          if (entry.isSymbolicLink()) {
+            const target = realpathSync(item);
+            const targetStat = statSync(target);
+            if (targetStat.isDirectory()) visit(target, nextActive);
+            else if (targetStat.isFile() && entry.name === 'SKILL.md') {
+              const relTarget = relative(realRoot, target);
+              if (relTarget !== '..' && !relTarget.startsWith(`..${sep}`)) onFile(item);
+            }
+          } else if (entry.isDirectory()) visit(item, nextActive);
+          else if (entry.isFile() && entry.name === 'SKILL.md') onFile(item);
+        } catch { /* inaccessible links are reported through the root/package scan */ }
+      }
+    } finally { directory.closeSync(); }
   };
   visit(realRoot, new Set());
   return { inaccessible, duplicateDirectories, circularLinks };
@@ -74,7 +127,7 @@ function walk(root: string, onFile: (file: string) => void): { inaccessible: str
 function isProjectSpecificSource(path: string): boolean {
   const home = resolve(process.env.HOME ?? '.');
   let current = resolve(path);
-  const pluginRoots = [join(home, '.codex/plugins/cache'), join(home, '.claude/plugins'), join(home, '.gemini/extensions')].map(path => resolve(path));
+  const pluginRoots = [join(home, '.codex/plugins/cache'), join(home, '.claude/plugins'), join(home, '.gemini/config/plugins'), join(home, '.gemini/extensions')].map(path => resolve(path));
   if (pluginRoots.some(root => current.startsWith(`${root}${sep}`))) return false;
   while (current !== dirname(current)) {
     try { lstatSync(join(current, '.git')); return current !== home; } catch { current = dirname(current); }
@@ -82,8 +135,12 @@ function isProjectSpecificSource(path: string): boolean {
   return false;
 }
 
-export function parseManifest(file: string): { name: string; description: string } {
-  const text = readFileSync(file, 'utf8');
+export function parseManifest(file: string, scanBudget?: { bytesRead: number }): { name: string; description: string } {
+  const stat = lstatSync(file);
+  if (scanBudget && scanBudget.bytesRead + stat.size > PACKAGE_LIMITS.aggregateScanBytes) throw new Error('Aggregate scan byte limit exceeded.');
+  const bytes = readBounded(file, PACKAGE_LIMITS.manifestBytes, stat);
+  if (scanBudget) scanBudget.bytesRead += bytes.byteLength;
+  const text = bytes.toString('utf8');
   const match = text.match(/^---\s*\r?\n([\s\S]*?)\r?\n---(?:\s*\r?\n|$)/);
   if (!match) throw new Error('SKILL.md must start with YAML frontmatter.');
   const doc = parseDocument(match[1] ?? '', { uniqueKeys: true });
@@ -97,34 +154,61 @@ export function parseManifest(file: string): { name: string; description: string
   return { name, description };
 }
 
-function packageFiles(skillDir: string): { files: SkillFile[]; secret: boolean } {
+function packageFiles(skillDir: string, totalByteLimit = PACKAGE_LIMITS.totalBytes, scanBudget?: { bytesRead: number }): { files: SkillFile[]; secret: boolean } {
   const realRoot = realpathSync(skillDir);
   const found: SkillFile[] = [];
   let secret = false;
+  let bytesRead = 0;
+  let entries = 0;
   const visit = (dir: string, active: Set<string>): void => {
+    if (active.size > PACKAGE_LIMITS.depth) throw new Error('Package directory depth limit exceeded.');
     const physical = realpathSync(dir);
     if (active.has(physical)) return;
     const relDir = relative(realRoot, physical);
     if (relDir === '..' || relDir.startsWith(`..${sep}`)) { secret = true; return; }
     const nextActive = new Set(active).add(physical);
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const item = join(dir, entry.name);
-      const rel = relative(skillDir, item).split(sep).join('/');
-      if (entry.isDirectory() && omittedDirectory.has(entry.name)) continue;
-      if (sensitivePath.test(rel)) { secret = true; continue; }
-      try {
-        const stat = entry.isSymbolicLink() ? statSync(item) : undefined;
-        if (entry.isDirectory() || stat?.isDirectory()) visit(item, nextActive);
-        else if (entry.isFile() || stat?.isFile()) {
-          const physicalFile = realpathSync(item);
-          const fileRel = relative(realRoot, physicalFile);
-          if (fileRel === '..' || fileRel.startsWith(`..${sep}`)) { secret = true; continue; }
-          const content = readFileSync(item);
-          if (sensitiveContent.test(content.toString('utf8'))) { secret = true; continue; }
-          found.push({ path: rel, sha256: hash(content), size: content.byteLength });
+    const directory = opendirSync(dir);
+    try {
+      for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
+        if (++entries > PACKAGE_LIMITS.entries) throw new Error('Package entry count limit exceeded.');
+        const item = join(dir, entry.name);
+        const rel = relative(skillDir, item).split(sep).join('/');
+        if (entry.isDirectory() && omittedDirectory.has(entry.name)) continue;
+        if (rel.length > PACKAGE_LIMITS.pathLength) throw new Error('Package path length limit exceeded.');
+        if (sensitivePath.test(rel)) { secret = true; continue; }
+        if (!entry.isDirectory() && !entry.isFile() && !entry.isSymbolicLink()) throw new Error(`Special file excluded from package: ${rel}`);
+        try {
+          if (entry.isSymbolicLink()) { secret = true; continue; }
+          if (entry.isDirectory()) visit(item, nextActive);
+          else if (entry.isFile()) {
+            const physicalFile = realpathSync(item);
+            const fileRel = relative(realRoot, physicalFile);
+            if (fileRel === '..' || fileRel.startsWith(`..${sep}`)) { secret = true; continue; }
+            const stat = lstatSync(item);
+            if (scanBudget && scanBudget.bytesRead + stat.size > PACKAGE_LIMITS.aggregateScanBytes) throw new Error('Aggregate scan byte limit exceeded.');
+            if (stat.size > PACKAGE_LIMITS.fileBytes || bytesRead + stat.size > totalByteLimit) throw new Error('Package file or total byte limit exceeded.');
+            if (rel.length > PACKAGE_LIMITS.pathLength) throw new Error('Package path length limit exceeded.');
+            if (found.length >= PACKAGE_LIMITS.files) throw new Error('Package file count limit exceeded.');
+            const content = readBounded(item, PACKAGE_LIMITS.fileBytes, stat);
+            bytesRead += content.byteLength;
+            if (scanBudget) scanBudget.bytesRead += content.byteLength;
+            const mode = stat.mode & 0o111 ? 1 : 0;
+            const classification = classifySkillFile(rel, mode);
+            if (classification !== 'binary') {
+              if (content.includes(0)) throw new Error(`Binary file excluded from package: ${rel}`);
+              let text: string;
+              try { text = new TextDecoder('utf-8', { fatal: true }).decode(content); }
+              catch { throw new Error(`Malformed UTF-8 excluded from package: ${rel}`); }
+              if (sensitiveContent.test(text)) { secret = true; continue; }
+            }
+            found.push({ path: rel, sha256: hash(content), size: content.byteLength, mode, classification });
+          }
+        } catch (error) {
+          if (error instanceof Error && /limit exceeded|ingestion limit|changed while it was being read|Malformed UTF-8|Special file excluded/.test(error.message)) throw error;
+          secret = true;
         }
-      } catch { secret = true; }
-    }
+      }
+    } finally { directory.closeSync(); }
   };
   visit(skillDir, new Set());
   found.sort((a, b) => a.path.localeCompare(b.path));
@@ -132,19 +216,79 @@ function packageFiles(skillDir: string): { files: SkillFile[]; secret: boolean }
   return { files: found, secret };
 }
 
+export function parseGitSource(source: string): { repository: string; branch?: string; path?: string } | undefined {
+  const github = source.match(/^https:\/\/github\.com\/([^/]+\/[^/]+?)(?:\.git)?(?:\/tree\/([^/]+)(?:\/(.*))?)?\/?$/i);
+  const gitlab = source.match(/^https:\/\/gitlab\.com\/(.+?)(?:\.git)?(?:\/-\/tree\/([^/]+)(?:\/(.*))?)?\/?$/i);
+  const provider = github ? { host: 'github.com', project: github[1], branch: github[2], path: github[3] } : gitlab ? { host: 'gitlab.com', project: gitlab[1], branch: gitlab[2], path: gitlab[3] } : undefined;
+  if (provider) return { repository: `https://${provider.host}/${provider.project}.git`, ...(provider.branch ? { branch: provider.branch } : {}), ...(provider.path ? { path: provider.path } : {}) };
+  return /^(?:https:\/\/|ssh:\/\/|git@)/i.test(source) && source.endsWith('.git') ? { repository: source } : undefined;
+}
+
+function temporaryBytes(root: string, limit: number): number {
+  const pending = [root];
+  let bytes = 0, entries = 0;
+  while (pending.length) {
+    const directory = pending.pop()!;
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (++entries > PACKAGE_LIMITS.scanEntries) return limit + 1;
+      const path = join(directory, entry.name);
+      const stat = lstatSync(path);
+      if (stat.isDirectory()) pending.push(path);
+      else if (stat.isFile()) { bytes += stat.size; if (bytes > limit) return bytes; }
+    }
+  }
+  return bytes;
+}
+
+function boundedGit(args: string[], temporaryRoot: string, timeoutMs: number): Promise<void> {
+  const maxBytes = 25_000_000;
+  return new Promise((resolvePromise, rejectPromise) => {
+    const gitConfig = join(tmpdir(), `skill-manager-git-${randomUUID()}.config`);
+    writeFileSync(gitConfig, '', { mode: 0o600, flag: 'w' });
+    const child = spawn('git', args, { stdio: 'ignore', env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: gitConfig } });
+    let settled = false;
+    const finish = (error?: Error): void => {
+      if (settled) return;
+      settled = true;
+      clearInterval(guard);
+      clearTimeout(timeout);
+      rmSync(gitConfig, { force: true });
+      if (error) rejectPromise(error); else resolvePromise();
+    };
+    const guard = setInterval(() => {
+      try { if (temporaryBytes(temporaryRoot, maxBytes) > maxBytes) { child.kill('SIGKILL'); finish(new Error('Git source exceeds the 25 MB temporary-storage limit.')); } }
+      catch (error) { child.kill('SIGKILL'); finish(error instanceof Error ? error : new Error('Unable to enforce Git temporary-storage limit.')); }
+    }, 100);
+    const timeout = setTimeout(() => { child.kill('SIGKILL'); finish(new Error('Git source operation timed out.')); }, timeoutMs);
+    child.on('error', error => finish(error));
+    child.on('close', code => finish(code === 0 ? undefined : new Error(`Git source operation failed (exit ${code ?? 'unknown'}).`)));
+  });
+}
+
 export function packageMatches(path: string, expected: SkillFile[], sha256: string): boolean {
   try {
     const current = packageFiles(path);
-    return !current.secret && JSON.stringify(current.files) === JSON.stringify(expected) && hash(current.files.map(file => `${file.path}\0${file.sha256}\0${file.size}`).join('\n')) === sha256;
+    const version = expected.some(file => file.mode !== undefined) ? 2 : 1;
+    const matches = version === 2 ? JSON.stringify(current.files) === JSON.stringify(expected) : current.files.length === expected.length && current.files.every((file, index) => file.path === expected[index]?.path && file.sha256 === expected[index]?.sha256 && file.size === expected[index]?.size);
+    return !current.secret && matches && packageHash(current.files, version) === sha256;
   } catch { return false; }
 }
 
-export function scanSkills(cwd = process.cwd(), rootOverrides?: { path: string; harness: string }[]): ScanResult {
-  const roots = rootOverrides ?? rootsForScan(cwd);
+export function scanSkills(cwd = process.cwd(), rootOverrides?: { path: string; harness: string; provenance?: PackageProvenance }[], excludedPaths: string[] = []): ScanResult {
+  const roots: { path: string; harness: string; provenance?: PackageProvenance }[] = rootOverrides ?? rootsForScan(cwd);
+  const exclusionFile = join(dataHome(), 'excluded-roots.txt');
+  const savedExclusions = existsSync(exclusionFile) ? readFileSync(exclusionFile, 'utf8').split(/\r?\n/).map(path => path.trim()).filter(Boolean) : [];
+  const exclusions = [...new Set([...excludedPaths, ...savedExclusions, ...(process.env.SKILL_MANAGER_EXCLUDED_ROOTS ?? '').split(delimiter).filter(Boolean)].map(path => {
+    const absolute = resolve(path);
+    try { return realpathSync(absolute); } catch { return absolute; }
+  }))];
   const skills: DiscoveredSkill[] = [];
   const inaccessible: string[] = [];
+  const incompleteReasons: string[] = [];
   let duplicateDirectories = 0;
   let circularLinks = 0;
+  const scanBudget = { started: Date.now(), entries: 0 };
+  const scanReadBudget = { bytesRead: 0 };
   const physicalSkills = new Set<string>();
   for (const root of roots) {
     if (!exists(root.path)) continue;
@@ -156,10 +300,20 @@ export function scanSkills(cwd = process.cwd(), rootOverrides?: { path: string; 
       const skillDir = dirname(file);
       const errors: string[] = [];
       let details = { name: basename(skillDir), description: '' };
-      try { details = parseManifest(file); } catch (error) { errors.push(error instanceof Error ? error.message : 'Invalid manifest.'); }
+      try { details = parseManifest(file, scanReadBudget); } catch (error) {
+        const message = error instanceof Error ? error.message : 'Invalid manifest.';
+        errors.push(message);
+        if (message.includes('Aggregate scan byte limit')) incompleteReasons.push(message);
+      }
       if (details.name === 'skill-manager') return;
-      const packageInfo = packageFiles(skillDir);
-      if (packageInfo.secret) errors.push('Package contains a credential-like file or secret pattern; excluded from import.');
+      let packageInfo = { files: [] as SkillFile[], secret: false };
+      try { packageInfo = packageFiles(skillDir, PACKAGE_LIMITS.totalBytes, scanReadBudget); }
+      catch (error) {
+        const message = error instanceof Error ? error.message : 'Package exceeds ingestion limits or contains unsupported files.';
+        errors.push(message);
+        if (message.includes('Aggregate scan byte limit')) incompleteReasons.push(message);
+      }
+      if (packageInfo.secret) errors.push('Package contains a credential-like file, link, or secret pattern; excluded from import.');
       const reviewReasons = ['Human review required before synchronising this imported package.'];
       if (isProjectSpecificSource(skillDir)) reviewReasons.push('Project-specific source location.');
       skills.push({
@@ -167,32 +321,39 @@ export function scanSkills(cwd = process.cwd(), rootOverrides?: { path: string; 
         rootPath: root.path,
         harness: root.harness,
         ...details,
-        sha256: hash(packageInfo.files.map(file => `${file.path}\0${file.sha256}\0${file.size}`).join('\n')),
+        sha256: packageHash(packageInfo.files, 2),
         files: packageInfo.files,
         valid: errors.length === 0,
         errors,
-        reviewReasons
+        reviewReasons,
+        provenance: { ...(root.provenance ?? { sourceType: 'local' as const, canonicalSource: `local:${hash(resolve(root.path))}`, acquiredAt: new Date().toISOString(), verification: 'content-hash' as const }), contentHash: packageInfo.files.length ? packageHash(packageInfo.files, 2) : '' }
       });
-    });
+    }, exclusions, scanBudget);
     inaccessible.push(...traversal.inaccessible);
+    incompleteReasons.push(...traversal.inaccessible.filter(reason => /scan (?:limit|entry limit) reached/.test(reason)));
     duplicateDirectories += traversal.duplicateDirectories;
     circularLinks += traversal.circularLinks;
   }
   const seen = new Set<string>();
   let duplicates = 0;
   for (const skill of skills) { if (seen.has(skill.sha256)) duplicates++; else seen.add(skill.sha256); }
-  return { roots: roots.map(root => ({ ...root, exists: exists(root.path), accessible: exists(root.path) && !inaccessible.includes(root.path) })), skills, inaccessible, duplicates, duplicateDirectories, circularLinks, invalid: skills.filter(skill => !skill.valid).length };
+  const uniqueIncompleteReasons = [...new Set(incompleteReasons)];
+  return { roots: roots.map(root => ({ ...root, exists: exists(root.path), accessible: exists(root.path) && !inaccessible.includes(root.path) })), skills, inaccessible, duplicates, duplicateDirectories, circularLinks, invalid: skills.filter(skill => !skill.valid && !skill.errors.some(error => error.includes('Aggregate scan byte limit'))).length, complete: uniqueIncompleteReasons.length === 0, incompleteReasons: uniqueIncompleteReasons };
 }
 
 function exists(path: string): boolean { try { statSync(path); return true; } catch { return false; } }
 
-export function importSkills(scan = scanSkills(), home = dataHome()): { discovered: number; imported: number; duplicated: number; excluded: number; failed: number; skills: SkillRecord[] } {
+export function importSkills(scan = scanSkills(), home = dataHome(), expectedRevision?: string | null): { discovered: number; imported: number; duplicated: number; excluded: number; failed: number; complete: boolean; incompleteReasons: string[]; skills: SkillRecord[] } {
+  const indexExisted = existsSync(join(home, 'index.sqlite'));
   const registry = readRegistry(home);
   const byHash = new Map(registry.skills.map(skill => [skill.sha256, skill]));
+  const originalIds = new Set(registry.skills.map(skill => skill.id));
   let imported = 0;
   let duplicated = 0;
   let excluded = 0;
   let failed = 0;
+  const transactionId = `transaction-${randomUUID()}`;
+  const packageMoves: { staged: string; target: string }[] = [];
   const scannedHashes = new Set<string>();
   for (const item of scan.skills) {
     if (!item.valid) { excluded++; continue; }
@@ -202,19 +363,24 @@ export function importSkills(scan = scanSkills(), home = dataHome()): { discover
     try {
       const existing = byHash.get(item.sha256);
       if (existing) {
+        const versionRecord = packageVersionFor(existing, item.provenance ?? { sourceType: 'unknown', canonicalSource: `unknown:${existing.id}`, contentHash: existing.sha256, acquiredAt: new Date().toISOString(), verification: 'content-hash' });
+        mergePackageVersion([...registry.packageVersions], versionRecord);
         if (!existing.sources.some(source => source.path === item.path)) existing.sources.push({ path: item.path, ...(item.harness === 'Git install' ? {} : { rootPath: item.rootPath }), harness: item.harness, firstSeen: new Date().toISOString() });
         for (const reason of item.reviewReasons) if (!existing.reviewReasons.includes(reason)) existing.reviewReasons.push(reason);
         const projectSpecific = existing.sources.some(source => isProjectSpecificSource(source.path));
         existing.reviewReasons = projectSpecific ? [...new Set([...existing.reviewReasons, 'Project-specific source location.'])] : existing.reviewReasons.filter(reason => reason !== 'Project-specific source location.');
+        mergePackageVersion(registry.packageVersions, versionRecord);
         continue;
       }
       const id = `${item.name}--${item.sha256.slice(0, 16)}`;
       const record: SkillRecord = {
-        id, name: item.name, description: item.description, sha256: item.sha256, files: item.files,
+        id, name: item.name, description: item.description, sha256: item.sha256, packageFormatVersion: 2, files: item.files,
         sources: [{ path: item.path, ...(item.harness === 'Git install' ? {} : { rootPath: item.rootPath }), harness: item.harness, firstSeen: new Date().toISOString() }],
         reviewRequired: true, reviewReasons: item.reviewReasons, runtimeTrust: 'untrusted', importedAt: new Date().toISOString()
       };
-      const destination = join(home, 'library', id, item.name);
+      const versionRecord = packageVersionFor(record, item.provenance ?? { sourceType: 'unknown', canonicalSource: `unknown:${record.id}`, contentHash: record.sha256, acquiredAt: record.importedAt, verification: 'content-hash' });
+      mergePackageVersion([...registry.packageVersions], versionRecord);
+      const destination = join(home, 'transactions', transactionId, id, item.name);
       mkdirSync(destination, { recursive: true, mode: 0o700 });
       const sourceRoot = realpathSync(item.path);
       for (const file of item.files) {
@@ -226,32 +392,82 @@ export function importSkills(scan = scanSkills(), home = dataHome()): { discover
         mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
         copyFileSync(sourceFile, target);
       }
-      if (hash(packageFiles(destination).files.map(file => `${file.path}\0${file.sha256}\0${file.size}`).join('\n')) !== item.sha256) throw new Error('Copied skill package hash does not match source.');
+      if (packageHash(packageFiles(destination).files, 2) !== item.sha256) throw new Error('Copied skill package hash does not match source.');
+      packageMoves.push({ staged: `transactions/${transactionId}/${id}/${item.name}`, target: `library/${id}/${item.name}` });
       registry.skills.push(record);
+      mergePackageVersion(registry.packageVersions, versionRecord);
       byHash.set(item.sha256, record);
       imported++;
     } catch {
       failed++;
-      rmSync(join(home, 'library', `${item.name}--${item.sha256.slice(0, 16)}`), { recursive: true, force: true });
+      rmSync(join(home, 'transactions', transactionId, `${item.name}--${item.sha256.slice(0, 16)}`), { recursive: true, force: true });
     }
   }
   registry.skills.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
-  writeRegistry(registry, home);
-  rebuildIndex(home);
-  return { discovered: scan.skills.length, imported, duplicated, excluded, failed, skills: registry.skills };
+  let publishRegistry = registry;
+  let publishMoves = packageMoves;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      writeRegistry(publishRegistry, home, expectedRevision, publishMoves.length ? { id: transactionId, moves: publishMoves } : undefined);
+      break;
+    } catch (error) {
+      if (expectedRevision !== undefined || attempt >= 2 || !(error instanceof Error) || !/Registry changed during this operation/.test(error.message)) throw error;
+      const latest = readRegistry(home);
+      const beforeMerge = new Set(latest.skills.map(skill => skill.id));
+      for (const planned of registry.skills) {
+        const existing = latest.skills.find(skill => skill.id === planned.id);
+        if (existing) {
+          if (existing.sha256 !== planned.sha256) throw new Error(`Conflicting package identity during concurrent import: ${planned.id}`);
+          for (const source of planned.sources) if (!existing.sources.some(item => item.path === source.path)) existing.sources.push(source);
+          existing.reviewReasons = [...new Set([...existing.reviewReasons, ...planned.reviewReasons])];
+        } else if (!originalIds.has(planned.id)) latest.skills.push(planned);
+        for (const version of publishRegistry.packageVersions) if (version.contentId === planned.id) mergePackageVersion(latest.packageVersions, version);
+      }
+      const keptMoves: typeof packageMoves = [];
+      for (const move of packageMoves) {
+        const id = move.target.split('/')[1]!;
+        if (beforeMerge.has(id)) {
+          rmSync(join(home, move.staged), { recursive: true, force: true });
+          imported--; duplicated++;
+        } else keptMoves.push(move);
+      }
+      latest.skills.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+      publishRegistry = latest;
+      publishMoves = keptMoves;
+    }
+  }
+  if (!publishMoves.length) rmSync(join(home, 'transactions', transactionId), { recursive: true, force: true });
+  if (!indexExisted) rebuildIndex(home);
+  return { discovered: scan.skills.length, imported, duplicated, excluded, failed, complete: scan.complete, incompleteReasons: scan.incompleteReasons, skills: registry.skills };
 }
 
-export function getSkill(id: string, home = dataHome()): { skill: SkillRecord; path: string; content: string; resources: string[] } {
-  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id)) throw new Error(`Invalid skill id: ${id}`);
-  const skill = readRegistry(home).skills.find(record => record.id === id);
-  if (!skill) throw new Error(`Unknown skill id: ${id}`);
+function verifySkillPackage(skill: SkillRecord, home: string): { skill: SkillRecord; path: string; content: string; resources: string[] } {
+  const id = skill.id;
   const path = join(home, 'library', skill.id, skill.name);
   const current = packageFiles(path);
-  if (current.secret || JSON.stringify(current.files) !== JSON.stringify(skill.files) || hash(current.files.map(file => `${file.path}\0${file.sha256}\0${file.size}`).join('\n')) !== skill.sha256) throw new Error(`Skill package integrity check failed: ${id}`);
+  const version = skill.packageFormatVersion === 2 ? 2 : 1;
+  const filesMatch = version === 2 ? JSON.stringify(current.files) === JSON.stringify(skill.files) : current.files.length === skill.files.length && current.files.every((file, index) => file.path === skill.files[index]?.path && file.sha256 === skill.files[index]?.sha256 && file.size === skill.files[index]?.size);
+  if (current.secret || !filesMatch || packageHash(current.files, version) !== skill.sha256) throw new Error(`Skill package integrity check failed: ${id}`);
   const manifest = skill.files.find(file => file.path === 'SKILL.md')!;
-  const bytes = readFileSync(join(path, manifest.path));
+  const bytes = readBounded(join(path, manifest.path), PACKAGE_LIMITS.manifestBytes);
   if (bytes.byteLength !== manifest.size || hash(bytes) !== manifest.sha256) throw new Error(`Skill package integrity check failed: ${id}`);
   return { skill, path, content: bytes.toString('utf8'), resources: skill.files.filter(file => file.path !== 'SKILL.md').map(file => file.path) };
+}
+
+export function getSkill(id: string, home = dataHome(), registry = readRegistry(home)): { skill: SkillRecord; path: string; content: string; resources: string[] } {
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id)) throw new Error(`Invalid skill id: ${id}`);
+  const skill = registry.skills.find(record => record.id === id);
+  if (!skill) throw new Error(`Unknown skill id: ${id}`);
+  return verifySkillPackage(skill, home);
+}
+
+export function trustedIndexedSkill(id: string, home = dataHome(), logicalId?: string): ReturnType<typeof getSkill> {
+  const record = indexedTrustedSkill(id, home);
+  if (!record) throw new Error(`Skill is not trusted for runtime use: ${id}`);
+  const result = verifySkillPackage(record, home);
+  const eligibility = runtimeEligibility(readRegistry(home), result.skill, { ...(logicalId ? { logicalId } : {}), integrityVerified: true });
+  if (!eligibility.eligible) throw new Error(eligibility.reason === 'untrusted-or-revoked' ? `Skill is not trusted for runtime use (${eligibility.reason}): ${id}` : `Skill is not available for runtime use (${eligibility.reason}): ${id}`);
+  return result;
 }
 
 export function trustSkill(id: string, home = dataHome()): SkillRecord {
@@ -344,6 +560,10 @@ export function approveSkill(id: string, home = dataHome()): SkillRecord {
 
 export function skillDependencies(id: string, home = dataHome()): string[] {
   const { content } = getSkill(id, home);
+  return skillDependenciesFromContent(content);
+}
+
+export function skillDependenciesFromContent(content: string): string[] {
   const match = content.match(/^---\s*\r?\n([\s\S]*?)\r?\n---(?:\s*\r?\n|$)/);
   if (!match) return [];
   const value = parseDocument(match[1] ?? '', { uniqueKeys: true }).toJS() as Record<string, unknown>;
@@ -352,46 +572,273 @@ export function skillDependencies(id: string, home = dataHome()): string[] {
   return Array.isArray(raw) ? raw.filter((item): item is string => typeof item === 'string') : [];
 }
 
-export function trustedSkill(id: string, home = dataHome()): ReturnType<typeof getSkill> {
+export type SkillRoutingMetadata = { tags: string[]; stage?: 'plan' | 'investigate' | 'implement' | 'verify'; conflicts: string[] };
+
+export function skillRoutingMetadataFromContent(content: string): SkillRoutingMetadata {
+  const match = content.match(/^---\s*\r?\n([\s\S]*?)\r?\n---(?:\s*\r?\n|$)/);
+  if (!match) return { tags: [], conflicts: [] };
+  const value = parseDocument(match[1] ?? '', { uniqueKeys: true }).toJS() as Record<string, unknown>;
+  const metadata = typeof value.metadata === 'object' && value.metadata && !Array.isArray(value.metadata) ? value.metadata as Record<string, unknown> : {};
+  const list = (item: unknown): string[] => (Array.isArray(item) ? item : typeof item === 'string' ? [item] : [])
+    .filter((entry): entry is string => typeof entry === 'string')
+    .map(entry => entry.trim().toLowerCase())
+    .filter(entry => /^[a-z0-9]+(?:[ -][a-z0-9]+)*$/.test(entry));
+  const stage = metadata.stage;
+  return {
+    tags: [...new Set(list(metadata.tags ?? metadata.keywords))].slice(0, 32),
+    ...(stage === 'plan' || stage === 'investigate' || stage === 'implement' || stage === 'verify' ? { stage } : {}),
+    conflicts: [...new Set(list(metadata.conflicts))].slice(0, 32)
+  };
+}
+
+export function trustedSkill(id: string, home = dataHome(), logicalId?: string): ReturnType<typeof getSkill> {
   const result = getSkill(id, home);
-  if (result.skill.runtimeTrust !== 'trusted' || result.skill.trustHash !== result.skill.sha256 || !skillPermissions(result.skill, home).instructionLoading) throw new Error(`Skill is not trusted for runtime use: ${id}`);
+  const eligibility = runtimeEligibility(readRegistry(home), result.skill, { ...(logicalId ? { logicalId } : {}), integrityVerified: true });
+  if (!eligibility.eligible) throw new Error(eligibility.reason === 'untrusted-or-revoked' ? `Skill is not trusted for runtime use (${eligibility.reason}): ${id}` : `Skill is not available for runtime use (${eligibility.reason}): ${id}`);
   return result;
+}
+
+export function trustedSkillResourcePaths(skill: ReturnType<typeof trustedSkill>, home = dataHome()): string[] {
+  const permissions = skillPermissions(skill.skill, home);
+  return skill.resources.filter(path => resourceAuthorized(skill, path, permissions.supportingResources, permissions.executableResources));
+}
+
+function resourceAuthorized(skill: ReturnType<typeof trustedSkill>, path: string, supporting: boolean, executable: boolean): boolean {
+  if (!supporting || !skill.resources.includes(path)) return false;
+  const metadata = skill.skill.files.find(file => file.path === path);
+  if (metadata?.classification === 'binary' || metadata?.classification === 'unknown') return false;
+  const isExecutable = metadata?.classification === 'executable' || isExecutableResource(path, skill.path);
+  return !isExecutable || skill.skill.packageFormatVersion === 2 && executable;
+}
+
+export function loadTrustedSkill(id: string, home = dataHome(), logicalId?: string): { formatVersion: 1; id: string; name: string; instructions: string; resourcePaths: string[]; logicalId?: string } {
+  const skill = trustedSkill(id, home, logicalId);
+  return { formatVersion: 1, id: skill.skill.id, name: skill.skill.name, instructions: skill.content, resourcePaths: trustedSkillResourcePaths(skill, home), ...(logicalId ? { logicalId } : {}) };
+}
+
+export function readTrustedSkillResource(id: string, path: string, home = dataHome(), logicalId?: string): string {
+  const skill = trustedSkill(id, home, logicalId);
+  if (!path || path.includes('\\') || path.split('/').some(part => part === '.' || part === '..') || !skill.resources.includes(path)) throw new Error('Resource path is not declared by the skill package.');
+  const target = resolve(skill.path, path);
+  if (!target.startsWith(`${resolve(skill.path)}${sep}`)) throw new Error('Resource path escapes the package.');
+  const permissions = skillPermissions(skill.skill, home);
+  const metadata = skill.skill.files.find(file => file.path === path);
+  if (!resourceAuthorized(skill, path, permissions.supportingResources, permissions.executableResources)) throw new Error('Resource access is not approved for this package.');
+  if (lstatSync(target).isSymbolicLink() || !realpathSync(target).startsWith(`${realpathSync(skill.path)}${sep}`)) throw new Error('Resource path changed or escaped the package.');
+  const resourceStat = lstatSync(target);
+  const bytes = readBounded(target, PACKAGE_LIMITS.fileBytes, resourceStat);
+  if (!metadata || bytes.byteLength !== metadata.size || hash(bytes) !== metadata.sha256) throw new Error('Resource integrity check failed.');
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+  catch { throw new Error('Resource is not valid UTF-8 text.'); }
 }
 
 export function registryCounts(registry = readRegistry(), home = dataHome()): Record<string, number> {
   const policy = registry.trustPolicy ?? { version: 1 as const, skills: {} };
-  return { total: registry.skills.length, pendingReview: registry.skills.filter(skill => skill.reviewRequired || skill.syncApprovalHash !== skill.sha256).length, approvedForSync: registry.skills.filter(skill => skill.syncApprovalHash === skill.sha256 && skillPermissions(skill, home, policy).privateGithubBackup).length, runtimeTrusted: registry.skills.filter(skill => skill.runtimeTrust === 'trusted' && skill.trustHash === skill.sha256 && skillPermissions(skill, home, policy).instructionLoading).length, quarantined: registry.skills.filter(skill => skill.runtimeTrust === 'quarantined').length };
+  return { total: registry.skills.length, pendingReview: registry.skills.filter(skill => skill.reviewRequired || skill.syncApprovalHash !== skill.sha256).length, approvedForSync: registry.skills.filter(skill => skill.syncApprovalHash === skill.sha256 && skillPermissions(skill, home, policy).privateGithubBackup).length, runtimeTrusted: registry.skills.filter(skill => runtimeEligibility(registry, skill).eligible && skillPermissions(skill, home, policy).instructionLoading).length, quarantined: registry.skills.filter(skill => skill.runtimeTrust === 'quarantined').length };
 }
 
-export function installSource(source: string, home = dataHome()): ReturnType<typeof importSkills> {
+async function withScannedSource<T>(source: string, consume: (scan: ScanResult) => T, authored = false, exactGitRevision?: string, transport?: HttpsTransport): Promise<T> {
   let root = resolve(source);
   try { if (statSync(root).isFile() && basename(root) === 'SKILL.md') root = dirname(root); } catch { /* Git URLs are resolved below. */ }
   let temporary: string | undefined;
   let harness = 'Local install';
+  let provenance: PackageProvenance | undefined;
   try {
-    if (/^(https:\/\/|ssh:\/\/|git@)/i.test(source)) {
+    if (source.startsWith('npm:')) {
+      temporary = mkdtempSync(join(tmpdir(), 'skill-manager-'));
+      const { archive, integrity } = await fetchNpmArchiveWithIntegrity(source, transport);
+      root = join(temporary, 'package');
+      unpackSkillArchive(archive, root);
+      harness = 'Npm registry';
+      const spec = source.slice(4); const separator = spec.lastIndexOf('@');
+      provenance = { sourceType: 'npm', canonicalSource: `npm:${spec.slice(0, separator).toLowerCase()}`, declaredVersion: spec.slice(separator + 1), npmIntegrity: integrity, contentHash: '', acquiredAt: new Date().toISOString(), verification: 'npm-integrity' };
+    } else if (/^https:\/\//i.test(source) && /\.(?:tgz|tar|tar\.gz|zip)(?:[?#].*)?$/i.test(source)) {
+      temporary = mkdtempSync(join(tmpdir(), 'skill-manager-'));
+      const archive = await fetchPublicHttps(source, undefined, transport);
+      root = join(temporary, 'archive');
+      unpackSkillArchive(archive, root);
+      harness = 'HTTPS archive';
+      const archiveUrl = new URL(source); archiveUrl.search = ''; archiveUrl.hash = '';
+      provenance = { sourceType: 'archive', canonicalSource: archiveUrl.toString(), contentHash: '', acquiredAt: new Date().toISOString(), verification: 'content-hash' };
+    } else if (/^(https:\/\/|ssh:\/\/|git@)/i.test(source)) {
       if (/^(https:\/\/|ssh:\/\/)/i.test(source)) {
         const url = new URL(source);
         if (url.username || url.password || url.search || url.hash) throw new Error('Remote install URLs cannot include embedded credentials, query strings, or fragments.');
       }
-      const github = source.match(/^https:\/\/github\.com\/([^/]+\/[^/]+?)(?:\.git)?(?:\/tree\/([^/]+)(?:\/(.*))?)?\/?$/);
-      const repository = github ? `https://github.com/${github[1]}.git` : source;
-      if (!repository.endsWith('.git') && !github) throw new Error('Remote install accepts Git URLs or GitHub repository/tree URLs.');
+      const parsed = parseGitSource(source);
+      if (!parsed) throw new Error('Remote install accepts Git URLs or GitHub/GitLab repository and tree URLs.');
       temporary = mkdtempSync(join(tmpdir(), 'skill-manager-'));
-      const branch = github?.[2];
-      const sparse = Boolean(github?.[3]);
-      execFileSync('git', ['clone', '--depth', '1', ...(sparse ? ['--filter=blob:none', '--sparse'] : []), ...(branch ? ['--branch', branch] : []), repository, temporary], { stdio: 'ignore', timeout: 120_000 });
-      if (github?.[3]) {
-        if (github[3].split('/').some(part => !part || part === '.' || part === '..')) throw new Error('GitHub skill subdirectory is not a safe relative path.');
-        execFileSync('git', ['-C', temporary, 'sparse-checkout', 'set', github[3]], { stdio: 'ignore', timeout: 30_000 });
-        root = join(temporary, github[3]);
+      const branch = parsed.branch;
+      const packagePath = parsed.path;
+      if (packagePath?.split('/').some(part => !part || part === '.' || part === '..')) throw new Error('Remote skill subdirectory is not a safe relative path.');
+      const sparse = Boolean(packagePath);
+      const repositorySource = process.env.SKILL_MANAGER_TESTING === '1' && process.env.SKILL_MANAGER_TEST_GIT_REMOTE ? process.env.SKILL_MANAGER_TEST_GIT_REMOTE : parsed.repository;
+      if (exactGitRevision) {
+        if (!/^[a-f0-9]{40,64}$/i.test(exactGitRevision)) throw new Error('Planned Git revision is invalid.');
+        await boundedGit(['init', temporary], temporary, 30_000);
+        await boundedGit(['-C', temporary, 'remote', 'add', 'origin', repositorySource], temporary, 30_000);
+        await boundedGit(['-C', temporary, 'fetch', '--depth', '1', 'origin', exactGitRevision], temporary, 120_000);
+        await boundedGit(['-C', temporary, 'checkout', '--detach', 'FETCH_HEAD'], temporary, 30_000);
+      } else await boundedGit(['clone', '--depth', '1', ...(sparse ? ['--filter=blob:none', '--sparse'] : []), ...(branch ? ['--branch', branch] : []), repositorySource, temporary], temporary, 120_000);
+      if (packagePath) {
+        await boundedGit(['-C', temporary, 'sparse-checkout', 'set', packagePath], temporary, 30_000);
+        root = join(temporary, packagePath);
         const relativeRoot = relative(temporary, root);
         if (relativeRoot === '..' || relativeRoot.startsWith(`..${sep}`)) throw new Error('GitHub skill subdirectory escapes the temporary clone.');
       } else root = temporary;
       harness = 'Git install';
+      const revision = execFileSync('git', ['-C', temporary, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+      const repository = parsed.repository.replace(/\.git$/i, '');
+      const repoUrl = repository.startsWith('git@github.com:') ? `https://github.com/${repository.slice('git@github.com:'.length)}` : repository.startsWith('git@') ? `https://${repository.split('@').at(-1)!.replace(':', '/')}` : repository.replace(/^ssh:\/\//i, 'https://');
+      provenance = { sourceType: 'git', canonicalSource: `${repoUrl}${packagePath ? `/${packagePath}` : ''}`, repository: repoUrl, ...(packagePath ? { subdirectory: packagePath } : {}), ...(branch ? { branchOrTag: branch } : {}), sourceRevision: revision, contentHash: '', acquiredAt: new Date().toISOString(), verification: 'git-revision' };
     }
-    const scan = scanSkills(process.cwd(), [{ path: root, harness }]);
-    if (!scan.skills.length) throw new Error('Source contains no Agent Skills package with a SKILL.md.');
-    return importSkills(scan, home);
+    const extension = extname(source.replace(/[?#].*$/, '')).toLowerCase();
+    if (!temporary && ['.tgz', '.gz', '.tar', '.zip'].includes(extension)) {
+      const archiveStat = statSync(root);
+      if (!archiveStat.isFile() || archiveStat.size > 25_000_000) throw new Error('Archive source must be a regular file no larger than 25 MB.');
+      const bytes = readFileSync(root);
+      temporary = mkdtempSync(join(tmpdir(), 'skill-manager-'));
+      root = join(temporary, 'archive');
+      unpackSkillArchive(bytes, root);
+      harness = 'Local archive';
+      provenance = { sourceType: 'archive', canonicalSource: `local:${hash(bytes)}`, contentHash: '', acquiredAt: new Date().toISOString(), verification: 'content-hash' };
+    }
+    if (!provenance) provenance = { sourceType: authored ? 'authored' : 'local', canonicalSource: `${authored ? 'authored' : 'local'}:${hash(resolve(root))}`, contentHash: '', acquiredAt: new Date().toISOString(), verification: 'content-hash' };
+    const scan = scanSkills(process.cwd(), [{ path: root, harness, provenance }]);
+    const unavailableRoots = scan.roots.filter(item => !item.exists || !item.accessible).map(item => `Source root is unavailable: ${item.path}`);
+    if (unavailableRoots.length) { scan.complete = false; scan.incompleteReasons = [...new Set([...scan.incompleteReasons, ...unavailableRoots])]; }
+    for (const skill of scan.skills) if (skill.provenance) skill.provenance = { ...skill.provenance, contentHash: skill.sha256 };
+    return consume(scan);
   } finally { if (temporary) removeTree(temporary, { recursive: true, force: true }); }
+}
+
+type SourceUpdateReport = { source: string; new: { name: string; id: string; sha256: string }[]; updates: { name: string; currentId: string; candidateId: string; currentSha256: string; candidateSha256: string; trustChanges: false }[]; unchanged: number; excluded: number; complete: boolean; incompleteReasons: string[] };
+
+function sourceUpdateReport(source: string, scan: ScanResult, home: string): SourceUpdateReport {
+  const versionsByName = new Map<string, SkillRecord[]>();
+  for (const skill of readRegistry(home).skills) versionsByName.set(skill.name, [...(versionsByName.get(skill.name) ?? []), skill]);
+  const newPackages: SourceUpdateReport['new'] = [];
+  const updates: SourceUpdateReport['updates'] = [];
+  let unchanged = 0;
+  for (const candidate of scan.skills.filter(skill => skill.valid)) {
+    const versions = versionsByName.get(candidate.name) ?? [];
+    const id = `${candidate.name}--${candidate.sha256.slice(0, 16)}`;
+    if (!versions.length) newPackages.push({ name: candidate.name, id, sha256: candidate.sha256 });
+    else if (versions.some(version => version.sha256 === candidate.sha256)) unchanged++;
+    else {
+      const current = versions.reduce((latest, version) => version.importedAt > latest.importedAt ? version : latest);
+      updates.push({ name: candidate.name, currentId: current.id, candidateId: id, currentSha256: current.sha256, candidateSha256: candidate.sha256, trustChanges: false });
+    }
+  }
+  return { source, new: newPackages, updates, unchanged, excluded: scan.invalid, complete: scan.complete, incompleteReasons: scan.incompleteReasons };
+}
+
+export async function checkSourceUpdates(source: string, home = dataHome()): Promise<SourceUpdateReport> {
+  return withScannedSource(source, scan => sourceUpdateReport(source, scan, home));
+}
+
+export async function applySourceUpdates(source: string, home = dataHome()): Promise<SourceUpdateReport & { imported: number; failed: number; runtimeTrust: 'untrusted' }> {
+  void source; void home;
+  throw new Error('Bulk source update application is disabled. Use an exact-candidate update plan and explicit apply.');
+}
+
+export async function installSource(source: string, home = dataHome(), authored = false, canonicalNamespace?: string): Promise<ReturnType<typeof importSkills>> {
+  return withScannedSource(source, scan => {
+    if (!scan.complete) throw new Error(`Source scan is incomplete: ${scan.incompleteReasons.join('; ')}`);
+    if (!scan.skills.length) throw new Error('Source contains no Agent Skills package with a SKILL.md.');
+    if (canonicalNamespace) for (const skill of scan.skills) if (skill.provenance) skill.provenance = { ...skill.provenance, canonicalSource: canonicalNamespace };
+    return importSkills(scan, home);
+  }, authored);
+}
+
+export async function installSourceSkill(source: string, candidateId: string, home = dataHome(), canonicalNamespace?: string, publication?: { sha256?: string; expectedRevision?: string | null; sourceRevision?: string; npmIntegrity?: string; declaredVersion?: string; updatePlanId?: string; publish?: (scan: ScanResult) => SkillRecord }, transport?: HttpsTransport): Promise<SkillRecord> {
+  return withScannedSource(source, scan => {
+    const candidate = scan.skills.find(skill => skill.valid && `${skill.name}--${skill.sha256.slice(0, 16)}` === candidateId);
+    if (!candidate) throw new Error(`Skill candidate changed or no longer available: ${candidateId}`);
+    if (publication?.sha256 && candidate.sha256 !== publication.sha256) throw new Error('Exact planned candidate bytes are no longer available.');
+    if (publication?.sourceRevision && candidate.provenance?.sourceRevision !== publication.sourceRevision) throw new Error('Exact planned Git revision is no longer available.');
+    if (publication?.npmIntegrity && candidate.provenance?.npmIntegrity !== publication.npmIntegrity) throw new Error('Exact planned npm archive integrity metadata changed.');
+    if (publication?.declaredVersion && candidate.provenance?.declaredVersion !== publication.declaredVersion) throw new Error('Exact planned package version is no longer available.');
+    if (publication?.updatePlanId && candidate.provenance) candidate.provenance = { ...candidate.provenance, updatePlanId: publication.updatePlanId };
+    if (canonicalNamespace && candidate.provenance) candidate.provenance = { ...candidate.provenance, canonicalSource: canonicalNamespace };
+    const selected = { ...scan, skills: [candidate], invalid: 0, duplicates: 0 };
+    if (publication?.publish) return publication.publish(selected);
+    const result = importSkills(selected, home);
+    const installed = result.skills.find(skill => skill.id === candidateId);
+    if (!installed) throw new Error(`Skill candidate could not be registered: ${candidateId}`);
+    return installed;
+  }, false, publication?.sourceRevision, transport);
+}
+
+export async function inspectSourceCandidate<T>(source: string, candidateId: string, consume: (candidate: DiscoveredSkill) => T, transport?: HttpsTransport, exactGitRevision?: string): Promise<T> {
+  return withScannedSource(source, scan => {
+    const candidate = scan.skills.find(skill => skill.valid && `${skill.name}--${skill.sha256.slice(0, 16)}` === candidateId);
+    if (!candidate) throw new Error('Exact source candidate is no longer available.');
+    return consume(candidate);
+  }, false, exactGitRevision, transport);
+}
+
+export async function previewSource(source: string, transport?: HttpsTransport): Promise<{ discovered: number; valid: { id: string; name: string; description: string; sha256: string; files: number; reviewReasons: string[]; declaredVersion?: string; sourceRevision?: string; npmIntegrity?: string; verification?: PackageProvenance['verification'] }[]; excluded: { name: string; reasons: string[] }[]; complete: boolean; incompleteReasons: string[] }> {
+  return withScannedSource(source, scan => ({
+    discovered: scan.skills.length,
+    valid: scan.skills.filter(skill => skill.valid).map(skill => ({ id: `${skill.name}--${skill.sha256.slice(0, 16)}`, name: skill.name, description: skill.description, sha256: skill.sha256, files: skill.files.length, reviewReasons: skill.reviewReasons, ...(skill.provenance?.declaredVersion ? { declaredVersion: skill.provenance.declaredVersion } : {}), ...(skill.provenance?.sourceRevision ? { sourceRevision: skill.provenance.sourceRevision } : {}), ...(skill.provenance?.npmIntegrity ? { npmIntegrity: skill.provenance.npmIntegrity } : {}), ...(skill.provenance?.verification ? { verification: skill.provenance.verification } : {}) })),
+    excluded: scan.skills.filter(skill => !skill.valid).map(skill => ({ name: skill.name, reasons: skill.errors })), complete: scan.complete, incompleteReasons: scan.incompleteReasons
+  }), false, undefined, transport);
+}
+
+function authoredResourceEntries(value: unknown): [string, string][] {
+  if (value === undefined) return [];
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Skill resources must be an object of relative paths to text.');
+  const entries = Object.entries(value as Record<string, unknown>);
+  if (entries.length > 32) throw new Error('A skill may include at most 32 supporting resources.');
+  let totalBytes = 0;
+  return entries.map(([path, content]) => {
+    const parts = path.split('/');
+    if (typeof content !== 'string' || path.length > 240 || path.includes('\\') || path.startsWith('/') || /^[A-Za-z]:/.test(path) || /[\u0000-\u001f\u007f]/.test(path) || parts.length > 8 || parts.some(part => !part || part === '.' || part === '..' || ['.git', 'node_modules'].includes(part.toLowerCase())) || path.toLowerCase() === 'skill.md') throw new Error(`Invalid supporting resource path or content: ${path.slice(0, 80)}`);
+    const bytes = Buffer.byteLength(content, 'utf8');
+    totalBytes += bytes;
+    if (bytes > 50_000 || totalBytes > 100_000) throw new Error('Supporting resources are limited to 50 KB each and 100 KB total.');
+    return [path, content];
+  });
+}
+
+export function createSkillSource(name: string, description: string, instructions: string, outputPath: string, resources?: unknown): string {
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) || name.length > 64 || !description.trim() || description.length > 1024 || !instructions.trim() || Buffer.byteLength(instructions, 'utf8') > 100_000) throw new Error('Skill name, description, or instructions are invalid. Names use lowercase letters, digits, and hyphens (max 64 characters); description is 1–1024 characters; instructions are 1–100 KB.');
+  const resourceFiles = authoredResourceEntries(resources);
+  const root = resolve(outputPath);
+  if (existsSync(root)) throw new Error(`Skill output already exists: ${root}`);
+  mkdirSync(root, { recursive: false, mode: 0o700 });
+  try {
+    const manifest = `---\nname: ${name}\ndescription: ${JSON.stringify(description.trim())}\n---\n\n`;
+    writeFileSync(join(root, 'SKILL.md'), `${manifest}${instructions.trim()}\n`, { flag: 'wx', mode: 0o600 });
+    for (const [path, content] of resourceFiles) {
+      const destination = resolve(root, path);
+      const withinPackage = relative(root, destination);
+      if (withinPackage === '..' || withinPackage.startsWith(`..${sep}`)) throw new Error(`Supporting resource escapes the package: ${path}`);
+      mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
+      writeFileSync(destination, content, { flag: 'wx', mode: 0o600 });
+    }
+    return root;
+  } catch (error) {
+    rmSync(root, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+export function createAuthoredSkill(name: string, description: string, instructions: string, home = dataHome(), resources?: unknown): { id: string; name: string; sha256: string; runtimeTrust: SkillRecord['runtimeTrust'] } {
+  const parent = join(home, 'authored', randomUUID());
+  mkdirSync(parent, { recursive: true, mode: 0o700 });
+  try {
+    const source = createSkillSource(name, description, instructions, join(parent, name), resources);
+    const scan = scanSkills(parent, [{ path: parent, harness: 'Harness-authored', provenance: { sourceType: 'authored', canonicalSource: `authored:${hash(parent)}`, contentHash: '', acquiredAt: new Date().toISOString(), verification: 'content-hash' } }]);
+    const candidate = scan.skills.find(skill => skill.path === source);
+    if (!candidate?.valid) throw new Error(candidate?.errors.join(' ') || 'Created skill package failed validation.');
+    const result = importSkills(scan, home);
+    const skill = result.skills.find(item => item.sha256 === candidate.sha256);
+    if (!skill) throw new Error('Created skill package could not be registered.');
+    return { id: skill.id, name: skill.name, sha256: skill.sha256, runtimeTrust: skill.runtimeTrust };
+  } catch (error) {
+    rmSync(parent, { recursive: true, force: true });
+    throw error;
+  }
 }

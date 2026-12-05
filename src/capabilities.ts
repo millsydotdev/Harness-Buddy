@@ -1,0 +1,504 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { dataHome, isExecutableResource, readRegistry, skillPermissions, writeRegistry } from './store.js';
+import { classifySkillFile, getSkill } from './skills.js';
+import { runtimeEligibility } from './lifecycle-state.js';
+import type { CapabilityKind, CapabilityRecord, Registry, SkillFile } from './types.js';
+
+const kinds: CapabilityKind[] = ['skill', 'tool', 'mcp', 'prompt-command', 'shell-command', 'agent', 'subagent', 'plugin', 'hook'];
+const skippedDirs = new Set(['.git', 'node_modules', '.cache', '__pycache__']);
+const sensitivePath = /(^|\/)(\.env(?:\..*)?|credentials?(?:\..*)?|secrets?(?:\..*)?|id_(?:rsa|ed25519)|[^/]*(?:private[-_]?key|token|secret)[^/]*)$/i;
+const sensitiveContent = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{24,}|AKIA[0-9A-Z]{16})\b|["'](?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|client[_-]?secret|secret|token|authorization|x-api-key)["']\s*:\s*["'](?!\$\{)[^"']{8,}["']/i;
+
+type CapabilityOptions = { name?: string; description?: string; home?: string };
+
+function packageFiles(root: string, formatVersion?: 2): { files: SkillFile[]; contents: Map<string, Buffer>; sha256: string } {
+  const physicalRoot = realpathSync(root);
+  const rows: SkillFile[] = [];
+  const contents = new Map<string, Buffer>();
+  const visit = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (skippedDirs.has(entry.name)) continue;
+      const path = join(dir, entry.name);
+      if (entry.isSymbolicLink()) throw new Error(`Capability packages cannot contain symbolic links: ${path}`);
+      if (entry.isDirectory()) { visit(path); continue; }
+      if (!entry.isFile()) throw new Error(`Unsupported capability package entry: ${path}`);
+      const rel = relative(physicalRoot, path).split(sep).join('/');
+      if (sensitivePath.test(rel)) throw new Error(`Credential-like file excluded from capability package: ${rel}`);
+      const bytes = readFileSync(path);
+      if (sensitiveContent.test(bytes.toString('utf8'))) throw new Error(`Credential-like content excluded from capability package: ${rel}`);
+      const sha256 = createHash('sha256').update(bytes).digest('hex');
+      const mode = lstatSync(path).mode & 0o111 ? 1 : 0;
+      const classification = classifySkillFile(rel, mode);
+      rows.push({ path: rel, sha256, size: bytes.byteLength, ...(formatVersion === 2 ? { mode, classification } : {}) });
+      contents.set(rel, bytes);
+    }
+  };
+  visit(physicalRoot);
+  if (!rows.length) throw new Error('Capability package is empty.');
+  rows.sort((a, b) => a.path.localeCompare(b.path));
+  const sha256 = createHash('sha256').update(rows.map(file => formatVersion === 2 ? `${file.path}\0${file.sha256}\0${file.size}\0${file.mode}\0${file.classification}` : `${file.path}\0${file.sha256}\0${file.size}`).join('\n')).digest('hex');
+  return { files: rows, contents, sha256 };
+}
+
+export function importCapability(kind: CapabilityKind, source: string, options: CapabilityOptions = {}): CapabilityRecord {
+  if (!kinds.includes(kind) || kind === 'skill') throw new Error('Import skills with `skill-manager install`; capability import accepts tools, MCPs, commands, plugins, and hooks.');
+  if (kind === 'agent' || kind === 'subagent') throw new Error('Agent and subagent capabilities are disabled; delegation is not supported.');
+  const home = options.home ?? dataHome();
+  const root = resolve(source);
+  if (!existsSync(root) || lstatSync(root).isSymbolicLink() || !lstatSync(root).isDirectory()) throw new Error('Capability source must be a real local directory.');
+  const name = options.name ?? basename(root).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) || name.length > 64) throw new Error('Capability names must use lowercase letters, digits, and single hyphens (max 64 characters).');
+  const description = (options.description ?? `${kind} capability imported for native harness use.`).trim();
+  if (!description || description.length > 1024) throw new Error('Capability description must be 1–1024 characters.');
+  const tree = packageFiles(root);
+  const id = `${kind}--${name}--${tree.sha256.slice(0, 16)}`;
+  const registry = readRegistry(home);
+  const existing = registry.capabilities.find(item => item.id === id);
+  if (existing) {
+    if (!existing.sources.some(sourceRecord => sourceRecord.path === root)) existing.sources.push({ path: root, harness: 'local import', firstSeen: new Date().toISOString() });
+    writeRegistry(registry, home);
+    return existing;
+  }
+  const record: CapabilityRecord = {
+    id, kind, name, description, sha256: tree.sha256, files: tree.files,
+    sources: [{ path: root, harness: 'local import', firstSeen: new Date().toISOString() }],
+    reviewRequired: true, reviewReasons: ['New capability package requires explicit review.'],
+    runtimeTrust: 'untrusted', importedAt: new Date().toISOString()
+  };
+  const transactionId = `transaction-${randomUUID()}`;
+  const packageRoot = join(home, 'transactions', transactionId, 'capabilities', id, name);
+  mkdirSync(packageRoot, { recursive: true, mode: 0o700 });
+  for (const file of tree.files) {
+    const target = join(packageRoot, file.path);
+    mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+    writeFileSync(target, tree.contents.get(file.path)!, { mode: file.mode ? 0o700 : 0o600, flag: 'wx' });
+  }
+  registry.capabilities.push(record);
+  writeRegistry(registry, home, undefined, { id: transactionId, moves: [{ staged: `transactions/${transactionId}/capabilities/${id}/${name}`, target: `library/capabilities/${id}/${name}` }] });
+  return record;
+}
+
+export function inspectCapability(id: string, home = dataHome()): { capability: CapabilityRecord; path: string } {
+  const capability = readRegistry(home).capabilities.find(item => item.id === id);
+  if (!capability) throw new Error(`Unknown capability id: ${id}`);
+  const path = join(home, 'library', 'capabilities', id, capability.name);
+  const actual = packageFiles(path);
+  if (actual.sha256 !== capability.sha256 || JSON.stringify(actual.files) !== JSON.stringify(capability.files)) throw new Error(`Capability package integrity check failed: ${id}`);
+  return { capability, path };
+}
+
+export function trustCapability(id: string, home = dataHome()): CapabilityRecord {
+  const { capability } = inspectCapability(id, home);
+  const registry = readRegistry(home);
+  const record = registry.capabilities.find(item => item.id === id)!;
+  record.runtimeTrust = 'trusted';
+  record.trustHash = record.sha256;
+  record.reviewRequired = false;
+  record.reviewReasons = [];
+  writeRegistry(registry, home);
+  return record;
+}
+
+export function approveCapabilityActivation(id: string, home = dataHome()): CapabilityRecord {
+  const { capability } = inspectCapability(id, home);
+  if (capability.runtimeTrust !== 'trusted' || capability.trustHash !== capability.sha256) throw new Error('Trust the exact capability hash before approving native activation.');
+  const registry = readRegistry(home);
+  const record = registry.capabilities.find(item => item.id === id)!;
+  record.activationHash = record.sha256;
+  writeRegistry(registry, home);
+  return record;
+}
+
+export function approveCapabilitySync(id: string, home = dataHome()): CapabilityRecord {
+  const { capability } = inspectCapability(id, home);
+  const registry = readRegistry(home);
+  const record = registry.capabilities.find(item => item.id === id)!;
+  record.syncApprovalHash = capability.sha256;
+  record.reviewRequired = false;
+  record.reviewReasons = [];
+  writeRegistry(registry, home);
+  return record;
+}
+
+export type NativeHarness = 'codex' | 'claude' | 'gemini' | 'opencode' | 'antigravity' | 'melvu' | 'pi' | 'cursor' | 'goose';
+const nativeRoots: Record<NativeHarness, Partial<Record<CapabilityKind, string>>> = {
+  codex: { agent: '.codex/agents', subagent: '.codex/agents', 'prompt-command': '.codex/prompts', skill: '.agents/skills', hook: '.' },
+  claude: { agent: '.claude/agents', subagent: '.claude/agents', 'prompt-command': '.claude/commands', skill: '.claude/skills', plugin: '.claude/skills', hook: '.', mcp: '.' },
+  gemini: { agent: '.gemini/agents', subagent: '.gemini/agents', 'prompt-command': '.gemini/commands', skill: '.agents/skills', plugin: '.gemini/extensions', hook: '.', mcp: '.' },
+  opencode: { agent: '.config/opencode/agents', subagent: '.config/opencode/agents', 'prompt-command': '.config/opencode/commands', 'shell-command': '.config/opencode/commands', tool: '.config/opencode/tools', skill: '.config/opencode/skills', plugin: '.config/opencode/plugins', mcp: '.' },
+  antigravity: { skill: '.gemini/config/skills' },
+  melvu: { skill: '.melvu/skills' },
+  pi: { skill: '.pi/agent/skills' },
+  cursor: { skill: '.cursor/skills' },
+  goose: { skill: '.agents/skills' }
+};
+
+export function nativeCapabilityTarget(kind: CapabilityKind, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd()): string | undefined {
+  const root = nativeRoots[harness][kind];
+  return root ? resolve(homeDir, root) : undefined;
+}
+
+export function capabilitySupport(kind: CapabilityKind, harness: NativeHarness): 'native' | 'partial' | 'unsupported' {
+  if (kind === 'agent' || kind === 'subagent') return 'unsupported';
+  if (kind === 'skill' || nativeRoots[harness][kind]) return 'native';
+  if (kind === 'hook' && harness === 'opencode') return 'partial';
+  if (kind === 'plugin' && harness !== 'opencode') return 'partial';
+  if (kind === 'mcp' && harness === 'codex') return 'partial';
+  if (['tool', 'shell-command'].includes(kind)) return 'partial';
+  return 'unsupported';
+}
+
+type WiringSnapshot = { version: 1; id: string; kind: CapabilityKind; harness: NativeHarness; homeDir: string; target: string; createdAt: string; operation?: 'plugin-state'; files: { path: string; existed: boolean; content?: string; mode?: number; afterSha256: string }[] };
+
+function assertNoSymlinkPath(root: string, target: string): void {
+  let current = root;
+  for (const segment of relative(root, target).split(sep).filter(Boolean)) {
+    current = join(current, segment);
+    if (existsSync(current) && lstatSync(current).isSymbolicLink()) throw new Error(`Refusing symlink in harness path: ${current}`);
+  }
+}
+
+function record(value: unknown, label: string): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`Invalid ${label} configuration.`);
+  return value as Record<string, unknown>;
+}
+
+function readJsonObject(path: string): Record<string, unknown> {
+  if (!existsSync(path)) return {};
+  if (lstatSync(path).isSymbolicLink()) throw new Error(`Refusing to modify symlinked harness configuration: ${path}`);
+  return record(JSON.parse(readFileSync(path, 'utf8')) as unknown, 'harness');
+}
+
+function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness, homeDir: string, packageRoot: string): { path: string; content: Buffer; mode?: number }[] {
+  if (capability.kind === 'plugin' && harness === 'claude') {
+    const manifestPath = join(packageRoot, '.claude-plugin', 'plugin.json');
+    if (!existsSync(manifestPath)) throw new Error('Claude plugin packages require .claude-plugin/plugin.json.');
+    const manifest = record(JSON.parse(readFileSync(manifestPath, 'utf8')) as unknown, 'Claude plugin manifest');
+    if (manifest.name !== capability.name) throw new Error('Claude plugin manifest name must match the capability name.');
+  }
+  if (capability.kind === 'plugin' && harness === 'gemini') {
+    const manifestPath = join(packageRoot, 'gemini-extension.json');
+    if (!existsSync(manifestPath)) throw new Error('Gemini plugin packages require a gemini-extension.json manifest.');
+    const manifest = record(JSON.parse(readFileSync(manifestPath, 'utf8')) as unknown, 'Gemini extension manifest');
+    if (manifest.name !== capability.name) throw new Error('Gemini extension manifest name must match the capability name.');
+  }
+  if (capability.kind !== 'mcp' && capability.kind !== 'hook') {
+    return capability.files.map(file => {
+      if (capability.kind === 'skill') return { path: join(capability.name, file.path), content: readFileSync(join(packageRoot, file.path)), ...(file.mode === undefined ? {} : { mode: file.mode }) };
+      if (capability.kind === 'tool') {
+        if (harness !== 'opencode' || capability.files.length !== 1 || !/\.(?:ts|js)$/i.test(file.path)) throw new Error('OpenCode tool wiring requires one TypeScript or JavaScript tool module.');
+        const extension = file.path.slice(file.path.lastIndexOf('.')).toLowerCase();
+        return { path: `${capability.name}${extension}`, content: readFileSync(join(packageRoot, file.path)) };
+      }
+      if (['agent', 'subagent', 'prompt-command', 'shell-command'].includes(capability.kind)) {
+        if (capability.files.length !== 1 || !/\.(?:md|toml)$/i.test(file.path)) throw new Error(`${capability.kind} wiring requires one native definition file.`);
+        const extension = file.path.slice(file.path.lastIndexOf('.')).toLowerCase();
+        if ((harness === 'codex' && ['agent', 'subagent'].includes(capability.kind) || harness === 'gemini' && capability.kind === 'prompt-command') && extension !== '.toml') throw new Error(`${harness} ${capability.kind} definitions require TOML.`);
+        const content = readFileSync(join(packageRoot, file.path));
+        if (capability.kind === 'shell-command' && (harness !== 'opencode' || extension !== '.md' || !/!\s*`[^`\n]+`/.test(content.toString('utf8')))) throw new Error('OpenCode shell commands require one Markdown command containing an explicit !`...` shell block.');
+        if (capability.kind !== 'shell-command' && !((harness === 'codex' && ['agent', 'subagent'].includes(capability.kind)) || (harness === 'gemini' && capability.kind === 'prompt-command')) && extension !== '.md') throw new Error(`${harness} ${capability.kind} definitions require Markdown.`);
+        const definition = content.toString('utf8');
+        if (harness === 'gemini' && ['agent', 'subagent'].includes(capability.kind)) {
+          const frontmatter = /^---\s*\n([\s\S]*?)\n---(?:\s*\n|$)/.exec(definition)?.[1];
+          if (!frontmatter || !/^name:\s*[^\s#]+\s*$/m.test(frontmatter) || !/^description:\s*\S.*$/m.test(frontmatter)) throw new Error('Gemini agent definitions require YAML frontmatter with name and description.');
+        }
+        if (harness === 'opencode' && ['agent', 'subagent'].includes(capability.kind)) {
+          const frontmatter = /^---\s*\n([\s\S]*?)\n---(?:\s*\n|$)/.exec(definition)?.[1];
+          const mode = /^mode:\s*(primary|subagent|all)\s*$/m.exec(frontmatter ?? '')?.[1];
+          if (capability.kind === 'subagent' && mode !== 'subagent') throw new Error('OpenCode subagent definitions require `mode: subagent` frontmatter.');
+          if (capability.kind === 'agent' && mode === 'subagent') throw new Error('OpenCode agent definitions cannot use `mode: subagent`; import them as a subagent.');
+        }
+        return { path: `${capability.name}${extension}`, content };
+      }
+      return { path: join(capability.name, file.path), content: readFileSync(join(packageRoot, file.path)) };
+    });
+  }
+  const configFile = capability.kind === 'hook' ? 'hooks.json' : 'mcp.json';
+  if (capability.files.length !== 1 || capability.files[0]?.path !== configFile) throw new Error(`${capability.kind} package must contain only ${configFile}.`);
+  const packageConfig = record(JSON.parse(readFileSync(join(packageRoot, configFile), 'utf8')) as unknown, configFile);
+  const file = capability.kind === 'hook'
+    ? harness === 'codex' ? '.codex/hooks.json' : harness === 'claude' ? '.claude/settings.json' : '.gemini/settings.json'
+    : harness === 'claude' ? '.claude.json' : harness === 'gemini' ? '.gemini/settings.json' : '.config/opencode/opencode.json';
+  if (harness === 'opencode' && capability.kind === 'mcp' && existsSync(join(homeDir, '.config/opencode/opencode.jsonc'))) throw new Error('OpenCode JSONC MCP config needs a manual merge; no config was changed.');
+  const outputPath = join(homeDir, file);
+  const current = readJsonObject(outputPath);
+  if (capability.kind === 'hook') {
+    const incoming = record(packageConfig.hooks ?? packageConfig, 'hook event');
+    const currentHooks = record(current.hooks ?? {}, 'hook event');
+    for (const [event, value] of Object.entries(incoming)) {
+      if (!Array.isArray(value)) throw new Error(`Invalid hook list for ${event}.`);
+      const existing = currentHooks[event] ?? [];
+      if (!Array.isArray(existing)) throw new Error(`Invalid existing hook list for ${event}.`);
+      const serialized = new Set(existing.map(item => JSON.stringify(item)));
+      currentHooks[event] = [...existing, ...value.filter(item => {
+        const key = JSON.stringify(item);
+        if (serialized.has(key)) return false;
+        serialized.add(key);
+        return true;
+      })];
+    }
+    current.hooks = currentHooks;
+  } else {
+    const incoming = record(packageConfig.mcpServers ?? packageConfig.servers, 'MCP server');
+    if (harness === 'opencode') {
+      const mcp = record(current.mcp ?? {}, 'OpenCode MCP');
+      const servers = record(mcp.servers ?? {}, 'OpenCode MCP server');
+      for (const [name, serverValue] of Object.entries(incoming)) {
+        if (Object.hasOwn(servers, name)) throw new Error(`MCP server already exists in OpenCode config: ${name}`);
+        const server = record(serverValue, 'MCP server');
+        if (typeof server.url !== 'string' && typeof server.command !== 'string') throw new Error(`MCP server needs a URL or local command: ${name}`);
+        if (typeof server.url === 'string' && !['http:', 'https:'].includes(new URL(server.url).protocol)) throw new Error(`MCP server URL must use HTTP or HTTPS: ${name}`);
+        if (server.args !== undefined && (!Array.isArray(server.args) || server.args.some(arg => typeof arg !== 'string'))) throw new Error(`MCP server arguments must be strings: ${name}`);
+        const env = server.env === undefined ? undefined : record(server.env, 'MCP environment');
+        if (env && Object.values(env).some(value => typeof value !== 'string')) throw new Error(`MCP environment values must be strings: ${name}`);
+        const openCodeEnv = env && Object.fromEntries(Object.entries(env).map(([key, value]) => [key, typeof value === 'string' ? value.replace(/^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/, '{env:$1}') : value]));
+        servers[name] = typeof server.url === 'string'
+          ? { type: 'remote', url: server.url, ...(server.headers ? { headers: server.headers } : {}), ...(server.disabled ? { disabled: true } : {}) }
+          : { type: 'local', command: [server.command, ...(Array.isArray(server.args) ? server.args : [])], ...(server.cwd ? { cwd: server.cwd } : {}), ...(openCodeEnv ? { environment: openCodeEnv } : {}), ...(server.disabled ? { disabled: true } : {}) };
+      }
+      mcp.servers = servers;
+      current.mcp = mcp;
+    } else {
+      const servers = record(current.mcpServers ?? {}, 'MCP server');
+      for (const [name, server] of Object.entries(incoming)) {
+        if (Object.hasOwn(servers, name)) throw new Error(`MCP server already exists in ${harness} config: ${name}`);
+        const item = record(server, 'MCP server');
+        if (typeof item.url !== 'string' && typeof item.command !== 'string') throw new Error(`MCP server needs a URL or local command: ${name}`);
+        if (typeof item.url === 'string' && !['http:', 'https:'].includes(new URL(item.url).protocol)) throw new Error(`MCP server URL must use HTTP or HTTPS: ${name}`);
+        if (item.args !== undefined && (!Array.isArray(item.args) || item.args.some(arg => typeof arg !== 'string'))) throw new Error(`MCP server arguments must be strings: ${name}`);
+        servers[name] = server;
+      }
+      current.mcpServers = servers;
+    }
+  }
+  return [{ path: relative(homeDir, outputPath), content: Buffer.from(`${JSON.stringify(current, null, 2)}\n`) }];
+}
+
+export function wireCapability(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome()): { transaction: string; harness: NativeHarness; id: string; target: string; support: string } {
+  let capability: CapabilityRecord;
+  let packageRoot: string;
+  try { ({ capability, path: packageRoot } = inspectCapability(id, home)); }
+  catch (error) {
+    const skill = readRegistry(home).skills.find(item => item.id === id);
+    if (!skill) throw error;
+    const verified = getSkill(id, home);
+    const permissions = skillPermissions(skill, home);
+    if (!runtimeEligibility(readRegistry(home), skill).eligible || !permissions.instructionLoading) throw new Error('Native skill activation requires current runtime eligibility.');
+    if (verified.resources.some(path => isExecutableResource(path, verified.path)) && !permissions.executableResources) throw new Error('Native skill contains executable resources; approve executable-resource use before wiring.');
+    capability = { ...skill, kind: 'skill' };
+    packageRoot = verified.path;
+  }
+  if (capability.kind === 'agent' || capability.kind === 'subagent') throw new Error('Agent and subagent capabilities are disabled; delegation is not supported.');
+  if (capability.kind !== 'skill' && (capability.runtimeTrust !== 'trusted' || capability.trustHash !== capability.sha256 || capability.activationHash !== capability.sha256)) throw new Error('Native activation requires exact-hash trust and activation approval.');
+  const support = capabilitySupport(capability.kind, harness);
+  const target = nativeCapabilityTarget(capability.kind, harness, homeDir);
+  const relativeRoot = nativeRoots[harness][capability.kind];
+  if (!relativeRoot || support !== 'native') throw new Error(`${capability.kind} wiring is not implemented for ${harness}; support is ${support}.`);
+  if (!target) throw new Error(`${capability.kind} wiring is not implemented for ${harness}.`);
+  if (target !== resolve(homeDir) && !target.startsWith(`${resolve(homeDir)}${sep}`)) throw new Error('Harness target escapes the home directory.');
+  assertNoSymlinkPath(resolve(homeDir), target);
+  if (existsSync(target) && lstatSync(target).isSymbolicLink()) throw new Error(`Refusing to replace a symlinked harness target: ${target}`);
+  const payloads = capabilityPayloads(capability, harness, resolve(homeDir), packageRoot);
+  const transaction = randomUUID();
+  const backupDir = join(home, 'backups');
+  mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+  const snapshot: WiringSnapshot = { version: 1, id, kind: capability.kind, harness, homeDir: resolve(homeDir), target, createdAt: new Date().toISOString(), files: [] };
+  for (const payload of payloads) {
+    const destination = resolve(target, payload.path);
+    if (!destination.startsWith(`${target}${sep}`)) throw new Error('Capability file path escapes the harness target.');
+    assertNoSymlinkPath(target, destination);
+    if (existsSync(destination)) {
+      if (lstatSync(destination).isSymbolicLink() || !statSync(destination).isFile()) throw new Error(`Refusing to overwrite non-file harness target: ${destination}`);
+      snapshot.files.push({ path: payload.path, existed: true, content: readFileSync(destination).toString('base64'), mode: statSync(destination).mode & 0o777, afterSha256: createHash('sha256').update(payload.content).digest('hex') });
+    } else snapshot.files.push({ path: payload.path, existed: false, afterSha256: createHash('sha256').update(payload.content).digest('hex') });
+  }
+  const backup = join(backupDir, `capability-wire-${transaction}.json`);
+  writeFileSync(backup, `${JSON.stringify(snapshot, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+  try {
+    for (const payload of payloads) {
+      const destination = join(target, payload.path);
+      mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
+      writeFileSync(destination, payload.content, { mode: payload.mode ? 0o700 : 0o600 });
+    }
+  } catch (error) {
+    restoreWiring(transaction, home, resolve(homeDir));
+    throw error;
+  }
+  return { transaction, harness, id, target, support };
+}
+
+export function nativeSkillLinked(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome()): boolean {
+  const registry = readRegistry(home);
+  const skill = registry.skills.find(item => item.id === id);
+  const target = nativeCapabilityTarget('skill', harness, homeDir);
+  if (!skill || !target || !runtimeEligibility(registry, skill).eligible || !skillPermissions(skill, home, registry.trustPolicy ?? { version: 1, skills: {} }).instructionLoading) return false;
+  try {
+    const verified = getSkill(id, home).skill;
+    const actual = packageFiles(join(target, verified.name), verified.packageFormatVersion);
+    return actual.sha256 === verified.sha256 && JSON.stringify(actual.files) === JSON.stringify(verified.files);
+  } catch { return false; }
+}
+
+export function knownNativeSkillPublications(id: string, homeDir = process.env.HOME ?? process.cwd(), home = dataHome()): NativeHarness[] {
+  const skill = readRegistry(home).skills.find(item => item.id === id);
+  if (!skill) return [];
+  return (['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose'] as NativeHarness[]).filter(harness => {
+    const target = nativeCapabilityTarget('skill', harness, homeDir);
+    if (!target) return false;
+    try {
+      const verified = getSkill(id, home).skill;
+      const actual = packageFiles(join(target, verified.name), verified.packageFormatVersion);
+      return actual.sha256 === verified.sha256 && JSON.stringify(actual.files) === JSON.stringify(verified.files);
+    } catch { return false; }
+  });
+}
+
+export function restoreWiring(transaction: string, home = dataHome(), homeDir = process.env.HOME ?? process.cwd()): { transaction: string; restored: number } {
+  if (!/^[0-9a-f-]{36}$/.test(transaction)) throw new Error('Invalid wiring transaction identifier.');
+  const backup = join(home, 'backups', `capability-wire-${transaction}.json`);
+  if (!existsSync(backup)) throw new Error('No matching capability wiring backup exists.');
+  const snapshot = JSON.parse(readFileSync(backup, 'utf8')) as WiringSnapshot;
+  const expectedRoot = nativeRoots[snapshot.harness]?.[snapshot.kind];
+  const expectedTarget = snapshot.operation === 'plugin-state' && snapshot.harness === 'opencode' && snapshot.kind === 'plugin'
+    ? resolve(snapshot.homeDir, '.config/opencode')
+    : expectedRoot ? resolve(snapshot.homeDir, expectedRoot) : undefined;
+  const legacyGeminiSkillTarget = snapshot.harness === 'gemini' && snapshot.kind === 'skill' ? resolve(snapshot.homeDir, '.gemini/skills') : undefined;
+  if (snapshot.version !== 1 || typeof snapshot.target !== 'string' || typeof snapshot.homeDir !== 'string' || resolve(snapshot.homeDir) !== resolve(homeDir) || !expectedTarget || resolve(snapshot.target) !== expectedTarget && resolve(snapshot.target) !== legacyGeminiSkillTarget || !Array.isArray(snapshot.files) || snapshot.operation === 'plugin-state' && (snapshot.files.length !== 1 || snapshot.files[0]?.path !== 'opencode.json')) throw new Error('Invalid wiring backup.');
+  assertNoSymlinkPath(resolve(snapshot.homeDir), resolve(snapshot.target));
+  const restoreFiles: typeof snapshot.files = [];
+  for (const file of snapshot.files) {
+    const target = resolve(snapshot.target, file.path);
+    if (!target.startsWith(`${resolve(snapshot.target)}${sep}`)) throw new Error('Unsafe path in wiring backup.');
+    if (!existsSync(target)) {
+      if (file.existed) throw new Error(`Harness file changed after activation; rollback stopped: ${target}`);
+      continue;
+    }
+    if (lstatSync(target).isSymbolicLink() || !statSync(target).isFile()) throw new Error(`Harness file changed after activation; rollback stopped: ${target}`);
+    const actual = createHash('sha256').update(readFileSync(target)).digest('hex');
+    if (actual !== file.afterSha256) {
+      const original = file.existed ? createHash('sha256').update(Buffer.from(file.content ?? '', 'base64')).digest('hex') : undefined;
+      if (actual !== original) throw new Error(`Harness file changed after activation; rollback stopped: ${target}`);
+      continue;
+    }
+    restoreFiles.push(file);
+  }
+  for (const file of restoreFiles) {
+    const target = resolve(snapshot.target, file.path);
+    if (file.existed) {
+      mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+      writeFileSync(target, Buffer.from(file.content ?? '', 'base64'), { mode: file.mode ?? 0o600 });
+    } else rmSync(target, { force: true });
+  }
+  for (const file of snapshot.files.filter(item => !item.existed)) {
+    let current = dirname(resolve(snapshot.target, file.path));
+    while (current.startsWith(`${resolve(snapshot.target)}${sep}`)) {
+      try { rmdirSync(current); } catch { break; }
+      current = dirname(current);
+    }
+  }
+  rmSync(backup, { force: true });
+  return { transaction, restored: snapshot.files.length };
+}
+
+export function capabilityStatus(registry: Registry = readRegistry()): { id: string; kind: CapabilityKind; name: string; trusted: boolean; activationApproved: boolean; targets: Record<NativeHarness, string> }[] {
+  const rows = registry.capabilities.map(item => ({ id: item.id, kind: item.kind, name: item.name, trusted: item.runtimeTrust === 'trusted' && item.trustHash === item.sha256, activationApproved: item.activationHash === item.sha256 }));
+  rows.push(...registry.skills.map(item => ({ id: item.id, kind: 'skill' as const, name: item.name, trusted: runtimeEligibility(registry, item).eligible, activationApproved: runtimeEligibility(registry, item).eligible })));
+  return rows.map(item => ({ ...item, targets: Object.fromEntries((Object.keys(nativeRoots) as NativeHarness[]).map(harness => [harness, capabilitySupport(item.kind, harness)])) as Record<NativeHarness, string> }));
+}
+
+export function searchCapabilities(query: string, registry: Registry = readRegistry()): ReturnType<typeof capabilityStatus> {
+  const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+  return capabilityStatus(registry).filter(item => {
+    const source = `${item.kind} ${item.name} ${registry.capabilities.find(capability => capability.id === item.id)?.description ?? registry.skills.find(skill => skill.id === item.id)?.description ?? ''}`.toLowerCase();
+    return terms.every(term => source.includes(term));
+  });
+}
+
+export function pluginStatus(home = dataHome(), homeDir = process.env.HOME ?? process.cwd()): { id: string; name: string; trusted: boolean; activationApproved: boolean; installed: boolean; integrity: 'valid' | 'changed' | 'not-installed'; targets: Record<NativeHarness, string> }[] {
+  const registry = readRegistry(home);
+  return registry.capabilities.filter(item => item.kind === 'plugin').map(item => {
+    let installed = false;
+    let integrity: 'valid' | 'changed' | 'not-installed' = 'not-installed';
+    for (const harness of ['claude', 'gemini', 'opencode'] as const) {
+      const root = join(resolve(homeDir), nativeRoots[harness].plugin!, item.name);
+      if (!existsSync(root)) continue;
+      try {
+        if (packageFiles(root).sha256 === item.sha256) { installed = true; integrity = 'valid'; break; }
+        integrity = 'changed';
+      } catch { integrity = 'changed'; }
+    }
+    return {
+      id: item.id,
+      name: item.name,
+      trusted: item.runtimeTrust === 'trusted' && item.trustHash === item.sha256,
+      activationApproved: item.activationHash === item.sha256,
+      installed,
+      integrity,
+      targets: Object.fromEntries((Object.keys(nativeRoots) as NativeHarness[]).map(harness => [harness, capabilitySupport('plugin', harness)])) as Record<NativeHarness, string>
+    };
+  });
+}
+
+export function discoverPlugins(home = dataHome(), homeDir = process.env.HOME ?? process.cwd()): { harness: 'claude' | 'gemini' | 'opencode'; name: string; path: string; registered: boolean }[] {
+  const registry = readRegistry(home);
+  const result: { harness: 'claude' | 'gemini' | 'opencode'; name: string; path: string; registered: boolean }[] = [];
+  for (const harness of ['claude', 'gemini', 'opencode'] as const) {
+    const root = join(resolve(homeDir), nativeRoots[harness].plugin!);
+    if (!existsSync(root) || lstatSync(root).isSymbolicLink() || !lstatSync(root).isDirectory()) continue;
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      if (harness === 'claude' && !existsSync(join(root, entry.name, '.claude-plugin', 'plugin.json'))) continue;
+      if (harness === 'gemini' && !existsSync(join(root, entry.name, 'gemini-extension.json'))) continue;
+      result.push({ harness, name: entry.name, path: join(root, entry.name), registered: registry.capabilities.some(item => item.kind === 'plugin' && item.name === entry.name) });
+    }
+  }
+  return result;
+}
+
+export function setPluginEnabled(id: string, harness: NativeHarness, enabled: boolean, home = dataHome(), homeDir = process.env.HOME ?? process.cwd(), env: NodeJS.ProcessEnv = process.env, cliPath: string = harness): { id: string; harness: NativeHarness; enabled: boolean; output: string; transaction?: string } {
+  const { capability } = inspectCapability(id, home);
+  if (capability.kind !== 'plugin') throw new Error('Plugin lifecycle actions require a plugin capability.');
+  const status = pluginStatus(home, homeDir).find(item => item.id === id);
+  if (!status?.installed || status.integrity !== 'valid') throw new Error('Plugin must be wired with matching content before changing its enabled state.');
+  if (enabled && (capability.runtimeTrust !== 'trusted' || capability.trustHash !== capability.sha256 || capability.activationHash !== capability.sha256)) throw new Error('Enabling a plugin requires exact-hash trust and activation approval.');
+  const action = enabled ? 'enable' : 'disable';
+  if (harness === 'opencode') {
+    if (existsSync(join(homeDir, '.config/opencode/opencode.jsonc'))) throw new Error('OpenCode JSONC plugin config needs a manual edit; no config was changed.');
+    const target = resolve(homeDir, '.config/opencode');
+    assertNoSymlinkPath(resolve(homeDir), target);
+    const configPath = join(target, 'opencode.json');
+    const current = readJsonObject(configPath);
+    const plugins = current.plugins ?? [];
+    if (!Array.isArray(plugins) || plugins.some(item => typeof item !== 'string' && (!item || typeof item !== 'object' || Array.isArray(item)))) throw new Error('Invalid OpenCode plugin configuration.');
+    const entry = enabled ? capability.name : `-${capability.name}`;
+    current.plugins = [...plugins.filter(item => item !== capability.name && item !== `-${capability.name}`), entry];
+    const content = `${JSON.stringify(current, null, 2)}\n`;
+    const transaction = randomUUID();
+    const backupDir = join(home, 'backups');
+    mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+    const snapshot: WiringSnapshot = {
+      version: 1, id, kind: 'plugin', harness, homeDir: resolve(homeDir), target, createdAt: new Date().toISOString(), operation: 'plugin-state',
+      files: [{ path: 'opencode.json', existed: existsSync(configPath), ...(existsSync(configPath) ? { content: readFileSync(configPath).toString('base64'), mode: statSync(configPath).mode & 0o777 } : {}), afterSha256: createHash('sha256').update(content).digest('hex') }]
+    };
+    writeFileSync(join(backupDir, `capability-wire-${transaction}.json`), `${JSON.stringify(snapshot, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+    try {
+      mkdirSync(target, { recursive: true, mode: 0o700 });
+      writeFileSync(configPath, content, { mode: 0o600 });
+    } catch (error) {
+      restoreWiring(transaction, home, resolve(homeDir));
+      throw error;
+    }
+    return { id, harness, enabled, output: `Updated ${configPath}`, transaction };
+  }
+  const args = harness === 'claude'
+    ? ['plugin', action, `${capability.name}@skills-dir`, '--scope', 'user']
+    : harness === 'gemini'
+      ? ['extensions', action, capability.name, '--scope', 'user']
+      : undefined;
+  if (!args) throw new Error(`Native plugin ${action} is not implemented for ${harness}.`);
+  const output = execFileSync(cliPath, args, { encoding: 'utf8', env });
+  return { id, harness, enabled, output: output.trim() };
+}

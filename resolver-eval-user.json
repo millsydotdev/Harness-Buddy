@@ -1,0 +1,57 @@
+[
+  {
+    "task": "Assess a local RAG system and MCP tool set; recommend improvements that help an AI select and use skills.",
+    "expected": [
+      "ai-llm-integration-expert",
+      "vector-db-rag-expert",
+      "build-mcp-server"
+    ]
+  },
+  {
+    "task": "Improve a local lexical RAG resolver's recall and precision; compare hybrid search, reranking, and semantic retrieval.",
+    "expected": [
+      "vector-db-rag-expert",
+      "ai-llm-integration-expert"
+    ]
+  },
+  {
+    "task": "Design clearer MCP tool schemas and descriptions so an agent can discover, select, and call the right registry action.",
+    "expected": [
+      "build-mcp-server"
+    ]
+  },
+  {
+    "task": "Evaluate whether an agent's final answer is correct and grounded, as well as whether it loaded the right instructions.",
+    "expected": [
+      "ai-llm-integration-expert",
+      "ai-prompt-engineering-expert"
+    ]
+  },
+  {
+    "task": "Inspect an imported skill package for risky instructions without granting runtime trust or sync approval.",
+    "expected": [
+      "skill-manager-personal"
+    ]
+  },
+  {
+    "task": "Find an existing trusted skill for a workflow and compare local and marketplace candidates before installing anything.",
+    "expected": [
+      "skill-lookup",
+      "skill-scout"
+    ]
+  },
+  {
+    "task": "Review this TypeScript change against its issue and repository conventions; report defects and edge cases.",
+    "expected": [
+      "code-review"
+    ]
+  },
+  {
+    "task": "What is 17 multiplied by 24?",
+    "expected": null
+  },
+  {
+    "task": "Tell me a short pun about a houseplant.",
+    "expected": null
+  }
+]

@@ -1,0 +1,1 @@
+export const activeAssistantRule = 'The current assistant completes the user’s task in this chat, applying the complete instructions from each selected skill and reading resources they call for. All task work stays in this chat; delegation and agent dispatch are disabled. Skills guide how to do the work; they do not grant authorization.';

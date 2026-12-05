@@ -1,0 +1,26 @@
+# Install and workflow rating
+
+**Current overall rating: 8.5/10.** This rates the implementation and the evidence collected on this machine. Setup, unit coverage, packaging, local source import, complete MCP skill authoring, and several client handshakes are verified. Full live delivery and resource-permission behavior are not verified across every harness, so the project is not yet a 10.
+
+| Area | Rating | Evidence and remaining work |
+|---|---:|---|
+| Install and init | 8.5/10 | The tested package is installed globally, `init` completed without importing or trusting packages, and a dry run reports existing routes as configured. Restart running clients and repeat setup from a clean user profile to verify first-run behavior. |
+| Find, acquire, and review skills | 8.5/10 | The installed package passed local-source approval, MCP metadata search, and exact-candidate import; the imported hash stayed untrusted. Hash rechecks, static review, and explicit trust are also covered by tests. Add live client sessions for this flow. |
+| Harness-authored skills | 9/10 | The installed package created a complete text skill with a reference file through `skill_create`; the hash stayed untrusted until local approval, then the harness loaded instructions and read the explicitly permitted resource. No separate chat UI is needed. Verify this sequence in each supported harness. |
+| Resolve, load, and use | 8/10 | Bounded resolution, exact trusted loading, separate resource reads, and resolver/skill-use evaluation exist. Codex delivered a disposable skill live; Goose, OpenCode, and Pi loaded the trusted guide through MCP and returned exact resolver results. The stable package also passed an authoring-to-load flow. More native-route and full product-flow evidence remains. |
+| Trust, privacy, and recovery | 9.5/10 | Runtime trust, sync approval, and resource permissions are separate; imported scripts are not run; local backup/restore preserves a rollback point. Tests cover untrusted-load, default resource-denial, explicit resource approval, executable/path traversal denial, and the source-to-review-to-trusted-load lifecycle. The integrated test also restores trust, memory, feedback, and approved sources; the stable package and per-harness permission flows remain to be exercised. |
+| Memory, packs, feedback, and maintenance | 8.5/10 | Scoped memory, composition, explicit owner feedback, update previews, integrity checks, and backups are implemented. The integrated lifecycle test now covers proposed/approved memory and feedback through backup and restore; owner-reviewed real task cases and a stable-package run remain. |
+| Harness coverage | 8/10 | Codex passed live native-skill delivery; Goose, OpenCode, and Pi passed live MCP skill-load/use checks plus allowed and denied resource reads with a local model. Claude's isolated local-model runs did not load the requested skill and made unrelated memory-tool requests that were denied; Gemini MCP is suppressed in this untrusted workspace and has no configured authentication. Melvu, Antigravity, Cursor, and the remaining connected routes still need live checks. |
+| Release and scale | 8.5/10 | The package-content test covers all runtime modules, the suite passed 140 tests, and the synthetic FTS5 benchmark reproduced bounded results at 10,000, 100,000, and 1,000,000 records. Repeat release checks from a clean install and run CI on supported Node/platform combinations. |
+
+## Work required for 10/10
+
+1. Restart each installed harness after setup and confirm its native skill list and MCP tool list refresh without manual config edits.
+2. For every harness with a usable session, run the disposable-skill acceptance procedure in [harness verification](HARNESS-VERIFICATION.md): prove marker delivery, test allowed and denied resource reads, then remove the probe and confirm rollback.
+3. Complete those checks for Claude Code, Gemini CLI, Antigravity, Cursor, and Melvu when the corresponding app, authentication, and supported route are available. For Goose, OpenCode, and Pi, verify native-skill delivery where applicable. Keep unsupported or unavailable routes explicitly unverified.
+4. Run the integrated flow once against the stable package: approve a source, discover and install a skill, review it, approve its exact hash, resolve and load it, read a permitted resource, capture explicit feedback, then back up and restore. The source build now covers this lifecycle in `src/full_flow.test.ts`; confirm it again from a clean packed install and check that the package stays untrusted until approval.
+5. Repeat install, init, dry-run, and rerun checks with a fresh temporary data home and clean user config; verify no existing harness settings, custom skills, or credentials are overwritten.
+6. Add reviewed, non-sensitive real task cases to the synthetic evaluation sets; record resolver quality and observed skill-use results before and after any tuning.
+7. Run the automated suite and package smoke check in CI on the supported Node version and operating systems, then review the release diff and generated archive.
+
+The only current product-scope exclusion is team/business support: this project is personal and local-first. It is intentionally not counted as a missing feature.

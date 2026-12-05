@@ -3,24 +3,68 @@
   "version": "0.1.0",
   "description": "Local-first manager for Agent Skills packages",
   "type": "module",
+  "exports": {
+    ".": "./dist/core.js"
+  },
   "bin": {
     "skill-manager": "dist/cli.js"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "npm run build && node --test dist/*.test.js",
+    "test:package": "npm run build && node scripts/verify-packed-install.mjs",
+    "benchmark": "node scripts/benchmark-catalogue.mjs",
     "prepack": "npm run build"
   },
-  "files": ["dist/cli.js", "dist/codex.js", "dist/harness.js", "dist/remote.js", "dist/resolver.js", "dist/review.js", "dist/skills.js", "dist/store.js", "dist/types.js", "README.md", "ARCHITECTURE.md", "docs"],
+  "files": [
+    "dist/approved_sources.js",
+    "dist/archive.js",
+    "dist/capabilities.js",
+    "dist/cli.js",
+    "dist/codex.js",
+    "dist/compatibility.js",
+    "dist/core.js",
+    "dist/dependencies.js",
+    "dist/dependency_service.js",
+    "dist/evaluation.js",
+    "dist/feedback.js",
+    "dist/guidance.js",
+    "dist/harness.js",
+    "dist/lifecycle.js",
+    "dist/lifecycle-state.js",
+    "dist/maintenance.js",
+    "dist/mcp.js",
+    "dist/memory.js",
+    "dist/packages.js",
+    "dist/product.js",
+    "dist/project.js",
+    "dist/remote.js",
+    "dist/resolver.js",
+    "dist/review.js",
+    "dist/routing.js",
+    "dist/skill_sessions.js",
+    "dist/skills.js",
+    "dist/sources.js",
+    "dist/store.js",
+    "dist/types.js",
+    "README.md",
+    "ARCHITECTURE.md",
+    "docs",
+    "!docs/INVENTORY.md",
+    "!docs/MIGRATION.md",
+    "examples"
+  ],
   "engines": {
-    "node": ">=22.23.1"
+    "node": "^24.15.0 || ^26.0.0"
   },
   "dependencies": {
-    "@openai/codex-sdk": "^0.172.0",
+    "semver": "^7.8.6",
     "yaml": "^2.9.1"
   },
   "devDependencies": {
+    "@openai/codex-sdk": "^0.172.0",
     "@types/node": "^26.6.11",
+    "@types/semver": "^7.8.0",
     "typescript": "^7.0.2"
   }
 }

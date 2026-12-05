@@ -17,3 +17,9 @@ The App Server reported 1,249 enabled native skills before the pilot and 1,226 a
 The applied transaction is `2026-12-01T22-06-50.338Z-o6k698`. Its private restoration manifest is stored locally. Roll back with `skill-manager harness restore codex 2026-12-01T22-06-50.338Z-o6k698`. The full machine report, paths and package hashes remain private.
 
 See [Phase 4 deployment results](PHASE-4.md) for ordinary-session checks and the proposed full-library batch policy.
+
+## Full-library consolidation
+
+After the runtime library expanded to 1,434 trusted packages, a fresh exact-hash plan disabled 984 matching user skill copies. The App Server then reported 242 enabled native skills. Plugin-owned, project-local, system, and mismatched packages were kept; original files were not deleted or moved.
+
+Transaction: `2026-12-02T04-32-38.529Z-1rlse8`. Restore with `skill-manager harness restore codex 2026-12-02T04-32-38.529Z-1rlse8`. The reversible manifest is private and stored outside this repository. Native description overflow remains unresolved.

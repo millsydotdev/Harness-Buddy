@@ -2,9 +2,10 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { extname, join } from 'node:path';
 import { parseDocument } from 'yaml';
-import { readRegistry, writeRegistry, dataHome, skillPermissions } from './store.js';
+import { readRegistry, writeRegistry, dataHome, skillPermissions, registryRevision } from './store.js';
 import { getSkill } from './skills.js';
 import type { Registry } from './types.js';
+import { normalizeRegistry } from './packages.js';
 
 type Risk = 'critical' | 'high' | 'medium' | 'low';
 type Finding = { code: string; risk: Risk; files: string[]; evidence: string };
@@ -90,8 +91,12 @@ export function reviewReport(home = dataHome()): { analyzed: number; groups: { i
     const [source, risk, sourceClass, license, packageKind] = key.split('\0') as [string, Risk, string, License, 'documentation-only' | 'executable-resources'];
     const id = createHash('sha256').update(`${key}\n${skills.map(skill => `${skill.id}:${skill.sha256}`).sort().join('\n')}`).digest('hex').slice(0, 16);
     return { id, source, risk, provenance: sourceClass, license, packageKind, count: skills.length, runtimeTrusted: skills.filter(skill => skill.runtimePermission === 'trusted').length, syncApproved: skills.filter(skill => skill.syncPermission === 'approved').length, skills };
-  }).sort((a, b) => a.risk.localeCompare(b.risk) || a.source.localeCompare(b.source));
+  }).sort((a, b) => riskOrder.indexOf(b.risk) - riskOrder.indexOf(a.risk) || a.source.localeCompare(b.source));
   return { analyzed: rows.length, groups };
+}
+
+export function reviewSkill(id: string, home = dataHome()): Assessment {
+  return assess(id, home);
 }
 
 export function approveReviewGroup(id: string, target: 'runtime' | 'sync', home = dataHome()): { group: string; approved: number } {
@@ -119,16 +124,17 @@ export function approveReviewGroup(id: string, target: 'runtime' | 'sync', home 
   return { group: id, approved: group.count };
 }
 
-export function applyRuntimeTrustPlan(planPath: string, digest: string, home = dataHome()): { transaction: string; approved: number; backup: string } {
+export function applyRuntimeTrustPlan(planPath: string, digest: string, home = dataHome()): { transaction: string; approved: number; backup: string; packageIds: string[] } {
   const plan = JSON.parse(readFileSync(planPath, 'utf8')) as { batches?: Record<string, { packages?: { id: string; sha256: string }[] }>; approval?: { decisionDigest?: string } };
   const packages = Object.values(plan.batches ?? {}).flatMap(batch => batch.packages ?? []);
   const actualDigest = createHash('sha256').update(packages.map(item => `${item.id}:${item.sha256}`).sort().join('\n')).digest('hex');
   if (!packages.length || plan.approval?.decisionDigest !== digest || actualDigest !== digest || new Set(packages.map(item => item.id)).size !== packages.length) throw new Error('Approval plan digest is invalid or stale.');
-  const current = reviewReport(home).groups.flatMap(group => group.skills);
-  const assessed = new Map(current.map(skill => [skill.id, skill]));
+  const startingRevision = registryRevision(home);
   const registry = readRegistry(home);
+  if (registryRevision(home) !== startingRevision) throw new Error('Registry changed during runtime-plan validation; retry against the latest revision.');
+  const policy = registry.trustPolicy ?? { version: 1 as const, skills: {} };
   for (const item of packages) {
-    const assessment = assessed.get(item.id);
+    const assessment = assess(item.id, home, policy);
     const skill = registry.skills.find(row => row.id === item.id);
     if (!skill || !assessment || skill.runtimeTrust !== 'untrusted' || skill.sha256 !== item.sha256 || assessment.sha256 !== item.sha256 || !assessment.localRuntimeEligible || assessment.risk !== 'low' || !assessment.documentationOnly || assessment.executableResources.length) throw new Error(`Package is no longer eligible for runtime migration: ${item.id}`);
     if (registry.trustPolicy?.skills[item.id]?.sha256 === item.sha256 && !registry.trustPolicy.skills[item.id]?.permissions.instructionLoading) throw new Error(`Package has an explicit instruction revocation: ${item.id}`);
@@ -147,20 +153,30 @@ export function applyRuntimeTrustPlan(planPath: string, digest: string, home = d
     registry.trustPolicy.skills[item.id] = { sha256: skill.sha256, permissions: { ...permissions, instructionLoading: true } };
   }
   writeFileSync(backup, `${JSON.stringify({ version: 1, before, after: registry }, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
-  try { writeRegistry(registry, home); }
-  catch (error) { writeRegistry(before, home); throw error; }
-  return { transaction, approved: packages.length, backup };
+  try { writeRegistry(registry, home, startingRevision); }
+  catch (error) {
+    if (JSON.stringify(readRegistry(home)) === JSON.stringify(registry)) {
+      try { writeRegistry(before, home, registryRevision(home)); } catch { /* Preserve the original apply failure. */ }
+    }
+    throw error;
+  }
+  return { transaction, approved: packages.length, backup, packageIds: packages.map(item => item.id) };
 }
 
 export function restoreRuntimeTrustPlan(transaction: string, home = dataHome()): { transaction: string; restored: number } {
   if (!/^[\w.-]+$/.test(transaction)) throw new Error('Invalid trust-policy transaction identifier.');
   const backup = join(home, 'backups', `trust-policy-${transaction}.json`);
   if (!existsSync(backup)) throw new Error('No matching trust-policy rollback manifest exists.');
-  const snapshot = JSON.parse(readFileSync(backup, 'utf8')) as { version?: number; before?: Registry; after?: Registry };
-  const valid = (registry?: Registry): registry is Registry => registry?.version === 2 && Array.isArray(registry.skills);
-  if (snapshot.version !== 1 || !valid(snapshot.before) || !valid(snapshot.after)) throw new Error('Invalid or legacy rollback manifest; registry left unchanged.');
+  const snapshot = JSON.parse(readFileSync(backup, 'utf8')) as { version?: number; before?: Record<string, unknown>; after?: Record<string, unknown> };
+  const migrateSnapshot = (value?: Record<string, unknown>): Registry | undefined => {
+    try { return value ? normalizeRegistry(value) : undefined; } catch { return undefined; }
+  };
+  const before = migrateSnapshot(snapshot.before);
+  const after = migrateSnapshot(snapshot.after);
+  if (snapshot.version !== 1 || !before || !after) throw new Error('Invalid or legacy rollback manifest; registry left unchanged.');
+  const startingRevision = registryRevision(home);
   const current = readRegistry(home);
-  if (JSON.stringify(current) !== JSON.stringify(snapshot.after)) throw new Error('The registry changed after this transaction; rollback stopped to preserve later decisions.');
-  writeRegistry(snapshot.before, home);
-  return { transaction, restored: snapshot.before.skills.length };
+  if (JSON.stringify(current) !== JSON.stringify(after)) throw new Error('The registry changed after this transaction; rollback stopped to preserve later decisions.');
+  writeRegistry(before, home, startingRevision);
+  return { transaction, restored: before.skills.length };
 }
