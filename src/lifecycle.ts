@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { join, resolve, sep } from 'node:path';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import semver from 'semver';
-import { getSkill, skillDependenciesFromContent } from './skills.js';
+import { getSkill } from './skills.js';
+import { parseDependencyDeclarations } from './dependencies.js';
 import { dataHome, readRegistry, registryRevision, skillPermissions, writeRegistry } from './store.js';
 import { runtimeEligibility } from './lifecycle-state.js';
 import type { DiscoveredSkill, PackageLifecycle, PackageLifecycleEntry, PackageLifecycleEvent, PackageVersionRecord, Registry, SkillRecord } from './types.js';
@@ -107,8 +108,8 @@ function makePlan(intent: LifecycleIntent, home: string, knownNativePublications
         for (const dependent of registry.skills) {
           if (dependent.id === skill.id) continue;
           try {
-            for (const dependency of skillDependenciesFromContent(getSkill(dependent.id, home).content)) {
-              if (dependency === skill.id || dependency === skill.name) dependents.push({ contentId: dependent.id, name: dependent.name, dependency });
+            for (const dependency of parseDependencyDeclarations(getSkill(dependent.id, home).content)) {
+              if (dependency.contentId === skill.id || dependency.logicalId === intent.logicalId || dependency.name === skill.name) dependents.push({ contentId: dependent.id, name: dependent.name, dependency: dependency.contentId ?? dependency.logicalId ?? dependency.name ?? skill.name });
             }
           } catch {
             blockers.push(`Cannot verify dependencies because installed package ${dependent.id} failed integrity validation.`);

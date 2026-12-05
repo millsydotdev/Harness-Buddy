@@ -59,14 +59,21 @@ Dependencies: Phase 6C.1 identity model and Phase 6C.2A transaction/lifecycle fo
 
 See [Phase 6C.2B](PHASE-6C.2B.md), [Source Management](SOURCE-MANAGEMENT.md), [Package Updates](PACKAGE-UPDATES.md), and [Phase 6C.2B.2 evidence](PHASE-6C.2B.2.md). Required upstream lifecycle acceptance passed with synthetic, mocked, protocol, and hosted-CI evidence. Publisher authentication, cross-platform runs, and live harness workflows remain product-quality work; they are not implied by this phase gate.
 
+## Phase 6C.3 — Deterministic dependency locks
+
+- Parse legacy names and exact IDs plus structured logical-package/content selectors and SemVer ranges.
+- Produce deterministic, hash-bound locks from trusted installed packages, with explicit missing, ambiguous, incompatible, cycle, and incomplete outcomes.
+- Keep planning read-only and bounded by candidate count, closure package count, and manifest bytes.
+
+See [Phase 6C.3](PHASE-6C.3.md). Persistent locks, profiles, and runtime resolver replacement remain deferred.
+
 ## Remaining Phase 6C.2 work
 
-- Add lock data, dependency constraints, richer conflict reports, and closure limits based on bytes/count with explicit incomplete outcomes.
 - Extend platform-specific crash coverage as supported operating systems are declared, and make a product decision on publisher authenticity.
 - Add safe offline bundles and orphan cleanup after transaction semantics are established.
 - Add project/profile-scoped preferences, alternative candidates, structured no-match evidence, categories/tags, and metadata-quality checks.
 
-Acceptance: a clean environment reproduces an exact lock; deterministic update and dependency-conflict tests preserve trust bindings and unrelated packages.
+Acceptance: deterministic lock planning operates only on locally installed trusted candidates and preserves trust bindings and unrelated packages.
 
 ## Phase 6D — Stable interfaces and portability (P1)
 

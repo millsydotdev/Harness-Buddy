@@ -169,6 +169,37 @@ test('uninstall blocks selected, pinned, dependency and preferred references and
   assert.equal(reinstalled.trustHash, undefined);
 });
 
+test('uninstall recognizes logical-ID dependency declarations', () => {
+  const home = temp(), root = temp();
+  addSkill(root, 'target-skill', 'target-skill', 'Target package for structured references.');
+  importRoot(root, home);
+  const target = readRegistry(home).skills[0]!;
+  const logicalId = readRegistry(home).packageVersions.find(row => row.contentId === target.id)!.logicalId;
+  addSkill(root, 'dependent-skill', 'dependent-skill', `---\nname: dependent-skill\ndescription: Uses a logical package dependency.\ndependencies:\n  - logicalId: ${logicalId}\n    range: ^1.0.0\n---\n\nA dependent.`);
+  importRoot(root, home);
+  const plan = planPackageLifecycle({ operation: 'uninstall', logicalId, contentId: target.id }, home);
+  assert.match(plan.blockers.join(' '), /dependency/);
+});
+
+test('dependency lock CLI resolves only integrity-checked runtime-eligible packages', () => {
+  const home = temp(), root = temp();
+  addSkill(root, 'target-skill', 'target-skill', 'Target package instructions.');
+  importRoot(root, home);
+  const target = readRegistry(home).skills[0]!;
+  const logicalId = readRegistry(home).packageVersions.find(row => row.contentId === target.id)!.logicalId;
+  addSkill(root, 'dependent-skill', 'dependent-skill', `---\nname: dependent-skill\ndescription: Uses the target package.\ndependencies:\n  - logicalId: ${logicalId}\n---\n\nA dependent.`);
+  importRoot(root, home);
+  const dependent = readRegistry(home).skills.find(skill => skill.name === 'dependent-skill')!;
+  const dependentLogicalId = readRegistry(home).packageVersions.find(row => row.contentId === dependent.id)!.logicalId;
+  trustSkill(target.id, home);
+  trustSkill(dependent.id, home);
+  const result = spawnSync(process.execPath, ['dist/cli.js', 'dependencies', 'resolve', dependentLogicalId, '--json'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home } });
+  assert.equal(result.status, 0, result.stderr);
+  const lock = JSON.parse(result.stdout) as { status: string; packages: { contentId: string }[] };
+  assert.equal(lock.status, 'resolved');
+  assert.deepEqual(lock.packages.map(item => item.contentId).sort(), [target.id, dependent.id].sort());
+});
+
 test('deselect permits final uninstall and a stale plan cannot overwrite a trust change', () => {
   const home = temp(), root = temp();
   addSkill(root, 'solo-skill', 'solo-skill', 'A one-version selected package.');
