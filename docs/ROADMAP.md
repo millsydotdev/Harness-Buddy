@@ -87,3 +87,5 @@ Acceptance: reproducible benchmarks and documented resource budgets guide change
 - Supported operating systems and Node versions.
 
 Inference, mandatory embeddings, an autonomous agent, script execution, hosted service, and GUI remain outside the current core. Phase 6B.2 completes journaled package mutation and process-kill recovery coverage. Backup restore remains disabled, suspected orphan stages are diagnostic-only, and resumable scanning remains incomplete. See [Phase 6B.2 status and evidence](PHASE-6B.2.md).
+
+Phase 6C.2B.1 hardens approved-source writers, persists exact-candidate update plans, adds npm catalogue discovery and staged candidate diffs, and disables bulk legacy update apply. The phase remains partial pending the race, interruption, diff, and bounded-report tests listed in [its evidence record](PHASE-6C.2B.1.md).

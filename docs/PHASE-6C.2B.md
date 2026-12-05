@@ -19,6 +19,8 @@ This phase extends the existing approved-source registry and package lifecycle. 
 
 The default source list is path-free. Source identities and source locations remain in the private manager registry, not portable package metadata or runtime MCP output.
 
+Phase 6C.2B.1 source/update hardening is recorded separately in [Phase 6C.2B.1](PHASE-6C.2B.1.md). Its source lock, durable plans, npm catalogue, exact-revision acquisition, candidate diff, and reporting changes supersede the corresponding earlier limitations below where implemented.
+
 ## Compatibility
 
 Existing approved-source IDs and v1 records are preserved. Existing local package namespaces remain path-derived and installed package records are not migrated or merged. New registrations use the same path-derived namespace initially; after explicit relocation the stored canonical namespace remains stable. Existing content IDs, trust hashes, permissions, pins, and selections are untouched. An explicitly supplied authored identity allows a deliberate authored package revision to retain a stable namespace; without it, existing path-derived authored behavior remains.
@@ -34,15 +36,15 @@ Existing approved-source IDs and v1 records are preserved. Existing local packag
 - Packed npm installation in a fresh temporary prefix and installed CLI `--help`: passed.
 - Clean detached checkout validation is recorded in the final handover after commit.
 
-## Remaining gaps
+## Earlier gaps and current follow-up
 
-- npm source registration and acquisition require an exact version; full registry version discovery, stable/prerelease reports, and selecting an npm candidate version are not implemented.
+- npm version discovery is now available for explicit `npm-track:<name>` registrations; exact-version archive installation remains SHA-512 verified. Additional mocked acquisition and failure-path coverage remains.
 - Update discovery is paginated per source, but there is no all-source consolidated report; invalid content, conflicting declared versions, and ambiguous lineage do not yet have dedicated per-package statuses.
-- Exact candidate update planning is available for candidates from an approved source, but legacy `updates <source> --apply` remains bulk for compatibility.
-- Git mutable references are reacquired and candidate hashes are checked, but discovery does not yet expose a separate branch/tag/ref catalog or immutable-revision selection command.
-- Source metadata updates and update plans are recomputed from current local registry/cache state; durable plan files and cross-process source-registry locking are not implemented.
+- Exact candidate update plans are persisted and apply uses source generation and package registry revision checks. The legacy `updates <source> --apply` path is disabled.
+- Plans with a discovered Git revision reacquire that exact commit; broader branch/tag discovery remains out of scope.
+- Source-state writes are cross-process serialized and atomic. Detailed interruption and competing-relocation tests remain required.
 - HTTPS/local archive source lineage is not publisher authentication. Signed publisher metadata is not verified.
-- Candidate indexing is bounded at 1,000 entries per source without continuation pagination.
-- Full process-interruption fixtures for source-registry writes and concurrency fixtures for concurrent source relocation/registration remain future hardening.
+- Candidate indexing remains capped at 1,000 entries per source without continuation pagination; reports now indicate index truncation and suppress missing-upstream claims in that case.
+- Candidate diff and source publication recovery still need the additional fixtures listed in the 6C.2B.1 status document.
 
 Publisher authenticity, dependency solving, lockfiles, background refresh, general garbage collection, and broader source catalog services remain separate work.
