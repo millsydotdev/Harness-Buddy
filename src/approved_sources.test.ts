@@ -669,15 +669,21 @@ test('MCP runtime hides administration tools and rejects direct admin dispatch',
   const home = join(temp(), 'runtime-library');
   const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], {
     encoding: 'utf8',
-    input: `${JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18'}})}\n${JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})}\n${JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/list'})}\n${JSON.stringify({jsonrpc:'2.0',id:3,method:'tools/call',params:{name:'source_install',arguments:{}}})}\n`,
+    input: `${JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18'}})}\n${JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})}\n${JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/list'})}\n${JSON.stringify({jsonrpc:'2.0',id:3,method:'tools/call',params:{name:'source_install',arguments:{}}})}\n${JSON.stringify({jsonrpc:'2.0',id:4,method:'tools/call',params:{name:'dependency_resolve',arguments:{roots:[{logicalId:'pkg--00000000000000000000000000000001'}]}}})}\n`,
     env: { ...process.env, SKILL_MANAGER_HOME: home }
   });
   assert.equal(result.status, 0, result.stderr);
   const replies = result.stdout.trim().split('\n').map(line => JSON.parse(line) as { id?: number; result?: { tools?: { name: string }[]; content?: { text: string }[]; isError?: boolean } });
   const listed = replies.find(reply => reply.id === 2)?.result?.tools ?? [];
   assert.ok(listed.some(tool => tool.name === 'skill_resolve'));
+  assert.ok(listed.some(tool => tool.name === 'dependency_resolve'));
   assert.ok(!listed.some(tool => tool.name === 'source_install' || tool.name === 'memory_propose' || tool.name === 'skill_create'));
   assert.equal(replies.find(reply => reply.id === 3)?.result?.isError, true);
+  const plan = JSON.parse(replies.find(reply => reply.id === 4)?.result?.content?.[0]?.text ?? '{}') as { status?: string; conflicts?: { kind: string }[]; registryRevision?: string };
+  assert.equal(replies.find(reply => reply.id === 4)?.result?.isError, false);
+  assert.equal(plan.status, 'conflict');
+  assert.equal(plan.conflicts?.[0]?.kind, 'missing');
+  assert.equal(typeof plan.registryRevision, 'string');
 });
 
 test('exact mocked npm acquisition applies through a durable plan without changing selection, pin, or trust', async () => {

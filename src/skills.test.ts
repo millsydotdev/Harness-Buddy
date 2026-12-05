@@ -2499,7 +2499,7 @@ test('dependency and parent selection rolls back when their combined context exc
   assert.ok(dependency.endsWith('small-reference'));
 });
 
-test('dependency closures cannot exceed the candidate limit', () => {
+test('dependency closures may exceed the root candidate limit within the package limit', () => {
   const root = temp();
   const skills = [] as string[];
   for (let index = 0; index < 6; index++) {
@@ -2513,8 +2513,11 @@ test('dependency closures cannot exceed the candidate limit', () => {
   const home = join(temp(), 'data');
   const imported = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills;
   imported.forEach(skill => trustSkill(skill.id, home));
-  assert.deepEqual(resolveSkills('violet deployment workflow', { home, maxCandidates: 1 }).skills, []);
-  assert.deepEqual(resolveSkills('violet deployment workflow', { home, maxCandidates: 5 }).skills, []);
+  const oneRoot = resolveSkills('violet deployment workflow', { home, maxCandidates: 1 });
+  const fiveRoots = resolveSkills('violet deployment workflow', { home, maxCandidates: 5 });
+  assert.equal(oneRoot.skills.length, 6);
+  assert.equal(fiveRoots.skills.length, 6);
+  assert.equal(oneRoot.dependencyPlan?.status, 'resolved');
   assert.equal(skills.length, 6);
 });
 
@@ -2747,7 +2750,7 @@ test('prompt hook falls back to a discovery entry when one skill has excessive r
   assert.equal(HOOK_CONTEXT_BUDGET, 2000);
 });
 
-test('hook budget skips a dependent skill when its oversized dependency cannot be discovered', () => {
+test('hook budget keeps dependency closure visible through bounded discovery entries', () => {
   const root = temp();
   const dependency = createSkill(root, 'huge-workflow', 'huge-workflow', 'A large dependency workflow.');
   writeFileSync(join(dependency, 'SKILL.md'), `---\nname: huge-workflow\ndescription: A large dependency workflow.\n---\n\n${'Detailed instruction. '.repeat(900)}`);
@@ -2757,9 +2760,10 @@ test('hook budget skips a dependent skill when its oversized dependency cannot b
   const skills = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills;
   skills.forEach(skill => trustSkill(skill.id, home));
   const result = resolvePromptContext('Use the compact workflow for this dependency task with complete instructions and a careful review before implementation.', home);
-  assert.deepEqual(result?.delivered, []);
-  assert.deepEqual(result?.skipped.map(item => item.id).sort(), skills.map(skill => skill.id).sort());
-  assert.match(result?.skipped.at(-1)?.reason ?? '', /required dependency|supporting-resource/);
+  assert.deepEqual(result?.delivered.map(item => item.mode), ['discovery', 'discovery']);
+  assert.deepEqual(result?.delivered.map(item => item.id).sort(), skills.map(skill => skill.id).sort());
+  assert.match(result?.context ?? '', /Trusted candidates:/);
+  assert.match(result?.context ?? '', /huge-workflow.*compact-workflow/s);
 });
 
 test('prompt hook allows a skill to be loaded again later in the same session', () => {
@@ -3004,7 +3008,8 @@ test('hook CLI fails open when a trusted package changed after approval', () => 
     env: { ...process.env, SKILL_MANAGER_HOME: home }
   });
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, '');
+  assert.match(result.stdout, /skill_search/);
+  assert.doesNotMatch(result.stdout, /tampered instructions|parser-workflow/);
 });
 
 test('static review flags prompt injection and destructive instructions without executing resources', () => {
