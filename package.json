@@ -10,14 +10,16 @@
     "skill-manager": "dist/cli.js"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test dist/*.test.js",
+    "build": "tsc -p tsconfig.json && node scripts/write-build-info.mjs",
+    "test": "npm run build && node --test dist/*.test.js scripts/*.test.mjs",
     "test:package": "npm run build && node scripts/verify-packed-install.mjs",
     "benchmark": "node scripts/benchmark-catalogue.mjs",
+    "benchmark:discovery": "npm run build && node scripts/benchmark-discovery.mjs",
     "prepack": "npm run build"
   },
   "files": [
     "dist/approved_sources.js",
+    "dist/build-info.json",
     "dist/archive.js",
     "dist/capabilities.js",
     "dist/cli.js",
@@ -34,25 +36,31 @@
     "dist/lifecycle-state.js",
     "dist/maintenance.js",
     "dist/mcp.js",
+    "dist/native_catalogue.js",
     "dist/memory.js",
     "dist/packages.js",
     "dist/product.js",
     "dist/project.js",
     "dist/remote.js",
+    "dist/retrieval_errors.js",
+    "dist/retrieval_service.js",
     "dist/resolver.js",
     "dist/review.js",
     "dist/routing.js",
     "dist/skill_sessions.js",
+    "dist/skill_inventory.js",
     "dist/skills.js",
     "dist/sources.js",
     "dist/store.js",
+    "dist/tool_catalog.js",
     "dist/types.js",
     "README.md",
     "ARCHITECTURE.md",
     "docs",
     "!docs/INVENTORY.md",
     "!docs/MIGRATION.md",
-    "examples"
+    "examples",
+    "skills"
   ],
   "engines": {
     "node": "^24.15.0 || ^26.0.0"

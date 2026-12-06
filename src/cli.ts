@@ -1,12 +1,12 @@
 #!/usr/bin/env -S node --disable-warning=ExperimentalWarning
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { accessSync, closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, readSync, statSync, writeFileSync } from 'node:fs';
+import { delimiter, dirname, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import semver from 'semver';
 import { approveSkill, checkSourceUpdates, createSkillSource, getSkill, importSkills, installSource, parseManifest, previewSource, quarantineSkill, registryCounts, scanSkills, setPreferredPack, setPreferredSkill, removePreferredPack, setSkillPermission, trustSkill, trustedSkill } from './skills.js';
-import { dataHome, readRegistry, rebuildIndex, searchIndex, writeRegistry, recentHookActivity, recentSkillToolTraces, skillPermissions, isExecutableResource, transactionDiagnostics } from './store.js';
+import { dataHome, readRegistry, rebuildIndex, writeRegistry, recentHookActivity, recentSkillToolTraces, skillPermissions, isExecutableResource, transactionDiagnostics, searchIndex, registryRevision } from './store.js';
 import { resolveSkills } from './resolver.js';
 import { approveReviewGroup, applyRuntimeTrustPlan, restoreRuntimeTrustPlan, reviewReport } from './review.js';
 import { codexConsolidateApply, codexConsolidationDryRun, codexGatewayConnected, codexPromptHookConnected, codexHome, connectCodex, connectCodexMcp, connectHarnessMcpAll, connectPromptHooksAll, connectUserGateways, disconnectCodex, disconnectCodexMcp, findExecutable, harnessStatus, preflightCodexMcp, recordHarnessVerification, runPromptHook, restoreCodex, writeReviewSummary } from './harness.js';
@@ -22,16 +22,19 @@ import { deleteSkillFeedback, recentSkillFeedback } from './feedback.js';
 import { normalizeRegistry } from './packages.js';
 import { applyPackageLifecycle, diffPackageVersions, packageLifecycleHistory, packageLifecycleStatus, planPackageLifecycle, type LifecycleIntent } from './lifecycle.js';
 import { runtimeEligibility } from './lifecycle-state.js';
-import { resolveDependencyPlan } from './dependency_service.js';
 import type { DependencyRoot } from './dependencies.js';
 import { compatibilityReport } from './compatibility.js';
-import { NODE_ENGINE, PRODUCT_VERSION } from './product.js';
+import { BUILD_ID, NODE_ENGINE, PRODUCT_VERSION } from './product.js';
+import { RetrievalError, SkillRetrievalService } from './retrieval_service.js';
+import { applySavedNativeCataloguePlan, planNativeCatalogue, readNativeCatalogue, saveNativeCataloguePlan, writeNativeCatalogue } from './native_catalogue.js';
+import { skillGapReport, skillImportPlan, skillInventoryReport, watchSkillInventory } from './skill_inventory.js';
 
 const args = process.argv.slice(2);
 const json = args.includes('--json');
 const positional = args.filter(arg => arg !== '--json');
 const [command, ...rest] = positional;
 const home = dataHome();
+const retrieval = new SkillRetrievalService(home);
 
 async function readStdin(): Promise<string> {
   const chunks: Buffer[] = [];
@@ -39,7 +42,143 @@ async function readStdin(): Promise<string> {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-function output(value: unknown): void { console.log(json ? JSON.stringify(value, null, 2) : typeof value === 'string' ? value : JSON.stringify(value, null, 2)); }
+function humanOutput(value: unknown): string {
+  if (typeof value === 'string') return value;
+  const lines: string[] = [];
+  const terminalWidth = process.stdout.columns || 100;
+  const terminalText = (text: string): string => text.replace(/[\u0000-\u001f\u007f-\u009f]/g, character => `\\x${character.charCodeAt(0).toString(16).padStart(2, '0')}`);
+  const wrappedLine = (line: string, continuation: string): void => {
+    line = terminalText(line);
+    let first = true;
+    while (line.length) {
+      const prefix = first ? '' : continuation;
+      const width = Math.max(1, terminalWidth - prefix.length);
+      let end = line.length <= width ? line.length : line.lastIndexOf(' ', width);
+      if (end < 1) end = width;
+      lines.push(`${prefix}${line.slice(0, end)}`);
+      line = line.slice(end).trimStart();
+      first = false;
+    }
+  };
+  const render = (item: unknown, label: string, depth: number, page?: { offset: number; total: number }): void => {
+    const pad = '  '.repeat(depth);
+    if (item === null || ['string', 'number', 'boolean'].includes(typeof item)) { wrappedLine(`${pad}${label}: ${item === null ? 'unknown' : String(item)}`, `${pad}  `); return; }
+    if (Array.isArray(item)) {
+      lines.push(`${pad}${label}: ${item.length}`);
+      const visible = item.slice(0, 20);
+      if (visible.length && visible.every(child => typeof child === 'object' && child !== null && !Array.isArray(child))) {
+        const rows = visible as Record<string, unknown>[];
+        const preference = ['name', 'logicalId', 'contentId', 'version', 'status', 'selected', 'pinned', 'archived', 'runtimeTrust', 'state', 'action', 'reason', 'description'];
+        const maxColumns = Math.max(1, Math.min(6, Math.floor((terminalWidth - pad.length) / 10)));
+        const keys = preference.filter(key => rows.some(row => key in row)).slice(0, maxColumns);
+        const columns = keys.length ? keys : Object.keys(rows[0]!).slice(0, maxColumns);
+        const availableWidth = Math.max(4, terminalWidth - pad.length - 2);
+        const maxCellWidth = Math.max(4, Math.floor((availableWidth - (columns.length - 1) * 2) / columns.length));
+        if (rows.some(row => ['id', 'logicalId', 'contentId'].some(key => key in row) || Object.values(row).some(child => child !== null && typeof child === 'object' || typeof child === 'string' && child.length > maxCellWidth))) {
+          for (const row of rows) {
+            lines.push(`${pad}  ${String(row.name ?? row.version ?? 'item')}`);
+            for (const [key, child] of Object.entries(row)) if (key !== 'name') render(child, key, depth + 2);
+          }
+          appendTruncation(item.length, visible.length, depth, page);
+          return;
+        }
+        const widths = columns.map(key => Math.min(maxCellWidth, Math.max(4, key.length, ...rows.map(row => terminalText(String(row[key] ?? '')).length))));
+        const cell = (value: unknown, width: number): string => {
+          const raw = terminalText(String(value ?? ''));
+          return raw.length <= width ? raw.padEnd(width) : `${raw.slice(0, Math.max(1, width - 1))}…`;
+        };
+        lines.push(`${pad}  ${columns.map((key, index) => cell(key, widths[index]!)).join('  ')}`);
+        for (const row of rows) lines.push(`${pad}  ${columns.map((key, index) => cell(row[key], widths[index]!)).join('  ')}`);
+      } else for (const [index, child] of visible.entries()) render(child, String(index + 1), depth + 1);
+      appendTruncation(item.length, visible.length, depth, page);
+      return;
+    }
+    if (typeof item === 'object') {
+      lines.push(`${pad}${label}:`);
+      const row = item as Record<string, unknown>;
+      const childPage = Number.isSafeInteger(row.offset) && Number.isSafeInteger(row.total) ? { offset: row.offset as number, total: row.total as number } : undefined;
+      for (const [key, child] of Object.entries(row)) render(child, key, depth + 1, childPage);
+    }
+  };
+  function appendTruncation(totalRows: number, visibleRows: number, depth: number, page?: { offset: number; total: number }): void {
+    const nextOffset = page ? page.offset + visibleRows : undefined;
+    const remaining = page ? Math.max(0, page.total - nextOffset!) : totalRows - visibleRows;
+    if (!remaining) return;
+    const hint = nextOffset === undefined ? 'use --json to show full details' : `use --offset ${nextOffset} --limit ${Math.min(20, remaining)}`;
+    wrappedLine(`${'  '.repeat(depth)}  … ${remaining} more; ${hint}`, `${'  '.repeat(depth + 2)}`);
+  }
+  if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+    const row = value as Record<string, unknown>;
+    const page = Number.isSafeInteger(row.offset) && Number.isSafeInteger(row.total) ? { offset: row.offset as number, total: row.total as number } : undefined;
+    for (const [key, child] of Object.entries(row)) render(child, key, 0, page);
+  } else render(value, 'result', 0);
+  return lines.join('\n');
+}
+
+function output(value: unknown): void {
+  if (json) console.log(JSON.stringify(value, null, 2));
+  else console.log(!process.stdout.isTTY ? typeof value === 'string' ? value : JSON.stringify(value, null, 2) : humanOutput(value));
+}
+
+const topHelp = `skill-manager — local-first Agent Skill package manager
+
+Getting started
+  setup --guided [--core-only] [--library PATH] [--harness codex]  Preview onboarding
+  setup --guided --apply                                      Apply the reviewed setup plan
+  init [--dry-run]                                            Legacy broad initialization
+  status [--skills] | doctor | compatibility                    Inspect local installation
+  doctor --installations                                     Show selected CLI and PATH duplicates
+  doctor --skill-manager-mcp                                 Inspect only the configured Codex Skill-Manager MCP stanza
+
+Library and discovery
+  scan [--no-report] | import --all | import --candidate ID --dry-run|--apply --plan-id ID
+  gaps                                                     Audit development skill coverage
+  watch [--interval-ms N]                                  Watch known skill roots (foreground)
+  search <query> | resolve <task>
+  get <skill-id> [--logical-id <logical-id>] | resource <skill-id> <relative-path> [--logical-id <logical-id>]
+  packages list | packages show <logical-id> | packages versions <logical-id>
+
+Package lifecycle
+  packages select|pin|archive|uninstall <logical-id> [content-id] --dry-run
+  packages update <logical-id> --source ID --candidate ID --dry-run
+
+Sources and updates
+  sources list|search|add|show|refresh|versions|install|revoke
+  packages outdated --all
+
+Review and permissions
+  review report [--details] | review <content-id> --trust|--approve|--quarantine
+
+Harness integrations
+  harness status | harness detect | harness connect codex | harness disconnect codex
+  mcp serve [--admin]
+
+Projects and dependencies
+  init --project [PATH] [--dry-run] | dependencies resolve <package-id...>
+  catalogue show|select|unselect|plan|publish|reconcile --project PATH [harness] [--save|--plan ID --apply]
+
+Maintenance and recovery
+  maintenance run|backup|backups|verify|stages | doctor
+
+Advanced developer tools
+  eval | eval-use | index rebuild | migrate | sync | validate
+
+Use 'skill-manager <group> --help' for command details. Redirected commands preserve their established output; --json always emits JSON.`;
+
+function contextualHelp(group: string, action?: string): string {
+  const usage: Record<string, string> = {
+    status: `Status — inspect the local library\n\n  status [--json]\n  status --skills [--json]\n\n--skills runs the bounded known-root scanner and adds inventory alerts plus a development skill-gap summary.`,
+    scan: `Scan — inspect skill packages in known user and project roots\n\n  scan [--json] [--no-report]\n\nJSON output includes registry differences, invalid/duplicate findings, root accessibility, and harness support/verification state.`,
+    gaps: `Gaps — compare local skill coverage with development workflows\n\n  gaps [--json]\n\nThis read-only report searches the existing manager catalogue and does not acquire or trust packages.`,
+    watch: `Watch — poll known skill roots in the foreground\n\n  watch [--interval-ms N] [--json]\n\nDefault interval is 30000 ms; minimum is 1000 ms. Stop with Ctrl-C.`,
+    packages: `Packages — list and manage immutable package versions\n\n  packages list [--offset N --limit N] [--json]\n  packages show <logical-id> | versions <logical-id> | status <logical-id>\n  packages select|deselect|pin|unpin|archive|unarchive|uninstall|rollback <logical-id> [content-id] --dry-run|--apply --plan-id ID\n  packages outdated --source ID|--all | update <logical-id> --source ID --candidate ID --dry-run\n\nMutations require a preview and exact plan ID. Unambiguous display names are accepted only by read commands.`,
+    sources: `Sources — manage explicitly approved package sources\n\n  sources list | add <source> | show <source-id> | search <query>\n  sources refresh|versions|revoke <source-id> | install <source-id> <candidate-id>\n  sources relocate <source-id> <new-location> [--apply --plan-id ID]\n\nSource discovery is read-only; installation uses exact candidate identities.`,
+    harness: `Harness — inspect or explicitly configure integrations\n\n  harness status | detect | list\n  harness connect codex|--all | disconnect codex | restore codex [transaction-id]\n  harness consolidate codex --dry-run|--apply\n\nDiagnostics do not start external model processes. Setup does not connect detected harnesses unless selected.`,
+    import: `Import — import packages from known skill roots\n\n  import --all\n  import --candidate <name--hash> --dry-run\n  import --candidate <name--hash> --apply --plan-id <id>\n\nCandidate plans bind the exact package hash and registry revision. Imports remain untrusted.`,
+    setup: `Setup — guided, preview-first onboarding\n\n  setup --guided [--core-only] [--library PATH ...] [--harness codex] [--project PATH]\n  setup --guided --apply [same selections]\n  setup --guided --preview-only\n\nThe legacy 'init' command remains broad and can import packages and configure harnesses.`,
+  };
+  return usage[group] ?? topHelp;
+}
 
 function flagValue(name: string, fallback: string): string {
   const index = positional.indexOf(name);
@@ -104,6 +243,83 @@ function reportDestination(args: string[]): string | undefined {
   return join(home, 'reports');
 }
 
+function installationDiagnostics(): { runningCli: string; nodeExecutable: string; pathCandidates: string[]; duplicateCount: number } {
+  const runningCli = (() => { try { return realpathSync(process.argv[1] ?? ''); } catch { return resolve(process.argv[1] ?? '.'); } })();
+  const candidates = new Set<string>();
+  const extensions = process.platform === 'win32' ? (process.env.PATHEXT ?? '.EXE;.CMD;.BAT').split(';') : [''];
+  for (const directory of (process.env.PATH ?? '').split(delimiter).filter(Boolean)) for (const extension of extensions) {
+    const path = join(directory, `skill-manager${extension}`);
+    try {
+      if (!statSync(path).isFile()) continue;
+      if (process.platform !== 'win32') accessSync(path, constants.X_OK);
+      candidates.add(realpathSync(path));
+    } catch { /* Ignore missing, inaccessible, or non-executable PATH entries. */ }
+  }
+  const pathCandidates = [...candidates];
+  return { runningCli, nodeExecutable: process.execPath, pathCandidates, duplicateCount: Math.max(0, pathCandidates.length - 1) };
+}
+
+function setupFileFingerprint(path: string, maximumBytes = 2 * 1024 * 1024): string {
+  try {
+    const stat = lstatSync(path);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > maximumBytes) return `unavailable:${stat.size}`;
+    return createHash('sha256').update(readFileSync(path)).digest('hex');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'missing';
+    throw error;
+  }
+}
+
+function skillManagerMcpConfiguration(): { path: string; present: boolean; state: 'configured' | 'not-configured' | 'unreadable'; command?: string; args?: string[] } {
+  const configPath = join(codexHome(), 'config.toml');
+  const path = process.env.CODEX_HOME ? 'CODEX_HOME/config.toml' : '~/.codex/config.toml';
+  try {
+    const initial = lstatSync(configPath);
+    if (!initial.isFile() || initial.isSymbolicLink() || initial.size > 2 * 1024 * 1024) return { path, present: true, state: 'unreadable' };
+    const fd = openSync(configPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    let text: string;
+    try {
+      const opened = fstatSync(fd);
+      if (!opened.isFile() || opened.size > 2 * 1024 * 1024 || opened.dev !== initial.dev || opened.ino !== initial.ino) return { path, present: true, state: 'unreadable' };
+      const bytes = Buffer.alloc(opened.size);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
+        if (count === 0) return { path, present: true, state: 'unreadable' };
+        offset += count;
+      }
+      const current = lstatSync(configPath);
+      if (!current.isFile() || current.isSymbolicLink() || current.dev !== opened.dev || current.ino !== opened.ino) return { path, present: true, state: 'unreadable' };
+      text = bytes.toString('utf8');
+    } finally { closeSync(fd); }
+    const lines = text.split(/\r?\n/);
+    let selected = false;
+    let found = false;
+    let command: string | undefined;
+    let args: string[] | undefined;
+    for (const line of lines) {
+      const section = line.match(/^\s*\[([^\]]+)\]\s*(?:#.*)?$/);
+      if (section) {
+        selected = section[1] === 'mcp_servers.skill-manager' || section[1] === 'mcp_servers."skill-manager"';
+        found ||= selected;
+        continue;
+      }
+      if (!selected) continue;
+      const value = line.match(/^\s*(command|args)\s*=\s*(.*?)\s*(?:#.*)?$/);
+      if (!value) continue;
+      try {
+        if (value[1] === 'command') { const parsed: unknown = JSON.parse(value[2]!); if (typeof parsed === 'string') command = parsed; }
+        else { const parsed: unknown = JSON.parse(value[2]!); if (Array.isArray(parsed) && parsed.every(item => typeof item === 'string')) args = parsed; }
+      } catch { /* Report only the values we can safely parse. */ }
+    }
+    const safeArgs = args?.map((value, index) => /(?:token|secret|credential|password|api[_-]?key)/i.test(value) || /(?:token|secret|credential|password|api[_-]?key)/i.test(args[index - 1] ?? '') ? '[redacted]' : value);
+    return { path, present: true, state: found ? 'configured' : 'not-configured', ...(command === undefined ? {} : { command }), ...(safeArgs === undefined ? {} : { args: safeArgs }) };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { path, present: false, state: 'not-configured' };
+    return { path, present: true, state: 'unreadable' };
+  }
+}
+
 function validateLibrary(packageIds?: Set<string>): { valid: number; invalid: { id: string; reason: string }[] } {
   const invalid: { id: string; reason: string }[] = [];
   const skills = readRegistry().skills.filter(skill => !packageIds || packageIds.has(skill.id));
@@ -154,20 +370,101 @@ function linkPersonalGateway(targets: NativeHarness[] = nativeHarnesses, dryRun 
 }
 
 async function main(): Promise<void> {
-  if (command === '--version' || command === '-V' || command === 'version') { output(json ? { schemaVersion: 1, product: 'skill-manager', version: PRODUCT_VERSION } : PRODUCT_VERSION); return; }
+  if (rest.includes('--help') || rest.includes('-h')) { output(contextualHelp(command ?? '')); return; }
+  if (command === '--version' || command === '-V' || command === 'version') { output(json ? { schemaVersion: 1, product: 'skill-manager', version: PRODUCT_VERSION, buildId: BUILD_ID } : PRODUCT_VERSION); return; }
   if (!command || ['help', '--help', '-h'].includes(command)) {
-    output('skill-manager init [--project [path]] [--dry-run]|scan|import --all|dependencies resolve <logical-id|content-id> [roots...]|packages list|show|versions|status|history|outdated --source <source-id>|--all [--offset N --limit N]|update <logical-id> --source <source-id> --candidate <content-id>|--version <exact-version> --dry-run|--apply --plan-id <id>|update-plan <plan-id>|update-diff --plan-id <id>|provenance|diff <old-content-id> <new-content-id>|select|deselect|pin|unpin|archive|unarchive|uninstall|rollback <logical-id> [content-id] --dry-run|--apply --plan-id <id>|migrate --dry-run|--apply|sources list|add|show|versions|relocate|refresh|revoke|search|install ...|memory ...|feedback list|delete <id>|maintenance run|backup|backups|verify <id>|stages|restore <id> (disabled)|capability ...|plugin ...|create <name> --description <text> --instructions <file> [--identity <key>]|install <source> [--dry-run]|updates <source> (report only; --apply disabled)|eval <cases.json>|eval-use <cases.json> <traces.json>|activity [tools] [limit]|migrate ...|sync ...');
+    output(command === 'help' && rest[0] ? contextualHelp(rest[0]) : topHelp);
     return;
   }
   switch (command) {
+    case 'catalogue': {
+      const [action, first, second] = rest;
+      const project = resolve(flagValue('--project', process.cwd()));
+      const catalogue = readNativeCatalogue(project);
+      if (action === 'show') { output({ project, catalogue }); return; }
+      if (action === 'select') {
+        const logicalId = first ?? '';
+        const contentId = second?.startsWith('--') ? undefined : second;
+        const packages = catalogue.packages.filter(item => item.logicalId !== logicalId);
+        packages.push({ logicalId, ...(contentId ? { contentId } : {}), required: rest.includes('--required') });
+        output({ path: writeNativeCatalogue(project, { version: 1, packages }), catalogue: readNativeCatalogue(project) });
+        return;
+      }
+      if (action === 'unselect') {
+        const logicalId = first ?? '';
+        output({ path: writeNativeCatalogue(project, { version: 1, packages: catalogue.packages.filter(item => item.logicalId !== logicalId) }), catalogue: readNativeCatalogue(project) });
+        return;
+      }
+      if (action === 'plan' || action === 'publish' || action === 'reconcile') {
+        const harness = first as NativeHarness | undefined;
+        if (!harness || !['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose'].includes(harness)) throw new Error('Usage: skill-manager catalogue plan|publish|reconcile <harness> --project PATH [--save|--plan ID --apply]');
+        const planIndex = rest.indexOf('--plan');
+        const planId = planIndex >= 0 ? rest[planIndex + 1] : undefined;
+        if (rest.includes('--apply') && !planId) throw new Error('Apply requires a saved reviewed plan: run catalogue plan <harness> --project PATH --save, then pass its plan ID.');
+        if (action === 'plan' && rest.includes('--save')) output(saveNativeCataloguePlan(catalogue, harness, project, home));
+        else if (rest.includes('--apply') && planId) output(applySavedNativeCataloguePlan(planId, harness, project, home));
+        else if (action === 'publish' && !rest.includes('--dry-run')) throw new Error('Native catalogue publication requires --dry-run or an exact saved plan with --apply.');
+        else if (action === 'reconcile' && !rest.includes('--dry-run')) throw new Error('Reconciliation preview is read-only; save and apply an exact reviewed catalogue plan.');
+        else output(planNativeCatalogue(catalogue, harness, project, home));
+        return;
+      }
+      throw new Error('Usage: skill-manager catalogue show|select <logical-id> [content-id] [--required]|unselect <logical-id>|plan <harness> --project PATH [--save]|publish|reconcile <harness> --project PATH [--plan ID --apply]');
+    }
+    case 'status': {
+      const compatibility = compatibilityReport(home);
+      let registry: ReturnType<typeof readRegistry> | undefined;
+      if (compatibility.registryCompatible && compatibility.detectedRegistrySchema === 4 && !compatibility.recoveryRequired && !compatibility.migrationRequired) registry = readRegistry(home);
+      const countsAvailable = registry !== undefined || compatibility.registryState === 'missing' && !compatibility.recoveryRequired;
+      const packageRows = registry?.packageVersions ?? [];
+      const lifecycle = registry?.packageLifecycle?.packages ?? {};
+      const skillRows = registry?.skills ?? [];
+      const state: Record<string, unknown> = {
+        productVersion: PRODUCT_VERSION, buildId: BUILD_ID, nodeVersion: process.versions.node, nodeCompatible: compatibility.nodeCompatible, requiredNode: compatibility.requiredNode,
+        registry: compatibility.registryState, registrySchema: compatibility.detectedRegistrySchema,
+        contentCount: countsAvailable ? skillRows.length : null, packageCount: countsAvailable ? new Set(packageRows.map(row => row.logicalId)).size : null,
+        installedVersions: countsAvailable ? packageRows.length : null,
+        runtimeEligible: countsAvailable ? skillRows.filter(skill => registry && runtimeEligibility(registry, skill).eligible).length : null,
+        untrusted: countsAvailable ? skillRows.filter(skill => skill.runtimeTrust === 'untrusted').length : null,
+        quarantined: countsAvailable ? skillRows.filter(skill => skill.runtimeTrust === 'quarantined').length : null,
+        selectedVersions: countsAvailable ? Object.values(lifecycle).filter(item => item.selectedContentId).length : null,
+        archivedVersions: countsAvailable ? Object.values(lifecycle).reduce((sum, item) => sum + item.archivedContentIds.length, 0) : null,
+        pinned: countsAvailable ? Object.values(lifecycle).filter(item => item.pinnedContentId).length : null,
+        pendingReview: countsAvailable && registry ? registryCounts(registry, home).pendingReview : countsAvailable ? 0 : null,
+        migrationRequired: compatibility.migrationRequired,
+        registeredSources: compatibility.sourceRegistryCompatible ? compatibility.detectedSourceCount ?? 0 : null,
+        sourceCache: 'not checked; no network requested',
+        index: existsSync(join(home, 'index.sqlite')) ? 'present (not integrity checked)' : 'missing',
+        pendingRecovery: compatibility.recoveryRequired
+      };
+      if (rest.includes('--skills')) {
+        const scan = scanSkills();
+        const inventory = skillInventoryReport(scan, readRegistry(home), home);
+        state.skillInventory = { schemaVersion: inventory.schemaVersion, complete: inventory.complete, counts: inventory.counts, harnesses: inventory.harnesses, alerts: inventory.alerts };
+        state.skillGaps = skillGapReport(scan, home);
+      }
+      output(state);
+      if (!compatibility.registryCompatible || compatibility.recoveryRequired) process.exitCode = 1;
+      return;
+    }
     case 'dependencies': {
       if (rest[0] !== 'resolve') throw new Error('Usage: skill-manager dependencies resolve <logical-id|content-id> [root ...]');
-      const roots: DependencyRoot[] = rest.slice(1).filter(value => !value.startsWith('--')).map(value => {
+      const operands = rest.slice(1).filter(value => !value.startsWith('--'));
+      const roots: DependencyRoot[] = operands.map(value => {
         if (/^pkg--[a-f0-9]{32}$/.test(value)) return { logicalId: value };
         if (/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(value)) return { contentId: value };
         throw new Error(`Invalid package dependency root: ${value}`);
       });
-      output(resolveDependencyPlan(roots, home));
+      if (!roots.length) throw new Error('Provide one or more exact dependency roots.');
+      const first = retrieval.resolveDependencies(roots);
+      const packages = [...first.packages];
+      const edges = [...first.edges];
+      let current = first;
+      while (!current.complete) {
+        current = retrieval.resolveDependencies([], current.continuationId, current.nextPackageOffset ?? packages.length, current.nextEdgeOffset ?? edges.length);
+        packages.push(...current.packages);
+        edges.push(...current.edges);
+      }
+      output({ ...first, packages: packages.map(pkg => ({ ...pkg, dependencies: edges.filter(edge => edge.fromLogicalId === pkg.logicalId && edge.fromContentId === pkg.contentId).map(({ fromLogicalId: _fromLogicalId, fromContentId: _fromContentId, ...edge }) => edge) })), edges, packageOffset: 0, edgeOffset: 0, nextPackageOffset: null, nextEdgeOffset: null, complete: true, continuationId: undefined });
       return;
     }
     case 'packages': {
@@ -249,14 +546,20 @@ async function main(): Promise<void> {
         const result = page(packageLifecycleHistory(identity, home), rest, 100, 100);
         output({ logicalId: identity, events: result.items, total: result.total, offset: result.offset, limit: result.limit, nextOffset: result.nextOffset, truncated: result.truncated }); return;
       }
-      const rows = metadata.filter(item => item.logicalId === identity);
+      let selectedIdentity = identity;
+      let rows = metadata.filter(item => item.logicalId === identity);
       if (!rows.length) {
-        const alternatives = [...new Set(metadata.filter(item => item.name === identity).map(item => item.logicalId))].sort();
-        throw new Error(alternatives.length ? `Display name is ambiguous; use a logical ID: ${alternatives.join(', ')}` : `Unknown logical package ID: ${identity}`);
+        const alternatives = [...new Map(metadata.filter(item => item.name === identity).map(item => [item.logicalId, item.contentId])).entries()].sort(([a], [b]) => a.localeCompare(b));
+        if (alternatives.length === 1 && ['show', 'versions'].includes(action ?? '')) {
+          selectedIdentity = alternatives[0]![0];
+          rows = metadata.filter(item => item.logicalId === selectedIdentity);
+        } else if (alternatives.length) {
+          throw new Error(`Display name is ${alternatives.length > 1 ? 'ambiguous' : 'not an exact mutation identity'}; use an exact logical ID: ${alternatives.map(([logicalId, contentId]) => `${logicalId} (${contentId})`).join(', ')}`);
+        } else throw new Error(`Unknown logical package ID or display name: ${identity}`);
       }
       if (action !== 'show' && action !== 'versions') throw new Error('Usage: skill-manager packages list|show|versions|status|history|provenance|diff|select|deselect|pin|unpin|archive|unarchive|uninstall|rollback');
-      const result = page(rows.map(item => ({ version: item.version, contentId: item.contentId, contentHash: item.contentHash, sourceRevision: item.sourceRevision, runtimeTrust: registry.skills.find(skill => skill.id === item.contentId)?.runtimeTrust ?? 'unknown', selected: registry.packageLifecycle?.packages[identity]?.selectedContentId === item.contentId, pinned: registry.packageLifecycle?.packages[identity]?.pinnedContentId === item.contentId, archived: registry.packageLifecycle?.packages[identity]?.archivedContentIds.includes(item.contentId) ?? false })), rest, 100, 100);
-      output(action === 'versions' ? { logicalId: rows[0]!.logicalId, versions: result.items, total: result.total, offset: result.offset, limit: result.limit, nextOffset: result.nextOffset, truncated: result.truncated } : action === 'show' ? { logicalId: rows[0]!.logicalId, name: rows[0]!.name, namespace: rows[0]!.namespace, publisherDeclared: rows[0]!.publisherDeclared, selectionMode: registry.packageLifecycle?.packages[identity]?.selectionManaged ? 'explicit' : 'legacy-compatible', versions: result.items, total: result.total, offset: result.offset, limit: result.limit, nextOffset: result.nextOffset, truncated: result.truncated } : (() => { throw new Error('Usage: skill-manager packages list|show|versions|status|history|provenance|diff|select|deselect|pin|unpin|archive|unarchive|uninstall|rollback'); })()); return;
+      const result = page(rows.map(item => ({ version: item.version, contentId: item.contentId, contentHash: item.contentHash, sourceRevision: item.sourceRevision, runtimeTrust: registry.skills.find(skill => skill.id === item.contentId)?.runtimeTrust ?? 'unknown', selected: registry.packageLifecycle?.packages[selectedIdentity]?.selectedContentId === item.contentId, pinned: registry.packageLifecycle?.packages[selectedIdentity]?.pinnedContentId === item.contentId, archived: registry.packageLifecycle?.packages[selectedIdentity]?.archivedContentIds.includes(item.contentId) ?? false })), rest, 100, 100);
+      output(action === 'versions' ? { logicalId: rows[0]!.logicalId, versions: result.items, total: result.total, offset: result.offset, limit: result.limit, nextOffset: result.nextOffset, truncated: result.truncated } : action === 'show' ? { logicalId: rows[0]!.logicalId, name: rows[0]!.name, namespace: rows[0]!.namespace, publisherDeclared: rows[0]!.publisherDeclared, selectionMode: registry.packageLifecycle?.packages[selectedIdentity]?.selectionManaged ? 'explicit' : 'legacy-compatible', versions: result.items, total: result.total, offset: result.offset, limit: result.limit, nextOffset: result.nextOffset, truncated: result.truncated } : (() => { throw new Error('Usage: skill-manager packages list|show|versions|status|history|provenance|diff|select|deselect|pin|unpin|archive|unarchive|uninstall|rollback'); })()); return;
     }
     case 'sources': {
       const [action, source, candidate] = rest;
@@ -364,6 +667,63 @@ async function main(): Promise<void> {
     }
     case 'init':
     case 'setup': {
+      if (command === 'setup' && rest.includes('--guided')) {
+        const selectedHarnesses = rest.filter((value, index) => rest[index - 1] === '--harness');
+        if (selectedHarnesses.some(name => name !== 'codex')) throw new Error('Guided setup currently supports the codex harness only.');
+        const selectedLibraries = rest.flatMap((value, index) => value === '--library' && rest[index + 1] ? [resolve(rest[index + 1]!)] : []);
+        const projectArg = flagValue('--project', '');
+        const projectPath = projectArg ? resolve(projectArg) : undefined;
+        if (rest.includes('--core-only') && (selectedLibraries.length || selectedHarnesses.length || projectPath)) throw new Error('--core-only cannot be combined with --library, --harness, or --project.');
+        const scan = selectedLibraries.length ? scanSkills(process.cwd(), selectedLibraries.map(path => ({ path, harness: 'local' }))) : undefined;
+        const projectPlan = projectPath ? initializeProject(projectPath, true) : undefined;
+        const codexPreflight = selectedHarnesses.includes('codex') ? preflightCodexMcp() : null;
+        const storageCompatibility = compatibilityReport(home);
+        const configurationFingerprints = [
+          ...(projectPath ? [[join(projectPath, 'AGENTS.md'), setupFileFingerprint(join(projectPath, 'AGENTS.md'))]] : []),
+          ...(selectedHarnesses.includes('codex') ? [join(codexHome(), 'AGENTS.md'), join(codexHome(), 'config.toml'), join(codexHome(), 'hooks.json')].map(path => [path, setupFileFingerprint(path)]) : [])
+        ];
+        const configurationSafe = configurationFingerprints.every(([, fingerprint]) => typeof fingerprint === 'string' && !fingerprint.startsWith('unavailable:'));
+        const planCore = {
+          action: 'preview', core: { dataHome: home, initialize: !existsSync(join(home, 'registry.json')), nodeCompatible: semver.satisfies(process.versions.node, NODE_ENGINE), filesystem: 'Creates a private data home and local SQLite index on apply.' },
+          storageCompatibility: { registryState: storageCompatibility.registryState, registrySchema: storageCompatibility.detectedRegistrySchema, registryCompatible: storageCompatibility.registryCompatible, migrationRequired: storageCompatibility.migrationRequired, recoveryRequired: storageCompatibility.recoveryRequired },
+          libraries: selectedLibraries, discovery: scan ? { ...skillImportSummary(scan), complete: scan.complete, inaccessibleCount: scan.inaccessible.length, incompleteReasons: scan.incompleteReasons, packages: scan.skills.map(skill => ({ name: skill.name, valid: skill.valid, reasons: skill.errors })) } : null,
+          harnesses: selectedHarnesses, harnessChecks: selectedHarnesses.includes('codex') ? { codex: codexPreflight && 'connected' in codexPreflight ? 'not-installed' : 'ready' } : {}, configurationSafe, project: projectPlan ?? null,
+          trustChanges: 0, proposed: { nativeLinks: [], managedGateway: selectedHarnesses.includes('codex') ? ['Codex'] : [], mcpChanges: selectedHarnesses.includes('codex') ? ['Codex stdio server'] : [], promptHooks: selectedHarnesses.includes('codex') ? ['Codex user prompt hook'] : [], project: projectPath ?? null },
+          warnings: ['Applying setup may touch independent files and is not atomic across integrations. Imported packages remain untrusted.']
+        };
+        const registryPath = join(home, 'registry.json');
+        const registryFingerprint = setupFileFingerprint(registryPath, 16 * 1024 * 1024);
+        const planId = createHash('sha256').update(JSON.stringify({ ...planCore, codexPreflight, registryFingerprint, configurationFingerprints, discovery: scan?.skills.map(skill => [skill.name, skill.sha256]) ?? null })).digest('hex').slice(0, 24);
+        if (!rest.includes('--apply')) { output({ ...planCore, planId, next: `Review this plan, then repeat with --apply --plan-id ${planId}.` }); return; }
+        if (flagValue('--plan-id', '') !== planId) throw new Error('Setup plan is stale or does not match the selected options; preview again before applying.');
+        if (!planCore.core.nodeCompatible) throw new Error(`Node ${process.versions.node} is unsupported; required ${NODE_ENGINE}.`);
+        if (!storageCompatibility.registryCompatible || storageCompatibility.migrationRequired || storageCompatibility.recoveryRequired) throw new Error('The data home requires compatibility review or recovery; setup stopped before changing it.');
+        if (!configurationSafe) throw new Error('A selected configuration file is linked, non-regular, or over the 2 MiB setup limit; no setup changes were applied.');
+        if (codexPreflight && 'connected' in codexPreflight) throw new Error(codexPreflight.reason);
+        const completed: string[] = [];
+        const incomplete: string[] = [];
+        let imported: ReturnType<typeof importSkills> | undefined;
+        let project: ReturnType<typeof initializeProject> | undefined;
+        const integration: { gateway?: unknown; mcp?: unknown } = {};
+        let failedOperation: string | undefined;
+        let failure: string | undefined;
+        const applyStep = (name: string, operation: () => void): void => {
+          if (failure) { incomplete.push(name); return; }
+          failedOperation = name;
+          try { operation(); completed.push(name); failedOperation = undefined; }
+          catch (reason) { failure = reason instanceof Error ? reason.message : 'Unknown setup failure.'; incomplete.push(name); }
+        };
+        applyStep('initialize data home', initializeLibrary);
+        if (scan) applyStep('import selected library roots', () => { imported = importSkills(scan); if (imported.failed || !imported.complete) throw new Error(`Import incomplete: ${imported.failed} failed; scan complete=${imported.complete}.`); });
+        if (projectPath) applyStep('write project guidance', () => { project = initializeProject(projectPath); });
+        if (selectedHarnesses.includes('codex')) {
+          applyStep('connect Codex gateway', () => { integration.gateway = connectCodex(); });
+          applyStep('configure Codex MCP', () => { preflightCodexMcp(); integration.mcp = connectCodexMcp(); });
+        }
+        output({ applied: !failure, completed, incomplete, ...(failedOperation ? { failedOperation, error: failure } : {}), core: { initialized: completed.includes('initialize data home'), dataHome: home }, imported: imported ? { imported: imported.imported, duplicated: imported.duplicated, excluded: imported.excluded, failed: imported.failed } : null, project: project ?? null, integration: Object.keys(integration).length ? integration : null, trustChanges: 0 });
+        if (failure) process.exitCode = 1;
+        return;
+      }
       const projectFlag = rest.indexOf('--project');
       const requestedPath = projectFlag >= 0 ? rest[projectFlag + 1] : undefined;
       const projectPath = projectFlag >= 0 ? resolve(requestedPath && !requestedPath.startsWith('--') ? requestedPath : process.cwd()) : undefined;
@@ -392,10 +752,25 @@ async function main(): Promise<void> {
       const destination = reportDestination(rest);
       if (destination) writeReports(scan, undefined, destination);
       const byHarness = Object.fromEntries([...new Set(scan.roots.map(root => root.harness))].sort().map(harness => [harness, scan.skills.filter(skill => skill.harness === harness).length]));
-      output(json ? scan : { discovered: scan.skills.length, valid: scan.skills.length - scan.invalid, invalid: scan.invalid, duplicates: scan.duplicates, duplicateDirectories: scan.duplicateDirectories, circularLinks: scan.circularLinks, inaccessiblePaths: scan.inaccessible.length, rootsNotFound: scan.roots.filter(root => !root.exists).length, byHarness, reportDirectory: destination ?? null });
+      const inventory = skillInventoryReport(scan, readRegistry(home), home);
+      output(json ? { ...scan, inventory } : { discovered: scan.skills.length, valid: scan.skills.length - scan.invalid, invalid: scan.invalid, duplicates: scan.duplicates, duplicateDirectories: scan.duplicateDirectories, circularLinks: scan.circularLinks, inaccessiblePaths: scan.inaccessible.length, rootsNotFound: scan.roots.filter(root => !root.exists).length, byHarness, alerts: inventory.alerts, reportDirectory: destination ?? null });
       return;
     }
     case 'import': {
+      const candidateId = flagValue('--candidate', '');
+      if (candidateId) {
+        const scan = scanSkills();
+        const registry = readRegistry(home);
+        const revision = registryRevision(home);
+        const plan = skillImportPlan(scan, candidateId, registry, revision);
+        if (!rest.includes('--apply')) { output(plan); return; }
+        const approvedPlanId = flagValue('--plan-id', '');
+        if (!approvedPlanId || approvedPlanId !== plan.planId) throw new Error('Import plan changed or --plan-id does not match; review a fresh dry run.');
+        const candidate = scan.skills.find(skill => skill.valid && `${skill.name}--${skill.sha256.slice(0, 16)}` === candidateId)!;
+        const result = importSkills({ ...scan, skills: [candidate] }, home, revision);
+        output({ ...plan, imported: result.imported, duplicated: result.duplicated, excluded: result.excluded, failed: result.failed, runtimeTrust: 'untrusted', permissionsGranted: false });
+        return;
+      }
       if (!rest.includes('--all')) throw new Error('Usage: skill-manager import --all');
       const scan = scanSkills();
       const result = importSkills(scan);
@@ -404,20 +779,38 @@ async function main(): Promise<void> {
       output(json ? { ...result, skills: result.skills.map(({ id, name, description, reviewRequired }) => ({ id, name, description, reviewRequired })) } : { discovered: result.discovered, imported: result.imported, duplicated: result.duplicated, excluded: result.excluded, failed: result.failed, pendingReview: registryCounts().pendingReview, migrationReport: destination ? join(destination, 'MIGRATION.md') : null });
       return;
     }
+    case 'gaps': {
+      output(skillGapReport(scanSkills(), home));
+      return;
+    }
+    case 'watch': {
+      const interval = Number(flagValue('--interval-ms', '30000'));
+      if (!Number.isSafeInteger(interval) || interval < 1000) throw new Error('--interval-ms must be an integer of at least 1000.');
+      const controller = new AbortController();
+      const stop = () => controller.abort();
+      process.once('SIGINT', stop);
+      try {
+        await watchSkillInventory({ signal: controller.signal, intervalMs: interval, onChange: report => {
+          const event = { type: 'skill-inventory-alert', at: new Date().toISOString(), alerts: report.alerts, counts: report.counts, complete: report.complete };
+          if (json) console.log(JSON.stringify(event)); else output(event);
+        } });
+      } finally { process.removeListener('SIGINT', stop); }
+      return;
+    }
     case 'list': {
       const skills = readRegistry().skills;
       output(json ? skills : skills.map(skill => `${skill.id}\t${skill.description}${skill.reviewRequired ? '\t[review required before sync]' : ''}`).join('\n'));
       return;
     }
     case 'search': {
-      const query = rest.join(' ').replace(/^-/, '');
-      const hits = searchIndex(query);
+      const query = rest.filter(argument => argument !== '--json').join(' ');
+      const hits = retrieval.search(query);
       output(json ? hits : hits.map(hit => `${hit.id}\t${hit.name}\t${hit.description}`).join('\n'));
       return;
     }
     case 'resolve': {
       const task = taskText(rest, ['--harness', '--budget', '--max', '--pack']);
-      output(resolveSkills(task, { harness: flagValue('--harness', 'codex'), budget: Number(flagValue('--budget', '6000')), maxCandidates: Number(flagValue('--max', '5')), ...(positional.includes('--pack') ? { pack: flagValue('--pack', '') } : {}) }));
+      output(retrieval.resolve(task, Number(flagValue('--budget', '6000')), { harness: flagValue('--harness', 'codex'), maxCandidates: Number(flagValue('--max', '5')), ...(positional.includes('--pack') ? { pack: flagValue('--pack', '') } : {}) }));
       return;
     }
     case 'explain': {
@@ -529,14 +922,23 @@ async function main(): Promise<void> {
       return;
     }
     case 'get': {
-      const result = trustedSkill(rest[0] ?? '');
-      const permissions = skillPermissions(result.skill, home);
-      const resources = permissions.supportingResources ? result.resources.filter(path => permissions.executableResources || !isExecutableResource(path, result.path)) : [];
-      const packagePathAllowed = permissions.supportingResources && (permissions.executableResources || !result.resources.some(path => isExecutableResource(path, result.path)));
-      const { path, ...metadata } = result;
-      const { sources, ...skillMetadata } = metadata.skill;
-      const skill = { ...skillMetadata, files: metadata.skill.files.filter(file => file.path === 'SKILL.md' || resources.includes(file.path)) };
-      output(json ? { ...metadata, skill, ...(packagePathAllowed ? { path } : {}), resources } : `${result.content}\n\nSupporting resources:\n${resources.map(path => `- ${path}`).join('\n') || 'Access denied by local trust policy.'}`);
+      const logicalId = flagValue('--logical-id', '') || undefined;
+      const operands = rest.filter((value, index) => value !== '--logical-id' && rest[index - 1] !== '--logical-id');
+      if (operands.length !== 1 || rest.includes('--logical-id') && !logicalId) throw new Error('Usage: skill-manager get <skill-id> [--logical-id <logical-id>]');
+      const result = retrieval.getPackage(operands[0]!, logicalId);
+      const { sources, ...skillMetadata } = result.skill;
+      const skill = { ...skillMetadata, files: result.skill.files.filter(file => file.path === 'SKILL.md' || result.resources.includes(file.path)) };
+      output(json ? { skill, content: result.content, ...(result.path ? { path: result.path } : {}), resources: result.resources } : `${result.content}\n\nSupporting resources:\n${result.resources.map(path => `- ${path}`).join('\n') || 'Access denied by local trust policy.'}`);
+      return;
+    }
+    case 'resource': {
+      const id = rest[0] ?? '';
+      const path = rest[1] ?? '';
+      const logicalId = flagValue('--logical-id', '') || undefined;
+      const operands = rest.filter((value, index) => value !== '--logical-id' && rest[index - 1] !== '--logical-id');
+      if (!id || !path || operands.length !== 2) throw new Error('Usage: skill-manager resource <skill-id> <relative-path> [--logical-id <logical-id>]');
+      const content = retrieval.readResourceContent(id, path, logicalId);
+      output(json ? { id, path, content } : content);
       return;
     }
     case 'hook': {
@@ -547,11 +949,17 @@ async function main(): Promise<void> {
         if (typeof payload.prompt === 'string') {
           const harness = flagValue('--harness', 'codex');
           if (!['codex', 'claude', 'gemini'].includes(harness)) throw new Error('Unsupported prompt hook harness.');
-          const { result } = runPromptHook(payload.prompt, typeof payload.session_id === 'string' ? payload.session_id : undefined, home, harness);
+          const { result, activity } = runPromptHook(payload.prompt, typeof payload.session_id === 'string' ? payload.session_id : undefined, home, harness);
           if (result?.context) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: harness === 'gemini' ? 'BeforeAgent' : 'UserPromptSubmit', additionalContext: result.context } }));
+          else if (activity.error) console.log(JSON.stringify(harness === 'codex' ? { systemMessage: 'Skill-Manager local discovery failed. Native skills remain available; check `skill-manager compatibility` and `skill-manager status`.' } : { hookSpecificOutput: { hookEventName: harness === 'gemini' ? 'BeforeAgent' : 'UserPromptSubmit', additionalContext: 'Skill-Manager local discovery failed. Continue with native skills; check the local Skill-Manager installation.' } }));
         }
       } catch (error) {
         if (process.env.SKILL_MANAGER_HOOK_DEBUG) console.error(error);
+        else {
+          const harness = flagValue('--harness', 'codex');
+          if (harness === 'codex') console.log(JSON.stringify({ systemMessage: 'Skill-Manager prompt discovery could not run. Native skills remain available; check `skill-manager compatibility` and `skill-manager status`.' }));
+          else if (harness === 'claude' || harness === 'gemini') console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: harness === 'gemini' ? 'BeforeAgent' : 'UserPromptSubmit', additionalContext: 'Skill-Manager local discovery failed. Continue with native skills; check the local Skill-Manager installation.' } }));
+        }
       }
       return;
     }
@@ -607,12 +1015,20 @@ async function main(): Promise<void> {
       return;
     }
     case 'doctor': {
-      const compatibility = compatibilityReport(home, flagValue('--server-version', '') || undefined);
+      const compatibility = compatibilityReport(home, flagValue('--server-version', '') || undefined, flagValue('--server-build-id', '') || undefined);
       const requireFromPackage = createRequire(import.meta.url);
       const coreDependenciesAvailable = ['semver', 'yaml'].every(name => { try { requireFromPackage.resolve(name); return true; } catch { return false; } });
+      const findings: { severity: 'info' | 'warning' | 'error'; problem: string; why: string; nextStep: string; modifiesState: boolean }[] = [];
+      if (!semver.satisfies(process.versions.node, NODE_ENGINE)) findings.push({ severity: 'error', problem: `Node ${process.versions.node} is outside ${NODE_ENGINE}.`, why: 'The installed runtime is outside the tested engine range.', nextStep: 'Run the CLI with Node 24.15.0+ or Node 26.x.', modifiesState: false });
+      if (!compatibility.registryCompatible) findings.push({ severity: 'error', problem: `Registry schema is ${compatibility.registryState}.`, why: 'This build cannot safely read the detected package registry.', nextStep: 'Preserve the data home and use a build that supports this schema; do not reset or downgrade the registry.', modifiesState: false });
+      if (!compatibility.sourceRegistryCompatible) findings.push({ severity: 'error', problem: `Source registry is ${compatibility.sourceRegistryState}.`, why: 'Approved source metadata cannot be safely interpreted by this build.', nextStep: 'Preserve the data home and inspect the compatibility report before changing versions.', modifiesState: false });
+      if (compatibility.recoveryRequired) findings.push({ severity: 'warning', problem: 'A transaction journal is pending.', why: 'A previous interrupted write may need recovery before package operations.', nextStep: 'Use the matching Skill-Manager build to complete its journal recovery.', modifiesState: true });
+      if (!existsSync(join(home, 'index.sqlite'))) findings.push({ severity: 'info', problem: 'The search index is missing.', why: 'Search may be unavailable until the derived index is rebuilt.', nextStep: 'Run `skill-manager index rebuild` after confirming the registry is compatible.', modifiesState: true });
+      if (compatibility.transactionJournalState === 'invalid') findings.push({ severity: 'error', problem: 'The transaction journal is unreadable, oversized, or not a regular file.', why: 'Recovery status cannot be established from the journal contents.', nextStep: 'Do not delete it; preserve the data home and inspect with the matching version.', modifiesState: false });
       const result = {
         schemaVersion: 1,
         productVersion: PRODUCT_VERSION,
+        buildId: BUILD_ID,
         node: { version: process.versions.node, required: NODE_ENGINE, supported: semver.satisfies(process.versions.node, NODE_ENGINE) },
         dataHomeAvailable: existsSync(home),
         coreDependenciesAvailable,
@@ -627,6 +1043,9 @@ async function main(): Promise<void> {
           packageHashesVerified: false
         },
         compatibility,
+        findings,
+        ...(rest.includes('--installations') ? { installations: installationDiagnostics() } : {}),
+        ...(rest.includes('--skill-manager-mcp') ? { skillManagerMcp: skillManagerMcpConfiguration(), liveConnectivity: 'not checked; configuration presence is not a running-server check' } : {}),
         ...(rest.includes('--integrations') ? { integrations: (() => {
           const sdk = createRequire(import.meta.url);
           let sdkAvailable = false;
@@ -642,7 +1061,8 @@ async function main(): Promise<void> {
       return;
     }
     case 'compatibility': {
-      output(compatibilityReport(home, flagValue('--server-version', '') || undefined));
+      const report = compatibilityReport(home, flagValue('--server-version', '') || undefined, flagValue('--server-build-id', '') || undefined);
+      output(rest.includes('--show-installation') ? { ...report, installation: installationDiagnostics() } : report);
       return;
     }
     case 'review': {
@@ -810,7 +1230,7 @@ async function main(): Promise<void> {
 main().catch(error => {
   const message = error instanceof Error ? error.message : 'Skill Manager failed.';
   if (json) {
-    const code = /Unsupported.*(?:version|schema)/i.test(message) ? 'UNSUPPORTED_SCHEMA'
+    const code = error instanceof RetrievalError ? error.code : /Unsupported.*(?:version|schema)/i.test(message) ? 'UNSUPPORTED_SCHEMA'
       : /optional.*codex-sdk|requires @openai\/codex-sdk/i.test(message) ? 'OPTIONAL_ADAPTER_MISSING'
       : /recovery|transaction is pending/i.test(message) ? 'RECOVERY_REQUIRED'
       : /[Pp]ermission denied|EACCES/.test(message) ? 'PERMISSION_DENIED'

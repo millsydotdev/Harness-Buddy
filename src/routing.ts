@@ -8,16 +8,27 @@ export type SkillRoute =
 
 export function routeSkillTask(task: string, options: ResolveOptions = {}): SkillRoute {
   const resolved = resolveSkills(task, { ...options, budget: Number.MAX_SAFE_INTEGER, maxCandidates: 5 });
-  const candidates = resolved.skills.filter(item => !item.reasons.includes('Loaded as a declared dependency.'));
-  const [only] = candidates;
-  if (candidates.length === 1 && only && only.reasons.some(reason => ['Exact skill name match.', 'Name matches:', 'Description matches:', 'Routing tags match:'].some(prefix => reason.startsWith(prefix)))) {
-    return { mode: 'direct', skill: only, resolved };
+  const [only] = resolved.candidates;
+  if (resolved.candidates.length === 1 && resolved.skills.length === 1 && only && only.runtimeEligible && only.reasons.some(reason => ['Exact skill name match.', 'Name matches:', 'Description matches:', 'Routing tags match:'].some(prefix => reason.startsWith(prefix)))) {
+    const selected = resolved.skills.find(item => item.id === only.contentId && item.logicalId === only.logicalId);
+    if (selected) return { mode: 'direct', skill: selected, resolved };
   }
   const cards: SearchHit[] = [];
-  for (const item of candidates) {
-    const skill = trustedSkill(item.id, options.home);
-    cards.push({ id: item.id, name: skill.skill.name, description: skill.skill.description, sha256: skill.skill.sha256, score: item.score });
+  for (const candidate of resolved.candidates) {
+    if (!candidate.runtimeEligible) continue;
+    try {
+      const skill = trustedSkill(candidate.contentId, options.home, candidate.logicalId);
+      cards.push({ id: candidate.contentId, logicalId: candidate.logicalId, namespace: candidate.namespace, version: candidate.version, contentHash: candidate.contentHash, selected: candidate.selected, pinned: candidate.pinned, archived: candidate.archived, runtimeEligible: candidate.runtimeEligible, name: skill.skill.name, description: skill.skill.description, sha256: skill.skill.sha256, score: candidate.score });
+    } catch { /* Stale or revoked candidates stay out of runtime discovery. */ }
   }
+  for (const item of resolved.skills) {
+    if (cards.some(card => card.id === item.id && card.logicalId === item.logicalId)) continue;
+    try {
+      const skill = trustedSkill(item.id, options.home, item.logicalId);
+      cards.push({ id: item.id, ...(item.logicalId ? { logicalId: item.logicalId } : {}), ...(item.namespace ? { namespace: item.namespace } : {}), ...(item.version !== undefined ? { version: item.version } : {}), ...(item.contentHash ? { contentHash: item.contentHash } : {}), ...(item.selected !== undefined ? { selected: item.selected } : {}), ...(item.pinned !== undefined ? { pinned: item.pinned } : {}), runtimeEligible: true, name: item.name, description: skill.skill.description, sha256: skill.skill.sha256, score: item.score });
+    } catch { /* Dependency closure cards require current exact trust. */ }
+  }
+  if (cards.length === 0) return { mode: 'semantic', candidates: [], resolved };
   return { mode: 'semantic', candidates: cards.slice(0, 5), resolved };
 }
 

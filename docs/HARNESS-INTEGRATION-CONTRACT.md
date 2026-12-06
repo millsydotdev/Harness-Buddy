@@ -14,12 +14,11 @@ Harness adapters are optional clients of Skill-Manager's local infrastructure. T
 
 ## Stable operation sequence
 
-1. **Discover:** request service/version/capability metadata; do not assume all clients implement the same operations.
-2. **Search or resolve:** send a task description only through the local configured transport. Receive a bounded shortlist and selection evidence. Resolver output is a recommendation, not an instruction to execute.
-   The normal resolver may include a schema-versioned `dependencyPlan` containing the complete locally satisfiable closure and dependency edges. `dependency_resolve` is also available as a read-only MCP plan operation; it does not install, select, trust, or activate packages. A plan is not an authorization token, and every later package/resource delivery rechecks current state.
-3. **Load:** request an exact package ID and active transfer session. Verify the package ID, content hash, offset sequence, total character count, and completion marker.
-4. **Read a resource:** request an exact relative resource path using the session. The server rechecks trust, permission, path membership, executable policy, and file hash for every read.
-5. **Finish:** inspect transfer receipt status. A complete receipt proves character coverage only; it does not prove the harness understood or followed the skill.
+1. **Use native first:** discover and activate relevant harness-native skills without Skill-Manager calls or receipts.
+2. **Managed fallback:** when native candidates are insufficient, use `skill_resolve` or `skill_search`; compare exact identities and select only relevant packages. Dependency planning is read-only and does not grant authorization.
+3. **Load:** request an exact package ID. Verify package identity and follow any explicit paging through `complete: true`. A receipt session is optional.
+4. **Read a resource:** request a listed relative path only when needed. Every read rechecks trust, permission, path membership, executable policy and integrity. A receipt session is optional.
+5. **Audit only when needed:** receipts report transfer coverage for observed managed reads. They do not prove the harness understood or followed a skill.
 6. **Administer:** import, create, approve, quarantine, wire, restore, or sync only through a distinct user-approved administrative action.
 
 The current session receipt implementation is in-memory and is lost when the server restarts. Its status is diagnostic evidence, not an authorization token. An empty session reports `no-reads` and `allReadsComplete: false`; current authorization is rechecked for recorded reads and resource paths are omitted when access is revoked or package identity changed. Receipts prove only server-side character transfer coverage, not harness receipt, understanding, application, or execution.
@@ -51,6 +50,16 @@ The [OpenAI Agents SDK MCP guide](https://openai.github.io/openai-agents-python/
 The current OS/Node support policy and per-combination CI gate are in [Platform Support](PLATFORM-SUPPORT.md). Installed CLI/server compatibility and the non-destructive upgrade sequence are defined in [Upgrade and Compatibility](UPGRADE-AND-COMPATIBILITY.md).
 ## Runtime and administration modes
 
+Codex and Claude Code use native Agent Skills directories as primary delivery. Codex project/user roots are `.agents/skills` and `~/.agents/skills`; Claude project/user roots are `.claude/skills` and `~/.claude/skills`. Native export acceptance is distinct from actual-client certification.
+
 The default `skill-manager mcp serve` exposes only the runtime allowlist. Management tools are visible and callable only with the explicit `--admin` flag. Runtime clients must not infer tool availability from earlier combined-server versions; discover tools for the active mode on each connection. Session status is paged with `offset` and `limit` (maximum 20 reads per response); clients should close completed sessions. The exact receipt caps and expiration behavior are in [Phase 6B](PHASE-6B.md).
 
 Source registration, relocation, refresh, and package update planning remain local CLI administration operations. Runtime MCP output must not include private source paths. Existing approved-source search/import behavior remains constrained to a locally approved source and an exact candidate; it does not grant runtime trust to imported content. Update installation is not activation.
+
+## Phase 6D.2A integration evidence
+
+The current 14-tool runtime and 25-tool admin catalogue, permission effects, and output limits are recorded in the [tool capability matrix](TOOL-CAPABILITY-MATRIX.md). Runtime/project/gateway guidance uses shared workflow v1. Default runtime does not advertise memory, source installation, draft creation, review/evaluation, feedback, or project-registration tools. Native skill publication copies only currently authorized resources; a previously copied file remains independent and cannot be revoked through MCP.
+
+Phase 6D.2A.1 pins configured MCP and prompt-hook commands to the current CLI entry point, Node executable and data home using `runtimeLaunchDescriptor`. A same-name entry with a different command or data home is a conflict. Diagnostics, repair plans and some legacy host formats are not yet descriptor-backed; fixtures do not certify current clients. See [Runtime launch contract](RUNTIME-LAUNCH-CONTRACT.md).
+
+Configuration fixtures prove selected parser and preservation behavior, not current-version compatibility. See the [adapter contract](HARNESS-ADAPTER-CONTRACT.md) for harness-specific limits and outstanding official-version/live-discovery verification.

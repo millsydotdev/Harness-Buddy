@@ -16,6 +16,9 @@ export type DependencyCandidate = {
   dependencies?: DependencyDeclaration[];
   conflicts?: string[];
   eligible?: boolean;
+  selected?: boolean;
+  pinned?: boolean;
+  archived?: boolean;
   unavailableReason?: string;
   manifestBytes: number;
   packageBytes?: number;
@@ -26,6 +29,8 @@ export type DependencyCandidate = {
 export type DependencyRoot = { logicalId: string; contentId?: string; range?: string } | { contentId: string };
 export type DependencyConflict = { kind: 'missing' | 'ambiguous' | 'incompatible' | 'explicit-conflict' | 'unavailable' | 'integrity' | 'cycle'; dependency: string; logicalId?: string; range?: string; candidates?: string[]; reason?: string };
 export type DependencyLimits = {
+  maxRoots?: number;
+  enforceInstructionTokenBudget?: boolean;
   maxCandidates?: number; maxPackages?: number; maxDepth?: number; maxEdges?: number; maxManifestBytes?: number;
   maxPackageBytes?: number; maxResourceBytes?: number; maxInstructionTokens?: number; maxSolverSteps?: number;
 };
@@ -73,18 +78,22 @@ export function parseDependencyDeclarations(content: string): DependencyDeclarat
 }
 
 const defaultLimits: Required<DependencyLimits> = {
-  maxCandidates: 5000, maxPackages: 64, maxDepth: 32, maxEdges: 256, maxManifestBytes: 2 * 1024 * 1024,
+  maxRoots: 32, enforceInstructionTokenBudget: true, maxCandidates: 5000, maxPackages: 64, maxDepth: 32, maxEdges: 256, maxManifestBytes: 2 * 1024 * 1024,
   maxPackageBytes: 16 * 1024 * 1024, maxResourceBytes: 4 * 1024 * 1024, maxInstructionTokens: 6000, maxSolverSteps: 10000
 };
 const maximumLimits: Required<DependencyLimits> = {
-  maxCandidates: 20000, maxPackages: 256, maxDepth: 64, maxEdges: 2048, maxManifestBytes: 16 * 1024 * 1024,
+  maxRoots: 500, enforceInstructionTokenBudget: true, maxCandidates: 20000, maxPackages: 500, maxDepth: 64, maxEdges: 2048, maxManifestBytes: 16 * 1024 * 1024,
   maxPackageBytes: 64 * 1024 * 1024, maxResourceBytes: 16 * 1024 * 1024, maxInstructionTokens: 20000, maxSolverSteps: 50000
 };
 
 export function resolveDependencyLock(roots: DependencyRoot[], candidates: DependencyCandidate[], limits: DependencyLimits = {}, loadCandidate?: (candidate: DependencyCandidate) => DependencyCandidate): PackageLock {
-  const maxima = { ...defaultLimits, ...limits };
-  for (const [name, value] of Object.entries(maxima)) if (!Number.isSafeInteger(value) || value < 1 || value > maximumLimits[name as keyof DependencyLimits]) throw new Error(`${name} must be a positive safe integer no greater than ${maximumLimits[name as keyof DependencyLimits]}.`);
-  if (!Array.isArray(roots) || roots.length < 1 || roots.length > 32) throw new Error('Dependency resolution requires between 1 and 32 root packages.');
+  const maxima: Required<Omit<DependencyLimits, 'enforceInstructionTokenBudget'>> & { enforceInstructionTokenBudget: boolean } = { ...defaultLimits, ...limits };
+  for (const [name, value] of Object.entries(maxima)) {
+    if (name === 'enforceInstructionTokenBudget') continue;
+    const maximum = maximumLimits[name as keyof Omit<DependencyLimits, 'enforceInstructionTokenBudget'>];
+    if (!Number.isSafeInteger(value) || Number(value) < 1 || Number(value) > maximum) throw new Error(`${name} must be a positive safe integer no greater than ${maximum}.`);
+  }
+  if (!Array.isArray(roots) || roots.length < 1 || roots.length > maxima.maxRoots) throw new Error(`Dependency resolution requires between 1 and ${maxima.maxRoots} root packages.`);
   const empty = (status: PackageLock['status'], conflicts: DependencyConflict[] = [], reason?: NonNullable<PackageLock['reason']>, usage = zeroUsage()): PackageLock => ({ schemaVersion: 1, status, roots: [], packages: [], usage, conflicts, ...(reason ? { reason } : {}) });
   const validCandidate = (item: DependencyCandidate): boolean => packageId.test(item.logicalId) && skillName.test(item.name) && skillId.test(item.contentId) && /^[a-f0-9]{64}$/.test(item.contentHash) && (item.version === null || semver.valid(item.version) === item.version) && ['manifestBytes', 'packageBytes', 'resourceBytes', 'executableBytes', 'instructionTokens'].every(key => item[key as keyof DependencyCandidate] === undefined || Number.isSafeInteger(item[key as keyof DependencyCandidate]) && Number(item[key as keyof DependencyCandidate]) >= 0) && (item.dependencies === undefined || Array.isArray(item.dependencies)) && (item.conflicts === undefined || Array.isArray(item.conflicts));
   if (candidates.some(item => !validCandidate(item))) throw new Error('Dependency catalog contains invalid package metadata.');
@@ -151,7 +160,7 @@ export function resolveDependencyLock(roots: DependencyRoot[], candidates: Depen
       ['maxPackages', usage.packages, maxima.maxPackages, 'package-limit'], ['maxDepth', usage.depth, maxima.maxDepth, 'depth-limit'],
       ['maxEdges', usage.edges, maxima.maxEdges, 'edge-limit'], ['maxManifestBytes', usage.manifestBytes, maxima.maxManifestBytes, 'manifest-byte-limit'],
       ['maxPackageBytes', usage.packageBytes, maxima.maxPackageBytes, 'package-byte-limit'], ['maxResourceBytes', usage.resourceBytes, maxima.maxResourceBytes, 'resource-byte-limit'],
-      ['maxInstructionTokens', usage.instructionTokens, maxima.maxInstructionTokens, 'instruction-token-limit']
+      ...(maxima.enforceInstructionTokenBudget ? [['maxInstructionTokens', usage.instructionTokens, maxima.maxInstructionTokens, 'instruction-token-limit'] as [keyof DependencyLimits, number, number, NonNullable<PackageLock['reason']>['reason']]] : [])
     ];
     for (const [, value, maximum, reason] of tests) if (value > maximum) return { reason: { reason, maximum }, usage };
     if (steps > maxima.maxSolverSteps) return { reason: { reason: 'solver-limit', maximum: maxima.maxSolverSteps }, usage };
@@ -195,7 +204,7 @@ export function resolveDependencyLock(roots: DependencyRoot[], candidates: Depen
       [lastUsage.manifestBytes, maxima.maxManifestBytes, 'manifest-byte-limit'],
       [lastUsage.packageBytes, maxima.maxPackageBytes, 'package-byte-limit'],
       [lastUsage.resourceBytes, maxima.maxResourceBytes, 'resource-byte-limit'],
-      [lastUsage.instructionTokens, maxima.maxInstructionTokens, 'instruction-token-limit']
+      ...(maxima.enforceInstructionTokenBudget ? [[lastUsage.instructionTokens, maxima.maxInstructionTokens, 'instruction-token-limit'] as [number, number, NonNullable<PackageLock['reason']>['reason']]] : [])
     ];
     for (const [value, maximum, reason] of totals) if (value > maximum) { incomplete ??= { reason, maximum }; return false; }
     return true;

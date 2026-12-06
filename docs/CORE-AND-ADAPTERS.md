@@ -7,3 +7,5 @@ The core runtime dependencies are `semver` and `yaml`. `@openai/codex-sdk` is a 
 Codex CLI configuration and executable-only operations are separate from the SDK. Generic MCP `serve` works without a harness executable. The runtime MCP tool surface is read-only; administrative tools require `mcp serve --admin`. The server never launches a model. See [the harness integration contract](HARNESS-INTEGRATION-CONTRACT.md).
 
 `PRODUCT_VERSION` is read from the package manifest and is used by the CLI, MCP server, and compatibility response. The core entry point is `dist/core.js`; it does not import the optional Codex adapter.
+
+CLI/MCP installation identity also includes a package-embedded build ID. It combines a source revision and digest of compiled JavaScript, survives packed installation, and requires no Git call at runtime. The ordinary MCP status response does not expose the installation path.

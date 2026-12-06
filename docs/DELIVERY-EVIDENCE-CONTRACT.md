@@ -1,0 +1,9 @@
+# Delivery evidence contract
+
+Managed retrieval emits typed delivery metadata: read kind, exact content ID, logical ID when selected, resource path when applicable, SHA-256, total character length, offset and delivered character length. MCP and Codex dynamic reads use the shared retrieval service. Receipt sessions are optional diagnostics; omission does not bypass trust, lifecycle, integrity or permission checks.
+
+Activity stores metadata and bounded resource paths, never returned skill text or prompts. A single page is not a complete transfer unless it covers `[0, totalCharacters)`. Evaluation groups successful ranges by task/run correlation and exact kind, logical/content identity, resource path and checksum, then requires contiguous coverage of the full range. A last page on its own, a gap, a failed call, a different checksum, or arbitrary JSON fields such as `complete` cannot establish coverage. A valid empty resource is represented by a successful typed transfer with total length zero.
+
+Exact evaluation can require `{ logicalId, contentId }` package identities. Intentional package alternatives use `{ anyOf: [...] }`. Legacy display-name expectations remain for historical datasets, but do not establish logical package identity. Native metadata discovery, native activation, complete managed instructions, complete resource delivery, application reports and independently verified outcomes are separate evidence categories. Historical ambiguous traces remain diagnostic only.
+
+Evidence limitations: the MCP run ID is server-process scoped; a new server creates a new run. Native activation and resource consumption remain unknown unless a harness supplies an observed event. A complete managed transfer proves delivery coverage only; it does not prove comprehension, application or task success. The current CLI/MCP activity surface still exposes trace records rather than a complete per-task evidence summary.

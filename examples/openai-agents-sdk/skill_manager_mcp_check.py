@@ -9,16 +9,19 @@ from agents.mcp import MCPServerStdio, create_static_tool_filter
 ALLOWED_TOOLS = [
     "skill_search",
     "skill_resolve",
+    "skill_load",
     "skill_load_v1",
     "skill_read_resource",
+    "dependency_resolve",
     "skill_session_start",
+    "skill_session_require",
     "skill_session_status",
+    "skill_session_close",
+    "skill_activity",
+    "capability_status",
+    "harness_status",
     "project_status",
-    "project_register",
-    "skill_create",
-    "skill_review",
-    "skill_evaluate",
-    "skill_feedback",
+    "product_status",
 ]
 
 

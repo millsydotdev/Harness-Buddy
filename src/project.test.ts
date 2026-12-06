@@ -27,13 +27,13 @@ test('project init preserves AGENTS.md, supports dry-run, and updates idempotent
   assert.ok(configured.startsWith(original));
   assert.equal(configured.split('<!-- skill-manager:begin -->').length - 1, 1);
   assert.match(configured, /skill_resolve/);
-  assert.match(configured, /skill_search.*20 trusted candidates/);
-  assert.match(configured, /skill_load.*selected exact IDs/);
+  assert.match(configured, /native discovery and activation tools first/);
+  assert.match(configured, /native loading does not require a Skill-Manager receipt/);
+  assert.match(configured, /skill_load_v1/);
   assert.match(configured, /current assistant completes the user’s task in this chat/);
   assert.match(configured, /delegation and agent dispatch are disabled/);
   assert.match(configured, /applying the complete instructions from each selected skill/);
-  assert.match(configured, /memory_propose/);
-  assert.match(configured, /never include raw prompts, transcripts, secrets, or credentials/);
+  assert.doesNotMatch(configured, /memory_search|memory_propose/);
   assert.equal(initializeProject(root).action, 'unchanged');
   assert.equal(readFileSync(file, 'utf8'), configured);
 });
@@ -86,7 +86,7 @@ test('project init initializes the shared library on first use and dry-run leave
   assert.equal(typeof codexMcp.connected, 'boolean');
   const claudeMcp = JSON.parse(applied.stdout).harnessMcp.find((item: {harness:string}) => item.harness === 'claude');
   assert.equal(claudeMcp.action, 'added');
-  assert.deepEqual(JSON.parse(readFileSync(join(harnessHome, '.claude.json'), 'utf8')).mcpServers['skill-manager'].args, ['mcp', 'serve']);
+  assert.deepEqual(JSON.parse(readFileSync(join(harnessHome, '.claude.json'), 'utf8')).mcpServers['skill-manager'].args, [cli, 'mcp', 'serve']);
   const mcp = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', cli, 'mcp', 'serve', '--admin'], {
     cwd: root, encoding: 'utf8',
     input: `${JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18'}})}\n${JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})}\n${JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/list'})}\n`,

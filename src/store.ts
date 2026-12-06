@@ -5,6 +5,8 @@ import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import type { CapabilityKind, Registry, SkillPermissions, SkillRecord, TrustPolicy } from './types.js';
 import { normalizeRegistry, logicalPackageId, canonicalSource, validPackageProvenance, normalizeSemVer } from './packages.js';
 import { runtimeEligibility, validPackageLifecycle } from './lifecycle-state.js';
+import { RetrievalError } from './retrieval_errors.js';
+import type { ReceiptDelivery } from './skill_sessions.js';
 
 const capabilityKinds: CapabilityKind[] = ['tool', 'mcp', 'prompt-command', 'shell-command', 'agent', 'subagent', 'plugin', 'hook'];
 const registrySnapshots = new WeakMap<Registry, { home: string; revision: string | null }>();
@@ -266,7 +268,7 @@ export function estimateTokens(text: string): number {
 
 export function readRegistry(home = dataHome()): Registry {
   const registryPath = join(home, 'registry.json');
-  const unsupportedSchema = (): Error => new Error('Unsupported skill registry version. Run `skill-manager compatibility --json` and upgrade Skill-Manager before accessing this registry; stored data was not changed.');
+  const unsupportedSchema = (): Error => new RetrievalError('UNSUPPORTED_SCHEMA', 'Unsupported skill registry version. Run `skill-manager compatibility --json` and upgrade Skill-Manager before accessing this registry; stored data was not changed.');
   const assertVersion = (serialized: string | null | undefined): void => {
     if (serialized == null) return;
     try {
@@ -681,31 +683,63 @@ export type SkillToolTrace = {
   budgetUsedTokens: number;
   budgetLimitTokens: number;
   success: boolean;
+  activityVersion?: 2;
+  event?: SkillActivityEvent;
+  delivery?: ReceiptDelivery;
 };
 
-export function skillToolTraceDetails(tool: string, args: Record<string, unknown>, output = ''): Pick<SkillToolTrace, 'skillIds' | 'resourcePath'> {
-  const skillIds = new Set<string>();
-  if (typeof args.id === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(args.id)) skillIds.add(args.id);
-  if (tool === 'skill_resolve') {
-    try {
-      const value = JSON.parse(output) as { skills?: { id?: unknown }[] };
-      for (const skill of value.skills ?? []) if (typeof skill.id === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(skill.id)) skillIds.add(skill.id);
-    } catch { /* Failed and non-JSON tool output contains no skill IDs to record. */ }
+export type SkillActivityEvent = 'discovered' | 'recommended' | 'selected' | 'native-activation-observed' | 'instructions-partially-delivered' | 'instructions-completely-delivered' | 'resource-partially-delivered' | 'resource-completely-delivered' | 'required-dependency-missing' | 'permission-denied' | 'retrieval-failed' | 'application-reported' | 'task-outcome-verified' | 'instructions-delivery-unverified' | 'resource-delivery-unverified' | 'legacy-ambiguous';
+
+export function skillActivityEvent(tool: string, success: boolean, delivery?: ReceiptDelivery): SkillActivityEvent {
+  if (!success) return 'retrieval-failed';
+  if (tool === 'skill_resolve' || tool === 'skill_search') return 'discovered';
+  if (tool === 'skill_recommend') return 'recommended';
+  if (tool === 'skill_session_require' || tool === 'dependency_resolve') return 'selected';
+  if (tool === 'skill_load' || tool === 'skill_load_v1' || tool === 'skill_inject') {
+    const instructionPayload = delivery?.kind === 'instructions' || tool === 'skill_load_v1' && delivery?.kind === 'package';
+    return instructionPayload && delivery.offset === 0 && delivery.deliveredCharacters === delivery.totalCharacters ? 'instructions-completely-delivered' : instructionPayload ? 'instructions-partially-delivered' : 'instructions-delivery-unverified';
   }
-  const resourcePath = tool === 'skill_read_resource' && typeof args.path === 'string' && args.path.length <= 240 && !args.path.includes('\\') && !args.path.startsWith('/') && !args.path.split('/').some(part => !part || part === '.' || part === '..') ? args.path : undefined;
-  return { skillIds: [...skillIds].slice(0, 20), ...(resourcePath ? { resourcePath } : {}) };
+  if (tool === 'skill_read_resource') {
+    return delivery?.kind === 'resource' && delivery.offset === 0 && delivery.deliveredCharacters === delivery.totalCharacters ? 'resource-completely-delivered' : delivery?.kind === 'resource' ? 'resource-partially-delivered' : 'resource-delivery-unverified';
+  }
+  return 'legacy-ambiguous';
 }
 
-export function recordSkillToolTrace(trace: Omit<SkillToolTrace, 'id' | 'occurredAt'> & { id?: string; occurredAt?: string }, home = dataHome()): SkillToolTrace {
+export function skillToolTraceDetails(tool: string, args: Record<string, unknown>, delivery?: ReceiptDelivery, output = ''): Pick<SkillToolTrace, 'skillIds' | 'resourcePath' | 'event' | 'delivery'> {
+  const skillIds = new Set<string>();
+  if (typeof args.id === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(args.id)) skillIds.add(args.id);
+  if (['skill_resolve', 'skill_search', 'skill_recommend'].includes(tool)) {
+    try {
+      const value = JSON.parse(output) as { skills?: { id?: unknown }[]; candidates?: { id?: unknown; contentId?: unknown }[]; packages?: { id?: unknown; contentId?: unknown }[] };
+      const discovered: { id?: unknown; contentId?: unknown }[] = [...(value.skills ?? []), ...(value.candidates ?? []), ...(value.packages ?? [])];
+      for (const item of discovered) {
+        const id = typeof item.id === 'string' ? item.id : item.contentId;
+        if (typeof id === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id)) skillIds.add(id);
+      }
+    } catch { /* Invalid or non-JSON discovery output carries no candidate identities. */ }
+  }
+  const resourcePath = tool === 'skill_read_resource' && typeof args.path === 'string' && args.path.length <= 240 && !args.path.includes('\\') && !args.path.startsWith('/') && !args.path.split('/').some(part => !part || part === '.' || part === '..') ? args.path : undefined;
+  if (delivery) skillIds.add(delivery.skillId);
+  return { skillIds: [...skillIds].slice(0, 20), ...(resourcePath ? { resourcePath } : {}), ...(delivery ? { delivery } : {}), event: skillActivityEvent(tool, true, delivery) };
+}
+
+export function recordSkillToolTrace(trace: Omit<SkillToolTrace, 'id' | 'occurredAt' | 'activityVersion' | 'event'> & { id?: string; occurredAt?: string; event?: SkillActivityEvent }, home = dataHome()): SkillToolTrace {
   const validSkillId = (id: string): boolean => /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id);
   const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
-  if (!uuid.test(trace.runId) || (trace.id !== undefined && !uuid.test(trace.id)) || (trace.caseId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(trace.caseId)) || (trace.occurredAt !== undefined && !Number.isFinite(Date.parse(trace.occurredAt))) || !/^[a-z][a-z0-9-]{0,31}$/.test(trace.harness) || !/^[a-z][a-z0-9_]{0,63}$/.test(trace.tool) || !Array.isArray(trace.skillIds) || trace.skillIds.length > 20 || trace.skillIds.some(id => !validSkillId(id)) || (trace.resourcePath !== undefined && (!trace.resourcePath || trace.resourcePath.length > 240 || /[\u0000-\u001f]/.test(trace.resourcePath) || trace.resourcePath.includes('\\') || trace.resourcePath.split('/').some(part => !part || part === '.' || part === '..') || trace.resourcePath.startsWith('/'))) || !Number.isSafeInteger(trace.budgetUsedTokens) || trace.budgetUsedTokens < 0 || !Number.isSafeInteger(trace.budgetLimitTokens) || trace.budgetLimitTokens < 1 || trace.budgetUsedTokens > trace.budgetLimitTokens || typeof trace.success !== 'boolean') throw new Error('Invalid skill tool trace.');
-  const record: SkillToolTrace = { ...trace, id: trace.id ?? randomUUID(), occurredAt: trace.occurredAt ?? new Date().toISOString() };
+  const delivery = trace.delivery;
+  const validDelivery = !delivery || (['instructions', 'package', 'resource'].includes(delivery.kind) && validSkillId(delivery.skillId) && (delivery.logicalId === undefined || /^pkg--[a-f0-9]{32}$/.test(delivery.logicalId)) && /^[a-f0-9]{64}$/.test(delivery.sha256) && Number.isSafeInteger(delivery.offset) && Number.isSafeInteger(delivery.totalCharacters) && Number.isSafeInteger(delivery.deliveredCharacters) && delivery.offset >= 0 && delivery.totalCharacters >= 0 && delivery.deliveredCharacters >= 0 && delivery.offset + delivery.deliveredCharacters <= delivery.totalCharacters && (delivery.kind !== 'resource' || typeof delivery.path === 'string' && !!delivery.path && delivery.path.length <= 240 && !delivery.path.includes('\\') && !delivery.path.startsWith('/') && !delivery.path.split('/').some(part => !part || part === '.' || part === '..')) && trace.skillIds.includes(delivery.skillId));
+  if (!validDelivery || !uuid.test(trace.runId) || (trace.id !== undefined && !uuid.test(trace.id)) || (trace.caseId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(trace.caseId)) || (trace.occurredAt !== undefined && !Number.isFinite(Date.parse(trace.occurredAt))) || !/^[a-z][a-z0-9-]{0,31}$/.test(trace.harness) || !/^[a-z][a-z0-9_]{0,63}$/.test(trace.tool) || !Array.isArray(trace.skillIds) || trace.skillIds.length > 20 || trace.skillIds.some(id => !validSkillId(id)) || (trace.resourcePath !== undefined && (!trace.resourcePath || trace.resourcePath.length > 240 || /[\u0000-\u001f]/.test(trace.resourcePath) || trace.resourcePath.includes('\\') || trace.resourcePath.split('/').some(part => !part || part === '.' || part === '..') || trace.resourcePath.startsWith('/'))) || !Number.isSafeInteger(trace.budgetUsedTokens) || trace.budgetUsedTokens < 0 || !Number.isSafeInteger(trace.budgetLimitTokens) || trace.budgetLimitTokens < 1 || trace.budgetUsedTokens > trace.budgetLimitTokens || typeof trace.success !== 'boolean') throw new Error('Invalid skill tool trace.');
+  const record: SkillToolTrace = { ...trace, id: trace.id ?? randomUUID(), occurredAt: trace.occurredAt ?? new Date().toISOString(), activityVersion: 2, event: skillActivityEvent(trace.tool, trace.success, trace.delivery) };
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(join(home, 'hook-activity.sqlite'));
   try {
-    db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS skill_tool_activity (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, case_id TEXT, occurred_at TEXT NOT NULL, harness TEXT NOT NULL, tool TEXT NOT NULL, skill_ids TEXT NOT NULL, resource_path TEXT, budget_used_tokens INTEGER NOT NULL, budget_limit_tokens INTEGER NOT NULL, success INTEGER NOT NULL CHECK(success IN (0,1))); CREATE INDEX IF NOT EXISTS skill_tool_activity_run_id ON skill_tool_activity(run_id, occurred_at); CREATE INDEX IF NOT EXISTS skill_tool_activity_case_id ON skill_tool_activity(case_id, occurred_at);');
-    db.prepare('INSERT INTO skill_tool_activity VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(record.id, record.runId, record.caseId ?? null, record.occurredAt, record.harness, record.tool, JSON.stringify(record.skillIds), record.resourcePath ?? null, record.budgetUsedTokens, record.budgetLimitTokens, record.success ? 1 : 0);
+    db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS skill_tool_activity (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, case_id TEXT, occurred_at TEXT NOT NULL, harness TEXT NOT NULL, tool TEXT NOT NULL, skill_ids TEXT NOT NULL, resource_path TEXT, budget_used_tokens INTEGER NOT NULL, budget_limit_tokens INTEGER NOT NULL, success INTEGER NOT NULL CHECK(success IN (0,1)));');
+    const columns = new Set((db.prepare('PRAGMA table_info(skill_tool_activity)').all() as { name: string }[]).map(column => column.name));
+    if (!columns.has('activity_version')) db.exec('ALTER TABLE skill_tool_activity ADD COLUMN activity_version INTEGER NOT NULL DEFAULT 1');
+    if (!columns.has('event')) db.exec("ALTER TABLE skill_tool_activity ADD COLUMN event TEXT NOT NULL DEFAULT 'legacy-ambiguous'");
+    if (!columns.has('delivery')) db.exec('ALTER TABLE skill_tool_activity ADD COLUMN delivery TEXT');
+    db.exec('CREATE INDEX IF NOT EXISTS skill_tool_activity_run_id ON skill_tool_activity(run_id, occurred_at); CREATE INDEX IF NOT EXISTS skill_tool_activity_case_id ON skill_tool_activity(case_id, occurred_at);');
+    db.prepare('INSERT INTO skill_tool_activity (id, run_id, case_id, occurred_at, harness, tool, skill_ids, resource_path, budget_used_tokens, budget_limit_tokens, success, activity_version, event, delivery) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(record.id, record.runId, record.caseId ?? null, record.occurredAt, record.harness, record.tool, JSON.stringify(record.skillIds), record.resourcePath ?? null, record.budgetUsedTokens, record.budgetLimitTokens, record.success ? 1 : 0, 2, record.event ?? 'legacy-ambiguous', record.delivery ? JSON.stringify(record.delivery) : null);
     db.exec('DELETE FROM skill_tool_activity WHERE id NOT IN (SELECT id FROM skill_tool_activity ORDER BY occurred_at DESC LIMIT 5000); COMMIT;');
   } catch (error) { try { db.exec('ROLLBACK;'); } catch {} throw error; }
   finally { db.close(); }
@@ -723,14 +757,55 @@ export function recentSkillToolTraces(limit = 100, home = dataHome(), caseId?: s
     const rows = caseId
       ? db.prepare('SELECT * FROM skill_tool_activity WHERE case_id = ? ORDER BY occurred_at DESC LIMIT ? OFFSET ?').all(caseId, boundedLimit, boundedOffset)
       : db.prepare('SELECT * FROM skill_tool_activity ORDER BY occurred_at DESC LIMIT ? OFFSET ?').all(boundedLimit, boundedOffset);
-    return (rows as { id:string;run_id:string;case_id:string|null;occurred_at:string;harness:string;tool:string;skill_ids:string;resource_path:string|null;budget_used_tokens:number;budget_limit_tokens:number;success:number }[]).flatMap(row => {
+    return (rows as { id:string;run_id:string;case_id:string|null;occurred_at:string;harness:string;tool:string;skill_ids:string;resource_path:string|null;budget_used_tokens:number;budget_limit_tokens:number;success:number;activity_version?:number;event?:string;delivery?:string|null }[]).flatMap(row => {
       try {
         const skillIds = JSON.parse(row.skill_ids) as string[];
         if (!Array.isArray(skillIds) || skillIds.some(id => typeof id !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id))) return [];
-        return [{ id: row.id, runId: row.run_id, ...(row.case_id ? { caseId: row.case_id } : {}), occurredAt: row.occurred_at, harness: row.harness, tool: row.tool, skillIds, ...(row.resource_path ? { resourcePath: row.resource_path } : {}), budgetUsedTokens: row.budget_used_tokens, budgetLimitTokens: row.budget_limit_tokens, success: row.success === 1 }];
+        const events = new Set<SkillActivityEvent>(['discovered', 'recommended', 'selected', 'native-activation-observed', 'instructions-partially-delivered', 'instructions-completely-delivered', 'resource-partially-delivered', 'resource-completely-delivered', 'required-dependency-missing', 'permission-denied', 'retrieval-failed', 'application-reported', 'task-outcome-verified', 'instructions-delivery-unverified', 'resource-delivery-unverified', 'legacy-ambiguous']);
+        const event = events.has(row.event as SkillActivityEvent) ? row.event as SkillActivityEvent : 'legacy-ambiguous';
+        const delivery = row.delivery ? JSON.parse(row.delivery) as ReceiptDelivery : undefined;
+        return [{ id: row.id, runId: row.run_id, ...(row.case_id ? { caseId: row.case_id } : {}), occurredAt: row.occurred_at, harness: row.harness, tool: row.tool, skillIds, ...(row.resource_path ? { resourcePath: row.resource_path } : {}), budgetUsedTokens: row.budget_used_tokens, budgetLimitTokens: row.budget_limit_tokens, success: row.success === 1, ...(row.activity_version === 2 ? { activityVersion: 2 as const } : {}), event, ...(delivery ? { delivery } : {}) }];
       } catch { return []; }
     });
   } finally { db.close(); }
+}
+
+export function summarizeSkillActivity(traces: SkillToolTrace[]): { caseId?: string; harnesses: string[]; discoveredSkills: string[]; selectedSkills: string[]; completeInstructions: { skillId: string; logicalId?: string }[]; partialInstructions: { skillId: string; logicalId?: string }[]; completeResources: { skillId: string; logicalId?: string; path: string }[]; partialResources: { skillId: string; logicalId?: string; path: string }[]; failedCalls: number; nativeActivationObservations: number; applicationReports: number; verifiedOutcomes: number; unknownEvidence: number }[] {
+  const tasks = new Map<string, { caseId?: string; harnesses: Set<string>; discoveredSkills: Set<string>; selectedSkills: Set<string>; failedCalls: number; nativeActivationObservations: number; applicationReports: number; verifiedOutcomes: number; unknownEvidence: number; transfers: Map<string, { kind: string; skillId: string; logicalId?: string; path?: string; total: number; ranges: [number, number][] }> }>();
+  for (const trace of traces) {
+    const taskKey = `${trace.caseId ?? ''}\0${trace.runId}`;
+    const task = tasks.get(taskKey) ?? { ...(trace.caseId ? { caseId: trace.caseId } : {}), harnesses: new Set<string>(), discoveredSkills: new Set<string>(), selectedSkills: new Set<string>(), failedCalls: 0, nativeActivationObservations: 0, applicationReports: 0, verifiedOutcomes: 0, unknownEvidence: 0, transfers: new Map() };
+    task.harnesses.add(trace.harness);
+    if (trace.event === 'discovered' || trace.event === 'recommended') for (const id of trace.skillIds) task.discoveredSkills.add(id);
+    if (trace.event === 'selected') for (const id of trace.skillIds) task.selectedSkills.add(id);
+    if (!trace.success) task.failedCalls++;
+    if (trace.event === 'native-activation-observed') task.nativeActivationObservations++;
+    if (trace.event === 'application-reported') task.applicationReports++;
+    if (trace.event === 'task-outcome-verified') task.verifiedOutcomes++;
+    if (trace.event === 'legacy-ambiguous' || trace.event === 'instructions-delivery-unverified' || trace.event === 'resource-delivery-unverified') task.unknownEvidence++;
+    const delivery = trace.success ? trace.delivery : undefined;
+    if (delivery && Number.isSafeInteger(delivery.offset) && Number.isSafeInteger(delivery.deliveredCharacters) && Number.isSafeInteger(delivery.totalCharacters) && delivery.offset >= 0 && delivery.deliveredCharacters >= 0 && delivery.totalCharacters >= 0 && delivery.offset + delivery.deliveredCharacters <= delivery.totalCharacters) {
+      const key = `${delivery.kind}\0${delivery.logicalId ?? ''}\0${delivery.skillId}\0${delivery.path ?? ''}\0${delivery.sha256}`;
+      const transfer = task.transfers.get(key) ?? { kind: delivery.kind, skillId: delivery.skillId, ...(delivery.logicalId ? { logicalId: delivery.logicalId } : {}), ...(delivery.path ? { path: delivery.path } : {}), total: delivery.totalCharacters, ranges: [] };
+      if (transfer.total === delivery.totalCharacters) transfer.ranges.push([delivery.offset, delivery.offset + delivery.deliveredCharacters]);
+      task.transfers.set(key, transfer);
+    }
+    tasks.set(taskKey, task);
+  }
+  return [...tasks.values()].map(task => {
+    const completeInstructions: { skillId: string; logicalId?: string }[] = [], partialInstructions: { skillId: string; logicalId?: string }[] = [];
+    const completeResources: { skillId: string; logicalId?: string; path: string }[] = [], partialResources: { skillId: string; logicalId?: string; path: string }[] = [];
+    for (const transfer of task.transfers.values()) {
+      const ranges = transfer.ranges.sort((a, b) => a[0] - b[0]);
+      let end = 0;
+      for (const [from, to] of ranges) { if (from > end) break; end = Math.max(end, to); }
+      const complete = transfer.total === 0 || end === transfer.total;
+      const identity = { skillId: transfer.skillId, ...(transfer.logicalId ? { logicalId: transfer.logicalId } : {}) };
+      if (transfer.kind === 'instructions' || transfer.kind === 'package') (complete ? completeInstructions : partialInstructions).push(identity);
+      if (transfer.kind === 'resource' && transfer.path) (complete ? completeResources : partialResources).push({ ...identity, path: transfer.path });
+    }
+    return { ...(task.caseId ? { caseId: task.caseId } : {}), harnesses: [...task.harnesses].sort(), discoveredSkills: [...task.discoveredSkills].sort(), selectedSkills: [...task.selectedSkills].sort(), completeInstructions, partialInstructions, completeResources, partialResources, failedCalls: task.failedCalls, nativeActivationObservations: task.nativeActivationObservations, applicationReports: task.applicationReports, verifiedOutcomes: task.verifiedOutcomes, unknownEvidence: task.unknownEvidence };
+  });
 }
 
 type HookActivityRow = { invoked_at: string; session_hash: string | null; selected: string; delivered: string; skipped: string; estimated_tokens: number; latency_ms: number; error: string | null; fallback: string | null };
@@ -791,9 +866,9 @@ export function lastHookActivityForSession(sessionHash: string, home = dataHome(
   return hookActivity(home, 1, sessionHash)[0];
 }
 
-export type SearchHit = Pick<SkillRecord, 'id' | 'name' | 'description' | 'sha256'> & { score: number };
+type IndexedSearchRow = Pick<SkillRecord, 'id' | 'name' | 'description' | 'sha256'> & { score: number; record_json: string; preferred: number; search_body: string };
 
-type IndexedSearchRow = SearchHit & { record_json: string; preferred: number; search_body: string };
+export type SearchHit = Pick<SkillRecord, 'id' | 'name' | 'description' | 'sha256'> & { score: number; logicalId?: string; namespace?: string; version?: string | null; contentHash?: string; selected?: boolean; pinned?: boolean; archived?: boolean; runtimeEligible?: boolean };
 
 function searchRows(query: string, limit: number, home: string, trustedOnly: boolean, includePartialMatches = false): IndexedSearchRow[] {
   if (!query.trim()) throw new Error('Search query cannot be empty.');
@@ -857,7 +932,7 @@ export function searchTrustedSkills(query: string, limit = 100, home = dataHome(
       const conditions = prefixes.flatMap(() => ['lower(s.name) LIKE ?', 'lower(s.description) LIKE ?']);
       const rank = prefixes.flatMap(() => ['(lower(s.name) LIKE ?)', '(lower(s.description) LIKE ?)']).join(' + ');
       const trusted = ' AND s.runtime_trusted = 1 AND s.instruction_loading = 1 AND s.runtime_eligible = 1';
-      const rows = db.prepare(`SELECT s.id, s.name, s.description, s.sha256, s.record_json, s.preferred FROM skills s WHERE (${conditions.join(' OR ')})${trusted} ORDER BY (${rank}) DESC, s.id LIMIT ?`).all(...prefixes.flatMap(term => [`%${term}%`, `%${term}%`]), ...prefixes.flatMap(term => [`%${term}%`, `%${term}%`]), Math.max(1, Math.min(limit, 100))) as (SearchHit & { record_json: string; preferred: number })[];
+      const rows = db.prepare(`SELECT s.id, s.name, s.description, s.sha256, s.record_json, s.preferred FROM skills s WHERE (${conditions.join(' OR ')})${trusted} ORDER BY (${rank}) DESC, s.id LIMIT ?`).all(...prefixes.flatMap(term => [`%${term}%`, `%${term}%`]), ...prefixes.flatMap(term => [`%${term}%`, `%${term}%`]), Math.max(1, Math.min(limit, 100))) as IndexedSearchRow[];
       return rows.map(({ record_json, preferred, ...hit }) => ({ ...hit, score: 0, preferred: preferred === 1, skill: JSON.parse(record_json) as SkillRecord, textMatches: [], searchText: `${hit.name} ${hit.description}` }));
     });
     const byId = new Map<string, (typeof indexed)[number]>(metadata.map(hit => [hit.id, hit]));

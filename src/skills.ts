@@ -10,6 +10,7 @@ import { unpackSkillArchive } from './archive.js';
 import { fetchNpmArchiveWithIntegrity, fetchPublicHttps, type HttpsTransport } from './sources.js';
 import { dataHome, readRegistry, indexedTrustedSkill, writeRegistry, rebuildIndex, readTrustPolicy, skillPermissions, isExecutableResource } from './store.js';
 import { runtimeEligibility } from './lifecycle-state.js';
+import { RetrievalError } from './retrieval_errors.js';
 import type { DiscoveredSkill, PackageProvenance, Registry, ScanResult, SkillFile, SkillRecord } from './types.js';
 import { mergePackageVersion, packageVersionFor } from './packages.js';
 
@@ -447,17 +448,17 @@ function verifySkillPackage(skill: SkillRecord, home: string): { skill: SkillRec
   const current = packageFiles(path);
   const version = skill.packageFormatVersion === 2 ? 2 : 1;
   const filesMatch = version === 2 ? JSON.stringify(current.files) === JSON.stringify(skill.files) : current.files.length === skill.files.length && current.files.every((file, index) => file.path === skill.files[index]?.path && file.sha256 === skill.files[index]?.sha256 && file.size === skill.files[index]?.size);
-  if (current.secret || !filesMatch || packageHash(current.files, version) !== skill.sha256) throw new Error(`Skill package integrity check failed: ${id}`);
+  if (current.secret || !filesMatch || packageHash(current.files, version) !== skill.sha256) throw new RetrievalError('INTEGRITY_FAILURE', `Skill package integrity check failed: ${id}`);
   const manifest = skill.files.find(file => file.path === 'SKILL.md')!;
   const bytes = readBounded(join(path, manifest.path), PACKAGE_LIMITS.manifestBytes);
-  if (bytes.byteLength !== manifest.size || hash(bytes) !== manifest.sha256) throw new Error(`Skill package integrity check failed: ${id}`);
+  if (bytes.byteLength !== manifest.size || hash(bytes) !== manifest.sha256) throw new RetrievalError('INTEGRITY_FAILURE', `Skill package integrity check failed: ${id}`);
   return { skill, path, content: bytes.toString('utf8'), resources: skill.files.filter(file => file.path !== 'SKILL.md').map(file => file.path) };
 }
 
 export function getSkill(id: string, home = dataHome(), registry = readRegistry(home)): { skill: SkillRecord; path: string; content: string; resources: string[] } {
-  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id)) throw new Error(`Invalid skill id: ${id}`);
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id)) throw new RetrievalError('INVALID_ARGUMENTS', 'Skill content ID is invalid.');
   const skill = registry.skills.find(record => record.id === id);
-  if (!skill) throw new Error(`Unknown skill id: ${id}`);
+  if (!skill) throw new RetrievalError('UNKNOWN_PACKAGE', `Unknown skill content ID: ${id}`);
   return verifySkillPackage(skill, home);
 }
 
@@ -466,7 +467,10 @@ export function trustedIndexedSkill(id: string, home = dataHome(), logicalId?: s
   if (!record) throw new Error(`Skill is not trusted for runtime use: ${id}`);
   const result = verifySkillPackage(record, home);
   const eligibility = runtimeEligibility(readRegistry(home), result.skill, { ...(logicalId ? { logicalId } : {}), integrityVerified: true });
-  if (!eligibility.eligible) throw new Error(eligibility.reason === 'untrusted-or-revoked' ? `Skill is not trusted for runtime use (${eligibility.reason}): ${id}` : `Skill is not available for runtime use (${eligibility.reason}): ${id}`);
+  if (!eligibility.eligible) {
+    const code = eligibility.reason === 'untrusted-or-revoked' || eligibility.reason === 'quarantined' ? 'RUNTIME_TRUST_REQUIRED' : eligibility.reason === 'integrity-unverified' ? 'INTEGRITY_FAILURE' : 'PERMISSION_DENIED';
+    throw new RetrievalError(code, eligibility.reason === 'untrusted-or-revoked' || eligibility.reason === 'quarantined' ? `Skill is not trusted for runtime use (${eligibility.reason}): ${id}` : `Skill is not available for runtime use (${eligibility.reason}): ${id}`);
+  }
   return result;
 }
 
@@ -594,7 +598,10 @@ export function skillRoutingMetadataFromContent(content: string): SkillRoutingMe
 export function trustedSkill(id: string, home = dataHome(), logicalId?: string): ReturnType<typeof getSkill> {
   const result = getSkill(id, home);
   const eligibility = runtimeEligibility(readRegistry(home), result.skill, { ...(logicalId ? { logicalId } : {}), integrityVerified: true });
-  if (!eligibility.eligible) throw new Error(eligibility.reason === 'untrusted-or-revoked' ? `Skill is not trusted for runtime use (${eligibility.reason}): ${id}` : `Skill is not available for runtime use (${eligibility.reason}): ${id}`);
+  if (!eligibility.eligible) {
+    const code = eligibility.reason === 'untrusted-or-revoked' || eligibility.reason === 'quarantined' ? 'RUNTIME_TRUST_REQUIRED' : eligibility.reason === 'integrity-unverified' ? 'INTEGRITY_FAILURE' : 'PERMISSION_DENIED';
+    throw new RetrievalError(code, eligibility.reason === 'untrusted-or-revoked' || eligibility.reason === 'quarantined' ? `Skill is not trusted for runtime use (${eligibility.reason}): ${id}` : `Skill is not available for runtime use (${eligibility.reason}): ${id}`);
+  }
   return result;
 }
 
@@ -606,9 +613,15 @@ export function trustedSkillResourcePaths(skill: ReturnType<typeof trustedSkill>
 function resourceAuthorized(skill: ReturnType<typeof trustedSkill>, path: string, supporting: boolean, executable: boolean): boolean {
   if (!supporting || !skill.resources.includes(path)) return false;
   const metadata = skill.skill.files.find(file => file.path === path);
-  if (metadata?.classification === 'binary' || metadata?.classification === 'unknown') return false;
-  const isExecutable = metadata?.classification === 'executable' || isExecutableResource(path, skill.path);
+  const classification = metadata?.classification ?? classifySkillFile(path, 0);
+  if (classification === 'binary' || classification === 'unknown') return false;
+  const isExecutable = classification === 'executable' || isExecutableResource(path, skill.path);
   return !isExecutable || skill.skill.packageFormatVersion === 2 && executable;
+}
+
+export function trustedSkillDirectoryExposure(skill: ReturnType<typeof trustedSkill>, home = dataHome()): boolean {
+  const allowed = new Set(trustedSkillResourcePaths(skill, home));
+  return skill.resources.every(path => allowed.has(path));
 }
 
 export function loadTrustedSkill(id: string, home = dataHome(), logicalId?: string): { formatVersion: 1; id: string; name: string; instructions: string; resourcePaths: string[]; logicalId?: string } {
@@ -618,18 +631,18 @@ export function loadTrustedSkill(id: string, home = dataHome(), logicalId?: stri
 
 export function readTrustedSkillResource(id: string, path: string, home = dataHome(), logicalId?: string): string {
   const skill = trustedSkill(id, home, logicalId);
-  if (!path || path.includes('\\') || path.split('/').some(part => part === '.' || part === '..') || !skill.resources.includes(path)) throw new Error('Resource path is not declared by the skill package.');
+  if (!path || path.includes('\\') || path.split('/').some(part => part === '.' || part === '..') || !skill.resources.includes(path)) throw new RetrievalError('PERMISSION_DENIED', 'Resource path is not declared by the skill package.');
   const target = resolve(skill.path, path);
-  if (!target.startsWith(`${resolve(skill.path)}${sep}`)) throw new Error('Resource path escapes the package.');
+  if (!target.startsWith(`${resolve(skill.path)}${sep}`)) throw new RetrievalError('PERMISSION_DENIED', 'Resource path is outside the package.');
   const permissions = skillPermissions(skill.skill, home);
   const metadata = skill.skill.files.find(file => file.path === path);
-  if (!resourceAuthorized(skill, path, permissions.supportingResources, permissions.executableResources)) throw new Error('Resource access is not approved for this package.');
-  if (lstatSync(target).isSymbolicLink() || !realpathSync(target).startsWith(`${realpathSync(skill.path)}${sep}`)) throw new Error('Resource path changed or escaped the package.');
+  if (!resourceAuthorized(skill, path, permissions.supportingResources, permissions.executableResources)) throw new RetrievalError('PERMISSION_DENIED', 'Resource access is not approved for this package.');
+  if (lstatSync(target).isSymbolicLink() || !realpathSync(target).startsWith(`${realpathSync(skill.path)}${sep}`)) throw new RetrievalError('PERMISSION_DENIED', 'Resource path changed or escaped the package.');
   const resourceStat = lstatSync(target);
   const bytes = readBounded(target, PACKAGE_LIMITS.fileBytes, resourceStat);
-  if (!metadata || bytes.byteLength !== metadata.size || hash(bytes) !== metadata.sha256) throw new Error('Resource integrity check failed.');
+  if (!metadata || bytes.byteLength !== metadata.size || hash(bytes) !== metadata.sha256) throw new RetrievalError('INTEGRITY_FAILURE', 'Resource integrity check failed.');
   try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
-  catch { throw new Error('Resource is not valid UTF-8 text.'); }
+  catch { throw new RetrievalError('UNSUPPORTED_SCHEMA', 'Resource is not valid UTF-8 text.'); }
 }
 
 export function registryCounts(registry = readRegistry(), home = dataHome()): Record<string, number> {
