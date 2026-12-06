@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -282,9 +282,93 @@ try {
   const exactAlternative = spawnSync(process.execPath, [cli, 'get', alternativeIds[0], '--logical-id', sameNameCandidates.find(item => item.contentId === alternativeIds[0]).logicalId, '--json'], { encoding: 'utf8', env: alternativesEnv });
   assert.equal(exactAlternative.status, 0, exactAlternative.stderr);
   assert.match(JSON.parse(exactAlternative.stdout).content, /alpha-specific guidance/);
+  const fakeAppServer = join(temp, 'fake-codex-app-server');
+  const expectedIdentities = JSON.stringify(sameNameCandidates.map(item => ({ logicalId: item.logicalId, contentId: item.contentId, namespace: item.namespace })).sort((a, b) => a.logicalId.localeCompare(b.logicalId)));
+  writeFileSync(fakeAppServer, `#!${process.execPath}\nconst expected = ${JSON.stringify(expectedIdentities)}; let buffer = ''; let turnStartId; const reply = value => process.stdout.write(JSON.stringify(value) + '\\n'); process.stdin.setEncoding('utf8').on('data', chunk => { buffer += chunk; for (let index; (index = buffer.indexOf('\\n')) >= 0;) { const line = buffer.slice(0, index); buffer = buffer.slice(index + 1); if (!line) continue; const request = JSON.parse(line); if (request.method === 'initialize') reply({ id: request.id, result: {} }); else if (request.method === 'thread/start') reply({ id: request.id, result: { thread: { id: 'fixture-thread' } } }); else if (request.method === 'turn/start') { turnStartId = request.id; reply({ id: 91, method: 'item/tool/call', params: { threadId: 'fixture-thread', tool: 'skill_resolve', arguments: { query: 'same name source identity guidance' } } }); } else if (request.method === 'thread/turns/list') reply({ id: request.id, result: { data: [{ id: 'fixture-turn', items: [{ type: 'dynamicToolCall', tool: 'skill_resolve' }, { type: 'agentMessage', text: 'fixture response' }] }] } }); else if (request.id === 91) { const value = JSON.parse(request.result.contentItems[0].text); const actual = JSON.stringify(value.candidates.filter(item => item.name === 'shared-skill').map(item => ({ logicalId: item.logicalId, contentId: item.contentId, namespace: item.namespace })).sort((a, b) => a.logicalId.localeCompare(b.logicalId))); if (!request.result.success || actual !== expected || value.skills.some(item => item.name === 'shared-skill')) { process.stderr.write('Codex dynamic handler returned a different identity shortlist.'); process.exitCode = 1; } reply({ id: turnStartId, result: {} }); reply({ method: 'turn/completed', params: { threadId: 'fixture-thread', turn: { id: 'fixture-turn', status: 'completed' } } }); } } });\n`, { mode: 0o755 });
+  chmodSync(fakeAppServer, 0o755);
+  const codexDynamic = spawnSync(process.execPath, ['--input-type=module', '-e', `import { CodexAdapter } from ${JSON.stringify(join(prefix, 'node_modules/skill-manager/dist/codex.js'))}; const result = await new CodexAdapter().runWithDynamicTools('Find the same name source identity guidance.'); console.log(JSON.stringify({ response: result.response, toolCalls: result.toolCalls, successfulCalls: result.toolTrace.filter(item => item.success).length }));`], { encoding: 'utf8', env: { ...alternativesEnv, CODEX_CLI_PATH: fakeAppServer }, timeout: 30_000 });
+  assert.equal(codexDynamic.status, 0, codexDynamic.stderr);
+  assert.deepEqual(JSON.parse(codexDynamic.stdout), { response: 'fixture response', toolCalls: ['skill_resolve'], successfulCalls: 1 });
   managedRetrievalWorkflow.sameNameAlternatives = sameNameCandidates.length;
   managedRetrievalWorkflow.alternativesNotAutoLoaded = true;
   managedRetrievalWorkflow.exactScopedAlternativeSelected = true;
+  managedRetrievalWorkflow.packedCodexDynamicHandler = true;
+  const largeHome = join(temp, 'large-plan-data');
+  const largeEnv = { ...env, SKILL_MANAGER_HOME: largeHome };
+  const largeLibrary = join(temp, 'large-plan-library');
+  const largeDependencyNames = Array.from({ length: 36 }, (_, index) => `large-dependency-${String(index + 1).padStart(2, '0')}`);
+  mkdirSync(join(largeLibrary, 'large-root'), { recursive: true });
+  writeFileSync(join(largeLibrary, 'large-root', 'SKILL.md'), `---\nname: large-root\ndescription: A synthetic large dependency plan root.\ndependencies: [${largeDependencyNames.join(', ')}]\n---\n\nUse only in the packed continuation fixture.\n`);
+  for (const name of largeDependencyNames) {
+    mkdirSync(join(largeLibrary, name), { recursive: true });
+    writeFileSync(join(largeLibrary, name, 'SKILL.md'), `---\nname: ${name}\ndescription: A synthetic dependency for bounded plan continuation.\n---\n\nUse only in the packed continuation fixture.\n`);
+  }
+  const largePreviewCall = spawnSync(process.execPath, [cli, 'setup', '--guided', '--library', largeLibrary], { encoding: 'utf8', env: largeEnv });
+  assert.equal(largePreviewCall.status, 0, largePreviewCall.stderr);
+  const largePreview = JSON.parse(largePreviewCall.stdout);
+  assert.equal(largePreview.discovery.valid, 37);
+  const largeApply = spawnSync(process.execPath, [cli, 'setup', '--guided', '--library', largeLibrary, '--apply', '--plan-id', largePreview.planId], { encoding: 'utf8', env: largeEnv });
+  assert.equal(largeApply.status, 0, largeApply.stderr);
+  const largePackages = JSON.parse(spawnSync(process.execPath, [cli, 'packages', 'list', '--json'], { encoding: 'utf8', env: largeEnv }).stdout).packages;
+  for (const item of largePackages) {
+    const version = spawnSync(process.execPath, [cli, 'packages', 'versions', item.logicalId, '--json'], { encoding: 'utf8', env: largeEnv });
+    assert.equal(version.status, 0, version.stderr);
+    const contentId = JSON.parse(version.stdout).versions[0].contentId;
+    const trust = spawnSync(process.execPath, [cli, 'review', contentId, '--trust', '--json'], { encoding: 'utf8', env: largeEnv });
+    assert.equal(trust.status, 0, trust.stderr);
+  }
+  const largeRoot = largePackages.find(item => item.name === 'large-root');
+  const largeContentId = JSON.parse(spawnSync(process.execPath, [cli, 'packages', 'versions', largeRoot.logicalId, '--json'], { encoding: 'utf8', env: largeEnv }).stdout).versions[0].contentId;
+  const largeMcp = spawn(process.execPath, [cli, 'mcp', 'serve'], { stdio: ['pipe', 'pipe', 'pipe'], env: largeEnv });
+  const largeOutput = createInterface({ input: largeMcp.stdout });
+  const largeLines = largeOutput[Symbol.asyncIterator]();
+  let largeRequestId = 1;
+  const largeRequest = async (method, params = {}) => {
+    const id = largeRequestId++;
+    largeMcp.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    const line = await largeLines.next();
+    assert.equal(line.done, false, `packed MCP server closed before ${method}`);
+    const reply = JSON.parse(line.value);
+    assert.equal(reply.id, id);
+    return reply.result;
+  };
+  try {
+    await largeRequest('initialize', { protocolVersion: '2025-06-18' });
+    const largeSessionId = '123e4567-e89b-42d3-a456-426614174112';
+    await largeRequest('tools/call', { name: 'skill_session_start', arguments: { sessionId: largeSessionId } });
+    const firstPlan = JSON.parse((await largeRequest('tools/call', { name: 'skill_session_require', arguments: { sessionId: largeSessionId, roots: [{ logicalId: largeRoot.logicalId, contentId: largeContentId }] } })).content[0].text);
+    assert.equal(firstPlan.plan.complete, false, 'large exact plan must require continuation');
+    assert.ok(firstPlan.plan.continuationId);
+    let requirementPage = firstPlan.plan;
+    let requiredPackageCount = requirementPage.packages.length;
+    let requiredEdgeCount = requirementPage.edges.length;
+    while (!requirementPage.complete) {
+      const next = JSON.parse((await largeRequest('tools/call', { name: 'skill_session_require', arguments: { sessionId: largeSessionId, continuationId: requirementPage.continuationId, packageOffset: requirementPage.nextPackageOffset, edgeOffset: requirementPage.nextEdgeOffset } })).content[0].text);
+      requirementPage = next.plan;
+      requiredPackageCount += requirementPage.packages.length;
+      requiredEdgeCount += requirementPage.edges.length;
+    }
+    assert.equal(requiredPackageCount, 37);
+    assert.equal(requiredEdgeCount, 36);
+    assert.equal(requirementPage.complete, true);
+    assert.equal(requirementPage.continuationId, undefined);
+    const stalePlan = JSON.parse((await largeRequest('tools/call', { name: 'dependency_resolve', arguments: { roots: [{ logicalId: largeRoot.logicalId, contentId: largeContentId }] } })).content[0].text);
+    assert.equal(stalePlan.complete, false);
+    assert.ok(stalePlan.continuationId);
+    const changed = spawnSync(process.execPath, [cli, 'policy', 'set', largeContentId, 'supportingResources', 'allow', '--json'], { encoding: 'utf8', env: largeEnv });
+    assert.equal(changed.status, 0, changed.stderr);
+    const stale = await largeRequest('tools/call', { name: 'dependency_resolve', arguments: { continuationId: stalePlan.continuationId, packageOffset: stalePlan.nextPackageOffset, edgeOffset: stalePlan.nextEdgeOffset } });
+    assert.equal(stale.isError, true);
+    assert.equal(stale.structuredContent.error.code, 'STALE_PLAN');
+    const staleReceipt = JSON.parse((await largeRequest('tools/call', { name: 'skill_session_status', arguments: { sessionId: largeSessionId, section: 'summary' } })).content[0].text);
+    assert.equal(staleReceipt.requirements.state, 'stale-plan');
+    await largeRequest('tools/call', { name: 'skill_session_close', arguments: { sessionId: largeSessionId } });
+  } finally {
+    largeMcp.stdin.end();
+    largeOutput.close();
+    if (largeMcp.exitCode === null) largeMcp.kill('SIGTERM');
+  }
+  managedRetrievalWorkflow.largePlanContinuedAndStaleRevisionRejected = true;
   const conflictId = importedPackages.packages.find(item => item.name === 'portable-conflict').logicalId;
   const conflict = spawnSync(process.execPath, [cli, 'dependencies', 'resolve', conflictId, '--json'], { encoding: 'utf8', env: guidedEnv });
   assert.equal(JSON.parse(conflict.stdout).status, 'conflict');
