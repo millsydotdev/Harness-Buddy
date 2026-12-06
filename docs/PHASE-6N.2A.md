@@ -27,7 +27,7 @@ The existing development branch and workflow triggers were preserved. Branch-pro
 - `npm run test:package`: passed against the packed CLI and isolated 34-package synthetic library. It applied a reviewed 33-root catalogue plan, rejected stale state after resource-permission revocation, reconciled the revoked resource, preserved an unrelated native skill, and exercised receipt-free MCP and synthetic Codex dynamic-tool reads.
 - `npm audit --audit-level=high`: 0 vulnerabilities.
 - `npm pack --dry-run --json`: passed; 120 entries, 318,070-byte tarball, 1,215,716-byte unpacked package. Production package metadata contains no mandatory Codex SDK dependency.
-- `git diff --check`: passed before commit; repeat after final edits.
-- Clean detached-checkout validation: pending.
+- `git diff --check`: passed before both commits.
+- Clean detached checkout of commit `96689bd`: `npm ci` passed with 0 vulnerabilities, `npm test` passed (278/278), and `npm run test:package` passed with the same packed workflow evidence.
 
 The packed Codex test uses a synthetic App Server. Actual Codex client evidence remains the Phase 6N.1 real App Server metadata listing; this work does not establish actual native activation, large-resource consumption by the real client, or model use. The 33-root packed workflow does not exercise 100- or 500-root publication. Same-name version replacement, interrupted publication recovery, modified-managed-file refusal, and end-to-end user activity summary acceptance remain incomplete.
