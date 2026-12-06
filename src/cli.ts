@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import semver from 'semver';
 import { approveSkill, checkSourceUpdates, createSkillSource, getSkill, importSkills, installSource, parseManifest, previewSource, quarantineSkill, registryCounts, scanSkills, setPreferredPack, setPreferredSkill, removePreferredPack, setSkillPermission, trustSkill, trustedSkill } from './skills.js';
-import { dataHome, readRegistry, rebuildIndex, writeRegistry, recentHookActivity, recentSkillToolTraces, skillPermissions, isExecutableResource, transactionDiagnostics, searchIndex } from './store.js';
+import { dataHome, readRegistry, rebuildIndex, writeRegistry, recentHookActivity, recentSkillToolTraces, skillPermissions, isExecutableResource, transactionDiagnostics, searchIndex, registryRevision } from './store.js';
 import { resolveSkills } from './resolver.js';
 import { approveReviewGroup, applyRuntimeTrustPlan, restoreRuntimeTrustPlan, reviewReport } from './review.js';
 import { codexConsolidateApply, codexConsolidationDryRun, codexGatewayConnected, codexPromptHookConnected, codexHome, connectCodex, connectCodexMcp, connectHarnessMcpAll, connectPromptHooksAll, connectUserGateways, disconnectCodex, disconnectCodexMcp, findExecutable, harnessStatus, preflightCodexMcp, recordHarnessVerification, runPromptHook, restoreCodex, writeReviewSummary } from './harness.js';
@@ -27,6 +27,7 @@ import { compatibilityReport } from './compatibility.js';
 import { BUILD_ID, NODE_ENGINE, PRODUCT_VERSION } from './product.js';
 import { RetrievalError, SkillRetrievalService } from './retrieval_service.js';
 import { applySavedNativeCataloguePlan, planNativeCatalogue, readNativeCatalogue, saveNativeCataloguePlan, writeNativeCatalogue } from './native_catalogue.js';
+import { skillGapReport, skillImportPlan, skillInventoryReport, watchSkillInventory } from './skill_inventory.js';
 
 const args = process.argv.slice(2);
 const json = args.includes('--json');
@@ -125,12 +126,15 @@ Getting started
   setup --guided [--core-only] [--library PATH] [--harness codex]  Preview onboarding
   setup --guided --apply                                      Apply the reviewed setup plan
   init [--dry-run]                                            Legacy broad initialization
-  status | doctor | compatibility                             Inspect local installation
+  status [--skills] | doctor | compatibility                    Inspect local installation
   doctor --installations                                     Show selected CLI and PATH duplicates
   doctor --skill-manager-mcp                                 Inspect only the configured Codex Skill-Manager MCP stanza
 
 Library and discovery
-  scan [--no-report] | import --all | search <query> | resolve <task>
+  scan [--no-report] | import --all | import --candidate ID --dry-run|--apply --plan-id ID
+  gaps                                                     Audit development skill coverage
+  watch [--interval-ms N]                                  Watch known skill roots (foreground)
+  search <query> | resolve <task>
   get <skill-id> [--logical-id <logical-id>] | resource <skill-id> <relative-path> [--logical-id <logical-id>]
   packages list | packages show <logical-id> | packages versions <logical-id>
 
@@ -163,9 +167,14 @@ Use 'skill-manager <group> --help' for command details. Redirected commands pres
 
 function contextualHelp(group: string, action?: string): string {
   const usage: Record<string, string> = {
+    status: `Status — inspect the local library\n\n  status [--json]\n  status --skills [--json]\n\n--skills runs the bounded known-root scanner and adds inventory alerts plus a development skill-gap summary.`,
+    scan: `Scan — inspect skill packages in known user and project roots\n\n  scan [--json] [--no-report]\n\nJSON output includes registry differences, invalid/duplicate findings, root accessibility, and harness support/verification state.`,
+    gaps: `Gaps — compare local skill coverage with development workflows\n\n  gaps [--json]\n\nThis read-only report searches the existing manager catalogue and does not acquire or trust packages.`,
+    watch: `Watch — poll known skill roots in the foreground\n\n  watch [--interval-ms N] [--json]\n\nDefault interval is 30000 ms; minimum is 1000 ms. Stop with Ctrl-C.`,
     packages: `Packages — list and manage immutable package versions\n\n  packages list [--offset N --limit N] [--json]\n  packages show <logical-id> | versions <logical-id> | status <logical-id>\n  packages select|deselect|pin|unpin|archive|unarchive|uninstall|rollback <logical-id> [content-id] --dry-run|--apply --plan-id ID\n  packages outdated --source ID|--all | update <logical-id> --source ID --candidate ID --dry-run\n\nMutations require a preview and exact plan ID. Unambiguous display names are accepted only by read commands.`,
     sources: `Sources — manage explicitly approved package sources\n\n  sources list | add <source> | show <source-id> | search <query>\n  sources refresh|versions|revoke <source-id> | install <source-id> <candidate-id>\n  sources relocate <source-id> <new-location> [--apply --plan-id ID]\n\nSource discovery is read-only; installation uses exact candidate identities.`,
     harness: `Harness — inspect or explicitly configure integrations\n\n  harness status | detect | list\n  harness connect codex|--all | disconnect codex | restore codex [transaction-id]\n  harness consolidate codex --dry-run|--apply\n\nDiagnostics do not start external model processes. Setup does not connect detected harnesses unless selected.`,
+    import: `Import — import packages from known skill roots\n\n  import --all\n  import --candidate <name--hash> --dry-run\n  import --candidate <name--hash> --apply --plan-id <id>\n\nCandidate plans bind the exact package hash and registry revision. Imports remain untrusted.`,
     setup: `Setup — guided, preview-first onboarding\n\n  setup --guided [--core-only] [--library PATH ...] [--harness codex] [--project PATH]\n  setup --guided --apply [same selections]\n  setup --guided --preview-only\n\nThe legacy 'init' command remains broad and can import packages and configure harnesses.`,
   };
   return usage[group] ?? topHelp;
@@ -409,8 +418,8 @@ async function main(): Promise<void> {
       const packageRows = registry?.packageVersions ?? [];
       const lifecycle = registry?.packageLifecycle?.packages ?? {};
       const skillRows = registry?.skills ?? [];
-      const state = {
-        productVersion: PRODUCT_VERSION, buildId: BUILD_ID, nodeVersion: process.versions.node,
+      const state: Record<string, unknown> = {
+        productVersion: PRODUCT_VERSION, buildId: BUILD_ID, nodeVersion: process.versions.node, nodeCompatible: compatibility.nodeCompatible, requiredNode: compatibility.requiredNode,
         registry: compatibility.registryState, registrySchema: compatibility.detectedRegistrySchema,
         contentCount: countsAvailable ? skillRows.length : null, packageCount: countsAvailable ? new Set(packageRows.map(row => row.logicalId)).size : null,
         installedVersions: countsAvailable ? packageRows.length : null,
@@ -427,6 +436,12 @@ async function main(): Promise<void> {
         index: existsSync(join(home, 'index.sqlite')) ? 'present (not integrity checked)' : 'missing',
         pendingRecovery: compatibility.recoveryRequired
       };
+      if (rest.includes('--skills')) {
+        const scan = scanSkills();
+        const inventory = skillInventoryReport(scan, readRegistry(home), home);
+        state.skillInventory = { schemaVersion: inventory.schemaVersion, complete: inventory.complete, counts: inventory.counts, harnesses: inventory.harnesses, alerts: inventory.alerts };
+        state.skillGaps = skillGapReport(scan, home);
+      }
       output(state);
       if (!compatibility.registryCompatible || compatibility.recoveryRequired) process.exitCode = 1;
       return;
@@ -737,16 +752,49 @@ async function main(): Promise<void> {
       const destination = reportDestination(rest);
       if (destination) writeReports(scan, undefined, destination);
       const byHarness = Object.fromEntries([...new Set(scan.roots.map(root => root.harness))].sort().map(harness => [harness, scan.skills.filter(skill => skill.harness === harness).length]));
-      output(json ? scan : { discovered: scan.skills.length, valid: scan.skills.length - scan.invalid, invalid: scan.invalid, duplicates: scan.duplicates, duplicateDirectories: scan.duplicateDirectories, circularLinks: scan.circularLinks, inaccessiblePaths: scan.inaccessible.length, rootsNotFound: scan.roots.filter(root => !root.exists).length, byHarness, reportDirectory: destination ?? null });
+      const inventory = skillInventoryReport(scan, readRegistry(home), home);
+      output(json ? { ...scan, inventory } : { discovered: scan.skills.length, valid: scan.skills.length - scan.invalid, invalid: scan.invalid, duplicates: scan.duplicates, duplicateDirectories: scan.duplicateDirectories, circularLinks: scan.circularLinks, inaccessiblePaths: scan.inaccessible.length, rootsNotFound: scan.roots.filter(root => !root.exists).length, byHarness, alerts: inventory.alerts, reportDirectory: destination ?? null });
       return;
     }
     case 'import': {
+      const candidateId = flagValue('--candidate', '');
+      if (candidateId) {
+        const scan = scanSkills();
+        const registry = readRegistry(home);
+        const revision = registryRevision(home);
+        const plan = skillImportPlan(scan, candidateId, registry, revision);
+        if (!rest.includes('--apply')) { output(plan); return; }
+        const approvedPlanId = flagValue('--plan-id', '');
+        if (!approvedPlanId || approvedPlanId !== plan.planId) throw new Error('Import plan changed or --plan-id does not match; review a fresh dry run.');
+        const candidate = scan.skills.find(skill => skill.valid && `${skill.name}--${skill.sha256.slice(0, 16)}` === candidateId)!;
+        const result = importSkills({ ...scan, skills: [candidate] }, home, revision);
+        output({ ...plan, imported: result.imported, duplicated: result.duplicated, excluded: result.excluded, failed: result.failed, runtimeTrust: 'untrusted', permissionsGranted: false });
+        return;
+      }
       if (!rest.includes('--all')) throw new Error('Usage: skill-manager import --all');
       const scan = scanSkills();
       const result = importSkills(scan);
       const destination = reportDestination(rest);
       if (destination) writeReports(scan, result, destination);
       output(json ? { ...result, skills: result.skills.map(({ id, name, description, reviewRequired }) => ({ id, name, description, reviewRequired })) } : { discovered: result.discovered, imported: result.imported, duplicated: result.duplicated, excluded: result.excluded, failed: result.failed, pendingReview: registryCounts().pendingReview, migrationReport: destination ? join(destination, 'MIGRATION.md') : null });
+      return;
+    }
+    case 'gaps': {
+      output(skillGapReport(scanSkills(), home));
+      return;
+    }
+    case 'watch': {
+      const interval = Number(flagValue('--interval-ms', '30000'));
+      if (!Number.isSafeInteger(interval) || interval < 1000) throw new Error('--interval-ms must be an integer of at least 1000.');
+      const controller = new AbortController();
+      const stop = () => controller.abort();
+      process.once('SIGINT', stop);
+      try {
+        await watchSkillInventory({ signal: controller.signal, intervalMs: interval, onChange: report => {
+          const event = { type: 'skill-inventory-alert', at: new Date().toISOString(), alerts: report.alerts, counts: report.counts, complete: report.complete };
+          if (json) console.log(JSON.stringify(event)); else output(event);
+        } });
+      } finally { process.removeListener('SIGINT', stop); }
       return;
     }
     case 'list': {

@@ -20,6 +20,12 @@ Interactive object results receive a plain-text summary. Redirected commands ret
 
 Display names may be ambiguous. Mutating lifecycle commands require exact logical/content identities and never guess which package to change.
 
+## External skill inventory
+
+`scan --json` compares valid skills in known user, project, plugin, and configured roots with the managed library. It reports new, changed, invalid, duplicate, missing-source, and inaccessible findings with per-harness support and verification state. `status --skills` adds a compact alert summary and development skill-gap report; it opts into a bounded filesystem scan. `gaps --json` reports development areas and matching catalogue candidates without acquiring or trusting anything.
+
+To import one detected package, run `import --candidate <name--hash> --dry-run`, review the exact hash and plan ID, then repeat with `--apply --plan-id <id>`. A changed package or registry makes the plan stale. Imports remain runtime-untrusted and receive no new permissions. `watch --json` polls the known roots every 30 seconds in the foreground and prints only initial or newly changed findings; stop it with Ctrl-C.
+
 ## Review
 
 Use `review report` to see review groups and `review <content-id>` to inspect one immutable package. Runtime instruction trust, supporting-resource access, executable-resource access, sync approval, and backup permission remain distinct decisions. Imported content is never executed by review.

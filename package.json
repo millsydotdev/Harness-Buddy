@@ -48,6 +48,7 @@
     "dist/review.js",
     "dist/routing.js",
     "dist/skill_sessions.js",
+    "dist/skill_inventory.js",
     "dist/skills.js",
     "dist/sources.js",
     "dist/store.js",
