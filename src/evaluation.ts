@@ -108,8 +108,9 @@ export function evaluateAnswerChecks(answer: string | undefined, checks?: Answer
   const matchedMustNotContain = (checks.mustNotContain ?? []).filter(term => text.includes(term.toLocaleLowerCase()));
   return { status: failedMustContain.length || matchedMustNotContain.length ? 'fail' : 'pass', failedMustContain, matchedMustNotContain };
 }
-export type SkillUseEvalCase = { caseId: string; task: string; expectedSkills: string[]; expectedResources?: { skill: string; path: string }[]; outcome?: 'pass' | 'fail'; answerChecks?: AnswerChecks };
-export type SkillUseEvalResult = { total: number; passed: number; fullyPassed: number; outcomes: { evaluated: number; passed: number; passRate: number }; cases: { caseId: string; runId?: string; harnesses: string[]; budget: { usedTokens: number; limitTokens: number }; expectedSkills: string[]; observedSkills: { name: string; id: string }[]; missingSkills: string[]; unexpectedSkills: string[]; expectedResources: { skill: string; path: string }[]; observedResources: { skill: string; id: string; path: string }[]; missingResources: { skill: string; path: string }[]; outcome?: 'pass' | 'fail'; answerChecks: { status: 'pass' | 'fail' | 'not-evaluated'; failedMustContain: string[]; matchedMustNotContain: string[] }; status: 'pass' | 'missing-trace' | 'tool-failure' | 'ambiguous-trace' | 'skill-mismatch' | 'resource-mismatch' }[] };
+export type SkillPackageIdentity = { logicalId: string; contentId: string };
+export type SkillUseEvalCase = { caseId: string; task: string; expectedSkills: string[]; expectedPackages?: (SkillPackageIdentity | { anyOf: SkillPackageIdentity[] })[]; expectedResources?: { skill: string; path: string }[]; outcome?: 'pass' | 'fail'; answerChecks?: AnswerChecks };
+export type SkillUseEvalResult = { total: number; passed: number; fullyPassed: number; outcomes: { evaluated: number; passed: number; passRate: number }; cases: { caseId: string; runId?: string; harnesses: string[]; budget: { usedTokens: number; limitTokens: number }; expectedSkills: string[]; expectedPackages: SkillUseEvalCase['expectedPackages']; observedSkills: { name: string; id: string; logicalId?: string }[]; missingSkills: string[]; unexpectedSkills: string[]; missingPackages: (SkillPackageIdentity | { anyOf: SkillPackageIdentity[] })[]; expectedResources: { skill: string; path: string }[]; observedResources: { skill: string; id: string; path: string }[]; missingResources: { skill: string; path: string }[]; outcome?: 'pass' | 'fail'; answerChecks: { status: 'pass' | 'fail' | 'not-evaluated'; failedMustContain: string[]; matchedMustNotContain: string[] }; status: 'pass' | 'missing-trace' | 'tool-failure' | 'ambiguous-trace' | 'skill-mismatch' | 'resource-mismatch' }[] };
 
 function parseSkillUseCases(value: unknown): SkillUseEvalCase[] {
   if (!Array.isArray(value) || value.length < 1 || value.length > 100) throw new Error('Skill-use evaluation data must contain 1–100 cases.');
@@ -118,7 +119,10 @@ function parseSkillUseCases(value: unknown): SkillUseEvalCase[] {
     if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error(`Invalid skill-use evaluation case ${index + 1}.`);
     const row = item as Record<string, unknown>;
     const expectedSkills = row.expectedSkills;
-    if (typeof row.caseId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(row.caseId) || ids.has(row.caseId) || typeof row.task !== 'string' || !row.task.trim() || row.task.length > 2000 || !Array.isArray(expectedSkills) || expectedSkills.length > 5 || expectedSkills.some((name: unknown) => typeof name !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)) || new Set(expectedSkills).size !== expectedSkills.length || row.outcome !== undefined && !['pass', 'fail'].includes(String(row.outcome))) throw new Error(`Invalid skill-use evaluation case ${index + 1}.`);
+    const expectedPackages = row.expectedPackages ?? [];
+    const validIdentity = (value: unknown): value is SkillPackageIdentity => !!value && typeof value === 'object' && !Array.isArray(value) && /^pkg--[a-f0-9]{32}$/.test(String((value as Record<string, unknown>).logicalId ?? '')) && /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(String((value as Record<string, unknown>).contentId ?? ''));
+    const validExpectedPackage = (value: unknown): value is SkillPackageIdentity | { anyOf: SkillPackageIdentity[] } => validIdentity(value) || !!value && typeof value === 'object' && !Array.isArray(value) && Array.isArray((value as { anyOf?: unknown }).anyOf) && ((value as { anyOf: unknown[] }).anyOf.length > 0) && ((value as { anyOf: unknown[] }).anyOf.length <= 5) && ((value as { anyOf: unknown[] }).anyOf.every(validIdentity));
+    if (typeof row.caseId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(row.caseId) || ids.has(row.caseId) || typeof row.task !== 'string' || !row.task.trim() || row.task.length > 2000 || !Array.isArray(expectedSkills) || expectedSkills.length > 5 || expectedSkills.some((name: unknown) => typeof name !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)) || new Set(expectedSkills).size !== expectedSkills.length || !Array.isArray(expectedPackages) || expectedPackages.length > 5 || expectedPackages.some((item: unknown) => !validExpectedPackage(item)) || row.outcome !== undefined && !['pass', 'fail'].includes(String(row.outcome))) throw new Error(`Invalid skill-use evaluation case ${index + 1}.`);
     ids.add(row.caseId);
     const expectedResources = row.expectedResources ?? [];
     if (!Array.isArray(expectedResources) || expectedResources.length > 20 || expectedResources.some((item: unknown) => {
@@ -131,7 +135,7 @@ function parseSkillUseCases(value: unknown): SkillUseEvalCase[] {
       try { validateAnswerChecks(answerChecks); }
       catch { throw new Error(`Invalid answer checks in skill-use evaluation case ${index + 1}.`); }
     }
-    return { caseId: row.caseId, task: row.task.trim(), expectedSkills: expectedSkills as string[], expectedResources: expectedResources.map(item => { const resource = item as { skill: string; path: string }; return { skill: resource.skill, path: resource.path }; }), ...(row.outcome ? { outcome: row.outcome as 'pass' | 'fail' } : {}), ...(answerChecks ? { answerChecks: answerChecks as AnswerChecks } : {}) };
+    return { caseId: row.caseId, task: row.task.trim(), expectedSkills: expectedSkills as string[], ...(expectedPackages.length ? { expectedPackages: expectedPackages as NonNullable<SkillUseEvalCase['expectedPackages']> } : {}), expectedResources: expectedResources.map(item => { const resource = item as { skill: string; path: string }; return { skill: resource.skill, path: resource.path }; }), ...(row.outcome ? { outcome: row.outcome as 'pass' | 'fail' } : {}), ...(answerChecks ? { answerChecks: answerChecks as AnswerChecks } : {}) };
   });
 }
 
@@ -143,27 +147,45 @@ export function evaluateSkillUse(casesValue: unknown, tracesValue: unknown, answ
     const records = traces.filter(trace => trace.caseId === input.caseId);
     const runIds = [...new Set(records.map(trace => trace.runId))];
     const relevant = records.filter(trace => trace.success);
-    const loaded = new Map<string, string>();
+    const loaded = new Map<string, { name: string; logicalId?: string }>();
     const resources = new Map<string, {skill: string;id:string;path:string}>();
-    for (const trace of relevant) for (const id of trace.skillIds) {
-      const name = id.split('--')[0] ?? id;
-      if (trace.event === 'instructions-completely-delivered') loaded.set(id, name);
-      if (trace.event === 'resource-completely-delivered' && trace.resourcePath) resources.set(`${id}\0${trace.resourcePath}`, { skill: name, id, path: trace.resourcePath });
+    const deliveries = new Map<string, { kind: string; id: string; name: string; logicalId?: string; path?: string; total: number; ranges: [number, number][] }>();
+    for (const trace of relevant) {
+      const delivery = trace.delivery;
+      if (!delivery || !Number.isSafeInteger(delivery.offset) || !Number.isSafeInteger(delivery.deliveredCharacters) || !Number.isSafeInteger(delivery.totalCharacters) || delivery.offset < 0 || delivery.deliveredCharacters < 0 || delivery.offset + delivery.deliveredCharacters > delivery.totalCharacters) continue;
+      const key = `${delivery.kind}\0${delivery.logicalId ?? ''}\0${delivery.skillId}\0${delivery.path ?? ''}\0${delivery.sha256}`;
+      const entry = deliveries.get(key) ?? { kind: delivery.kind, id: delivery.skillId, name: delivery.skillId.split('--')[0] ?? delivery.skillId, ...(delivery.logicalId ? { logicalId: delivery.logicalId } : {}), ...(delivery.path ? { path: delivery.path } : {}), total: delivery.totalCharacters, ranges: [] };
+      if (entry.total !== delivery.totalCharacters) continue;
+      entry.ranges.push([delivery.offset, delivery.offset + delivery.deliveredCharacters]);
+      deliveries.set(key, entry);
+    }
+    for (const item of deliveries.values()) {
+      const ranges = item.ranges.sort((a, b) => a[0] - b[0]);
+      let end = 0;
+      for (const [from, to] of ranges) { if (from > end) break; end = Math.max(end, to); }
+      const complete = item.total === 0 || end === item.total;
+      if (complete && (item.kind === 'instructions' || item.kind === 'package')) loaded.set(`${item.logicalId ?? ''}\0${item.id}`, { name: item.name, ...(item.logicalId ? { logicalId: item.logicalId } : {}) });
+      if (complete && item.kind === 'resource' && item.path) resources.set(`${item.id}\0${item.path}`, { skill: item.name, id: item.id, path: item.path });
     }
     const expected = new Set(input.expectedSkills);
-    const observedSkills = [...loaded].map(([id, name]) => ({ name, id }));
+    const observedSkills = [...loaded].map(([key, value]) => ({ ...value, id: key.split('\0').at(-1)! }));
     const missingSkills = input.expectedSkills.filter(name => !observedSkills.some(skill => skill.name === name));
     const unexpectedSkills = observedSkills.filter(skill => !expected.has(skill.name)).map(skill => skill.name);
+    const expectedPackages = input.expectedPackages ?? [];
+    const missingPackages = expectedPackages.filter(item => {
+      const alternatives = 'anyOf' in item ? item.anyOf : [item];
+      return !alternatives.some(identity => observedSkills.some(skill => skill.id === identity.contentId && skill.logicalId === identity.logicalId));
+    });
     const expectedResources = input.expectedResources ?? [];
     const observedResources = [...resources.values()];
     const missingResources = expectedResources.filter(resource => !observedResources.some(observed => observed.skill === resource.skill && observed.path === resource.path));
     const harnesses = [...new Set(relevant.map(trace => trace.harness))].sort();
-    const status: SkillUseEvalResult['cases'][number]['status'] = runIds.length === 0 ? 'missing-trace' : runIds.length > 1 ? 'ambiguous-trace' : !relevant.length ? 'tool-failure' : missingSkills.length || unexpectedSkills.length ? 'skill-mismatch' : missingResources.length ? 'resource-mismatch' : 'pass';
+    const status: SkillUseEvalResult['cases'][number]['status'] = runIds.length === 0 ? 'missing-trace' : runIds.length > 1 ? 'ambiguous-trace' : !relevant.length ? 'tool-failure' : missingSkills.length || unexpectedSkills.length || missingPackages.length ? 'skill-mismatch' : missingResources.length ? 'resource-mismatch' : 'pass';
     const budgetUsedTokens = records.reduce((maximum, trace) => Math.max(maximum, trace.budgetUsedTokens), 0);
     const budgetLimitTokens = records.reduce((maximum, trace) => Math.max(maximum, trace.budgetLimitTokens), 0);
     const answer = answers.get(input.caseId);
     const answerChecks = evaluateAnswerChecks(answer, input.answerChecks);
-    return { caseId: input.caseId, ...(runIds.length === 1 ? { runId: runIds[0] } : {}), harnesses, budget: { usedTokens: budgetUsedTokens, limitTokens: budgetLimitTokens }, expectedSkills: input.expectedSkills, observedSkills, missingSkills, unexpectedSkills: [...new Set(unexpectedSkills)], expectedResources, observedResources, missingResources, ...(input.outcome ? { outcome: input.outcome } : {}), answerChecks, status };
+    return { caseId: input.caseId, ...(runIds.length === 1 ? { runId: runIds[0] } : {}), harnesses, budget: { usedTokens: budgetUsedTokens, limitTokens: budgetLimitTokens }, expectedSkills: input.expectedSkills, expectedPackages: input.expectedPackages, observedSkills, missingSkills, unexpectedSkills: [...new Set(unexpectedSkills)], missingPackages, expectedResources, observedResources, missingResources, ...(input.outcome ? { outcome: input.outcome } : {}), answerChecks, status };
   });
   const outcomes = results.filter(item => item.outcome !== undefined);
   const outcomePasses = outcomes.filter(item => item.outcome === 'pass').length;

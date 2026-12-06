@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import { createAuthoredSkill } from './skills.js';
-import { dataHome, estimateTokens, readRegistry, recentSkillToolTraces, recordSkillToolTrace, skillActivityEvent, skillToolTraceDetails } from './store.js';
+import { dataHome, estimateTokens, readRegistry, recentSkillToolTraces, recordSkillToolTrace, skillActivityEvent, skillToolTraceDetails, summarizeSkillActivity } from './store.js';
 import { proposeMemory, searchMemories } from './memory.js';
 import { reviewSkill } from './review.js';
 import { diffPackageVersions } from './lifecycle.js';
@@ -92,12 +92,12 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
     void task.finally(() => tasks.delete(task));
   }
 
-  function recordToolCall(params: Record<string, unknown>, output = '', success = false): void {
+  function recordToolCall(params: Record<string, unknown>, output = '', success = false, delivery?: ReceiptDelivery): void {
     const name = typeof params.name === 'string' ? params.name : '';
     const args = typeof params.arguments === 'object' && params.arguments !== null ? params.arguments as Record<string, unknown> : {};
     if (!/^[a-z][a-z0-9_]{0,63}$/.test(name)) return;
     try {
-      recordSkillToolTrace({ runId: traceRunId, ...(traceCaseId ? { caseId: traceCaseId } : {}), harness, tool: name, ...skillToolTraceDetails(name, args, output), event: skillActivityEvent(name, success, output), budgetUsedTokens: Math.min(estimateTokens(output), toolBudget), budgetLimitTokens: toolBudget, success }, home);
+      recordSkillToolTrace({ runId: traceRunId, ...(traceCaseId ? { caseId: traceCaseId } : {}), harness, tool: name, ...skillToolTraceDetails(name, args, delivery, output), event: skillActivityEvent(name, success, delivery), budgetUsedTokens: Math.min(estimateTokens(output), toolBudget), budgetLimitTokens: toolBudget, success }, home);
     } catch { /* Tracing never blocks a harness tool call. */ }
   }
 
@@ -238,7 +238,7 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
           respond({ ...(modern ? { resultType: 'complete' } : {}), content: [{ type: 'text', text: `Tool output exceeds the ${toolBudget}-token per-call context budget.` }], isError: true });
         } else {
           if (toolResult.isError !== true && toolResult.delivery && typeof toolArgs.sessionId === 'string') retrieval.recordDelivery(toolArgs.sessionId, toolArgs, toolResult.delivery);
-          recordToolCall(request.params ?? {}, output, toolResult.isError !== true);
+          recordToolCall(request.params ?? {}, output, toolResult.isError !== true, toolResult.delivery);
           respond({ ...(modern ? { resultType: 'complete' } : {}), ...toolResult, isError: toolResult.isError ?? false });
         }
       }
@@ -338,7 +338,9 @@ async function callTool(params: Record<string, unknown>, home: string, runId: st
       if (!Number.isSafeInteger(limit) || (limit as number) < 1 || (limit as number) > 5 || !Number.isSafeInteger(offset) || (offset as number) < 0) throw new Error('Activity requires a limit from 1 to 5 and a non-negative offset.');
       if (args.caseId !== undefined && (typeof args.caseId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(args.caseId))) throw new Error('Invalid activity case ID.');
       const traces = recentSkillToolTraces((limit as number) + 1, home, args.caseId as string | undefined, offset as number);
-      return bounded(JSON.stringify({ offset, results: traces.slice(0, limit as number), nextOffset: traces.length > (limit as number) ? (offset as number) + (limit as number) : null }));
+      const allTraces = recentSkillToolTraces(2000, home, args.caseId as string | undefined);
+      const activities = summarizeSkillActivity(allTraces);
+      return bounded(JSON.stringify({ offset, summaries: activities.slice(offset as number, (offset as number) + (limit as number)), summaryTotal: activities.length, summaryTruncated: allTraces.length === 2000, results: traces.slice(0, limit as number), nextOffset: traces.length > (limit as number) ? (offset as number) + (limit as number) : null }));
     }
     throw new Error('Unknown tool or invalid arguments.');
   } catch (error) {

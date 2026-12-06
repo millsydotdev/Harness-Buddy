@@ -26,7 +26,7 @@ import type { DependencyRoot } from './dependencies.js';
 import { compatibilityReport } from './compatibility.js';
 import { BUILD_ID, NODE_ENGINE, PRODUCT_VERSION } from './product.js';
 import { RetrievalError, SkillRetrievalService } from './retrieval_service.js';
-import { applyNativeCatalogue, planNativeCatalogue, readNativeCatalogue, reconcileNativeCatalogue, writeNativeCatalogue } from './native_catalogue.js';
+import { applySavedNativeCataloguePlan, planNativeCatalogue, readNativeCatalogue, saveNativeCataloguePlan, writeNativeCatalogue } from './native_catalogue.js';
 
 const args = process.argv.slice(2);
 const json = args.includes('--json');
@@ -151,7 +151,7 @@ Harness integrations
 
 Projects and dependencies
   init --project [PATH] [--dry-run] | dependencies resolve <package-id...>
-  catalogue show|select|unselect|plan|publish|reconcile --project PATH [harness]
+  catalogue show|select|unselect|plan|publish|reconcile --project PATH [harness] [--save|--plan ID --apply]
 
 Maintenance and recovery
   maintenance run|backup|backups|verify|stages | doctor
@@ -388,13 +388,18 @@ async function main(): Promise<void> {
       }
       if (action === 'plan' || action === 'publish' || action === 'reconcile') {
         const harness = first as NativeHarness | undefined;
-        if (!harness || !['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose'].includes(harness)) throw new Error('Usage: skill-manager catalogue plan|publish|reconcile <harness> --project PATH [--apply]');
-        if (action === 'publish' && !rest.includes('--apply') && !rest.includes('--dry-run')) throw new Error('Native catalogue publication requires --dry-run or --apply.');
-        if (action === 'reconcile' && !rest.includes('--apply') && !rest.includes('--dry-run')) throw new Error('Native catalogue reconciliation requires --dry-run or --apply.');
-        output(action === 'publish' && rest.includes('--apply') ? applyNativeCatalogue(catalogue, harness, project, home) : action === 'reconcile' ? reconcileNativeCatalogue(catalogue, harness, project, home, rest.includes('--apply')) : planNativeCatalogue(catalogue, harness, project, home));
+        if (!harness || !['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose'].includes(harness)) throw new Error('Usage: skill-manager catalogue plan|publish|reconcile <harness> --project PATH [--save|--plan ID --apply]');
+        const planIndex = rest.indexOf('--plan');
+        const planId = planIndex >= 0 ? rest[planIndex + 1] : undefined;
+        if (rest.includes('--apply') && !planId) throw new Error('Apply requires a saved reviewed plan: run catalogue plan <harness> --project PATH --save, then pass its plan ID.');
+        if (action === 'plan' && rest.includes('--save')) output(saveNativeCataloguePlan(catalogue, harness, project, home));
+        else if (rest.includes('--apply') && planId) output(applySavedNativeCataloguePlan(planId, harness, project, home));
+        else if (action === 'publish' && !rest.includes('--dry-run')) throw new Error('Native catalogue publication requires --dry-run or an exact saved plan with --apply.');
+        else if (action === 'reconcile' && !rest.includes('--dry-run')) throw new Error('Reconciliation preview is read-only; save and apply an exact reviewed catalogue plan.');
+        else output(planNativeCatalogue(catalogue, harness, project, home));
         return;
       }
-      throw new Error('Usage: skill-manager catalogue show|select <logical-id> [content-id] [--required]|unselect <logical-id>|plan|publish|reconcile <harness> --project PATH [--apply]');
+      throw new Error('Usage: skill-manager catalogue show|select <logical-id> [content-id] [--required]|unselect <logical-id>|plan <harness> --project PATH [--save]|publish|reconcile <harness> --project PATH [--plan ID --apply]');
     }
     case 'status': {
       const compatibility = compatibilityReport(home);

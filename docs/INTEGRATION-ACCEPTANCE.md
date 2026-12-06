@@ -24,3 +24,9 @@ The packed verifier installs the tarball under a temporary prefix and invokes th
 The full fixture catalogue from the milestone brief has not been driven through every state in all three transports. Selected/pinned/archived alternatives remain covered by lifecycle tests rather than the packed retrieval fixture. Session lifecycle bounds are unit-tested in-process; they do not promise identifier history across server restart. See the phase report for gate status and evidence.
 
 The local command set is `npm ci`, `npm run build`, `npm test`, `npm run test:package`, `npm audit --audit-level=high`, `npm pack --dry-run --json`, and `git diff --check`, on supported Node 24 or 26. Hosted CI is reported separately and must not be treated as local certification. See [Phase 6D.2A.2](PHASE-6D.2A.2.md) for the current result.
+
+## Phase 6N.2A acceptance additions
+
+The packed verifier now creates 33 selected exact roots, saves a catalogue plan, applies that plan, checks managed native files, preserves a foreign skill, rejects the saved plan after a registry permission revision, and applies a fresh plan to remove a revoked reference. Its synthetic Codex App Server issues `skill_resolve` and receipt-free `skill_load_v1` calls. This proves the packed handler path, not native client activation or model use. Unit fixtures cover 500 catalogue roots at solver level, contiguous multi-page delivery, exact identity expectations, destination changes after preview, 105 historical publications and a permitted resource larger than 512 KiB.
+
+Same-name package-version replacement remains rejected at planning time pending a slot-level recoverable transaction. The packed workflow does not claim replacement acceptance, native client metadata rediscovery after the packed write, full task-summary acceptance, or protected-operation enforcement.

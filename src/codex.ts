@@ -8,7 +8,7 @@ import { dataHome, estimateTokens, recordSkillToolTrace, skillToolTraceDetails, 
 import { resolve } from 'node:path';
 import { activeAssistantRule, retrievalWorkflow } from './guidance.js';
 import { dynamicToolDefinitions, dynamicToolNames, validateToolArguments } from './tool_catalog.js';
-import { SkillSessions } from './skill_sessions.js';
+import { SkillSessions, type ReceiptDelivery } from './skill_sessions.js';
 import { RetrievalError, SkillRetrievalService } from './retrieval_service.js';
 import { projectStatus } from './project.js';
 import { PRODUCT_VERSION } from './product.js';
@@ -165,6 +165,7 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
     const tool = typeof params.tool === 'string' ? params.tool : 'unknown';
     let output = '';
     let success = false;
+    let delivery: ReceiptDelivery | undefined;
     const respond = (text: string, afterConsume?: () => void): unknown => {
       if (toolBudget) toolBudget.consume(text);
       afterConsume?.();
@@ -217,22 +218,25 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
         return respond(JSON.stringify(retrieval.resolveDependencies(Array.isArray(args.roots) ? args.roots as DependencyRoot[] : [], typeof args.continuationId === 'string' ? args.continuationId : undefined, typeof args.packageOffset === 'number' ? args.packageOffset : 0, typeof args.edgeOffset === 'number' ? args.edgeOffset : 0, available)));
       }
       const id = typeof args.id === 'string' ? args.id : '';
-      if (['skill_load', 'skill_load_v1', 'skill_read_resource'].includes(tool)) skillSessions.require(args.sessionId);
+      if (['skill_load', 'skill_load_v1', 'skill_read_resource'].includes(tool) && args.sessionId !== undefined) skillSessions.require(args.sessionId);
       if (tool === 'skill_load') {
         const value = retrieval.readInstructions(id, typeof args.logicalId === 'string' ? args.logicalId : undefined);
-        return respond(value.text, () => retrieval.recordDelivery(args.sessionId, args, value.delivery));
+        delivery = value.delivery;
+        return respond(value.text, () => { if (typeof args.sessionId === 'string') retrieval.recordDelivery(args.sessionId, args, value.delivery); });
       }
       if (tool === 'skill_load_v1') {
         const logicalId = typeof args.logicalId === 'string' ? args.logicalId : undefined;
         const available = Math.max(1, (toolBudget?.limitTokens ?? 6000) - (toolBudget?.usedTokens ?? 0));
         const value = retrieval.load(id, logicalId, typeof args.offset === 'number' ? args.offset : undefined, available);
-        return respond(value.text, () => retrieval.recordDelivery(args.sessionId, args, value.delivery));
+        delivery = value.delivery;
+        return respond(value.text, () => { if (typeof args.sessionId === 'string') retrieval.recordDelivery(args.sessionId, args, value.delivery); });
       }
       if (tool === 'skill_read_resource') {
         const path = typeof args.path === 'string' ? args.path : '';
         const available = Math.max(1, (toolBudget?.limitTokens ?? 6000) - (toolBudget?.usedTokens ?? 0));
         const value = retrieval.readResource(id, path, typeof args.logicalId === 'string' ? args.logicalId : undefined, typeof args.offset === 'number' ? args.offset : undefined, available);
-        return respond(value.text, () => retrieval.recordDelivery(args.sessionId, args, value.delivery));
+        delivery = value.delivery;
+        return respond(value.text, () => { if (typeof args.sessionId === 'string') retrieval.recordDelivery(args.sessionId, args, value.delivery); });
       }
       throw new Error(`Unsupported Skill-Manager dynamic tool: ${tool}`);
     } catch (error) {
@@ -246,7 +250,7 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
           ...(toolLimits.caseId ? { caseId: toolLimits.caseId } : {}),
           harness: 'codex',
           tool,
-          ...skillToolTraceDetails(tool, args, output),
+          ...skillToolTraceDetails(tool, args, delivery, output),
           budgetUsedTokens: toolBudget?.usedTokens ?? 0,
           budgetLimitTokens: toolBudget?.limitTokens ?? toolLimits.budget,
           success

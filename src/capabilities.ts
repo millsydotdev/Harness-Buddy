@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { dataHome, isExecutableResource, readRegistry, skillPermissions, writeRegistry } from './store.js';
 import { classifySkillFile, getSkill, trustedSkillResourcePaths } from './skills.js';
@@ -430,6 +430,9 @@ export function nativeSkillLinked(id: string, harness: NativeHarness, homeDir = 
   const target = nativeCapabilityTarget('skill', harness, homeDir);
   if (!skill || !target || !runtimeEligibility(registry, skill).eligible || !skillPermissions(skill, home, registry.trustPolicy ?? { version: 1, skills: {} }).instructionLoading) return false;
   try {
+    const manifest = readPublicationManifest(publicationManifestPath(id, harness, target, home), id, harness, target, resolve(homeDir)).value
+      ?? readPublicationManifest(legacyPublicationManifestPath(id, harness, target, home), id, harness, target, resolve(homeDir)).value;
+    if (!manifest || manifest.contentHash !== skill.sha256) return false;
     const trusted = getSkill(id, home);
     const verified = trusted.skill;
     const allowed = new Set(trustedSkillResourcePaths(trusted, home));
@@ -450,10 +453,7 @@ export function knownNativeSkillPublications(id: string, homeDir = process.env.H
       if (readPublicationManifest(manifestPath, id, harness, target, resolve(homeDir)).value) return true;
       const legacyPath = legacyPublicationManifestPath(id, harness, target, home);
       if (readPublicationManifest(legacyPath, id, harness, target, resolve(homeDir)).value) return true;
-      const trusted = getSkill(id, home);
-      const verified = trusted.skill;
-      const actual = packageFiles(join(target, verified.name), verified.packageFormatVersion);
-      return actual.sha256 === verified.sha256;
+      return false;
     } catch { return false; }
   });
 }
@@ -477,22 +477,32 @@ export function managedNativeSkillPublications(harness: NativeHarness, homeDir =
 export function unpublishNativeSkill(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome()): number {
   const target = nativeCapabilityTarget('skill', harness, homeDir);
   if (!target) throw new Error(`Skill publication is not implemented for ${harness}.`);
-  let restored = 0;
-  for (let count = 0; count < 100; count++) {
-    const canonicalPath = publicationManifestPath(id, harness, target, home);
-    const canonical = readPublicationManifest(canonicalPath, id, harness, target, resolve(homeDir)).value;
-    const legacy = (Object.keys(nativeRoots) as NativeHarness[]).map(owner => ({ owner, path: legacyPublicationManifestPath(id, owner, target, home) })).filter(item => item.path !== canonicalPath && existsSync(item.path));
-    if (legacy.length > 1 || canonical && legacy.length) throw new Error('Multiple managed publication records claim this native destination; inspect them before reconciliation.');
-    const publication = canonical ?? (legacy[0] && readPublicationManifest(legacy[0].path, id, legacy[0].owner, target, resolve(homeDir)).value);
-    if (!publication) return restored;
-    const backup = join(home, 'backups', `capability-wire-${publication.transaction}.json`);
-    if (!existsSync(backup) || lstatSync(backup).isSymbolicLink() || !statSync(backup).isFile() || statSync(backup).size > 512 * 1024) throw new Error('Managed publication rollback snapshot is unavailable or invalid.');
-    const snapshot = JSON.parse(readFileSync(backup, 'utf8')) as WiringSnapshot;
-    if (snapshot.id !== id || snapshot.kind !== 'skill' || resolve(snapshot.target) !== resolve(target) || resolve(snapshot.homeDir) !== resolve(homeDir)) throw new Error('Managed publication rollback snapshot does not match the exact skill and native destination.');
-    restoreWiring(publication.transaction, home, resolve(homeDir));
-    restored++;
+  const canonicalPath = publicationManifestPath(id, harness, target, home);
+  const canonical = readPublicationManifest(canonicalPath, id, harness, target, resolve(homeDir)).value;
+  const legacy = (Object.keys(nativeRoots) as NativeHarness[]).map(owner => ({ owner, path: legacyPublicationManifestPath(id, owner, target, home) })).filter(item => item.path !== canonicalPath && existsSync(item.path));
+  if (legacy.length > 1 || canonical && legacy.length) throw new Error('Multiple managed publication records claim this native destination; inspect them before reconciliation.');
+  const publicationPath = canonical ? canonicalPath : legacy[0]?.path;
+  const publication = canonical ?? (legacy[0] && readPublicationManifest(legacy[0].path, id, legacy[0].owner, target, resolve(homeDir)).value);
+  if (!publication || !publicationPath) return 0;
+  const skill = readRegistry(home).skills.find(item => item.id === id);
+  if (!skill) throw new Error('Managed native skill identity is unavailable; refusing to remove an unknown destination.');
+  const skillRoot = resolve(target, skill.name);
+  for (const file of publication.files) {
+    const destination = resolve(target, file.path);
+    if (!destination.startsWith(`${skillRoot}${sep}`)) throw new Error('Managed publication record contains a path outside its skill directory.');
+    assertNoSymlinkPath(target, destination);
+    if (existsSync(destination) && (lstatSync(destination).isSymbolicLink() || !statSync(destination).isFile() || createHash('sha256').update(readFileSync(destination)).digest('hex') !== file.sha256)) throw new Error(`Managed native file was modified; refusing to remove it: ${file.path}`);
   }
-  throw new Error(`Skill publication history exceeds the 100-transaction reconciliation limit: ${id}`);
+  let removed = 0;
+  for (const file of publication.files) {
+    const destination = resolve(target, file.path);
+    if (existsSync(destination)) { unlinkSync(destination); removed++; }
+    let parent = dirname(destination);
+    while (parent.startsWith(`${skillRoot}${sep}`)) { try { rmdirSync(parent); } catch { break; } parent = dirname(parent); }
+  }
+  unlinkSync(publicationPath);
+  try { rmdirSync(skillRoot); } catch {}
+  return removed;
 }
 
 export function restoreWiring(transaction: string, home = dataHome(), homeDir = process.env.HOME ?? process.cwd()): { transaction: string; restored: number } {

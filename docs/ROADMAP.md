@@ -2,7 +2,7 @@
 
 The canonical implementation ledger is the [Feature Matrix](FEATURE-MATRIX.md); current usability evidence is in [Phase 6UX.1.1](PHASE-6UX.1.1.md) and operational work is tracked in [Phase 6UX.2](PHASE-6UX.2.md), with broader product work in [Phase 6C.2B](PHASE-6C.2B.md). Earlier phase reports are historical.
 
-Phase 6N.1 establishes native-first guidance, project catalogue selection, dependency-closure publication, receipt-free managed reads, accurate transfer evidence, canonical publication ownership and guarded stale-publication reconciliation. Phase 6N.2 owns protected-operation enforcement and real native activation observability. Phase 6N.4 owns ranking changes and benchmark optimization.
+Phase 6N.1 establishes native-first guidance and initial catalogue publication. Phase 6N.2A separates catalogue solver limits, adds saved review plans, makes direct owned-file cleanup independent of transaction history, and records typed managed delivery ranges. Same-name replacement transactions, recovery across multiple filesystem destinations, task-level activity summaries and approved-policy enforcement remain open. Phase 6N.2 owns protected-operation enforcement and real native activation observability. Phase 6N.4 owns ranking changes and benchmark optimization.
 
 ## Product priorities
 

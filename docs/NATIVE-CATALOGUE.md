@@ -19,11 +19,13 @@ skill-manager catalogue select <logical-id> [content-id] --project . [--required
 skill-manager catalogue unselect <logical-id> --project .
 skill-manager catalogue plan codex --project .
 skill-manager catalogue publish codex --project . --dry-run
-skill-manager catalogue publish codex --project . --apply
+skill-manager catalogue plan codex --project . --save
+skill-manager catalogue publish codex --project . --plan <plan-id> --apply
 skill-manager catalogue reconcile codex --project . --dry-run
-skill-manager catalogue reconcile codex --project . --apply
 ```
 
-`plan` and `reconcile --dry-run` are read-only. `publish --apply` uses the existing per-package transaction and compensates earlier writes if a later package fails. Re-running publication updates an owned package after checking its recorded hashes. A foreign directory or conflicting package name is preserved and reported. `reconcile --apply` first publishes the resolved selection, then removes stale Skill-Manager publications by replaying their saved transactions. Every affected file and publication record must still match its recorded hash; modified or ambiguous state stops reconciliation. These operations are sequential rather than one filesystem-wide atomic swap. Merely importing or deselecting a package never removes native files.
+`plan` is read-only. `plan --save` persists a 15-minute review plan in the private data home. Apply checks the exact project catalogue, registry revision, physical project path, harness and destination-tree hash, then re-resolves the saved exact selection. A stale plan must be previewed again. The destination scan is bounded at 20,000 entries and 512 MiB. The dependency planner has a separate 500-root, 500-package, 20,000-candidate and 50,000-step limit; native catalogues do not consume the task's instruction-token budget.
+
+Plans report additions, unchanged packages, permission-driven updates, removals, same-logical-ID replacement candidates, foreign conflicts and unsupported targets. A same-name replacement is detected but currently rejected with an actionable conflict because publication ownership is not yet a single slot-level transaction. Publication of distinct names and direct stale cleanup remain sequential; there is no filesystem-wide atomic swap. Cleanup verifies only the current manager ownership record and exact file hashes, removes only those files, and leaves transaction snapshots as rollback evidence. It does not replay historical transactions. Modified managed files stop cleanup. Byte-equivalent external packages remain foreign and are not adopted. Merely importing or deselecting a package never removes native files.
 
 An owner can mark a package required in project selection. That metadata is not a universal enforcement claim. The policy contract defines a decision fixture for adapters that can observe prerequisites; full protected-operation enforcement is Phase 6N.2.

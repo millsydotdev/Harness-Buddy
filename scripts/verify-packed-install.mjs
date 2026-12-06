@@ -122,11 +122,16 @@ try {
   mkdirSync(join(library, 'portable-shared'), { recursive: true });
   writeFileSync(join(library, 'portable-shared', 'SKILL.md'), '---\nname: portable-shared\ndescription: A shared synthetic transitive dependency.\n---\n\nUse only in the packed test fixture.\n');
   writeFileSync(join(library, 'portable-conflict', 'SKILL.md'), '---\nname: portable-conflict\ndescription: A synthetic package with an impossible dependency range.\ndependencies:\n  - name: portable-dep1\n    range: ^2.0.0\n---\n\nUse only in the packed test fixture.\n');
+  for (let index = 1; index <= 25; index++) {
+    const name = `portable-root-${String(index).padStart(2, '0')}`;
+    mkdirSync(join(library, name), { recursive: true });
+    writeFileSync(join(library, name, 'SKILL.md'), `---\nname: ${name}\ndescription: An independent native catalogue root for packed acceptance.\n---\n\nUse only in the packed test fixture.\n`);
+  }
   timingStart = Date.now();
   const setupPreviewCall = spawnSync(process.execPath, [cli, 'setup', '--guided', '--library', library], { encoding: 'utf8', env: guidedEnv });
   assert.equal(setupPreviewCall.status, 0, setupPreviewCall.stderr);
   const setupPreview = JSON.parse(setupPreviewCall.stdout);
-  assert.equal(setupPreview.discovery.valid, 9);
+  assert.equal(setupPreview.discovery.valid, 34);
   assert.equal(existsSync(join(guidedHome, 'registry.json')), false, 'setup preview changed the data home');
   const setupApply = spawnSync(process.execPath, [cli, 'setup', '--guided', '--library', library, '--apply', '--plan-id', setupPreview.planId], { encoding: 'utf8', env: guidedEnv });
   assert.equal(setupApply.status, 0, setupApply.stderr);
@@ -134,7 +139,7 @@ try {
   const importedCall = spawnSync(process.execPath, [cli, 'packages', 'list', '--json'], { encoding: 'utf8', env: guidedEnv });
   assert.equal(importedCall.status, 0, importedCall.stderr);
   const importedPackages = JSON.parse(importedCall.stdout);
-  assert.equal(importedPackages.packages.length, 9);
+  assert.equal(importedPackages.packages.length, 34);
   timingStart = Date.now();
   const search = spawnSync(process.execPath, [cli, 'search', 'portable', '--json'], { encoding: 'utf8', env: guidedEnv });
   assert.equal(search.status, 0, search.stderr);
@@ -176,19 +181,34 @@ try {
   writeFileSync(join(nativeProject, '.agents', 'skills', 'unrelated-native', 'SKILL.md'), '---\nname: unrelated-native\ndescription: Keep this foreign native package.\n---\n\nUnmanaged fixture.\n');
   const nativeSelect = spawnSync(process.execPath, [cli, 'catalogue', 'select', rootPackage.logicalId, rootContentId, '--project', nativeProject, '--required', '--json'], { encoding: 'utf8', env: guidedEnv });
   assert.equal(nativeSelect.status, 0, nativeSelect.stderr);
-  const nativePlan = spawnSync(process.execPath, [cli, 'catalogue', 'plan', 'codex', '--project', nativeProject, '--json'], { encoding: 'utf8', env: guidedEnv });
+  for (const item of importedPackages.packages.filter(item => item.name !== 'portable-conflict' && item.logicalId !== rootPackage.logicalId)) {
+    const selected = spawnSync(process.execPath, [cli, 'catalogue', 'select', item.logicalId, contentIds.get(item.name), '--project', nativeProject, '--json'], { encoding: 'utf8', env: guidedEnv });
+    assert.equal(selected.status, 0, selected.stderr);
+  }
+  const nativePlan = spawnSync(process.execPath, [cli, 'catalogue', 'plan', 'codex', '--project', nativeProject, '--save', '--json'], { encoding: 'utf8', env: guidedEnv });
   assert.equal(nativePlan.status, 0, nativePlan.stderr);
-  assert.equal(JSON.parse(nativePlan.stdout).status, 'resolved');
-  assert.equal(JSON.parse(nativePlan.stdout).packages.length, 8);
-  const nativeApply = spawnSync(process.execPath, [cli, 'catalogue', 'publish', 'codex', '--project', nativeProject, '--apply', '--json'], { encoding: 'utf8', env: guidedEnv });
+  const savedNativePlan = JSON.parse(nativePlan.stdout);
+  assert.equal(savedNativePlan.plan.status, 'resolved');
+  assert.equal(savedNativePlan.plan.roots.length, 33);
+  assert.equal(savedNativePlan.plan.packages.length, 33);
+  const nativeApply = spawnSync(process.execPath, [cli, 'catalogue', 'publish', 'codex', '--project', nativeProject, '--plan', savedNativePlan.planId, '--apply', '--json'], { encoding: 'utf8', env: guidedEnv });
   assert.equal(nativeApply.status, 0, nativeApply.stderr);
   assert.match(readFileSync(join(nativeProject, '.agents/skills/portable-smoke/SKILL.md'), 'utf8'), /local install fixture/);
   assert.equal(readFileSync(join(nativeProject, '.agents/skills/portable-smoke/references/guide.md'), 'utf8'), 'Synthetic supporting resource.\n');
   assert.equal(existsSync(join(nativeProject, '.agents/skills/portable-smoke/scripts/check.sh')), false);
   assert.equal(existsSync(join(nativeProject, '.agents/skills/unrelated-native/SKILL.md')), true);
+  const stalePlanCall = spawnSync(process.execPath, [cli, 'catalogue', 'plan', 'codex', '--project', nativeProject, '--save', '--json'], { encoding: 'utf8', env: guidedEnv });
+  assert.equal(stalePlanCall.status, 0, stalePlanCall.stderr);
+  const staleNativePlan = JSON.parse(stalePlanCall.stdout);
   const revokeResources = spawnSync(process.execPath, [cli, 'policy', 'set', rootContentId, 'supportingResources', 'deny', '--json'], { encoding: 'utf8', env: guidedEnv });
   assert.equal(revokeResources.status, 0, revokeResources.stderr);
-  const nativeReconcile = spawnSync(process.execPath, [cli, 'catalogue', 'publish', 'codex', '--project', nativeProject, '--apply', '--json'], { encoding: 'utf8', env: guidedEnv });
+  const staleNativeApply = spawnSync(process.execPath, [cli, 'catalogue', 'publish', 'codex', '--project', nativeProject, '--plan', staleNativePlan.planId, '--apply', '--json'], { encoding: 'utf8', env: guidedEnv });
+  assert.equal(staleNativeApply.status, 1);
+  assert.match(staleNativeApply.stdout + staleNativeApply.stderr, /stale/);
+  const reconciledPlanCall = spawnSync(process.execPath, [cli, 'catalogue', 'plan', 'codex', '--project', nativeProject, '--save', '--json'], { encoding: 'utf8', env: guidedEnv });
+  assert.equal(reconciledPlanCall.status, 0, reconciledPlanCall.stderr);
+  const reconciledNativePlan = JSON.parse(reconciledPlanCall.stdout);
+  const nativeReconcile = spawnSync(process.execPath, [cli, 'catalogue', 'publish', 'codex', '--project', nativeProject, '--plan', reconciledNativePlan.planId, '--apply', '--json'], { encoding: 'utf8', env: guidedEnv });
   assert.equal(nativeReconcile.status, 0, `${nativeReconcile.stderr}\n${nativeReconcile.stdout}`);
   assert.equal(existsSync(join(nativeProject, '.agents/skills/portable-smoke/references/guide.md')), false);
   assert.equal(existsSync(join(nativeProject, '.agents/skills/unrelated-native/SKILL.md')), true);
@@ -199,6 +219,7 @@ try {
   const cliScopedResource = spawnSync(process.execPath, [cli, 'resource', rootContentId, 'references/guide.md', '--logical-id', rootPackage.logicalId, '--json'], { encoding: 'utf8', env: guidedEnv });
   assert.equal(cliScopedResource.status, 0, cliScopedResource.stderr);
 
+  const managedRetrievalWorkflow = { packedCliScopedReads: true, mcpExactRequirement: true, dependencyCount: resolved.packages.length, rootOnlyLeavesClosureIncomplete: true, allPagesVerified: true, jsonResourceRecordedAsBytes: true, executableResourceDenied: true, revocationRechecked: true, sessionClosed: true, nativeCatalogueRoots: 33, reviewedCataloguePlanApplied: true, staleCataloguePlanRejected: true, permissionRevocationReconciled: true };
   const mcp = spawn(process.execPath, [cli, 'mcp', 'serve'], { stdio: ['pipe', 'pipe', 'pipe'], env: guidedEnv });
   const outputLines = createInterface({ input: mcp.stdout });
   const lineIterator = outputLines[Symbol.asyncIterator]();
@@ -274,7 +295,6 @@ try {
     outputLines.close();
     if (mcp.exitCode === null) mcp.kill('SIGTERM');
   }
-  const managedRetrievalWorkflow = { packedCliScopedReads: true, mcpExactRequirement: true, dependencyCount: resolved.packages.length, rootOnlyLeavesClosureIncomplete: true, allPagesVerified: true, jsonResourceRecordedAsBytes: true, executableResourceDenied: true, revocationRechecked: true, sessionClosed: true };
   const alternativesHome = join(temp, 'alternatives-data');
   const alternativesEnv = { ...env, SKILL_MANAGER_HOME: alternativesHome };
   const alternativeIds = [];
@@ -311,15 +331,45 @@ try {
   assert.match(JSON.parse(exactAlternative.stdout).content, /alpha-specific guidance/);
   const fakeAppServer = join(temp, 'fake-codex-app-server');
   const expectedIdentities = JSON.stringify(sameNameCandidates.map(item => ({ logicalId: item.logicalId, contentId: item.contentId, namespace: item.namespace })).sort((a, b) => a.logicalId.localeCompare(b.logicalId)));
-  writeFileSync(fakeAppServer, `#!${process.execPath}\nconst expected = ${JSON.stringify(expectedIdentities)}; let buffer = ''; let turnStartId; const reply = value => process.stdout.write(JSON.stringify(value) + '\\n'); process.stdin.setEncoding('utf8').on('data', chunk => { buffer += chunk; for (let index; (index = buffer.indexOf('\\n')) >= 0;) { const line = buffer.slice(0, index); buffer = buffer.slice(index + 1); if (!line) continue; const request = JSON.parse(line); if (request.method === 'initialize') reply({ id: request.id, result: {} }); else if (request.method === 'thread/start') reply({ id: request.id, result: { thread: { id: 'fixture-thread' } } }); else if (request.method === 'turn/start') { turnStartId = request.id; reply({ id: 91, method: 'item/tool/call', params: { threadId: 'fixture-thread', tool: 'skill_resolve', arguments: { query: 'same name source identity guidance' } } }); } else if (request.method === 'thread/turns/list') reply({ id: request.id, result: { data: [{ id: 'fixture-turn', items: [{ type: 'dynamicToolCall', tool: 'skill_resolve' }, { type: 'agentMessage', text: 'fixture response' }] }] } }); else if (request.id === 91) { const value = JSON.parse(request.result.contentItems[0].text); const actual = JSON.stringify(value.candidates.filter(item => item.name === 'shared-skill').map(item => ({ logicalId: item.logicalId, contentId: item.contentId, namespace: item.namespace })).sort((a, b) => a.logicalId.localeCompare(b.logicalId))); if (!request.result.success || actual !== expected || value.skills.some(item => item.name === 'shared-skill')) { process.stderr.write('Codex dynamic handler returned a different identity shortlist.'); process.exitCode = 1; } reply({ id: turnStartId, result: {} }); reply({ method: 'turn/completed', params: { threadId: 'fixture-thread', turn: { id: 'fixture-turn', status: 'completed' } } }); } } });\n`, { mode: 0o755 });
+  writeFileSync(fakeAppServer, `#!${process.execPath}
+const expected = ${JSON.stringify(expectedIdentities)};
+let buffer = '', turnStartId;
+const reply = value => process.stdout.write(JSON.stringify(value) + '\\n');
+process.stdin.setEncoding('utf8').on('data', chunk => {
+  buffer += chunk;
+  for (let index; (index = buffer.indexOf('\\n')) >= 0;) {
+    const line = buffer.slice(0, index); buffer = buffer.slice(index + 1); if (!line) continue;
+    const request = JSON.parse(line);
+    if (request.method === 'initialize') reply({ id: request.id, result: {} });
+    else if (request.method === 'thread/start') reply({ id: request.id, result: { thread: { id: 'fixture-thread' } } });
+    else if (request.method === 'turn/start') {
+      turnStartId = request.id;
+      reply({ id: 91, method: 'item/tool/call', params: { threadId: 'fixture-thread', tool: 'skill_resolve', arguments: { query: 'same name source identity guidance' } } });
+    } else if (request.method === 'thread/turns/list') reply({ id: request.id, result: { data: [{ id: 'fixture-turn', items: [{ type: 'dynamicToolCall', tool: 'skill_resolve' }, { type: 'dynamicToolCall', tool: 'skill_load_v1' }, { type: 'agentMessage', text: 'fixture response' }] }] } });
+    else if (request.id === 91) {
+      const value = JSON.parse(request.result.contentItems[0].text);
+      const actual = JSON.stringify(value.candidates.filter(item => item.name === 'shared-skill').map(item => ({ logicalId: item.logicalId, contentId: item.contentId, namespace: item.namespace })).sort((a, b) => a.logicalId.localeCompare(b.logicalId)));
+      if (!request.result.success || actual !== expected || value.skills.some(item => item.name === 'shared-skill')) { process.stderr.write('Codex dynamic handler returned a different identity shortlist.'); process.exitCode = 1; }
+      const selected = value.candidates[0];
+      reply({ id: 92, method: 'item/tool/call', params: { threadId: 'fixture-thread', tool: 'skill_load_v1', arguments: { id: selected.contentId, logicalId: selected.logicalId } } });
+    } else if (request.id === 92) {
+      const result = JSON.parse(request.result.contentItems[0].text);
+      if (!request.result.success || typeof result.instructions !== 'string' || result.instructions.length === 0) { process.stderr.write('Receipt-free Codex dynamic read failed.'); process.exitCode = 1; }
+      reply({ id: turnStartId, result: {} });
+      reply({ method: 'turn/completed', params: { threadId: 'fixture-thread', turn: { id: 'fixture-turn', status: 'completed' } } });
+    }
+  }
+});
+`, { mode: 0o755 });
   chmodSync(fakeAppServer, 0o755);
   const codexDynamic = spawnSync(process.execPath, ['--input-type=module', '-e', `import { CodexAdapter } from ${JSON.stringify(join(prefix, 'node_modules/skill-manager/dist/codex.js'))}; const result = await new CodexAdapter().runWithDynamicTools('Find the same name source identity guidance.'); console.log(JSON.stringify({ response: result.response, toolCalls: result.toolCalls, successfulCalls: result.toolTrace.filter(item => item.success).length }));`], { encoding: 'utf8', env: { ...alternativesEnv, CODEX_CLI_PATH: fakeAppServer }, timeout: 30_000 });
   assert.equal(codexDynamic.status, 0, codexDynamic.stderr);
-  assert.deepEqual(JSON.parse(codexDynamic.stdout), { response: 'fixture response', toolCalls: ['skill_resolve'], successfulCalls: 1 });
+  assert.deepEqual(JSON.parse(codexDynamic.stdout), { response: 'fixture response', toolCalls: ['skill_resolve', 'skill_load_v1'], successfulCalls: 2 });
   managedRetrievalWorkflow.sameNameAlternatives = sameNameCandidates.length;
   managedRetrievalWorkflow.alternativesNotAutoLoaded = true;
   managedRetrievalWorkflow.exactScopedAlternativeSelected = true;
   managedRetrievalWorkflow.packedCodexDynamicHandler = true;
+  managedRetrievalWorkflow.receiptFreeCodexDynamicRead = true;
   const largeHome = join(temp, 'large-plan-data');
   const largeEnv = { ...env, SKILL_MANAGER_HOME: largeHome };
   const largeLibrary = join(temp, 'large-plan-library');
@@ -505,7 +555,7 @@ try {
   timings.projectConfigurationMs = Date.now() - timingStart;
   timingStart = Date.now();
   const status = spawnSync(process.execPath, [cli, 'status', '--json'], { encoding: 'utf8', env: guidedEnv });
-  assert.equal(JSON.parse(status.stdout).contentCount, 9);
+  assert.equal(JSON.parse(status.stdout).contentCount, 34);
   timings.diagnosticsMs = Date.now() - timingStart;
   const registryPath = join(env.SKILL_MANAGER_HOME, 'registry.json');
   const unsupported = '{"version":99,"skills":[]}\n';

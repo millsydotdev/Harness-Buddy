@@ -3,14 +3,14 @@ import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { afterEach, test } from 'node:test';
 import { parse as parseYaml } from 'yaml';
 import { approveSkill, applySourceUpdates, checkSourceUpdates, getSkill, importSkills, installSource, loadTrustedSkill, PACKAGE_LIMITS, parseGitSource, parseManifest, previewSource, quarantineSkill, readTrustedSkillResource, scanSkills, setPreferredPack, setPreferredSkill, setSkillPermission, skillDependencies, trustSkill, trustedSkill, trustedSkillDirectoryExposure } from './skills.js';
-import { estimateTokens, readRegistry, searchIndex, searchTrustedSkills, recentHookActivity, recentSkillToolTraces, recordSkillToolTrace, lastHookActivityForSession, rebuildIndex, registryRevision, skillPermissions, transactionDiagnostics, writeRegistry } from './store.js';
+import { estimateTokens, readRegistry, searchIndex, searchTrustedSkills, recentHookActivity, recentSkillToolTraces, recordSkillToolTrace, lastHookActivityForSession, rebuildIndex, registryRevision, skillPermissions, summarizeSkillActivity, transactionDiagnostics, writeRegistry } from './store.js';
 import { resolveSkills } from './resolver.js';
 import { approveReviewGroup, applyRuntimeTrustPlan, restoreRuntimeTrustPlan, reviewReport } from './review.js';
 import { codexConsolidationPlan, codexHome, codexPromptHookConnected, HOOK_CONTEXT_BUDGET, isSubstantialPrompt, resolvePromptContext, runPromptHook } from './harness.js';
@@ -18,7 +18,7 @@ import { connectCodex, connectCodexMcp, connectHarnessMcpAll, connectPromptHooks
 import { mergePortablePackages, porcelainPaths, pushDestinationsMatch, registerPortablePackage, restorePortablePackage, restorePortablePackages, unpublishedCommitCount } from './remote.js';
 import { agentWorkflowInstruction, codexSandboxOptions, codexTextPage, DynamicToolBudget, permittedResourcePaths } from './codex.js';
 import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, capabilitySupport, discoverPlugins, importCapability, inspectCapability, nativeCapabilityTarget, nativeSkillLinked, knownNativeSkillPublications, pluginStatus, restoreWiring, setPluginEnabled, trustCapability, unpublishNativeSkill, wireCapability } from './capabilities.js';
-import { applyNativeCatalogue, evaluateRequiredSkillPolicy, planNativeCatalogue, reconcileNativeCatalogue, writeNativeCatalogue } from './native_catalogue.js';
+import { applyNativeCatalogue, applySavedNativeCataloguePlan, evaluateRequiredSkillPolicy, planNativeCatalogue, reconcileNativeCatalogue, saveNativeCataloguePlan, writeNativeCatalogue } from './native_catalogue.js';
 import { evaluateResolver, evaluateSkillUse, runSkillUseEvaluation } from './evaluation.js';
 import { routeSkillTask, searchSkillBatch } from './routing.js';
 import { SkillSessions } from './skill_sessions.js';
@@ -1896,23 +1896,31 @@ test('skill load exposes a versioned contract and only permitted resource paths'
 test('harness-neutral skill-use evaluation excludes discovery recommendations from loaded skills', () => {
   const home = join(temp(), 'skill-use-trace-home');
   const runId = '123e4567-e89b-12d3-a456-426614174000';
-  recordSkillToolTrace({ runId, caseId: 'claude-review-01', harness: 'claude', tool: 'skill_load_v1', skillIds: ['code-review--1111111111111111'], budgetUsedTokens: 150, budgetLimitTokens: 6000, success: true, event: 'instructions-completely-delivered' }, home);
-  recordSkillToolTrace({ runId, caseId: 'claude-review-01', harness: 'claude', tool: 'skill_read_resource', skillIds: ['code-review--1111111111111111'], resourcePath: 'references/checklist.md', budgetUsedTokens: 330, budgetLimitTokens: 6000, success: true, event: 'resource-completely-delivered' }, home);
+  recordSkillToolTrace({ runId, caseId: 'claude-review-01', harness: 'claude', tool: 'skill_load_v1', skillIds: ['code-review--1111111111111111'], delivery: { kind: 'package', skillId: 'code-review--1111111111111111', logicalId: 'pkg--11111111111111111111111111111111', sha256: '1'.repeat(64), totalCharacters: 100, offset: 0, deliveredCharacters: 100 }, budgetUsedTokens: 150, budgetLimitTokens: 6000, success: true, event: 'instructions-completely-delivered' }, home);
+  recordSkillToolTrace({ runId, caseId: 'claude-review-01', harness: 'claude', tool: 'skill_read_resource', skillIds: ['code-review--1111111111111111'], resourcePath: 'references/checklist.md', delivery: { kind: 'resource', skillId: 'code-review--1111111111111111', logicalId: 'pkg--11111111111111111111111111111111', path: 'references/checklist.md', sha256: '2'.repeat(64), totalCharacters: 50, offset: 0, deliveredCharacters: 50 }, budgetUsedTokens: 330, budgetLimitTokens: 6000, success: true, event: 'resource-completely-delivered' }, home);
   recordSkillToolTrace({ runId: '223e4567-e89b-12d3-a456-426614174000', caseId: 'claude-no-skill-01', harness: 'claude', tool: 'skill_resolve', skillIds: [], budgetUsedTokens: 45, budgetLimitTokens: 6000, success: true }, home);
-  recordSkillToolTrace({ runId: '323e4567-e89b-12d3-a456-426614174000', caseId: 'codex-review-01', harness: 'codex', tool: 'skill_inject', skillIds: ['code-review--1111111111111111'], budgetUsedTokens: 220, budgetLimitTokens: 6000, success: true }, home);
-  recordSkillToolTrace({ runId: '423e4567-e89b-12d3-a456-426614174000', caseId: 'codex-partial-01', harness: 'codex', tool: 'skill_load_v1', skillIds: ['code-review--1111111111111111'], budgetUsedTokens: 220, budgetLimitTokens: 6000, success: true, event: 'instructions-partially-delivered' }, home);
+  recordSkillToolTrace({ runId: '323e4567-e89b-12d3-a456-426614174000', caseId: 'codex-review-01', harness: 'codex', tool: 'skill_load', skillIds: ['code-review--2222222222222222'], delivery: { kind: 'instructions', skillId: 'code-review--2222222222222222', logicalId: 'pkg--11111111111111111111111111111111', sha256: '5'.repeat(64), totalCharacters: 40, offset: 0, deliveredCharacters: 40 }, budgetUsedTokens: 220, budgetLimitTokens: 6000, success: true }, home);
+  recordSkillToolTrace({ runId: '423e4567-e89b-12d3-a456-426614174000', caseId: 'codex-partial-01', harness: 'codex', tool: 'skill_load_v1', skillIds: ['code-review--1111111111111111'], delivery: { kind: 'package', skillId: 'code-review--1111111111111111', logicalId: 'pkg--11111111111111111111111111111111', sha256: '3'.repeat(64), totalCharacters: 100, offset: 50, deliveredCharacters: 50 }, budgetUsedTokens: 220, budgetLimitTokens: 6000, success: true, event: 'instructions-partially-delivered' }, home);
+  const pagedRun = '523e4567-e89b-12d3-a456-426614174000';
+  for (const [offset, deliveredCharacters] of [[0, 50], [50, 50]]) recordSkillToolTrace({ runId: pagedRun, caseId: 'codex-paged-01', harness: 'codex', tool: 'skill_load_v1', skillIds: ['code-review--1111111111111111'], delivery: { kind: 'package', skillId: 'code-review--1111111111111111', logicalId: 'pkg--11111111111111111111111111111111', sha256: '4'.repeat(64), totalCharacters: 100, offset: offset!, deliveredCharacters: deliveredCharacters! }, budgetUsedTokens: 220, budgetLimitTokens: 6000, success: true, event: 'instructions-completely-delivered' }, home);
   const traces = recentSkillToolTraces(20, home);
-  assert.equal(traces.length, 5);
+  assert.equal(traces.length, 7);
   assert.ok(traces.every(trace => !('task' in trace) && !('query' in trace) && !('content' in trace)));
+  const summaries = summarizeSkillActivity(traces);
+  const summary = summaries.find(item => item.caseId === 'claude-review-01')!;
+  assert.deepEqual(summary.completeInstructions, [{ skillId: 'code-review--1111111111111111', logicalId: 'pkg--11111111111111111111111111111111' }]);
+  assert.equal(summary.completeResources[0]?.path, 'references/checklist.md');
+  assert.equal('runId' in summary, false);
   const result = evaluateSkillUse([
-    { caseId: 'claude-review-01', task: 'Review code for defects.', expectedSkills: ['code-review'], expectedResources: [{ skill: 'code-review', path: 'references/checklist.md' }], outcome: 'pass' },
+    { caseId: 'claude-review-01', task: 'Review code for defects.', expectedSkills: ['code-review'], expectedPackages: [{ logicalId: 'pkg--11111111111111111111111111111111', contentId: 'code-review--1111111111111111' }], expectedResources: [{ skill: 'code-review', path: 'references/checklist.md' }], outcome: 'pass' },
     { caseId: 'claude-no-skill-01', task: 'Tell me a joke.', expectedSkills: [], outcome: 'fail' },
-    { caseId: 'codex-review-01', task: 'Review code for defects.', expectedSkills: ['code-review'] },
-    { caseId: 'codex-partial-01', task: 'Review code for defects.', expectedSkills: ['code-review'] }
+    { caseId: 'codex-review-01', task: 'Review code for defects.', expectedSkills: ['code-review'], expectedPackages: [{ logicalId: 'pkg--11111111111111111111111111111111', contentId: 'code-review--1111111111111111' }] },
+    { caseId: 'codex-partial-01', task: 'Review code for defects.', expectedSkills: ['code-review'] },
+    { caseId: 'codex-paged-01', task: 'Review code for defects.', expectedSkills: ['code-review'] }
   ], traces);
-  assert.equal(result.passed, 2);
+  assert.equal(result.passed, 3);
   assert.deepEqual(result.outcomes, { evaluated: 2, passed: 1, passRate: 0.5 });
-  assert.deepEqual(result.cases.map(item => item.status), ['pass', 'pass', 'skill-mismatch', 'skill-mismatch']);
+  assert.deepEqual(result.cases.map(item => item.status), ['pass', 'pass', 'skill-mismatch', 'skill-mismatch', 'pass']);
   assert.deepEqual(result.cases[0]?.budget, { usedTokens: 330, limitTokens: 6000 });
 });
 
@@ -1946,7 +1954,7 @@ test('eval-use CLI reads a shared case file and trace export', () => {
   const casesPath = join(root, 'cases.json');
   const tracesPath = join(root, 'traces.json');
   writeFileSync(casesPath, JSON.stringify([{ caseId: 'gemini-case-01', task: 'Review code.', expectedSkills: ['code-review'] }]));
-  writeFileSync(tracesPath, JSON.stringify([{ id: '323e4567-e89b-12d3-a456-426614174000', runId: '423e4567-e89b-12d3-a456-426614174000', caseId: 'gemini-case-01', occurredAt: new Date().toISOString(), harness: 'gemini', tool: 'skill_load', skillIds: ['code-review--1111111111111111'], budgetUsedTokens: 90, budgetLimitTokens: 6000, success: true, activityVersion: 2, event: 'instructions-completely-delivered' }]));
+  writeFileSync(tracesPath, JSON.stringify([{ id: '323e4567-e89b-12d3-a456-426614174000', runId: '423e4567-e89b-12d3-a456-426614174000', caseId: 'gemini-case-01', occurredAt: new Date().toISOString(), harness: 'gemini', tool: 'skill_load', skillIds: ['code-review--1111111111111111'], delivery: { kind: 'instructions', skillId: 'code-review--1111111111111111', sha256: '6'.repeat(64), totalCharacters: 20, offset: 0, deliveredCharacters: 20 }, budgetUsedTokens: 90, budgetLimitTokens: 6000, success: true, activityVersion: 2, event: 'instructions-completely-delivered' }]));
   const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'eval-use', casesPath, tracesPath, '--json'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: join(root, 'library') } });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(JSON.parse(result.stdout).passed, 1);
@@ -2569,7 +2577,8 @@ test('project native catalogue resolves selected versions and dependency closure
   const plan = planNativeCatalogue(catalogue, 'codex', project, library);
   assert.equal(plan.status, 'resolved');
   assert.equal(plan.packages.length, 2);
-  const applied = applyNativeCatalogue(catalogue, 'codex', project, library);
+  const reviewed = saveNativeCataloguePlan(catalogue, 'codex', project, library);
+  const applied = applySavedNativeCataloguePlan(reviewed.planId, 'codex', project, library);
   assert.equal(applied.packages.length, 2);
   assert.equal(readFileSync(join(project, '.agents/skills/catalogue-parent/SKILL.md'), 'utf8').includes('Complete parent instructions.'), true);
   assert.equal(readFileSync(join(project, '.agents/skills/catalogue-parent/references/guide.md'), 'utf8'), 'allowed reference');
@@ -2584,7 +2593,7 @@ test('project native catalogue resolves selected versions and dependency closure
   assert.equal(existsSync(join(project, '.agents/skills/catalogue-dependency')), false);
 });
 
-test('native reconciliation rejects mismatched rollback evidence and catalogue symlink targets', () => {
+test('native cleanup uses current ownership records and catalogue writes reject symlink targets', () => {
   const root = temp();
   createSkill(root, 'guarded-native', 'guarded-native', 'Guarded reconciliation fixture.');
   const library = join(temp(), 'library');
@@ -2599,8 +2608,8 @@ test('native reconciliation rejects mismatched rollback evidence and catalogue s
   const snapshot = JSON.parse(readFileSync(backupPath, 'utf8')) as { id: string };
   snapshot.id = 'different--0000000000000000';
   writeFileSync(backupPath, JSON.stringify(snapshot));
-  assert.throws(() => unpublishNativeSkill(skill.id, 'codex', project, library), /does not match the exact skill and native destination/);
-  assert.equal(existsSync(join(project, '.agents/skills/guarded-native/SKILL.md')), true);
+  assert.equal(unpublishNativeSkill(skill.id, 'codex', project, library), 1);
+  assert.equal(existsSync(join(project, '.agents/skills/guarded-native/SKILL.md')), false);
 
   const linkedProject = temp();
   const outside = temp();
@@ -2609,10 +2618,90 @@ test('native reconciliation rejects mismatched rollback evidence and catalogue s
   assert.equal(existsSync(join(outside, 'native-catalogue.json')), false);
 });
 
+test('managed native cleanup is independent of publication history length and oversized file snapshots', () => {
+  const root = temp();
+  createSkill(root, 'long-native-history', 'long-native-history', 'Repeated managed publication fixture.');
+  createSkill(root, 'large-native-resource', 'large-native-resource', 'Large resource cleanup fixture.', { 'references/large.md': 'x'.repeat(700_000) });
+  const library = join(temp(), 'history-cleanup-library');
+  const skills = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), library).skills;
+  skills.forEach(skill => trustSkill(skill.id, library));
+  const homeDir = temp();
+  const smallSkill = skills.find(skill => skill.name === 'long-native-history')!;
+  for (let index = 0; index < 105; index++) wireCapability(smallSkill.id, 'codex', homeDir, library);
+  assert.equal(unpublishNativeSkill(smallSkill.id, 'codex', homeDir, library), 1);
+  assert.equal(existsSync(join(homeDir, '.agents/skills/long-native-history')), false);
+
+  const largeSkill = skills.find(skill => skill.name === 'large-native-resource')!;
+  setSkillPermission(largeSkill.id, 'supportingResources', true, library);
+  wireCapability(largeSkill.id, 'codex', homeDir, library);
+  assert.equal(unpublishNativeSkill(largeSkill.id, 'codex', homeDir, library), 2);
+  assert.equal(existsSync(join(homeDir, '.agents/skills/large-native-resource')), false);
+});
+
+test('saved native publication plans reject changed catalogue and destination state', () => {
+  const root = temp();
+  createSkill(root, 'stale-plan-skill', 'stale-plan-skill', 'A stale plan fixture.');
+  const library = join(temp(), 'stale-plan-library');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), library).skills[0]!;
+  trustSkill(skill.id, library);
+  const project = temp();
+  const catalogue = { version: 1 as const, packages: [{ logicalId: readRegistry(library).packageVersions[0]!.logicalId, required: false }] };
+  writeNativeCatalogue(project, catalogue);
+  const reviewed = saveNativeCataloguePlan(catalogue, 'codex', project, library);
+  mkdirSync(join(project, '.agents/skills'), { recursive: true });
+  writeFileSync(join(project, '.agents/skills/foreign.txt'), 'leave me alone');
+  assert.throws(() => applySavedNativeCataloguePlan(reviewed.planId, 'codex', project, library), /stale/);
+  assert.equal(readFileSync(join(project, '.agents/skills/foreign.txt'), 'utf8'), 'leave me alone');
+});
+
+test('native catalogue identifies a same-name version replacement and refuses the unsafe plan', () => {
+  const root = temp();
+  const packagePath = createSkill(root, 'native-version-slot', 'native-version-slot', 'Native version one.');
+  const library = join(temp(), 'native-version-slot-library');
+  const source = { sourceType: 'git' as const, canonicalSource: 'https://github.com/example/native-version-slot', repository: 'https://github.com/example/native-version-slot', subdirectory: 'skills/native-version-slot', branchOrTag: 'main', sourceRevision: 'a'.repeat(40), contentHash: '', acquiredAt: '2026-12-06T00:00:00.000Z', verification: 'git-revision' as const };
+  const v1 = importSkills(scanSkills(root, [{ path: root, harness: 'fixture', provenance: { ...source, declaredVersion: '1.0.0' } }]), library).skills[0]!;
+  trustSkill(v1.id, library);
+  const project = temp();
+  const logicalId = readRegistry(library).packageVersions[0]!.logicalId;
+  const first = { version: 1 as const, packages: [{ logicalId, contentId: v1.id, required: false }] };
+  writeNativeCatalogue(project, first);
+  const firstPlan = saveNativeCataloguePlan(first, 'codex', project, library);
+  applySavedNativeCataloguePlan(firstPlan.planId, 'codex', project, library);
+  writeFileSync(join(packagePath, 'SKILL.md'), '---\nname: native-version-slot\ndescription: Native version two.\n---\n\nNative version two.\n');
+  const v2 = importSkills(scanSkills(root, [{ path: root, harness: 'fixture', provenance: { ...source, declaredVersion: '2.0.0', sourceRevision: 'b'.repeat(40) } }]), library).skills[0]!;
+  trustSkill(v2.id, library);
+  const second = { version: 1 as const, packages: [{ logicalId, contentId: v2.id, required: false }] };
+  writeNativeCatalogue(project, second);
+  const plan = planNativeCatalogue(second, 'codex', project, library);
+  assert.equal(plan.replacements.length, 1);
+  assert.equal(plan.replacements[0]?.previousContentId, v1.id);
+  assert.throws(() => saveNativeCataloguePlan(second, 'codex', project, library), /conflicting/);
+  assert.equal(readFileSync(join(project, '.agents/skills/native-version-slot/SKILL.md'), 'utf8').includes('Native version one.'), true);
+});
+
+test('byte-equivalent external native skills remain foreign and are not adopted', () => {
+  const root = temp();
+  createSkill(root, 'external-native', 'external-native', 'A byte-equivalent external skill.');
+  const library = join(temp(), 'external-native-library');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), library).skills[0]!;
+  trustSkill(skill.id, library);
+  const project = temp();
+  const nativeSkill = join(project, '.agents/skills/external-native');
+  mkdirSync(dirname(nativeSkill), { recursive: true });
+  cpSync(trustedSkill(skill.id, library).path, nativeSkill, { recursive: true });
+  assert.equal(nativeSkillLinked(skill.id, 'codex', project, library), false);
+  const catalogue = { version: 1 as const, packages: [{ logicalId: readRegistry(library).packageVersions[0]!.logicalId, contentId: skill.id, required: false }] };
+  writeNativeCatalogue(project, catalogue);
+  const plan = planNativeCatalogue(catalogue, 'codex', project, library);
+  assert.equal(plan.publicationConflicts.some(item => item.reason.includes('without a matching manager ownership record')), true);
+  assert.throws(() => saveNativeCataloguePlan(catalogue, 'codex', project, library), /conflicting/);
+  assert.equal(existsSync(join(nativeSkill, 'SKILL.md')), true);
+});
+
 test('required skill policy is exact, explicit, advisory by default, and leaves skill loading available', () => {
   const required = ['required-skill--0123456789abcdef'];
   assert.deepEqual(evaluateRequiredSkillPolicy({ mode: 'guided', requiredContentIds: required, observedContentIds: [], protectedOperation: true, enforcementSupported: false }), { state: 'missing', decision: 'advisory', missing: required });
-  assert.equal(evaluateRequiredSkillPolicy({ mode: 'strict', requiredContentIds: required, observedContentIds: [], protectedOperation: true, enforcementSupported: true }).decision, 'block');
+  assert.equal(evaluateRequiredSkillPolicy({ mode: 'strict', requiredContentIds: required, observedContentIds: [], protectedOperation: true, enforcementSupported: true }).decision, 'advisory');
   assert.equal(evaluateRequiredSkillPolicy({ mode: 'strict', requiredContentIds: required, protectedOperation: true, enforcementSupported: true }).state, 'unknown');
   assert.equal(evaluateRequiredSkillPolicy({ mode: 'strict', requiredContentIds: required, observedContentIds: [], protectedOperation: true, skillLoadingOperation: true, enforcementSupported: true }).decision, 'continue');
   assert.equal(evaluateRequiredSkillPolicy({ mode: 'strict', requiredContentIds: [], observedContentIds: [], protectedOperation: true, enforcementSupported: true }).decision, 'continue');
