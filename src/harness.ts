@@ -689,9 +689,8 @@ export function codexConsolidationPlan(skills: NativeSkill[], cwd = process.cwd(
     let verified = false;
     if (record) try { const central = getSkill(record.id, home); verified = packageMatches(pkgPath, central.skill.files, central.skill.sha256); } catch { verified = false; }
     const trusted = record ? runtimeEligibility(registry, record).eligible : false;
-    const mayDisable = skill.name !== 'skill-manager' && skill.enabled && ['user-managed', 'shared-agent-skill'].includes(category) && verified && trusted;
-    const reason = skill.name === 'skill-manager' ? 'The Skill-Manager gateway is always kept.' : category === 'plugin-owned' ? 'Plugin-owned skills are left intact.' : category === 'project-local' ? 'Project-local skills are left intact.' : !record ? 'No matching central package is registered.' : !verified ? 'Native package content does not exactly match the integrity-verified central package.' : !trusted ? 'Matching central package is not runtime-trusted.' : mayDisable ? 'Native package matches the trusted, integrity-verified central package.' : 'System skill is left intact.';
-    return { name: skill.name, path: skill.path, category, enabled: skill.enabled, action: mayDisable ? 'disable' : 'keep', reason };
+    const reason = skill.name === 'skill-manager' ? 'The Skill-Manager gateway is always kept.' : category === 'plugin-owned' ? 'Plugin-owned skills are left intact.' : category === 'project-local' ? 'Project-local skills are left intact.' : !record ? 'No matching central package is registered.' : !verified ? 'Native package content does not exactly match the integrity-verified central package.' : !trusted ? 'Matching central package is not runtime-trusted.' : 'Native skill is preserved; central registration does not authorize disabling this route.';
+    return { name: skill.name, path: skill.path, category, enabled: skill.enabled, action: 'keep', reason };
   });
 }
 

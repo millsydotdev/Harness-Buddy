@@ -147,8 +147,8 @@ export function evaluateSkillUse(casesValue: unknown, tracesValue: unknown, answ
     const resources = new Map<string, {skill: string;id:string;path:string}>();
     for (const trace of relevant) for (const id of trace.skillIds) {
       const name = id.split('--')[0] ?? id;
-      if (trace.tool === 'skill_load' || trace.tool === 'skill_load_v1' || trace.tool === 'skill_inject') loaded.set(id, name);
-      if (trace.tool === 'skill_read_resource' && trace.resourcePath) resources.set(`${id}\0${trace.resourcePath}`, { skill: name, id, path: trace.resourcePath });
+      if (trace.event === 'instructions-completely-delivered') loaded.set(id, name);
+      if (trace.event === 'resource-completely-delivered' && trace.resourcePath) resources.set(`${id}\0${trace.resourcePath}`, { skill: name, id, path: trace.resourcePath });
     }
     const expected = new Set(input.expectedSkills);
     const observedSkills = [...loaded].map(([id, name]) => ({ name, id }));

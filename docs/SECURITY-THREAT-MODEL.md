@@ -4,6 +4,10 @@ Phase 6D.1 adds a read-only compatibility probe that reads only bounded registry
 
 This threat model was reconciled against the committed Phase 6A.1 implementation on 4 December 2026. It records code-level controls and known gaps, not a security certification or a managed external code scan.
 
+## Native publication boundary
+
+Native copies are independent files in harness discovery roots. Publication verifies trust and each resource permission at copy time, refuses foreign or modified files, and excludes executable resources unless separately permitted. Revoking a permission or package cannot erase a previously delivered external copy. Reconciliation must report this limit and must never silently delete native files. The manager does not execute imported package files.
+
 ## Scope and trust boundaries
 
 Skill-Manager is local-first package infrastructure. The primary assets are the private package library, registry and trust policy, project/harness configuration, credentials used for source access, and the integrity of data returned to consuming harnesses.

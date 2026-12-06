@@ -4,6 +4,10 @@ Installation and usability evidence is tracked in [Phase 6UX.1.1](PHASE-6UX.1.1.
 
 This is the granular capability ledger reconciled through Phase 6C.2B.2. “Implemented” means source and fixture evidence exist; it does not claim universal platform or live-harness verification. “Partial” means a working path exists with a material gap. “Experimental” is present but has limited compatibility or lifecycle guarantees. “Missing” means no supported implementation was found. Current upstream lifecycle evidence is in [Phase 6C.2B.2](PHASE-6C.2B.2.md); earlier phase reports are historical.
 
+## Phase 6N.1 update
+
+Project-scoped native catalogue selection, dependency-closure preview/publication, receipt-free authorized MCP reads, native-first guidance, preservation of existing Codex skills, and versioned activity evidence are implemented. See [Phase 6N.1](PHASE-6N.1.md) for local evidence and open acceptance gates. These fixtures do not certify a current live harness.
+
 Priority: P0 protects trust/data integrity; P1 is required for a dependable product contract; P2 improves lifecycle, scale, or ergonomics. Acceptance criteria are proposed completion checks, not claims that work has started.
 
 | ID | Feature | Status | Implementation and test evidence | Gap and dependencies | Priority; acceptance criteria |
@@ -79,7 +83,7 @@ Priority: P0 protects trust/data integrity; P1 is required for a dependable prod
 | ECO-01 | npm clean install and package contents | Implemented | `package.json`, `package-lock.json`, `src/package.test.ts`; Phase 6A.1 checks | Reproducibility across OS/Node versions not established. | P1; clean install, build, pack, isolated install, and CLI smoke pass on support matrix. |
 | ECO-02 | Optional harness dependencies | Implemented; matrix pending | `src/codex.ts` lazily imports SDK only for explicit task execution; SDK is a development dependency only; executable-only App Server adapter remains available | No live compatibility guarantee for every Codex CLI/SDK release. | P1; core/MCP install and use without Codex-specific SDK, while explicitly requested SDK tasks fail actionably if absent. |
 | DIST-01 | Independent core distribution | Implemented; hosted certification pending | `src/core.ts`, no SDK production or peer dependency, lazy Codex imports, `scripts/verify-packed-install.mjs`, CI matrix | Cross-platform support is certified only when every required matrix job passes. | P0; packed core installs without SDK and serves runtime/admin MCP on declared matrix. |
-| ECO-03 | Cross-platform support and CI | Partial | `.github/workflows/ci.yml` tests Linux/Node 22 only | Windows/macOS and supported-version policy absent. | P1; declared OS/Node matrix passes install, tests, pack, and CLI fixtures. |
+| ECO-03 | Cross-platform support and CI | Partial; hosted result pending | `.github/workflows/ci.yml` defines Linux and macOS on Node 24 and 26; branch pushes and pull requests duplicate the six-job matrix | No Windows runner; hosted current-head matrix result remains unverified. | P1; declared OS/Node matrix passes install, tests, pack, and CLI fixtures. |
 | ECO-04 | Integration examples and docs | Partial | `examples/openai-agents-sdk/skill_manager_mcp_check.py`, docs | One tool-discovery example; adapter coverage and version policy limited. | P2; examples stay non-autonomous and are validated against packaged release. |
 | ECO-05 | Contribution, release, license, disclosure | Partial | Repository guidance and CI exist | License, security disclosure, release provenance/workflow need confirmation. | P1; documented contributor, licensing, disclosure, and reproducible release processes. |
 | MEM-01 | Scoped local memory | Implemented | `src/memory.ts`; `src/memory.test.ts` | Memory can become unrelated to core package management; retain optional status. | P2; user/project scope is explicit and proposals require local approval. |

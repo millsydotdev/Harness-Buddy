@@ -17,7 +17,8 @@ import { codexConsolidationPlan, codexHome, codexPromptHookConnected, HOOK_CONTE
 import { connectCodex, connectCodexMcp, connectHarnessMcpAll, connectPromptHooksAll, connectUserGateways, disconnectCodex, disconnectCodexMcp, codexGatewayConnected, harnessStatus, recordHarnessVerification, runtimeLaunchDescriptor } from './harness.js';
 import { mergePortablePackages, porcelainPaths, pushDestinationsMatch, registerPortablePackage, restorePortablePackage, restorePortablePackages, unpublishedCommitCount } from './remote.js';
 import { agentWorkflowInstruction, codexSandboxOptions, codexTextPage, DynamicToolBudget, permittedResourcePaths } from './codex.js';
-import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, capabilitySupport, discoverPlugins, importCapability, inspectCapability, nativeCapabilityTarget, nativeSkillLinked, knownNativeSkillPublications, pluginStatus, restoreWiring, setPluginEnabled, trustCapability, wireCapability } from './capabilities.js';
+import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, capabilitySupport, discoverPlugins, importCapability, inspectCapability, nativeCapabilityTarget, nativeSkillLinked, knownNativeSkillPublications, pluginStatus, restoreWiring, setPluginEnabled, trustCapability, unpublishNativeSkill, wireCapability } from './capabilities.js';
+import { applyNativeCatalogue, evaluateRequiredSkillPolicy, planNativeCatalogue, reconcileNativeCatalogue, writeNativeCatalogue } from './native_catalogue.js';
 import { evaluateResolver, evaluateSkillUse, runSkillUseEvaluation } from './evaluation.js';
 import { routeSkillTask, searchSkillBatch } from './routing.js';
 import { SkillSessions } from './skill_sessions.js';
@@ -999,10 +1000,13 @@ test('MCP stdio tools use runtime trust and keep supporting-resource access sepa
   assert.ok(listedTools.some(tool => tool.name === 'skill_read_resource'));
   assert.ok(listedTools.some(tool => tool.name === 'skill_load'));
   assert.ok(listedTools.some(tool => tool.name === 'skill_load_v1'));
-  for (const name of ['skill_load', 'skill_load_v1', 'skill_read_resource']) assert.ok(listedTools.find(tool => tool.name === name)?.inputSchema?.required?.includes('sessionId'));
+  assert.deepEqual(listedTools.find(tool => tool.name === 'skill_load')?.inputSchema?.required, ['id']);
+  assert.deepEqual(listedTools.find(tool => tool.name === 'skill_load_v1')?.inputSchema?.required, ['id']);
+  assert.deepEqual(listedTools.find(tool => tool.name === 'skill_read_resource')?.inputSchema?.required, ['id', 'path']);
   assert.deepEqual(['memory_search', 'memory_propose'].map(name => listedTools.some(tool => tool.name === name)), [true, true]);
   const legacyInstructions = firstReplies.find(reply => reply.id === 1)?.result?.instructions ?? '';
-  assert.match(legacyInstructions, /skill_resolve first.*skill_search.*skill_load/);
+  assert.match(legacyInstructions, /native discovery and activation tools first/);
+  assert.match(legacyInstructions, /skill_resolve.*skill_search.*skill_load_v1/);
   assert.match(legacyInstructions, /applying the complete instructions from each selected skill/);
   assert.match(legacyInstructions, /delegation and agent dispatch are disabled/);
   assert.match(legacyInstructions, /memory_search.*approved user or project memories/);
@@ -1058,27 +1062,29 @@ test('MCP stdio tools use runtime trust and keep supporting-resource access sepa
   assert.equal(JSON.parse(modernLoad?.content?.[0]?.text ?? '{}').id, skill.id);
 });
 
-test('MCP blocks every skill read until a receipt session exists', () => {
+test('MCP loads trusted instructions and permitted references without a receipt', () => {
   const root = temp();
-  createSkill(root, 'receipt-required', 'receipt-required', 'Reads must be tracked.');
+  createSkill(root, 'receipt-optional', 'receipt-optional', 'Reads do not need a receipt.', { 'references/guide.md': 'A permitted reference.' });
   const home = join(temp(), 'receipt-required-home');
   const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
   trustSkill(skill.id, home);
+  setSkillPermission(skill.id, 'supportingResources', true, home);
   const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], {
     encoding: 'utf8', input: [
       { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
       { jsonrpc: '2.0', method: 'notifications/initialized' },
       { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'skill_load', arguments: { id: skill.id } } },
       { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'skill_load_v1', arguments: { id: skill.id } } },
-      { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'skill_read_resource', arguments: { id: skill.id, path: 'references/missing.md' } } }
+      { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'skill_read_resource', arguments: { id: skill.id, path: 'references/guide.md' } } }
     ].map(message => JSON.stringify(message)).join('\n') + '\n', env: { ...process.env, SKILL_MANAGER_HOME: home }
   });
   assert.equal(result.status, 0, result.stderr);
   const replies = result.stdout.trim().split('\n').map(line => JSON.parse(line) as { id: number; result?: { isError?: boolean; content?: { text: string }[] } });
-  for (const id of [2, 3, 4]) {
-    assert.equal(replies.find(reply => reply.id === id)?.result?.isError, true);
-    assert.match(replies.find(reply => reply.id === id)?.result?.content?.[0]?.text ?? '', /receipt session/);
-  }
+  assert.equal(replies.find(reply => reply.id === 2)?.result?.isError, false);
+  assert.match(replies.find(reply => reply.id === 2)?.result?.content?.[0]?.text ?? '', /Reads do not need a receipt/);
+  assert.equal(JSON.parse(replies.find(reply => reply.id === 3)?.result?.content?.[0]?.text ?? '{}').id, skill.id);
+  assert.equal(replies.find(reply => reply.id === 4)?.result?.isError, false);
+  assert.equal(replies.find(reply => reply.id === 4)?.result?.content?.[0]?.text, 'A permitted reference.');
 });
 
 test('MCP tool traces persist a case label and metadata without task or tool output text', () => {
@@ -1298,29 +1304,30 @@ test('retrieval guidance mentions only tools in its supplied capability subset',
   const empty = retrievalWorkflow([]);
   assert.doesNotMatch(empty, /skill_resolve|skill_search|skill_load|sessionId/);
   const managed = retrievalWorkflow(runtimeToolNames);
-  for (const phrase of ['logicalId', 'contentId', 'skill_session_require', 'complete=true', 'requirementsComplete', 'allReadsComplete']) assert.match(managed, new RegExp(phrase));
-  assert.match(managed, /complete single response/);
+  assert.match(managed, /Native-first skill workflow/);
+  assert.match(managed, /does not require a Skill-Manager receipt/);
+  assert.match(managed, /Follow explicit paging through complete=true/);
+  assert.match(managed, /optional transfer diagnostics/);
 });
 
-test('bundled Skill-Manager skill uses exact receipts and the narrow CLI resource fallback', () => {
+test('bundled Skill-Manager skill and SDK example use native-first retrieval with optional receipts', () => {
   const instructions = readFileSync('skills/skill-manager/SKILL.md', 'utf8');
   for (const name of ['skill_session_start', 'skill_session_require', 'skill_session_status', 'skill_load_v1', 'skill_read_resource']) assert.match(instructions, new RegExp(name));
   assert.match(instructions, /skill-manager resource/);
   assert.match(instructions, /dependencies resolve/);
-  assert.match(instructions, /A complete single response needs no continuation/);
-  assert.match(instructions, /requirementsComplete/);
+  assert.match(instructions, /Native discovery and activation need no Skill-Manager receipt/);
+  assert.match(instructions, /Receipts are optional transfer diagnostics/);
   assert.match(instructions, /--logical-id/);
-  assert.match(instructions, /never execute imported scripts/);
+  assert.match(instructions, /never execute imported scripts/i);
   const sdkExample = readFileSync('examples/openai-agents-sdk/skill_manager_agent.py', 'utf8');
-  assert.match(sdkExample, /requirementsComplete/);
-  assert.match(sdkExample, /A complete single response needs no continuation/);
+  assert.match(sdkExample, /Receipts are optional transfer/);
 });
 
 test('runtime and Codex dynamic profiles are subsets of the shared schema catalogue', () => {
   const names = new Set(tools.map(tool => tool.name));
   assert.equal(names.size, tools.length);
   for (const name of runtimeToolNames) assert.ok(names.has(name));
-  assert.deepEqual(dynamicToolDefinitions.map(tool => tool.name), dynamicToolNames);
+  assert.deepEqual(dynamicToolDefinitions.map(tool => tool.name).sort(), [...dynamicToolNames].sort());
   assert.ok(dynamicToolDefinitions.every(tool => tool.inputSchema.type === 'object'));
 });
 
@@ -1351,14 +1358,13 @@ test('MCP reports exact runtime and administrative tool availability and matchin
   const replies = result.stdout.trim().split('\n').map(line => JSON.parse(line) as { id?: number; result?: { tools?: { name: string }[]; instructions?: string; content?: { text?: string }[] } });
   const runtimeTools = replies.find(item => item.id === 2)?.result?.tools ?? [];
   const report = JSON.parse(replies.find(item => item.id === 3)?.result?.content?.[0]?.text ?? '{}') as { toolAvailability: { name: string; available: boolean; requiredMode: string }[] };
-  assert.equal(runtimeTools.length, 14);
+  assert.equal(runtimeTools.length, 15);
   assert.equal(report.toolAvailability.length, 25);
-  assert.equal(report.toolAvailability.filter(item => item.available).length, 14);
-  assert.equal(report.toolAvailability.filter(item => !item.available).length, 11);
+  assert.equal(report.toolAvailability.filter(item => item.available).length, 15);
+  assert.equal(report.toolAvailability.filter(item => !item.available).length, 10);
   assert.ok(!report.toolAvailability.filter(item => !item.available).some(item => runtimeTools.some(tool => tool.name === item.name)));
   const instructions = replies.find(item => item.id === 1)?.result?.instructions ?? '';
-  assert.match(instructions, /skill_session_start/);
-  assert.match(instructions, /sessionId/);
+  assert.match(instructions, /optional transfer diagnostics/);
   assert.doesNotMatch(instructions, /memory_search|project_register|source_install/);
 });
 
@@ -1887,24 +1893,26 @@ test('skill load exposes a versioned contract and only permitted resource paths'
   assert.deepEqual(resolveSkills('instructions for contract testing', { home }).skills.find(item => item.id === skill.id)?.resourcePaths, []);
 });
 
-test('harness-neutral skill-use evaluation checks loads, resource reads, and abstention from local traces', () => {
+test('harness-neutral skill-use evaluation excludes discovery recommendations from loaded skills', () => {
   const home = join(temp(), 'skill-use-trace-home');
   const runId = '123e4567-e89b-12d3-a456-426614174000';
-  recordSkillToolTrace({ runId, caseId: 'claude-review-01', harness: 'claude', tool: 'skill_load_v1', skillIds: ['code-review--1111111111111111'], budgetUsedTokens: 150, budgetLimitTokens: 6000, success: true }, home);
-  recordSkillToolTrace({ runId, caseId: 'claude-review-01', harness: 'claude', tool: 'skill_read_resource', skillIds: ['code-review--1111111111111111'], resourcePath: 'references/checklist.md', budgetUsedTokens: 330, budgetLimitTokens: 6000, success: true }, home);
+  recordSkillToolTrace({ runId, caseId: 'claude-review-01', harness: 'claude', tool: 'skill_load_v1', skillIds: ['code-review--1111111111111111'], budgetUsedTokens: 150, budgetLimitTokens: 6000, success: true, event: 'instructions-completely-delivered' }, home);
+  recordSkillToolTrace({ runId, caseId: 'claude-review-01', harness: 'claude', tool: 'skill_read_resource', skillIds: ['code-review--1111111111111111'], resourcePath: 'references/checklist.md', budgetUsedTokens: 330, budgetLimitTokens: 6000, success: true, event: 'resource-completely-delivered' }, home);
   recordSkillToolTrace({ runId: '223e4567-e89b-12d3-a456-426614174000', caseId: 'claude-no-skill-01', harness: 'claude', tool: 'skill_resolve', skillIds: [], budgetUsedTokens: 45, budgetLimitTokens: 6000, success: true }, home);
   recordSkillToolTrace({ runId: '323e4567-e89b-12d3-a456-426614174000', caseId: 'codex-review-01', harness: 'codex', tool: 'skill_inject', skillIds: ['code-review--1111111111111111'], budgetUsedTokens: 220, budgetLimitTokens: 6000, success: true }, home);
+  recordSkillToolTrace({ runId: '423e4567-e89b-12d3-a456-426614174000', caseId: 'codex-partial-01', harness: 'codex', tool: 'skill_load_v1', skillIds: ['code-review--1111111111111111'], budgetUsedTokens: 220, budgetLimitTokens: 6000, success: true, event: 'instructions-partially-delivered' }, home);
   const traces = recentSkillToolTraces(20, home);
-  assert.equal(traces.length, 4);
+  assert.equal(traces.length, 5);
   assert.ok(traces.every(trace => !('task' in trace) && !('query' in trace) && !('content' in trace)));
   const result = evaluateSkillUse([
     { caseId: 'claude-review-01', task: 'Review code for defects.', expectedSkills: ['code-review'], expectedResources: [{ skill: 'code-review', path: 'references/checklist.md' }], outcome: 'pass' },
     { caseId: 'claude-no-skill-01', task: 'Tell me a joke.', expectedSkills: [], outcome: 'fail' },
-    { caseId: 'codex-review-01', task: 'Review code for defects.', expectedSkills: ['code-review'] }
+    { caseId: 'codex-review-01', task: 'Review code for defects.', expectedSkills: ['code-review'] },
+    { caseId: 'codex-partial-01', task: 'Review code for defects.', expectedSkills: ['code-review'] }
   ], traces);
-  assert.equal(result.passed, 3);
+  assert.equal(result.passed, 2);
   assert.deepEqual(result.outcomes, { evaluated: 2, passed: 1, passRate: 0.5 });
-  assert.deepEqual(result.cases.map(item => item.status), ['pass', 'pass', 'pass']);
+  assert.deepEqual(result.cases.map(item => item.status), ['pass', 'pass', 'skill-mismatch', 'skill-mismatch']);
   assert.deepEqual(result.cases[0]?.budget, { usedTokens: 330, limitTokens: 6000 });
 });
 
@@ -1938,7 +1946,7 @@ test('eval-use CLI reads a shared case file and trace export', () => {
   const casesPath = join(root, 'cases.json');
   const tracesPath = join(root, 'traces.json');
   writeFileSync(casesPath, JSON.stringify([{ caseId: 'gemini-case-01', task: 'Review code.', expectedSkills: ['code-review'] }]));
-  writeFileSync(tracesPath, JSON.stringify([{ id: '323e4567-e89b-12d3-a456-426614174000', runId: '423e4567-e89b-12d3-a456-426614174000', caseId: 'gemini-case-01', occurredAt: new Date().toISOString(), harness: 'gemini', tool: 'skill_load', skillIds: ['code-review--1111111111111111'], budgetUsedTokens: 90, budgetLimitTokens: 6000, success: true }]));
+  writeFileSync(tracesPath, JSON.stringify([{ id: '323e4567-e89b-12d3-a456-426614174000', runId: '423e4567-e89b-12d3-a456-426614174000', caseId: 'gemini-case-01', occurredAt: new Date().toISOString(), harness: 'gemini', tool: 'skill_load', skillIds: ['code-review--1111111111111111'], budgetUsedTokens: 90, budgetLimitTokens: 6000, success: true, activityVersion: 2, event: 'instructions-completely-delivered' }]));
   const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'eval-use', casesPath, tracesPath, '--json'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: join(root, 'library') } });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(JSON.parse(result.stdout).passed, 1);
@@ -2525,6 +2533,91 @@ test('trusted skills wire and restore across every native skill harness', () => 
   }
 });
 
+test('shared native roots use one destination-owned publication record across harness labels', () => {
+  const root = temp();
+  createSkill(root, 'shared-root-skill', 'shared-root-skill', 'A skill for harnesses sharing .agents/skills.');
+  const library = join(temp(), 'shared-root-library');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), library).skills[0]!;
+  trustSkill(skill.id, library);
+  const harnessHome = temp();
+  const codex = wireCapability(skill.id, 'codex', harnessHome, library);
+  const gemini = wireCapability(skill.id, 'gemini', harnessHome, library);
+  assert.equal(codex.target, gemini.target);
+  assert.deepEqual(knownNativeSkillPublications(skill.id, harnessHome, library), ['codex', 'gemini', 'goose']);
+  assert.equal(nativeSkillLinked(skill.id, 'goose', harnessHome, library), true);
+  restoreWiring(gemini.transaction, library, harnessHome);
+  assert.equal(nativeSkillLinked(skill.id, 'codex', harnessHome, library), true);
+  restoreWiring(codex.transaction, library, harnessHome);
+  assert.equal(existsSync(join(codex.target, skill.name)), false);
+});
+
+test('project native catalogue resolves selected versions and dependency closure without a receipt', () => {
+  const root = temp();
+  const parent = createSkill(root, 'catalogue-parent', 'catalogue-parent', 'A selected native skill.', { 'references/guide.md': 'allowed reference', 'scripts/run.sh': '#!/bin/sh\nexit 0\n' });
+  writeFileSync(join(parent, 'SKILL.md'), '---\nname: catalogue-parent\ndescription: A selected native skill.\ndependencies:\n  - catalogue-dependency\n---\n\nComplete parent instructions.');
+  chmodSync(join(parent, 'scripts/run.sh'), 0o755);
+  createSkill(root, 'catalogue-dependency', 'catalogue-dependency', 'A required dependency.');
+  const library = join(temp(), 'library');
+  const imported = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), library).skills;
+  imported.forEach(skill => trustSkill(skill.id, library));
+  setSkillPermission(imported.find(skill => skill.name === 'catalogue-parent')!.id, 'supportingResources', true, library);
+  const project = temp();
+  const registry = readRegistry(library);
+  const logicalId = registry.packageVersions.find(item => item.name === 'catalogue-parent')!.logicalId;
+  const catalogue = { version: 1 as const, packages: [{ logicalId, required: true }] };
+  writeNativeCatalogue(project, catalogue);
+  const plan = planNativeCatalogue(catalogue, 'codex', project, library);
+  assert.equal(plan.status, 'resolved');
+  assert.equal(plan.packages.length, 2);
+  const applied = applyNativeCatalogue(catalogue, 'codex', project, library);
+  assert.equal(applied.packages.length, 2);
+  assert.equal(readFileSync(join(project, '.agents/skills/catalogue-parent/SKILL.md'), 'utf8').includes('Complete parent instructions.'), true);
+  assert.equal(readFileSync(join(project, '.agents/skills/catalogue-parent/references/guide.md'), 'utf8'), 'allowed reference');
+  assert.equal(existsSync(join(project, '.agents/skills/catalogue-parent/scripts/run.sh')), false);
+  assert.equal(existsSync(join(project, '.agents/skills/catalogue-dependency/SKILL.md')), true);
+  const emptyCatalogue = { version: 1 as const, packages: [] };
+  assert.deepEqual(reconcileNativeCatalogue(emptyCatalogue, 'codex', project, library).stalePublications, imported.map(skill => skill.id).sort());
+  const reconciled = reconcileNativeCatalogue(emptyCatalogue, 'codex', project, library, true);
+  assert.ok('unpublished' in reconciled);
+  assert.equal(reconciled.unpublished.length, 2);
+  assert.equal(existsSync(join(project, '.agents/skills/catalogue-parent')), false);
+  assert.equal(existsSync(join(project, '.agents/skills/catalogue-dependency')), false);
+});
+
+test('native reconciliation rejects mismatched rollback evidence and catalogue symlink targets', () => {
+  const root = temp();
+  createSkill(root, 'guarded-native', 'guarded-native', 'Guarded reconciliation fixture.');
+  const library = join(temp(), 'library');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), library).skills[0]!;
+  trustSkill(skill.id, library);
+  const project = temp();
+  const catalogue = { version: 1 as const, packages: [{ logicalId: readRegistry(library).packageVersions[0]!.logicalId, required: false }] };
+  applyNativeCatalogue(catalogue, 'codex', project, library);
+  const manifestPath = join(library, 'backups', readdirSync(join(library, 'backups')).find(name => name.startsWith('native-skill-'))!);
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { transaction: string };
+  const backupPath = join(library, 'backups', `capability-wire-${manifest.transaction}.json`);
+  const snapshot = JSON.parse(readFileSync(backupPath, 'utf8')) as { id: string };
+  snapshot.id = 'different--0000000000000000';
+  writeFileSync(backupPath, JSON.stringify(snapshot));
+  assert.throws(() => unpublishNativeSkill(skill.id, 'codex', project, library), /does not match the exact skill and native destination/);
+  assert.equal(existsSync(join(project, '.agents/skills/guarded-native/SKILL.md')), true);
+
+  const linkedProject = temp();
+  const outside = temp();
+  symlinkSync(outside, join(linkedProject, '.skill-manager'));
+  assert.throws(() => writeNativeCatalogue(linkedProject, { version: 1, packages: [] }), /symlinked .skill-manager path/);
+  assert.equal(existsSync(join(outside, 'native-catalogue.json')), false);
+});
+
+test('required skill policy is exact, explicit, advisory by default, and leaves skill loading available', () => {
+  const required = ['required-skill--0123456789abcdef'];
+  assert.deepEqual(evaluateRequiredSkillPolicy({ mode: 'guided', requiredContentIds: required, observedContentIds: [], protectedOperation: true, enforcementSupported: false }), { state: 'missing', decision: 'advisory', missing: required });
+  assert.equal(evaluateRequiredSkillPolicy({ mode: 'strict', requiredContentIds: required, observedContentIds: [], protectedOperation: true, enforcementSupported: true }).decision, 'block');
+  assert.equal(evaluateRequiredSkillPolicy({ mode: 'strict', requiredContentIds: required, protectedOperation: true, enforcementSupported: true }).state, 'unknown');
+  assert.equal(evaluateRequiredSkillPolicy({ mode: 'strict', requiredContentIds: required, observedContentIds: [], protectedOperation: true, skillLoadingOperation: true, enforcementSupported: true }).decision, 'continue');
+  assert.equal(evaluateRequiredSkillPolicy({ mode: 'strict', requiredContentIds: [], observedContentIds: [], protectedOperation: true, enforcementSupported: true }).decision, 'continue');
+});
+
 test('native skill publication omits resources without current supporting-resource approval', () => {
   const root = temp();
   createSkill(root, 'scoped-skill', 'scoped-skill', 'A skill with a supporting guide.', { 'references/guide.md': 'Private supporting material.' });
@@ -2561,7 +2654,7 @@ test('native skill republishing removes revoked managed resources and preserves 
   const revoked = wireCapability(skill.id, 'codex', harnessHome, library);
   assert.equal(existsSync(guide), false);
   assert.equal(nativeSkillLinked(skill.id, 'codex', harnessHome, library), true);
-  assert.deepEqual(knownNativeSkillPublications(skill.id, harnessHome, library), ['codex']);
+  assert.deepEqual(knownNativeSkillPublications(skill.id, harnessHome, library), ['codex', 'gemini', 'goose']);
 
   setSkillPermission(skill.id, 'supportingResources', true, library);
   const restored = wireCapability(skill.id, 'codex', harnessHome, library);
@@ -2844,7 +2937,7 @@ test('static review orders higher-risk groups first', () => {
   assert.deepEqual(risks.slice(0, 3), ['high', 'medium', 'low']);
 });
 
-test('Codex consolidation proposes only verified user copies and preserves plugin and project skills', () => {
+test('Codex consolidation preserves native skills and plugin and project routes', () => {
   const root = temp();
   const source = createSkill(root, 'managed-copy', 'managed-copy', 'Managed package.');
   const home = join(temp(), 'data');
@@ -2858,7 +2951,8 @@ test('Codex consolidation proposes only verified user copies and preserves plugi
   assert.equal(codexConsolidationPlan(native, '/project', home)[0]?.reason, 'Matching central package is not runtime-trusted.');
   trustSkill(imported.id, home);
   let plan = codexConsolidationPlan(native, '/project', home);
-  assert.equal(plan[0]?.action, 'disable');
+  assert.equal(plan[0]?.action, 'keep');
+  assert.match(plan[0]?.reason ?? '', /preserved/);
   assert.equal(plan[1]?.reason, 'The Skill-Manager gateway is always kept.');
   assert.equal(plan[2]?.action, 'keep');
   assert.equal(plan[3]?.action, 'keep');
@@ -2926,9 +3020,8 @@ test('gateway installation is idempotent and disconnect removes only its managed
   assert.equal(codexGatewayConnected(path), true);
   assert.equal(codexPromptHookConnected(hooksPath), true);
   assert.equal((readFileSync(path, 'utf8').match(/skill-manager:begin/g) ?? []).length, 1);
-  assert.match(readFileSync(path, 'utf8'), /Discover candidates with skill_resolve first\. Its lexical ranking is a shortlist/);
-  assert.match(readFileSync(path, 'utf8'), /skill_session_start/);
-  assert.match(readFileSync(path, 'utf8'), /sessionId/);
+  assert.match(readFileSync(path, 'utf8'), /native discovery and activation tools first/);
+  assert.match(readFileSync(path, 'utf8'), /optional transfer diagnostics/);
   assert.doesNotMatch(readFileSync(path, 'utf8'), /memory_search/);
   assert.equal(JSON.parse(readFileSync(hooksPath, 'utf8')).hooks.UserPromptSubmit.length, 2);
   assert.ok(JSON.parse(readFileSync(hooksPath, 'utf8')).hooks.UserPromptSubmit[0].hooks.some((hook: { command: string }) => hook.command === 'personal-prompt-hook'));
@@ -3050,9 +3143,8 @@ test('harness connect --all links the trusted gateway everywhere and is idempote
   assert.equal(firstResult.nativeLinks.links.length, 9);
   assert.equal(firstResult.nativeLinks.links.filter(link => link.state === 'linked').length, 7);
   assert.equal(firstResult.nativeLinks.links.filter(link => link.state === 'already-linked').length, 2);
-  assert.match(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8'), /Discover candidates with skill_resolve first\. Its lexical ranking is a shortlist/);
-  assert.match(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8'), /skill_session_start/);
-  assert.match(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8'), /skill_session_status/);
+  assert.match(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8'), /native discovery and activation tools first/);
+  assert.match(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8'), /optional transfer diagnostics/);
   assert.doesNotMatch(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8'), /memory_search/);
   const second = run(); assert.equal(second.status, 0, second.stderr);
   const secondResult = JSON.parse(second.stdout) as {nativeLinks:{links:{state:string}[]}};
@@ -3384,7 +3476,7 @@ test('runtime plan rollback refuses to overwrite a later quarantine or backup re
   assert.equal(trustedSkill(candidate!.id, home).skill.trustHash, candidate!.sha256);
 });
 
-test('hook CLI fails open when registry data is corrupt', () => {
+test('hook CLI surfaces an actionable warning when registry data is incompatible or corrupt', () => {
   const home = join(temp(), 'broken-home');
   mkdirSync(home, { recursive: true });
   writeFileSync(join(home, 'registry.json'), '{not-json');
@@ -3393,10 +3485,10 @@ test('hook CLI fails open when registry data is corrupt', () => {
     env: { ...process.env, SKILL_MANAGER_HOME: home }
   });
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(result.stdout, '');
+  assert.match(JSON.parse(result.stdout).systemMessage, /local discovery failed.*native skills remain available/i);
 });
 
-test('hook CLI fails open when its search index is missing or corrupt', () => {
+test('hook CLI surfaces missing or corrupt search index failures', () => {
   for (const state of ['missing', 'corrupt']) {
     const home = join(temp(), state);
     mkdirSync(home, { recursive: true });
@@ -3406,7 +3498,7 @@ test('hook CLI fails open when its search index is missing or corrupt', () => {
       env: { ...process.env, SKILL_MANAGER_HOME: home }
     });
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout, '');
+    assert.match(JSON.parse(result.stdout).systemMessage, /local discovery failed.*native skills remain available/i);
   }
 });
 
@@ -3619,7 +3711,7 @@ test('connectUserGateways and connectHarnessMcpAll wire Antigravity, Gemini, Cla
     const geminiMd = readFileSync(join(userHome, '.gemini/GEMINI.md'), 'utf8');
     assert.ok(geminiMd.startsWith('# Existing global rules\n'));
     assert.match(geminiMd, /MANDATORY:/);
-    assert.match(geminiMd, /skill_resolve first/);
+    assert.match(geminiMd, /native discovery and activation tools first/);
     const gwSecond = connectUserGateways(userHome);
     assert.ok(gwSecond.every(g => g.action === 'unchanged'));
 

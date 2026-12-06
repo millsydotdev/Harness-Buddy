@@ -151,10 +151,15 @@ export function capabilitySupport(kind: CapabilityKind, harness: NativeHarness):
   return 'unsupported';
 }
 
-type WiringSnapshot = { version: 1; id: string; kind: CapabilityKind; harness: NativeHarness; homeDir: string; target: string; createdAt: string; operation?: 'plugin-state'; publicationManifest?: { path: string; previous?: string; previousSha256?: string; afterSha256: string }; files: { path: string; existed: boolean; content?: string; mode?: number; afterSha256: string; afterExists?: boolean }[] };
-type ManagedSkillPublication = { version: 1; id: string; contentHash: string; harness: NativeHarness; homeDir: string; target: string; transaction: string; permissions: { supportingResources: boolean; executableResources: boolean }; files: { path: string; sha256: string }[] };
+type WiringSnapshot = { version: 1; id: string; kind: CapabilityKind; harness: NativeHarness; homeDir: string; target: string; createdAt: string; operation?: 'plugin-state'; publicationManifest?: { path: string; previous?: string; previousSha256?: string; afterSha256: string; legacyPath?: string; legacyPrevious?: string; legacyPreviousSha256?: string }; files: { path: string; existed: boolean; content?: string; mode?: number; afterSha256: string; afterExists?: boolean }[] };
+type ManagedSkillPublication = { version: 1; id: string; contentHash: string; harness: NativeHarness; homeDir: string; target: string; transaction: string; permissions: { supportingResources: boolean; executableResources: boolean }; files: { path: string; sha256: string }[] } | { version: 2; id: string; contentHash: string; homeDir: string; target: string; transaction: string; permissions: { supportingResources: boolean; executableResources: boolean }; files: { path: string; sha256: string }[] };
 
-function publicationManifestPath(id: string, harness: NativeHarness, target: string, home: string): string {
+function publicationManifestPath(id: string, _harness: NativeHarness, target: string, home: string): string {
+  const key = createHash('sha256').update(`${id}\0${resolve(target)}`).digest('hex');
+  return join(home, 'backups', `native-skill-${key}.json`);
+}
+
+function legacyPublicationManifestPath(id: string, harness: NativeHarness, target: string, home: string): string {
   const key = createHash('sha256').update(`${id}\0${harness}\0${resolve(target)}`).digest('hex');
   return join(home, 'backups', `native-skill-${key}.json`);
 }
@@ -165,7 +170,7 @@ function readPublicationManifest(path: string, id: string, harness: NativeHarnes
   const raw = readFileSync(path, 'utf8');
   const value = JSON.parse(raw) as ManagedSkillPublication;
   const safeFiles = Array.isArray(value.files) && value.files.length <= 256 && value.files.every(file => file && typeof file.path === 'string' && file.path.length <= 1024 && !file.path.includes('\\') && file.path.split('/').every(part => !!part && part !== '.' && part !== '..') && /^[a-f0-9]{64}$/.test(file.sha256));
-  if (value.version !== 1 || value.id !== id || value.harness !== harness || resolve(value.homeDir) !== resolve(homeDir) || resolve(value.target) !== resolve(target) || !/^[a-f0-9]{64}$/.test(value.contentHash) || !safeFiles || !value.permissions || typeof value.permissions.supportingResources !== 'boolean' || typeof value.permissions.executableResources !== 'boolean') throw new Error('Managed native publication record does not match the requested skill and target.');
+  if (![1, 2].includes(value.version) || value.id !== id || value.version === 1 && value.harness !== harness || !/^[0-9a-f-]{36}$/.test(value.transaction) || resolve(value.homeDir) !== resolve(homeDir) || resolve(value.target) !== resolve(target) || !/^[a-f0-9]{64}$/.test(value.contentHash) || !safeFiles || !value.permissions || typeof value.permissions.supportingResources !== 'boolean' || typeof value.permissions.executableResources !== 'boolean') throw new Error('Managed native publication record does not match the requested skill and target.');
   return { value, raw };
 }
 
@@ -338,12 +343,20 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
   let publicationPath: string | undefined;
   let previousManifest: string | undefined;
   let publicationAfterHash: string | undefined;
+  let priorPublication: ManagedSkillPublication | undefined;
   if (capability.kind === 'skill') {
     const skill = capability as typeof capability & { packageFormatVersion?: 1 | 2 };
     const permissions = skillPermissionsAtPublish ?? skillPermissions(skill as never, home);
     publicationPath = publicationManifestPath(id, harness, target, home);
-    const previous = readPublicationManifest(publicationPath, id, harness, target, resolve(homeDir));
-    previousManifest = previous.raw;
+    const canonicalPrevious = readPublicationManifest(publicationPath, id, harness, target, resolve(homeDir));
+    const legacyRecords = (Object.keys(nativeRoots) as NativeHarness[]).map(owner => ({ owner, path: legacyPublicationManifestPath(id, owner, target, home) })).filter(item => item.path !== publicationPath && existsSync(item.path));
+    if (legacyRecords.length > 1) throw new Error('Multiple legacy per-harness publication records share this native destination; inspect them before republishing.');
+    const legacy = legacyRecords[0];
+    const legacyPrevious = legacy ? readPublicationManifest(legacy.path, id, legacy.owner, target, resolve(homeDir)) : {};
+    if (canonicalPrevious.value && legacyPrevious.value) throw new Error('Canonical and legacy publication records both claim this native destination; inspect them before republishing.');
+    const previous = canonicalPrevious.value ? canonicalPrevious : legacyPrevious;
+    priorPublication = previous.value;
+    previousManifest = canonicalPrevious.raw;
     if (previous.value && previous.value.contentHash !== capability.sha256) throw new Error('Managed publication content identity changed; inspect the previous copy before republishing.');
     const oldFiles = new Map((previous.value?.files ?? []).map(file => [file.path, file.sha256]));
     const desired = new Map(payloads.map(payload => [payload.path, createHash('sha256').update(payload.content).digest('hex')]));
@@ -371,10 +384,10 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
       if (existsSync(destination)) snapshot.files.push({ path, existed: true, content: readFileSync(destination).toString('base64'), mode: statSync(destination).mode & 0o777, afterSha256: oldHash, afterExists: false });
       else snapshot.files.push({ path, existed: false, afterSha256: oldHash, afterExists: false });
     }
-    publication = { version: 1, id, contentHash: capability.sha256, harness, homeDir: resolve(homeDir), target, transaction, permissions: { supportingResources: permissions.supportingResources, executableResources: permissions.executableResources }, files: [...desired].map(([path, sha256]) => ({ path, sha256 })) };
+    publication = { version: 2, id, contentHash: capability.sha256, homeDir: resolve(homeDir), target, transaction, permissions: { supportingResources: permissions.supportingResources, executableResources: permissions.executableResources }, files: [...desired].map(([path, sha256]) => ({ path, sha256 })) };
     const raw = `${JSON.stringify(publication, null, 2)}\n`;
     publicationAfterHash = createHash('sha256').update(raw).digest('hex');
-    snapshot.publicationManifest = { path: publicationPath, ...(previousManifest === undefined ? {} : { previous: previousManifest, previousSha256: createHash('sha256').update(previousManifest).digest('hex') }), afterSha256: publicationAfterHash };
+    snapshot.publicationManifest = { path: publicationPath, ...(previousManifest === undefined ? {} : { previous: previousManifest, previousSha256: createHash('sha256').update(previousManifest).digest('hex') }), afterSha256: publicationAfterHash, ...(legacy ? { legacyPath: legacy.path, ...(legacyPrevious.raw ? { legacyPrevious: legacyPrevious.raw, legacyPreviousSha256: createHash('sha256').update(legacyPrevious.raw).digest('hex') } : {}) } : {}) };
   } else for (const payload of payloads) {
     const destination = resolve(target, payload.path);
     if (!destination.startsWith(`${target}${sep}`)) throw new Error('Capability file path escapes the harness target.');
@@ -394,7 +407,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
     }
     if (publication) {
       const desired = new Set(publication.files.map(file => file.path));
-      for (const prior of readPublicationManifest(publicationPath!, id, harness, target, resolve(homeDir)).value?.files ?? []) if (!desired.has(prior.path)) {
+      for (const prior of priorPublication?.files ?? []) if (!desired.has(prior.path)) {
         const stale = resolve(target, prior.path);
         if (existsSync(stale)) rmSync(stale);
         let parent = dirname(stale);
@@ -402,6 +415,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
       }
       writePublicationManifest(publicationPath!, publication);
       if (publicationAfterHash !== createHash('sha256').update(readFileSync(publicationPath!)).digest('hex')) throw new Error('Managed publication record failed its write check.');
+      if (snapshot.publicationManifest?.legacyPath) rmSync(snapshot.publicationManifest.legacyPath, { force: true });
     }
   } catch (error) {
     restoreWiring(transaction, home, resolve(homeDir));
@@ -434,12 +448,51 @@ export function knownNativeSkillPublications(id: string, homeDir = process.env.H
     try {
       const manifestPath = publicationManifestPath(id, harness, target, home);
       if (readPublicationManifest(manifestPath, id, harness, target, resolve(homeDir)).value) return true;
+      const legacyPath = legacyPublicationManifestPath(id, harness, target, home);
+      if (readPublicationManifest(legacyPath, id, harness, target, resolve(homeDir)).value) return true;
       const trusted = getSkill(id, home);
       const verified = trusted.skill;
       const actual = packageFiles(join(target, verified.name), verified.packageFormatVersion);
       return actual.sha256 === verified.sha256;
     } catch { return false; }
   });
+}
+
+export function managedNativeSkillPublications(harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome()): string[] {
+  const target = nativeCapabilityTarget('skill', harness, homeDir);
+  if (!target) return [];
+  const registry = readRegistry(home);
+  return registry.skills.filter(skill => {
+    try {
+      const canonical = readPublicationManifest(publicationManifestPath(skill.id, harness, target, home), skill.id, harness, target, resolve(homeDir)).value;
+      if (canonical) return true;
+      return (Object.keys(nativeRoots) as NativeHarness[]).some(owner => {
+        const path = legacyPublicationManifestPath(skill.id, owner, target, home);
+        return existsSync(path) && !!readPublicationManifest(path, skill.id, owner, target, resolve(homeDir)).value;
+      });
+    } catch { return false; }
+  }).map(skill => skill.id);
+}
+
+export function unpublishNativeSkill(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome()): number {
+  const target = nativeCapabilityTarget('skill', harness, homeDir);
+  if (!target) throw new Error(`Skill publication is not implemented for ${harness}.`);
+  let restored = 0;
+  for (let count = 0; count < 100; count++) {
+    const canonicalPath = publicationManifestPath(id, harness, target, home);
+    const canonical = readPublicationManifest(canonicalPath, id, harness, target, resolve(homeDir)).value;
+    const legacy = (Object.keys(nativeRoots) as NativeHarness[]).map(owner => ({ owner, path: legacyPublicationManifestPath(id, owner, target, home) })).filter(item => item.path !== canonicalPath && existsSync(item.path));
+    if (legacy.length > 1 || canonical && legacy.length) throw new Error('Multiple managed publication records claim this native destination; inspect them before reconciliation.');
+    const publication = canonical ?? (legacy[0] && readPublicationManifest(legacy[0].path, id, legacy[0].owner, target, resolve(homeDir)).value);
+    if (!publication) return restored;
+    const backup = join(home, 'backups', `capability-wire-${publication.transaction}.json`);
+    if (!existsSync(backup) || lstatSync(backup).isSymbolicLink() || !statSync(backup).isFile() || statSync(backup).size > 512 * 1024) throw new Error('Managed publication rollback snapshot is unavailable or invalid.');
+    const snapshot = JSON.parse(readFileSync(backup, 'utf8')) as WiringSnapshot;
+    if (snapshot.id !== id || snapshot.kind !== 'skill' || resolve(snapshot.target) !== resolve(target) || resolve(snapshot.homeDir) !== resolve(homeDir)) throw new Error('Managed publication rollback snapshot does not match the exact skill and native destination.');
+    restoreWiring(publication.transaction, home, resolve(homeDir));
+    restored++;
+  }
+  throw new Error(`Skill publication history exceeds the 100-transaction reconciliation limit: ${id}`);
 }
 
 export function restoreWiring(transaction: string, home = dataHome(), homeDir = process.env.HOME ?? process.cwd()): { transaction: string; restored: number } {
@@ -457,11 +510,17 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
   const publicationChange = snapshot.publicationManifest;
   if (publicationChange) {
     const backupRoot = resolve(home, 'backups');
-    if (snapshot.kind !== 'skill' || !resolve(publicationChange.path).startsWith(`${backupRoot}${sep}`) || publicationChange.path.includes('..')) throw new Error('Invalid managed publication rollback record.');
+    if (snapshot.kind !== 'skill' || !resolve(publicationChange.path).startsWith(`${backupRoot}${sep}`) || publicationChange.path.includes('..') || publicationChange.legacyPath && (!resolve(publicationChange.legacyPath).startsWith(`${backupRoot}${sep}`) || publicationChange.legacyPath.includes('..'))) throw new Error('Invalid managed publication rollback record.');
     const currentRaw = existsSync(publicationChange.path) ? readFileSync(publicationChange.path, 'utf8') : undefined;
     const currentHash = currentRaw === undefined ? undefined : createHash('sha256').update(currentRaw).digest('hex');
     const alreadyPrevious = publicationChange.previous === undefined ? currentRaw === undefined : currentHash === publicationChange.previousSha256;
     if (currentHash !== publicationChange.afterSha256 && !alreadyPrevious) throw new Error('Managed publication changed after activation; rollback stopped.');
+    if (publicationChange.legacyPath) {
+      const legacyRaw = existsSync(publicationChange.legacyPath) ? readFileSync(publicationChange.legacyPath, 'utf8') : undefined;
+      const legacyHash = legacyRaw === undefined ? undefined : createHash('sha256').update(legacyRaw).digest('hex');
+      const legacyPrevious = publicationChange.legacyPrevious === undefined ? legacyRaw === undefined : legacyHash === publicationChange.legacyPreviousSha256;
+      if (!legacyPrevious) throw new Error('Legacy managed publication changed after activation; rollback stopped.');
+    }
   }
   const restoreFiles: typeof snapshot.files = [];
   for (const file of snapshot.files) {
@@ -501,6 +560,14 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
       const temporary = `${publicationChange.path}.${randomUUID()}.tmp`;
       writeFileSync(temporary, publicationChange.previous, { mode: 0o600, flag: 'wx' });
       renameSync(temporary, publicationChange.path);
+    }
+    if (publicationChange.legacyPath) {
+      if (publicationChange.legacyPrevious === undefined) rmSync(publicationChange.legacyPath, { force: true });
+      else {
+        const temporary = `${publicationChange.legacyPath}.${randomUUID()}.tmp`;
+        writeFileSync(temporary, publicationChange.legacyPrevious, { mode: 0o600, flag: 'wx' });
+        renameSync(temporary, publicationChange.legacyPath);
+      }
     }
   }
   rmSync(backup, { force: true });

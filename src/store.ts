@@ -682,9 +682,38 @@ export type SkillToolTrace = {
   budgetUsedTokens: number;
   budgetLimitTokens: number;
   success: boolean;
+  activityVersion?: 2;
+  event?: SkillActivityEvent;
 };
 
-export function skillToolTraceDetails(tool: string, args: Record<string, unknown>, output = ''): Pick<SkillToolTrace, 'skillIds' | 'resourcePath'> {
+export type SkillActivityEvent = 'discovered' | 'recommended' | 'selected' | 'native-activation-observed' | 'instructions-partially-delivered' | 'instructions-completely-delivered' | 'resource-partially-delivered' | 'resource-completely-delivered' | 'required-dependency-missing' | 'permission-denied' | 'retrieval-failed' | 'application-reported' | 'task-outcome-verified' | 'instructions-delivery-unverified' | 'resource-delivery-unverified' | 'legacy-ambiguous';
+
+export function skillActivityEvent(tool: string, success: boolean, output: string): SkillActivityEvent {
+  if (!success) return /permission|denied|revoked/i.test(output) ? 'permission-denied' : 'retrieval-failed';
+  if (tool === 'skill_resolve' || tool === 'skill_search') return 'discovered';
+  if (tool === 'skill_recommend') return 'recommended';
+  if (tool === 'skill_session_require' || tool === 'dependency_resolve') return 'selected';
+  const complete = (kind: 'instructions' | 'resource'): boolean | undefined => {
+    if (!output) return undefined;
+    try {
+      const value = JSON.parse(output) as { complete?: unknown; chunk?: unknown; totalCharacters?: unknown; formatVersion?: unknown; instructions?: unknown; resourcePaths?: unknown };
+      if (typeof value.chunk === 'string' && Number.isSafeInteger(value.totalCharacters) && typeof value.complete === 'boolean') return value.complete;
+      if (kind === 'instructions' && value.formatVersion === 1 && typeof value.instructions === 'string') return true;
+      return kind === 'instructions' && tool === 'skill_load' ? true : false;
+    } catch { return true; }
+  };
+  if (tool === 'skill_load' || tool === 'skill_load_v1' || tool === 'skill_inject') {
+    const delivered = complete('instructions');
+    return delivered === undefined ? 'instructions-delivery-unverified' : delivered ? 'instructions-completely-delivered' : 'instructions-partially-delivered';
+  }
+  if (tool === 'skill_read_resource') {
+    const delivered = complete('resource');
+    return delivered === undefined ? 'resource-delivery-unverified' : delivered ? 'resource-completely-delivered' : 'resource-partially-delivered';
+  }
+  return 'legacy-ambiguous';
+}
+
+export function skillToolTraceDetails(tool: string, args: Record<string, unknown>, output = ''): Pick<SkillToolTrace, 'skillIds' | 'resourcePath' | 'event'> {
   const skillIds = new Set<string>();
   if (typeof args.id === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(args.id)) skillIds.add(args.id);
   if (tool === 'skill_resolve') {
@@ -694,19 +723,23 @@ export function skillToolTraceDetails(tool: string, args: Record<string, unknown
     } catch { /* Failed and non-JSON tool output contains no skill IDs to record. */ }
   }
   const resourcePath = tool === 'skill_read_resource' && typeof args.path === 'string' && args.path.length <= 240 && !args.path.includes('\\') && !args.path.startsWith('/') && !args.path.split('/').some(part => !part || part === '.' || part === '..') ? args.path : undefined;
-  return { skillIds: [...skillIds].slice(0, 20), ...(resourcePath ? { resourcePath } : {}) };
+  return { skillIds: [...skillIds].slice(0, 20), ...(resourcePath ? { resourcePath } : {}), event: skillActivityEvent(tool, true, output) };
 }
 
-export function recordSkillToolTrace(trace: Omit<SkillToolTrace, 'id' | 'occurredAt'> & { id?: string; occurredAt?: string }, home = dataHome()): SkillToolTrace {
+export function recordSkillToolTrace(trace: Omit<SkillToolTrace, 'id' | 'occurredAt' | 'activityVersion' | 'event'> & { id?: string; occurredAt?: string; event?: SkillActivityEvent }, home = dataHome()): SkillToolTrace {
   const validSkillId = (id: string): boolean => /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id);
   const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
   if (!uuid.test(trace.runId) || (trace.id !== undefined && !uuid.test(trace.id)) || (trace.caseId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(trace.caseId)) || (trace.occurredAt !== undefined && !Number.isFinite(Date.parse(trace.occurredAt))) || !/^[a-z][a-z0-9-]{0,31}$/.test(trace.harness) || !/^[a-z][a-z0-9_]{0,63}$/.test(trace.tool) || !Array.isArray(trace.skillIds) || trace.skillIds.length > 20 || trace.skillIds.some(id => !validSkillId(id)) || (trace.resourcePath !== undefined && (!trace.resourcePath || trace.resourcePath.length > 240 || /[\u0000-\u001f]/.test(trace.resourcePath) || trace.resourcePath.includes('\\') || trace.resourcePath.split('/').some(part => !part || part === '.' || part === '..') || trace.resourcePath.startsWith('/'))) || !Number.isSafeInteger(trace.budgetUsedTokens) || trace.budgetUsedTokens < 0 || !Number.isSafeInteger(trace.budgetLimitTokens) || trace.budgetLimitTokens < 1 || trace.budgetUsedTokens > trace.budgetLimitTokens || typeof trace.success !== 'boolean') throw new Error('Invalid skill tool trace.');
-  const record: SkillToolTrace = { ...trace, id: trace.id ?? randomUUID(), occurredAt: trace.occurredAt ?? new Date().toISOString() };
+  const record: SkillToolTrace = { ...trace, id: trace.id ?? randomUUID(), occurredAt: trace.occurredAt ?? new Date().toISOString(), activityVersion: 2, event: trace.event ?? skillActivityEvent(trace.tool, trace.success, '') };
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(join(home, 'hook-activity.sqlite'));
   try {
-    db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS skill_tool_activity (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, case_id TEXT, occurred_at TEXT NOT NULL, harness TEXT NOT NULL, tool TEXT NOT NULL, skill_ids TEXT NOT NULL, resource_path TEXT, budget_used_tokens INTEGER NOT NULL, budget_limit_tokens INTEGER NOT NULL, success INTEGER NOT NULL CHECK(success IN (0,1))); CREATE INDEX IF NOT EXISTS skill_tool_activity_run_id ON skill_tool_activity(run_id, occurred_at); CREATE INDEX IF NOT EXISTS skill_tool_activity_case_id ON skill_tool_activity(case_id, occurred_at);');
-    db.prepare('INSERT INTO skill_tool_activity VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(record.id, record.runId, record.caseId ?? null, record.occurredAt, record.harness, record.tool, JSON.stringify(record.skillIds), record.resourcePath ?? null, record.budgetUsedTokens, record.budgetLimitTokens, record.success ? 1 : 0);
+    db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS skill_tool_activity (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, case_id TEXT, occurred_at TEXT NOT NULL, harness TEXT NOT NULL, tool TEXT NOT NULL, skill_ids TEXT NOT NULL, resource_path TEXT, budget_used_tokens INTEGER NOT NULL, budget_limit_tokens INTEGER NOT NULL, success INTEGER NOT NULL CHECK(success IN (0,1)));');
+    const columns = new Set((db.prepare('PRAGMA table_info(skill_tool_activity)').all() as { name: string }[]).map(column => column.name));
+    if (!columns.has('activity_version')) db.exec('ALTER TABLE skill_tool_activity ADD COLUMN activity_version INTEGER NOT NULL DEFAULT 1');
+    if (!columns.has('event')) db.exec("ALTER TABLE skill_tool_activity ADD COLUMN event TEXT NOT NULL DEFAULT 'legacy-ambiguous'");
+    db.exec('CREATE INDEX IF NOT EXISTS skill_tool_activity_run_id ON skill_tool_activity(run_id, occurred_at); CREATE INDEX IF NOT EXISTS skill_tool_activity_case_id ON skill_tool_activity(case_id, occurred_at);');
+    db.prepare('INSERT INTO skill_tool_activity (id, run_id, case_id, occurred_at, harness, tool, skill_ids, resource_path, budget_used_tokens, budget_limit_tokens, success, activity_version, event) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(record.id, record.runId, record.caseId ?? null, record.occurredAt, record.harness, record.tool, JSON.stringify(record.skillIds), record.resourcePath ?? null, record.budgetUsedTokens, record.budgetLimitTokens, record.success ? 1 : 0, 2, record.event ?? 'legacy-ambiguous');
     db.exec('DELETE FROM skill_tool_activity WHERE id NOT IN (SELECT id FROM skill_tool_activity ORDER BY occurred_at DESC LIMIT 5000); COMMIT;');
   } catch (error) { try { db.exec('ROLLBACK;'); } catch {} throw error; }
   finally { db.close(); }
@@ -724,11 +757,13 @@ export function recentSkillToolTraces(limit = 100, home = dataHome(), caseId?: s
     const rows = caseId
       ? db.prepare('SELECT * FROM skill_tool_activity WHERE case_id = ? ORDER BY occurred_at DESC LIMIT ? OFFSET ?').all(caseId, boundedLimit, boundedOffset)
       : db.prepare('SELECT * FROM skill_tool_activity ORDER BY occurred_at DESC LIMIT ? OFFSET ?').all(boundedLimit, boundedOffset);
-    return (rows as { id:string;run_id:string;case_id:string|null;occurred_at:string;harness:string;tool:string;skill_ids:string;resource_path:string|null;budget_used_tokens:number;budget_limit_tokens:number;success:number }[]).flatMap(row => {
+    return (rows as { id:string;run_id:string;case_id:string|null;occurred_at:string;harness:string;tool:string;skill_ids:string;resource_path:string|null;budget_used_tokens:number;budget_limit_tokens:number;success:number;activity_version?:number;event?:string }[]).flatMap(row => {
       try {
         const skillIds = JSON.parse(row.skill_ids) as string[];
         if (!Array.isArray(skillIds) || skillIds.some(id => typeof id !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id))) return [];
-        return [{ id: row.id, runId: row.run_id, ...(row.case_id ? { caseId: row.case_id } : {}), occurredAt: row.occurred_at, harness: row.harness, tool: row.tool, skillIds, ...(row.resource_path ? { resourcePath: row.resource_path } : {}), budgetUsedTokens: row.budget_used_tokens, budgetLimitTokens: row.budget_limit_tokens, success: row.success === 1 }];
+        const events = new Set<SkillActivityEvent>(['discovered', 'recommended', 'selected', 'native-activation-observed', 'instructions-partially-delivered', 'instructions-completely-delivered', 'resource-partially-delivered', 'resource-completely-delivered', 'required-dependency-missing', 'permission-denied', 'retrieval-failed', 'application-reported', 'task-outcome-verified', 'instructions-delivery-unverified', 'resource-delivery-unverified', 'legacy-ambiguous']);
+        const event = events.has(row.event as SkillActivityEvent) ? row.event as SkillActivityEvent : 'legacy-ambiguous';
+        return [{ id: row.id, runId: row.run_id, ...(row.case_id ? { caseId: row.case_id } : {}), occurredAt: row.occurred_at, harness: row.harness, tool: row.tool, skillIds, ...(row.resource_path ? { resourcePath: row.resource_path } : {}), budgetUsedTokens: row.budget_used_tokens, budgetLimitTokens: row.budget_limit_tokens, success: row.success === 1, ...(row.activity_version === 2 ? { activityVersion: 2 as const } : {}), event }];
       } catch { return []; }
     });
   } finally { db.close(); }

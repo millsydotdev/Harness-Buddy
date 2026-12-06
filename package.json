@@ -14,6 +14,7 @@
     "test": "npm run build && node --test dist/*.test.js scripts/*.test.mjs",
     "test:package": "npm run build && node scripts/verify-packed-install.mjs",
     "benchmark": "node scripts/benchmark-catalogue.mjs",
+    "benchmark:discovery": "npm run build && node scripts/benchmark-discovery.mjs",
     "prepack": "npm run build"
   },
   "files": [
@@ -35,6 +36,7 @@
     "dist/lifecycle-state.js",
     "dist/maintenance.js",
     "dist/mcp.js",
+    "dist/native_catalogue.js",
     "dist/memory.js",
     "dist/packages.js",
     "dist/product.js",

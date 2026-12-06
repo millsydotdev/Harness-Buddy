@@ -26,6 +26,7 @@ import type { DependencyRoot } from './dependencies.js';
 import { compatibilityReport } from './compatibility.js';
 import { BUILD_ID, NODE_ENGINE, PRODUCT_VERSION } from './product.js';
 import { RetrievalError, SkillRetrievalService } from './retrieval_service.js';
+import { applyNativeCatalogue, planNativeCatalogue, readNativeCatalogue, reconcileNativeCatalogue, writeNativeCatalogue } from './native_catalogue.js';
 
 const args = process.argv.slice(2);
 const json = args.includes('--json');
@@ -150,6 +151,7 @@ Harness integrations
 
 Projects and dependencies
   init --project [PATH] [--dry-run] | dependencies resolve <package-id...>
+  catalogue show|select|unselect|plan|publish|reconcile --project PATH [harness]
 
 Maintenance and recovery
   maintenance run|backup|backups|verify|stages | doctor
@@ -366,6 +368,34 @@ async function main(): Promise<void> {
     return;
   }
   switch (command) {
+    case 'catalogue': {
+      const [action, first, second] = rest;
+      const project = resolve(flagValue('--project', process.cwd()));
+      const catalogue = readNativeCatalogue(project);
+      if (action === 'show') { output({ project, catalogue }); return; }
+      if (action === 'select') {
+        const logicalId = first ?? '';
+        const contentId = second?.startsWith('--') ? undefined : second;
+        const packages = catalogue.packages.filter(item => item.logicalId !== logicalId);
+        packages.push({ logicalId, ...(contentId ? { contentId } : {}), required: rest.includes('--required') });
+        output({ path: writeNativeCatalogue(project, { version: 1, packages }), catalogue: readNativeCatalogue(project) });
+        return;
+      }
+      if (action === 'unselect') {
+        const logicalId = first ?? '';
+        output({ path: writeNativeCatalogue(project, { version: 1, packages: catalogue.packages.filter(item => item.logicalId !== logicalId) }), catalogue: readNativeCatalogue(project) });
+        return;
+      }
+      if (action === 'plan' || action === 'publish' || action === 'reconcile') {
+        const harness = first as NativeHarness | undefined;
+        if (!harness || !['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose'].includes(harness)) throw new Error('Usage: skill-manager catalogue plan|publish|reconcile <harness> --project PATH [--apply]');
+        if (action === 'publish' && !rest.includes('--apply') && !rest.includes('--dry-run')) throw new Error('Native catalogue publication requires --dry-run or --apply.');
+        if (action === 'reconcile' && !rest.includes('--apply') && !rest.includes('--dry-run')) throw new Error('Native catalogue reconciliation requires --dry-run or --apply.');
+        output(action === 'publish' && rest.includes('--apply') ? applyNativeCatalogue(catalogue, harness, project, home) : action === 'reconcile' ? reconcileNativeCatalogue(catalogue, harness, project, home, rest.includes('--apply')) : planNativeCatalogue(catalogue, harness, project, home));
+        return;
+      }
+      throw new Error('Usage: skill-manager catalogue show|select <logical-id> [content-id] [--required]|unselect <logical-id>|plan|publish|reconcile <harness> --project PATH [--apply]');
+    }
     case 'status': {
       const compatibility = compatibilityReport(home);
       let registry: ReturnType<typeof readRegistry> | undefined;
@@ -866,11 +896,17 @@ async function main(): Promise<void> {
         if (typeof payload.prompt === 'string') {
           const harness = flagValue('--harness', 'codex');
           if (!['codex', 'claude', 'gemini'].includes(harness)) throw new Error('Unsupported prompt hook harness.');
-          const { result } = runPromptHook(payload.prompt, typeof payload.session_id === 'string' ? payload.session_id : undefined, home, harness);
+          const { result, activity } = runPromptHook(payload.prompt, typeof payload.session_id === 'string' ? payload.session_id : undefined, home, harness);
           if (result?.context) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: harness === 'gemini' ? 'BeforeAgent' : 'UserPromptSubmit', additionalContext: result.context } }));
+          else if (activity.error) console.log(JSON.stringify(harness === 'codex' ? { systemMessage: 'Skill-Manager local discovery failed. Native skills remain available; check `skill-manager compatibility` and `skill-manager status`.' } : { hookSpecificOutput: { hookEventName: harness === 'gemini' ? 'BeforeAgent' : 'UserPromptSubmit', additionalContext: 'Skill-Manager local discovery failed. Continue with native skills; check the local Skill-Manager installation.' } }));
         }
       } catch (error) {
         if (process.env.SKILL_MANAGER_HOOK_DEBUG) console.error(error);
+        else {
+          const harness = flagValue('--harness', 'codex');
+          if (harness === 'codex') console.log(JSON.stringify({ systemMessage: 'Skill-Manager prompt discovery could not run. Native skills remain available; check `skill-manager compatibility` and `skill-manager status`.' }));
+          else if (harness === 'claude' || harness === 'gemini') console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: harness === 'gemini' ? 'BeforeAgent' : 'UserPromptSubmit', additionalContext: 'Skill-Manager local discovery failed. Continue with native skills; check the local Skill-Manager installation.' } }));
+        }
       }
       return;
     }

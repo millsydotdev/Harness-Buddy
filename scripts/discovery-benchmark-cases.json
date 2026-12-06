@@ -1,0 +1,16 @@
+[
+  { "id": "coding-01", "task": "Review this TypeScript diff for correctness bugs and risky edge cases.", "expected": ["code-review"] },
+  { "id": "research-01", "task": "Compare primary sources and summarize evidence for this policy question.", "expected": ["research-synthesis"] },
+  { "id": "design-01", "task": "Critique the hierarchy and interaction flow of this settings screen.", "expected": ["product-design"] },
+  { "id": "testing-01", "task": "Write focused unit tests for the new parser behavior and boundary cases.", "expected": ["unit-testing"] },
+  { "id": "documentation-01", "task": "Update the API guide with examples, compatibility notes and migration steps.", "expected": ["technical-writing"] },
+  { "id": "debugging-01", "task": "Trace this intermittent production failure to its root cause before editing.", "expected": ["debugging"] },
+  { "id": "security-01", "task": "Review this request handler for injection and authorization vulnerabilities.", "expected": ["security-audit"] },
+  { "id": "multi-domain-01", "task": "Implement the feature, add regression tests, and update its user documentation.", "expected": ["coding-workflow", "unit-testing", "technical-writing"] },
+  { "id": "ambiguous-name-01", "task": "Integrate the REST API client and retry transient HTTP errors safely.", "expected": ["api-helper"] },
+  { "id": "overlap-01", "task": "Find and fix a failing edge-case test in the YAML parser.", "expected": ["debugging", "unit-testing"] },
+  { "id": "irrelevant-01", "task": "What is the weather forecast for tomorrow?", "expected": null },
+  { "id": "negative-01", "task": "Do not change code or tests; only explain the documented configuration option.", "expected": ["technical-writing"] },
+  { "id": "resource-01", "task": "Check the security review checklist for token handling and data exposure.", "expected": ["security-audit"], "expectedResources": ["references/security-checklist.md"] },
+  { "id": "no-skill-02", "task": "Tell me a short joke about a bicycle.", "expected": null }
+]

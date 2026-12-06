@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import { createAuthoredSkill } from './skills.js';
-import { dataHome, estimateTokens, readRegistry, recentSkillToolTraces, recordSkillToolTrace, skillToolTraceDetails } from './store.js';
+import { dataHome, estimateTokens, readRegistry, recentSkillToolTraces, recordSkillToolTrace, skillActivityEvent, skillToolTraceDetails } from './store.js';
 import { proposeMemory, searchMemories } from './memory.js';
 import { reviewSkill } from './review.js';
 import { diffPackageVersions } from './lifecycle.js';
@@ -97,7 +97,7 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
     const args = typeof params.arguments === 'object' && params.arguments !== null ? params.arguments as Record<string, unknown> : {};
     if (!/^[a-z][a-z0-9_]{0,63}$/.test(name)) return;
     try {
-      recordSkillToolTrace({ runId: traceRunId, ...(traceCaseId ? { caseId: traceCaseId } : {}), harness, tool: name, ...skillToolTraceDetails(name, args, output), budgetUsedTokens: Math.min(estimateTokens(output), toolBudget), budgetLimitTokens: toolBudget, success }, home);
+      recordSkillToolTrace({ runId: traceRunId, ...(traceCaseId ? { caseId: traceCaseId } : {}), harness, tool: name, ...skillToolTraceDetails(name, args, output), event: skillActivityEvent(name, success, output), budgetUsedTokens: Math.min(estimateTokens(output), toolBudget), budgetLimitTokens: toolBudget, success }, home);
     } catch { /* Tracing never blocks a harness tool call. */ }
   }
 
@@ -166,9 +166,7 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
         if (!definition) { respond({ ...(modern ? { resultType: 'complete' } : {}), ...result('Unknown tool.'), isError: true }); return; }
         const argumentError = validateToolArguments(rawToolArgs, definition.inputSchema as Record<string, unknown>);
         if (argumentError) {
-          const message = /^(?:skill_load|skill_load_v1|skill_read_resource)$/.test(toolName) && argumentError === 'arguments.sessionId is required'
-            ? 'Start a skill receipt session before loading instructions or resources, then pass its sessionId.'
-            : `Invalid tool arguments: ${argumentError}.`;
+          const message = `Invalid tool arguments: ${argumentError}.`;
           const detail = { schemaVersion: 1, error: { code: 'INVALID_ARGUMENTS', message } };
           recordToolCall(toolParams, message, false);
           respond({ ...(modern ? { resultType: 'complete' } : {}), ...result(JSON.stringify(detail)), structuredContent: detail, isError: true });
@@ -211,7 +209,7 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
           return;
         }
         if (['skill_load', 'skill_load_v1', 'skill_read_resource'].includes(toolName)) {
-          try { skillSessions.require(toolArgs.sessionId); }
+          try { if (toolArgs.sessionId !== undefined) skillSessions.require(toolArgs.sessionId); }
           catch (error) {
             const message = error instanceof Error ? error.message : 'Start a skill receipt session before reading.';
             recordToolCall(toolParams, message, false);
@@ -239,7 +237,7 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
           recordToolCall(request.params ?? {}, output, false);
           respond({ ...(modern ? { resultType: 'complete' } : {}), content: [{ type: 'text', text: `Tool output exceeds the ${toolBudget}-token per-call context budget.` }], isError: true });
         } else {
-          if (toolResult.isError !== true && toolResult.delivery) retrieval.recordDelivery(toolArgs.sessionId, toolArgs, toolResult.delivery);
+          if (toolResult.isError !== true && toolResult.delivery && typeof toolArgs.sessionId === 'string') retrieval.recordDelivery(toolArgs.sessionId, toolArgs, toolResult.delivery);
           recordToolCall(request.params ?? {}, output, toolResult.isError !== true);
           respond({ ...(modern ? { resultType: 'complete' } : {}), ...toolResult, isError: toolResult.isError ?? false });
         }

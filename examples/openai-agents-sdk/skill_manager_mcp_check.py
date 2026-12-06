@@ -17,6 +17,7 @@ ALLOWED_TOOLS = [
     "skill_session_require",
     "skill_session_status",
     "skill_session_close",
+    "skill_activity",
     "capability_status",
     "harness_status",
     "project_status",

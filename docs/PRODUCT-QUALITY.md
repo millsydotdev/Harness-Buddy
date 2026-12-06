@@ -4,6 +4,8 @@ Installation and usability evidence is tracked in [Phase 6UX.1.1](PHASE-6UX.1.1.
 
 This is the quality gate for Skill-Manager's wider product goal. It records evidence without scoring the product or treating synthetic coverage as proof of real harness or user behavior. Performance targets below are proposals until measured on declared hardware.
 
+Native export fixtures, actual-client discovery, activation, complete transfer and task outcomes are separate gates. A packed directory fixture does not certify client discovery. Only complete observed managed transfers count as delivery; recommendation, partial transfer and an assistant claim do not count as verified application.
+
 | Dimension | Current verified capability | Known limitations | Objective future acceptance test and practical workflow | Evidence | Blocking dependencies |
 | --- | --- | --- | --- | --- | --- |
 | Installation and onboarding | Node package install/build and CLI packaging are exercised in repository validation; local data stays separate from the repository. | No measured first-run completion, migration guidance, or cross-platform onboarding study. | Clean install on each supported OS; follow onboarding from empty state through a first inert package import and recovery without private credentials. Proposed target: under 5 minutes to first successful local operation. | `package.json`, CLI tests, Phase 6C.2B.2 validation record. | Declare OS/Node support and user workflow. |

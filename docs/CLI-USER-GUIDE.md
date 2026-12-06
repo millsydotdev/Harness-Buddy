@@ -1,5 +1,7 @@
 # CLI user guide
 
+Native package selection and publication use `catalogue select`, `catalogue plan`, and `catalogue publish`; see [Native Catalogue](NATIVE-CATALOGUE.md). Project catalogues contain exact identities, not private source paths.
+
 ## Discover commands
 
 Run `skill-manager help`, `skill-manager packages --help`, `skill-manager sources --help`, `skill-manager harness --help`, or `skill-manager setup --help`. Help and version queries do not read the package registry.
