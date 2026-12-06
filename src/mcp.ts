@@ -31,17 +31,19 @@ type SkillResolution = ReturnType<SkillRetrievalService['resolve']>;
 
 function compactSkillResolution(value: SkillResolution): string {
   const candidateLimit = 5;
-  const ambiguityLimit = 5;
-  const itemLimit = 10;
+  const ambiguityLimit = 3;
+  const itemLimit = 5;
+  const logicalIdLimit = 5;
   const clip = (text: string, length: number): string => text.length > length ? `${text.slice(0, length - 1)}…` : text;
+  const resolvedRoots = new Set(value.skills.filter(item => item.role === 'root').map(item => `${item.logicalId}\0${item.id}`));
   const dependencyPlan = value.dependencyPlan ? {
     status: value.dependencyPlan.status,
-    rootTotal: value.dependencyPlan.roots.length,
     packageTotal: value.dependencyPlan.packages.length,
-    usage: { packages: value.dependencyPlan.usage.packages, edges: value.dependencyPlan.usage.edges, instructionTokens: value.dependencyPlan.usage.instructionTokens },
-    conflicts: value.dependencyPlan.conflicts.slice(0, itemLimit).map(item => ({ kind: item.kind, dependency: clip(item.dependency, 120), ...(item.logicalId ? { logicalId: item.logicalId } : {}), ...(item.range ? { range: clip(item.range, 80) } : {}), ...(item.candidates ? { candidates: item.candidates.slice(0, itemLimit), candidatesTruncated: item.candidates.length > itemLimit } : {}), ...(item.reason ? { reason: clip(item.reason, 180) } : {}) })),
+    edgeTotal: value.dependencyPlan.usage.edges,
+    conflicts: value.dependencyPlan.conflicts.slice(0, itemLimit).map(item => ({ kind: item.kind, dependency: clip(item.dependency, 120), ...(item.logicalId ? { logicalId: item.logicalId } : {}), ...(item.range ? { range: clip(item.range, 80) } : {}), ...(item.candidates ? { candidates: item.candidates.slice(0, logicalIdLimit), candidatesTruncated: item.candidates.length > logicalIdLimit } : {}), ...(item.reason ? { reason: clip(item.reason, 180) } : {}) })),
     conflictsTruncated: value.dependencyPlan.conflicts.length > itemLimit,
-    skippedRoots: value.dependencyPlan.skippedRoots.slice(0, itemLimit).map(item => ({ id: item.id, reason: clip(item.reason, 160) })),
+    skippedRootTotal: value.dependencyPlan.skippedRoots.length,
+    skippedRoots: value.dependencyPlan.skippedRoots.slice(0, itemLimit).map(item => ({ id: item.id, reason: clip(item.reason, 120) })),
     skippedRootsTruncated: value.dependencyPlan.skippedRoots.length > itemLimit,
     rootCandidatesTruncated: value.dependencyPlan.rootCandidatesTruncated
   } : null;
@@ -52,11 +54,11 @@ function compactSkillResolution(value: SkillResolution): string {
     estimatedTokens: value.estimatedTokens,
     candidateTotal: value.candidates.length,
     candidatesTruncated: value.candidatesTruncated || value.candidates.length > candidateLimit,
-    candidates: value.candidates.slice(0, candidateLimit).map(item => ({ name: item.name, namespace: clip(item.namespace, 120), logicalId: item.logicalId, contentId: item.contentId, contentHash: item.contentHash, version: item.version === null ? null : clip(item.version, 80), score: item.score, reasons: item.reasons.slice(0, 3).map(reason => clip(reason, 140)), selected: item.selected, pinned: item.pinned, archived: item.archived, runtimeEligible: item.runtimeEligible })),
+    candidates: value.candidates.slice(0, candidateLimit).map(item => ({ name: item.name, ...(item.namespace !== `unknown:${item.contentId}` ? { namespace: clip(item.namespace, 120) } : {}), logicalId: item.logicalId, contentId: item.contentId, contentHash: item.contentHash, version: item.version === null ? null : clip(item.version, 80), reasons: item.reasons.slice(0, 1).map(reason => clip(reason, 100)), selected: item.selected, pinned: item.pinned, archived: item.archived, runtimeEligible: item.runtimeEligible, ...(resolvedRoots.has(`${item.logicalId}\0${item.contentId}`) ? { resolvedRoot: true } : {}) })),
     ambiguityTotal: value.ambiguities.length,
     ambiguitiesTruncated: value.ambiguities.length > ambiguityLimit,
-    ambiguities: value.ambiguities.slice(0, ambiguityLimit).map(item => ({ displayName: item.displayName, logicalIds: item.logicalIds.slice(0, itemLimit), logicalIdsTruncated: item.logicalIds.length > itemLimit })),
-    skills: value.skills.map(item => ({ id: item.id, ...(item.logicalId ? { logicalId: item.logicalId } : {}), name: item.name, ...(item.version !== undefined ? { version: item.version === null ? null : clip(item.version, 80) } : {}), ...(item.role ? { role: item.role } : {}), selected: item.selected ?? false, pinned: item.pinned ?? false })),
+    ambiguities: value.ambiguities.slice(0, ambiguityLimit).map(item => ({ displayName: item.displayName, logicalIds: item.logicalIds.slice(0, logicalIdLimit), logicalIdsTruncated: item.logicalIds.length > logicalIdLimit })),
+    skills: value.skills.filter(item => item.role !== 'root').map(item => ({ id: item.id, ...(item.logicalId ? { logicalId: item.logicalId } : {}), name: item.name, ...(item.version !== undefined ? { version: item.version === null ? null : clip(item.version, 80) } : {}), ...(item.role ? { role: item.role } : {}), selected: item.selected ?? false, pinned: item.pinned ?? false })),
     stages: value.stages,
     dependencyPlan
   };
@@ -66,7 +68,7 @@ function compactSkillResolution(value: SkillResolution): string {
       ...result,
       responseTruncated: true,
       candidates: result.candidates.slice(0, 3).map(({ reasons: _reasons, ...item }) => item),
-      ambiguities: value.ambiguities.slice(0, 3).map(item => ({ displayName: item.displayName, logicalIds: item.logicalIds.slice(0, 5), logicalIdsTruncated: item.logicalIds.length > 5 })),
+      ambiguities: value.ambiguities.slice(0, 3).map(item => ({ displayName: item.displayName, logicalIds: item.logicalIds.slice(0, logicalIdLimit), logicalIdsTruncated: item.logicalIds.length > logicalIdLimit })),
       ambiguitiesTruncated: value.ambiguities.length > 3,
       skills: result.skills.slice(0, 20),
       skillsTruncated: value.skills.length > 20,

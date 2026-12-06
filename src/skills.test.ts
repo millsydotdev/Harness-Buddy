@@ -1146,8 +1146,11 @@ test('MCP skill_resolve returns a compact, explicitly truncated shortlist for la
   const root = temp();
   const description = 'Resolve a shared token budget workflow and verify the output size and dependency behavior.';
   for (let index = 0; index < 60; index++) createSkill(root, `budget-fixture-${index}`, `budget-fixture-${index}`, description);
+  createSkill(root, 'reference-manual', 'reference-manual', 'Supplementary package reference material.');
+  writeFileSync(join(root, 'budget-fixture-0', 'SKILL.md'), `---\nname: budget-fixture-0\ndescription: ${description}\ndependencies:\n  - reference-manual\n---\n\nRoot fixture instructions.\n`);
   const home = join(temp(), 'resolve-budget-home');
-  importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills.forEach(skill => trustSkill(skill.id, home));
+  const imported = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills;
+  imported.forEach(skill => trustSkill(skill.id, home));
   const query = 'Resolve the shared token budget workflow, verify output size and dependency behavior.';
   const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], {
     encoding: 'utf8',
@@ -1162,14 +1165,19 @@ test('MCP skill_resolve returns a compact, explicitly truncated shortlist for la
   const reply = JSON.parse(result.stdout.trim().split('\n').at(-1)!) as { result?: { isError?: boolean; content?: { text?: string }[] } };
   assert.equal(reply.result?.isError, false);
   const output = reply.result?.content?.[0]?.text ?? '';
-  assert.ok(estimateTokens(output) <= 6000);
-  const shortlist = JSON.parse(output) as { candidateTotal: number; candidatesTruncated: boolean; candidates: { id?: string; contentId: string; logicalId: string; runtimeEligible: boolean }[]; skills: unknown[]; dependencyPlan: { status: string; packageTotal: number } | null };
+  assert.ok(estimateTokens(output) <= 750, `Shortlist used ${estimateTokens(output)} estimated tokens.`);
+  const shortlist = JSON.parse(output) as { candidateTotal: number; candidatesTruncated: boolean; candidates: { contentId: string; contentHash: string; logicalId: string; runtimeEligible: boolean; reasons: string[]; namespace?: string; resolvedRoot?: boolean }[]; skills: { id: string; role?: string }[]; dependencyPlan: { status: string; packageTotal: number } | null };
   assert.equal(shortlist.candidateTotal, 60);
   assert.equal(shortlist.candidatesTruncated, true);
   assert.equal(shortlist.candidates.length, 5);
-  assert.ok(shortlist.candidates.every(candidate => candidate.contentId && candidate.logicalId && candidate.runtimeEligible));
-  assert.ok(shortlist.skills.length > 0);
+  assert.ok(shortlist.candidates.every(candidate => candidate.contentId && /^[a-f0-9]{64}$/.test(candidate.contentHash) && candidate.logicalId && candidate.runtimeEligible && candidate.reasons.length <= 1));
+  assert.ok(shortlist.candidates.every(candidate => candidate.namespace !== `unknown:${candidate.contentId}`));
+  assert.ok(shortlist.candidates.some(candidate => candidate.resolvedRoot));
+  assert.equal(shortlist.skills.length, 1);
+  assert.equal(shortlist.skills[0]?.id, imported.find(skill => skill.name === 'reference-manual')?.id);
+  assert.equal(shortlist.skills[0]?.role, 'required-dependency');
   assert.equal(shortlist.dependencyPlan?.status, 'resolved');
+  assert.equal(shortlist.candidates.filter(candidate => candidate.resolvedRoot).length + shortlist.skills.length, shortlist.dependencyPlan?.packageTotal);
 });
 
 test('MCP exposes read-only harness state, capability state, and skill-use traces', () => {
