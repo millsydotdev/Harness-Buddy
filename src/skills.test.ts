@@ -1142,6 +1142,36 @@ test('MCP search exposes bounded trusted candidates for harness-side semantic se
   assert.throws(() => searchSkillBatch(['a', 'b', 'c', 'd', 'e'], home), /one to four/);
 });
 
+test('MCP skill_resolve returns a compact, explicitly truncated shortlist for large matching libraries', () => {
+  const root = temp();
+  const description = 'Resolve a shared token budget workflow and verify the output size and dependency behavior.';
+  for (let index = 0; index < 60; index++) createSkill(root, `budget-fixture-${index}`, `budget-fixture-${index}`, description);
+  const home = join(temp(), 'resolve-budget-home');
+  importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills.forEach(skill => trustSkill(skill.id, home));
+  const query = 'Resolve the shared token budget workflow, verify output size and dependency behavior.';
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], {
+    encoding: 'utf8',
+    input: `${withReceiptSession([
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+      { jsonrpc: '2.0', method: 'notifications/initialized' },
+      { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'skill_resolve', arguments: { query } } }
+    ]).map(message => JSON.stringify(message)).join('\n')}\n`,
+    env: { ...process.env, SKILL_MANAGER_HOME: home }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const reply = JSON.parse(result.stdout.trim().split('\n').at(-1)!) as { result?: { isError?: boolean; content?: { text?: string }[] } };
+  assert.equal(reply.result?.isError, false);
+  const output = reply.result?.content?.[0]?.text ?? '';
+  assert.ok(estimateTokens(output) <= 6000);
+  const shortlist = JSON.parse(output) as { candidateTotal: number; candidatesTruncated: boolean; candidates: { id?: string; contentId: string; logicalId: string; runtimeEligible: boolean }[]; skills: unknown[]; dependencyPlan: { status: string; packageTotal: number } | null };
+  assert.equal(shortlist.candidateTotal, 60);
+  assert.equal(shortlist.candidatesTruncated, true);
+  assert.equal(shortlist.candidates.length, 5);
+  assert.ok(shortlist.candidates.every(candidate => candidate.contentId && candidate.logicalId && candidate.runtimeEligible));
+  assert.ok(shortlist.skills.length > 0);
+  assert.equal(shortlist.dependencyPlan?.status, 'resolved');
+});
+
 test('MCP exposes read-only harness state, capability state, and skill-use traces', () => {
   const home = join(temp(), 'mcp-observability-home');
   recordSkillToolTrace({ runId: '123e4567-e89b-12d3-a456-426614174000', harness: 'codex', tool: 'skill_resolve', skillIds: [], budgetUsedTokens: 100, budgetLimitTokens: 6000, success: true }, home);
