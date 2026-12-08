@@ -217,6 +217,48 @@ export function mergeGooseYamlMcp(existingYaml: string, incomingServers: Record<
   return document.toString();
 }
 
+/**
+ * Safely converts a standard Markdown agent definition (with YAML frontmatter `name`/`description`)
+ * into a Codex declarative TOML agent file, rejecting raw secrets.
+ */
+export function renderMarkdownAgentToCodexToml(markdown: string, fallbackName: string): string {
+  assertNoRawSecrets(markdown, 'agent.md');
+  const match = /^---\s*\n([\s\S]*?)\n---\s*\n?([\s\S]*)$/.exec(markdown);
+  const frontmatter = match?.[1] ?? '';
+  const body = (match?.[2] ?? markdown).trim();
+  const nameMatch = /^name:\s*["']?([^"'\n#]+?)["']?\s*$/m.exec(frontmatter);
+  const descMatch = /^description:\s*["']?([^"'\n]+?)["']?\s*$/m.exec(frontmatter);
+  const name = (nameMatch?.[1]?.trim() || fallbackName).slice(0, 64);
+  const description = (descMatch?.[1]?.trim() || `Declarative agent ${name}`).slice(0, 500);
+  return [
+    `name = ${JSON.stringify(name)}`,
+    `description = ${JSON.stringify(description)}`,
+    `instructions = ${JSON.stringify(body)}`,
+    ''
+  ].join('\n');
+}
+
+/**
+ * Safely toggles `[plugins."<name>"] enabled = true|false` in Codex `config.toml` without
+ * altering unrelated sections or comments.
+ */
+export function toggleCodexTomlPlugin(existingToml: string, pluginName: string, enabled: boolean): string {
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(pluginName)) throw new Error(`Invalid Codex plugin name: ${pluginName}`);
+  const escaped = pluginName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const headerRegex = new RegExp(`^(\\[plugins\\.(?:"${escaped}"|'${escaped}'|${escaped})\\]\\s*\\n)([\\s\\S]*?)(?=^\\[|\\Z)`, 'm');
+  const existingMatch = headerRegex.exec(existingToml);
+  if (existingMatch) {
+    const header = existingMatch[1]!;
+    const body = existingMatch[2]!;
+    const nextBody = /^\s*enabled\s*=/m.test(body)
+      ? body.replace(/^\s*enabled\s*=\s*(?:true|false)\s*$/m, `enabled = ${enabled}`)
+      : `enabled = ${enabled}\n${body}`;
+    return `${existingToml.slice(0, existingMatch.index)}${header}${nextBody}${existingToml.slice(existingMatch.index + existingMatch[0].length)}`;
+  }
+  const base = existingToml.trimEnd();
+  return `${base ? `${base}\n\n` : ''}[plugins.${JSON.stringify(pluginName)}]\nenabled = ${enabled}\n`;
+}
+
 export function impliedPermissionsForKind(kind: CapabilityKind): string[] {
   switch (kind) {
     case 'skill':

@@ -16,7 +16,7 @@ import { initializeProject } from './project.js';
 import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, discoverPlugins, importCapability, inspectCapability, loadTrustedCapability, nativeCapabilityTarget, nativeSkillLinked, knownNativeSkillPublications, pluginStatus, previewCapabilityWiring, resolveTrustedCapabilities, restoreWiring, searchCapabilities, setPluginEnabled, trustCapability, wireCapability, type NativeHarness, type WiringScope } from './capabilities.js';
 import { applyBundlePlan, listBundleStatus, previewBundlePlan, rollbackBundle } from './bundles.js';
 import { applyCompanionSync, companionStatus, getCompanionProfile, previewCompanionSync, rollbackCompanionSync, setCompanionProfile } from './companion.js';
-import { installOnlinePack, listInstalledPacks, previewOnlinePack } from './packs.js';
+import { approveInstalledPack, installOnlinePack, listInstalledPacks, previewOnlinePack } from './packs.js';
 import { addTask, checkTaskCompletionGate, deleteTask, formatStopGateHookOutput, listTasks, setTaskGatePolicy, syncNativeTodoToolEvent, updateTask, type TaskPriority, type TaskStatus } from './tasks.js';
 import { addContext, buildCrossHarnessHandoff, deleteContext, listContext, searchContext, setContextEnabled, type ContextKind, type ContextScope } from './context.js';
 import { approveMemory, deleteMemory, listMemories, listMemoryConsent, proposeMemory, pruneExpiredMemories, rejectMemory, searchMemories, setMemoryConsent, setMemoryEnabled, type MemoryScope } from './memory.js';
@@ -432,14 +432,21 @@ async function main(): Promise<void> {
     }
     case 'pack': {
       const [action, source] = rest;
+      const allowAgents = rest.includes('--allow-declarative-agents');
       if (action === 'list') { output(listInstalledPacks(home)); return; }
-      if (action === 'preview' && source) { output(await previewOnlinePack(source)); return; }
+      if (action === 'preview' && source) { output(await previewOnlinePack(source, { allowDeclarativeAgents: allowAgents })); return; }
       if (action === 'install' && source) {
         const expectedDigest = flagValue('--expected-digest', '');
-        output(await installOnlinePack(source, { home, ...(expectedDigest ? { expectedDigest } : {}) }));
+        output(await installOnlinePack(source, { home, ...(expectedDigest ? { expectedDigest } : {}), allowDeclarativeAgents: allowAgents }));
         return;
       }
-      throw new Error('Usage: skill-manager pack preview <url|npm:pkg@ver|git-url|path> | install <source> [--expected-digest <sha256>] | list');
+      if (action === 'approve' && source) {
+        const expectedDigest = flagValue('--digest', '');
+        if (!expectedDigest) throw new Error('Approving an installed pack requires --digest <pack-sha256>.');
+        output(approveInstalledPack(source, { expectedDigest, approveActivation: rest.includes('--activation'), home }));
+        return;
+      }
+      throw new Error('Usage: skill-manager pack preview <url|github:o/r|npm:pkg@ver|path> [--allow-declarative-agents] | install <source> [--expected-digest <sha256>] [--allow-declarative-agents] | approve <pack-id> --digest <sha256> [--activation] | list');
     }
     case 'companion': {
       const [action, sub] = rest;
@@ -458,10 +465,10 @@ async function main(): Promise<void> {
           const harnesses = rawHarnesses ? rawHarnesses.split(',').map(h => h.trim()).filter(Boolean) as NativeHarness[] : undefined;
           const addIds = flagValues('--add');
           const removeIds = flagValues('--remove');
-          output(setCompanionProfile({ scope, ...(projectPath ? { projectPath } : {}), ...(harnesses?.length ? { harnesses } : {}), ...(addIds.length ? { addIds } : {}), ...(removeIds.length ? { removeIds } : {}), home }));
+          output(setCompanionProfile({ scope, ...(projectPath ? { projectPath } : {}), ...(harnesses?.length ? { harnesses } : {}), ...(addIds.length ? { addIds } : {}), ...(removeIds.length ? { removeIds } : {}), ...(rest.includes('--allow-declarative-agents') ? { allowDeclarativeAgents: true } : {}), home }));
           return;
         }
-        throw new Error('Usage: skill-manager companion profile get|set --scope global|project [--project <dir>] [--harnesses a,b] [--add <id>] [--remove <id>]');
+        throw new Error('Usage: skill-manager companion profile get|set --scope global|project [--project <dir>] [--harnesses a,b] [--add <id>] [--remove <id>] [--allow-declarative-agents]');
       }
       if (action === 'sync') {
         if (rest.includes('--apply')) {
@@ -470,13 +477,13 @@ async function main(): Promise<void> {
           output(applyCompanionSync(planId, { home }));
           return;
         }
-        if (!rest.includes('--dry-run')) throw new Error('Usage: skill-manager companion sync --scope global|project [--project <dir>] [--harnesses a,b] --dry-run | --apply --plan-id <id>');
+        if (!rest.includes('--dry-run')) throw new Error('Usage: skill-manager companion sync --scope global|project [--project <dir>] [--harnesses a,b] [--allow-declarative-agents] --dry-run | --apply --plan-id <id>');
         const scope = flagValue('--scope', 'global') as WiringScope;
         if (!['global', 'project'].includes(scope)) throw new Error('Scope must be global or project.');
         const projectPath = scope === 'project' ? (flagValue('--project', '') || process.cwd()) : undefined;
         const rawHarnesses = flagValue('--harnesses', '');
         const harnesses = rawHarnesses ? rawHarnesses.split(',').map(h => h.trim()).filter(Boolean) as NativeHarness[] : undefined;
-        output(previewCompanionSync({ scope, ...(projectPath ? { projectPath } : {}), ...(harnesses?.length ? { harnesses } : {}), home }));
+        output(previewCompanionSync({ scope, ...(projectPath ? { projectPath } : {}), ...(harnesses?.length ? { harnesses } : {}), ...(rest.includes('--allow-declarative-agents') ? { allowDeclarativeAgents: true } : {}), home }));
         return;
       }
       if (action === 'rollback' && sub) {
@@ -497,7 +504,7 @@ async function main(): Promise<void> {
         const hostVersion = flagValue('--host-version', '');
         const includeOptional = flagValues('--include');
         const excludeOptional = flagValues('--exclude');
-        output(previewBundlePlan(first, { harness, scope, ...(hostVersion ? { hostVersion } : {}), ...(includeOptional.length ? { includeOptional } : {}), ...(excludeOptional.length ? { excludeOptional } : {}), homeDir: baseDir, home }));
+        output(previewBundlePlan(first, { harness, scope, ...(rest.includes('--allow-declarative-agents') ? { allowDeclarativeAgents: true } : {}), ...(hostVersion ? { hostVersion } : {}), ...(includeOptional.length ? { includeOptional } : {}), ...(excludeOptional.length ? { excludeOptional } : {}), homeDir: baseDir, home }));
         return;
       }
       if (action === 'apply') {
@@ -583,10 +590,12 @@ async function main(): Promise<void> {
       if (['list', 'status'].includes(action ?? '')) { output(pluginStatus(home, process.env.HOME ?? process.cwd())); return; }
       if (action === 'review' && first) { output(inspectCapability(first, home)); return; }
       if (action === 'install' && first && second) {
-        if (!['codex', 'claude', 'gemini', 'opencode', 'antigravity'].includes(second)) throw new Error('Supported plugin harnesses: codex, claude, gemini, opencode, antigravity.');
+        if (!nativeHarnesses.includes(second as NativeHarness)) throw new Error(`Supported plugin harnesses: ${nativeHarnesses.join(', ')}.`);
         const record = readRegistry(home).capabilities.find(item => item.id === first && item.kind === 'plugin');
         if (!record) throw new Error(`Unknown plugin capability: ${first}`);
-        output(wireCapability(first, second as NativeHarness, process.env.HOME ?? process.cwd(), home));
+        const scope = flagValue('--scope', 'global') as WiringScope;
+        const baseDir = scope === 'project' ? (flagValue('--project', '') || process.cwd()) : (process.env.HOME ?? process.cwd());
+        output(wireCapability(first, second as NativeHarness, baseDir, home, scope));
         return;
       }
       if (['enable', 'disable'].includes(action ?? '') && first && second) {

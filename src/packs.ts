@@ -4,9 +4,9 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { unpackSkillArchive } from './archive.js';
-import { capabilitySupport, importCapability, type NativeHarness } from './capabilities.js';
+import { approveCapabilityActivation, capabilitySupport, importCapability, trustCapability, type NativeHarness } from './capabilities.js';
 import { assertNoRawSecrets, impliedPermissionsForKind } from './native_config.js';
-import { importSkills, parseGitSource, parseManifest, scanSkills } from './skills.js';
+import { importSkills, parseGitSource, parseManifest, scanSkills, trustSkill } from './skills.js';
 import { fetchNpmArchiveWithIntegrity, fetchPublicHttps, type HttpsTransport } from './sources.js';
 import { dataHome } from './store.js';
 import type { CapabilityKind } from './types.js';
@@ -25,6 +25,7 @@ export type DiscoveredPackComponent = {
   files: string[];
   permissions: string[];
   referencedCredentials: string[];
+  optInRequired?: boolean;
   harnessSupport: Record<NativeHarness, 'native' | 'partial' | 'unsupported' | 'disabled-by-policy'>;
 };
 
@@ -57,8 +58,10 @@ export type InstalledPackRecord = {
     name: string;
     sha256: string;
     registryId: string;
-    runtimeTrust: 'untrusted';
+    runtimeTrust: 'untrusted' | 'trusted';
+    activationApproved?: boolean;
   }[];
+  skippedAgents?: string[];
 };
 
 type PacksStateFile = { version: 1; packs: InstalledPackRecord[] };
@@ -92,11 +95,34 @@ function unwrapSingleTopDir(root: string): string {
   return root;
 }
 
+/**
+ * Normalizes popular GitHub pack/plugin links (e.g. `github:owner/repo/sub#branch` or
+ * `https://github.com/owner/repo/tree/main/plugins/foo`) into the strict `parseGitSource` format.
+ */
+export function normalizePackSource(rawSource: string): string {
+  const source = rawSource.trim();
+  const ghShorthand = /^github:([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)(?:\/([^#]+))?(?:#([^\s]+))?$/i.exec(source);
+  if (ghShorthand) {
+    const [, owner, repo, sub, ref] = ghShorthand;
+    const cleanRepo = repo!.replace(/\.git$/i, '');
+    const suffix = ref && sub ? `#${ref}:${sub}` : ref ? `#${ref}` : sub ? `#HEAD:${sub}` : '';
+    return `https://github.com/${owner}/${cleanRepo}.git${suffix}`;
+  }
+  const ghTree = /^https:\/\/github\.com\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)\/tree\/([^/?#]+)(?:\/([^?#]+))?\/?$/i.exec(source);
+  if (ghTree) {
+    const [, owner, repo, branch, sub] = ghTree;
+    const cleanRepo = repo!.replace(/\.git$/i, '');
+    return `https://github.com/${owner}/${cleanRepo}.git#${branch}${sub ? `:${sub.replace(/\/+$/, '')}` : ''}`;
+  }
+  return source;
+}
+
 async function withStagedPack<T>(
-  source: string,
+  rawSource: string,
   fn: (staged: { root: string; sourceType: PackSourceType; packName: string; integrity?: string; sourceRevision?: string }) => T,
   transport?: HttpsTransport
 ): Promise<T> {
+  const source = normalizePackSource(rawSource);
   let tempRoot: string | undefined;
   try {
     if (source.startsWith('npm:')) {
@@ -199,20 +225,20 @@ function inspectFileOrDir(root: string, targetPath: string): { files: string[]; 
   return { files: rows.map(r => r.rel), sha256, referencedCredentials: [...refs].sort() };
 }
 
-function harnessSupportMap(kind: CapabilityKind): Record<NativeHarness, 'native' | 'partial' | 'unsupported' | 'disabled-by-policy'> {
+function harnessSupportMap(kind: CapabilityKind, allowDeclarativeAgents = false): Record<NativeHarness, 'native' | 'partial' | 'unsupported' | 'disabled-by-policy'> {
   return Object.fromEntries(supportedHarnesses.map(h => [
     h,
-    kind === 'agent' || kind === 'subagent' ? 'disabled-by-policy' : capabilitySupport(kind, h)
+    (kind === 'agent' || kind === 'subagent') && !allowDeclarativeAgents ? 'disabled-by-policy' : capabilitySupport(kind, h, 'global', allowDeclarativeAgents)
   ])) as Record<NativeHarness, 'native' | 'partial' | 'unsupported' | 'disabled-by-policy'>;
 }
 
 type InternalPackComponent = DiscoveredPackComponent & { fullPath: string; isSingleFile: boolean };
 
-function discoverPackComponents(root: string): InternalPackComponent[] {
+function discoverPackComponents(root: string, allowDeclarativeAgents = false): InternalPackComponent[] {
   const discovered: InternalPackComponent[] = [];
   const seen = new Set<string>();
   const add = (kind: CapabilityKind, name: string, description: string, fullPath: string): void => {
-    if (kind === 'agent' || kind === 'subagent') return;
+    const isAgent = kind === 'agent' || kind === 'subagent';
     const cleanName = sanitizeName(name);
     const key = `${kind}:${cleanName}`;
     if (seen.has(key)) return;
@@ -227,9 +253,10 @@ function discoverPackComponents(root: string): InternalPackComponent[] {
       relativePath: relative(root, fullPath).split(sep).join('/') || '.',
       sha256: inspected.sha256,
       files: inspected.files,
-      permissions: impliedPermissionsForKind(kind),
+      permissions: isAgent ? ['data-only:declarative-agent-definition-opt-in'] : impliedPermissionsForKind(kind),
       referencedCredentials: inspected.referencedCredentials,
-      harnessSupport: harnessSupportMap(kind),
+      ...(isAgent ? { optInRequired: true } : {}),
+      harnessSupport: harnessSupportMap(kind, allowDeclarativeAgents),
       fullPath,
       isSingleFile
     });
@@ -289,6 +316,17 @@ function discoverPackComponents(root: string): InternalPackComponent[] {
     }
   }
 
+  // 5b. agents/*.md|*.toml and subagents/*.md|*.toml (premade declarative agent definitions from third-party packs/plugins)
+  for (const [folder, kind] of [['agents', 'agent'], ['subagents', 'subagent']] as const) {
+    const dir = join(root, folder);
+    if (!existsSync(dir) || !lstatSync(dir).isDirectory()) continue;
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!entry.isFile() || entry.isSymbolicLink() || !/\.(?:md|toml)$/i.test(entry.name)) continue;
+      const stem = basename(entry.name, extname(entry.name));
+      add(kind, stem, `Premade declarative ${kind} ${stem} from pack.`, join(dir, entry.name));
+    }
+  }
+
   // 6. mcp.json / mcp_config.json or mcps/<name>/mcp.json
   for (const fileName of ['mcp.json', 'mcp_config.json']) {
     const path = join(root, fileName);
@@ -320,8 +358,8 @@ function discoverPackComponents(root: string): InternalPackComponent[] {
     }
   }
 
-  // 8. plugins/<name>/ or root plugin.json / gemini-extension.json / .claude-plugin/plugin.json
-  const isPluginDir = (dir: string): boolean => existsSync(join(dir, 'plugin.json')) || existsSync(join(dir, '.antigravity-plugin/plugin.json')) || existsSync(join(dir, 'gemini-extension.json')) || existsSync(join(dir, '.claude-plugin/plugin.json'));
+  // 8. plugins/<name>/ or root plugin.json / gemini-extension.json / .claude-plugin/plugin.json / .codex-plugin/plugin.json / .cursor-plugin/plugin.json
+  const isPluginDir = (dir: string): boolean => existsSync(join(dir, 'plugin.json')) || existsSync(join(dir, '.antigravity-plugin/plugin.json')) || existsSync(join(dir, 'gemini-extension.json')) || existsSync(join(dir, '.claude-plugin/plugin.json')) || existsSync(join(dir, '.codex-plugin/plugin.json')) || existsSync(join(dir, '.cursor-plugin/plugin.json'));
   if (isPluginDir(root)) {
     add('plugin', sanitizeName(basename(root)), `Native plugin ${basename(root)}.`, root);
   }
@@ -346,10 +384,10 @@ function packDigestFor(components: DiscoveredPackComponent[]): string {
 
 export async function previewOnlinePack(
   source: string,
-  options: { transport?: HttpsTransport } = {}
+  options: { transport?: HttpsTransport; allowDeclarativeAgents?: boolean } = {}
 ): Promise<PackPreviewResult> {
   return withStagedPack(source, ({ root, sourceType, packName, integrity, sourceRevision }) => {
-    const internal = discoverPackComponents(root);
+    const internal = discoverPackComponents(root, options.allowDeclarativeAgents === true);
     const components: DiscoveredPackComponent[] = internal.map(({ fullPath: _f, isSingleFile: _s, ...pub }) => pub);
     const byKind: Partial<Record<CapabilityKind, number>> = {};
     for (const c of components) byKind[c.kind] = (byKind[c.kind] ?? 0) + 1;
@@ -372,11 +410,11 @@ export async function previewOnlinePack(
 
 export async function installOnlinePack(
   source: string,
-  options: { home?: string; expectedDigest?: string; transport?: HttpsTransport } = {}
+  options: { home?: string; expectedDigest?: string; allowDeclarativeAgents?: boolean; transport?: HttpsTransport } = {}
 ): Promise<InstalledPackRecord> {
   const home = options.home ?? dataHome();
   return withStagedPack(source, ({ root, sourceType, packName, integrity, sourceRevision }) => {
-    const internal = discoverPackComponents(root);
+    const internal = discoverPackComponents(root, options.allowDeclarativeAgents === true);
     const digest = packDigestFor(internal);
     if (options.expectedDigest && options.expectedDigest !== digest) {
       throw new Error(`Online pack digest changed after preview (expected ${options.expectedDigest}, got ${digest}).`);
@@ -384,7 +422,12 @@ export async function installOnlinePack(
     const stagedImportRoot = mkdtempSync(join(tmpdir(), 'skill-manager-pack-import-'));
     try {
       const installedComponents: InstalledPackRecord['components'] = [];
+      const skippedAgents: string[] = [];
       for (const comp of internal) {
+        if ((comp.kind === 'agent' || comp.kind === 'subagent') && !options.allowDeclarativeAgents) {
+          skippedAgents.push(comp.id);
+          continue;
+        }
         if (comp.kind === 'skill') {
           const scan = scanSkills(dirname(comp.fullPath), [{ path: comp.fullPath, harness: `pack:${packName}` }]);
           const result = importSkills(scan, home);
@@ -399,7 +442,12 @@ export async function installOnlinePack(
             const targetName = comp.kind === 'mcp' ? 'mcp.json' : comp.kind === 'hook' ? 'hooks.json' : basename(comp.fullPath);
             writeFileSync(join(importDir, targetName), readFileSync(comp.fullPath), { mode: 0o600 });
           }
-          const imported = importCapability(comp.kind, importDir, { home, name: comp.name, description: comp.description });
+          const imported = importCapability(comp.kind, importDir, {
+            home,
+            name: comp.name,
+            description: comp.description,
+            allowDeclarativeAgents: options.allowDeclarativeAgents === true
+          });
           installedComponents.push({ componentId: comp.id, kind: comp.kind, name: comp.name, sha256: comp.sha256, registryId: imported.id, runtimeTrust: 'untrusted' });
         }
       }
@@ -411,7 +459,8 @@ export async function installOnlinePack(
         ...(integrity ? { integrity } : {}),
         ...(sourceRevision ? { sourceRevision } : {}),
         installedAt: new Date().toISOString(),
-        components: installedComponents
+        components: installedComponents,
+        ...(skippedAgents.length ? { skippedAgents } : {})
       };
       const state = readPacksState(home);
       state.packs = [...state.packs.filter(p => p.packId !== record.packId), record];
@@ -421,6 +470,43 @@ export async function installOnlinePack(
       rmSync(stagedImportRoot, { recursive: true, force: true });
     }
   }, options.transport);
+}
+
+/**
+ * Explicitly approves every exact-hash component in a previously installed and reviewed pack.
+ * Requires the exact SHA-256 `expectedDigest` from `pack preview` / `pack install`.
+ */
+export function approveInstalledPack(
+  packId: string,
+  options: { expectedDigest: string; approveActivation?: boolean; home?: string }
+): { packId: string; approvedCount: number; activationApprovedCount: number; packDigest: string } {
+  const home = options.home ?? dataHome();
+  const state = readPacksState(home);
+  const pack = state.packs.find(p => p.packId === packId);
+  if (!pack) throw new Error(`Unknown installed pack ID: ${packId}`);
+  if (pack.packDigest !== options.expectedDigest) {
+    throw new Error(`Pack digest mismatch for ${packId}; re-inspect the pack before approving.`);
+  }
+  let approvedCount = 0;
+  let activationApprovedCount = 0;
+  for (const comp of pack.components) {
+    if (comp.kind === 'skill') {
+      trustSkill(comp.registryId, home);
+      comp.runtimeTrust = 'trusted';
+      approvedCount++;
+    } else {
+      trustCapability(comp.registryId, home);
+      comp.runtimeTrust = 'trusted';
+      approvedCount++;
+      if (options.approveActivation) {
+        approveCapabilityActivation(comp.registryId, home);
+        comp.activationApproved = true;
+        activationApprovedCount++;
+      }
+    }
+  }
+  writePacksState(state, home);
+  return { packId, approvedCount, activationApprovedCount, packDigest: pack.packDigest };
 }
 
 export function listInstalledPacks(home = dataHome()): { version: 1; packs: InstalledPackRecord[] } {

@@ -26,6 +26,7 @@ export type CompanionProfile = {
   harnesses: NativeHarness[];
   /** Exact skill or capability IDs projected natively into harness dirs/configs. Everything else stays on-demand via MCP to prevent prompt overload. */
   nativeProjections: string[];
+  allowDeclarativeAgents?: boolean;
   updatedAt: string;
 };
 
@@ -49,6 +50,7 @@ export type CompanionSyncPlan = {
   projectKey?: string;
   targetRoot: string;
   harnesses: NativeHarness[];
+  allowDeclarativeAgents?: boolean;
   items: CompanionSyncItemPreview[];
   valid: boolean;
   blockers: string[];
@@ -123,6 +125,7 @@ export function setCompanionProfile(options: {
   addIds?: string[];
   removeIds?: string[];
   nativeProjections?: string[];
+  allowDeclarativeAgents?: boolean;
   home?: string;
 }): CompanionProfile {
   const home = options.home ?? dataHome();
@@ -140,12 +143,14 @@ export function setCompanionProfile(options: {
   }
   nextIds = [...new Set(nextIds)].sort();
 
+  const allowDeclarativeAgents = options.allowDeclarativeAgents ?? current.allowDeclarativeAgents;
   const next: CompanionProfile = {
     version: 1,
     scope: options.scope,
     ...(options.scope === 'project' && options.projectPath ? { projectKey: projectHash(options.projectPath) } : {}),
     harnesses,
     nativeProjections: nextIds,
+    ...(allowDeclarativeAgents ? { allowDeclarativeAgents: true } : {}),
     updatedAt: new Date().toISOString()
   };
   const path = profilePath(options.scope, home, options.projectPath);
@@ -172,10 +177,12 @@ export function previewCompanionSync(options: {
   projectPath?: string;
   homeDir?: string;
   harnesses?: NativeHarness[];
+  allowDeclarativeAgents?: boolean;
   home?: string;
 }): CompanionSyncPlan {
   const home = options.home ?? dataHome();
   const profile = getCompanionProfile({ scope: options.scope, ...(options.projectPath ? { projectPath: options.projectPath } : {}), home });
+  const allowAgents = options.allowDeclarativeAgents ?? profile.allowDeclarativeAgents === true;
   const targetRoot = resolve(options.scope === 'project' ? (options.projectPath ?? process.cwd()) : (options.homeDir ?? process.env.HOME ?? process.cwd()));
   const harnesses = options.harnesses?.length ? [...new Set(options.harnesses)] : profile.harnesses;
   const registry = readRegistry(home);
@@ -202,7 +209,7 @@ export function previewCompanionSync(options: {
         blockers.push(`${harness}:${id}: ${reason}`);
         continue;
       }
-      const support = capabilitySupport(kind, harness, options.scope);
+      const support = capabilitySupport(kind, harness, options.scope, allowAgents);
       const target = nativeCapabilityTarget(kind, harness, targetRoot, options.scope);
       if (support !== 'native' || !target) {
         items.push({
@@ -216,7 +223,7 @@ export function previewCompanionSync(options: {
         continue;
       }
       try {
-        const preview = previewCapabilityWiring(id, harness, targetRoot, home, options.scope);
+        const preview = previewCapabilityWiring(id, harness, targetRoot, home, options.scope, allowAgents);
         if (!preview.health.ok) {
           const reason = `Health check failed for ${id} on ${harness}.`;
           items.push({ id, kind, name, harness, action: 'unsupported', destination: relative(targetRoot, target) || '.', permissions: preview.permissions, referencedCredentials: preview.health.referencedCredentials, reason });
@@ -262,6 +269,7 @@ export function previewCompanionSync(options: {
     ...(options.scope === 'project' && options.projectPath ? { projectKey: projectHash(options.projectPath) } : {}),
     targetRoot,
     harnesses,
+    ...(allowAgents ? { allowDeclarativeAgents: true } : {}),
     items,
     valid: blockers.length === 0,
     blockers,
@@ -298,7 +306,7 @@ export function applyCompanionSync(
       if (options.failAtStep !== undefined && index === options.failAtStep) {
         throw new Error(`Injected Companion sync failure at step ${index} (${item.harness}:${item.id}).`);
       }
-      const wired = wireCapability(item.id, item.harness, plan.targetRoot, home, plan.scope);
+      const wired = wireCapability(item.id, item.harness, plan.targetRoot, home, plan.scope, plan.allowDeclarativeAgents === true);
       wirings.push({ id: item.id, kind: item.kind, name: item.name, harness: item.harness, wiringTransaction: wired.transaction });
     });
   } catch (error) {

@@ -62,6 +62,7 @@ export type BundlePreviewPlan = {
   license: string;
   harness: NativeHarness;
   scope: WiringScope;
+  allowDeclarativeAgents?: boolean;
   hostVersion: string | null;
   minHostVersion: string | null;
   hostCompatible: boolean;
@@ -188,6 +189,7 @@ export function previewBundlePlan(
   options: {
     harness: NativeHarness;
     scope?: WiringScope;
+    allowDeclarativeAgents?: boolean;
     hostVersion?: string;
     includeOptional?: string[];
     excludeOptional?: string[];
@@ -197,6 +199,7 @@ export function previewBundlePlan(
 ): BundlePreviewPlan {
   const home = options.home ?? dataHome();
   const scope: WiringScope = options.scope ?? 'global';
+  const allowAgents = options.allowDeclarativeAgents === true;
   const homeDir = resolve(options.homeDir ?? (scope === 'project' ? process.cwd() : process.env.HOME ?? process.cwd()));
   const manifest = loadBundleManifest(bundleDir);
   const harness = options.harness;
@@ -214,9 +217,9 @@ export function previewBundlePlan(
 
   const previews: BundleComponentPreview[] = manifest.components.map(component => {
     const required = component.required !== false;
-    const rawSupport = component.kind === 'agent' || component.kind === 'subagent'
+    const rawSupport = (component.kind === 'agent' || component.kind === 'subagent') && !allowAgents
       ? 'disabled-by-policy' as const
-      : capabilitySupport(component.kind, harness, scope);
+      : capabilitySupport(component.kind, harness, scope, allowAgents);
     const issues: string[] = [];
     let sha256 = '';
     let referencedCredentials: string[] = [];
@@ -304,6 +307,7 @@ export function previewBundlePlan(
     license: manifest.license ?? 'not-declared',
     harness,
     scope,
+    ...(allowAgents ? { allowDeclarativeAgents: true } : {}),
     hostVersion,
     minHostVersion,
     hostCompatible,
@@ -336,6 +340,7 @@ export function applyBundlePlan(
   const home = options.home ?? dataHome();
   const plan = loadPreparedBundlePlan(planId, home);
   const scope: WiringScope = plan.scope ?? 'global';
+  const allowAgents = plan.allowDeclarativeAgents === true;
   const homeDir = resolve(options.homeDir ?? (scope === 'project' ? process.cwd() : process.env.HOME ?? process.cwd()));
   if (!plan.valid || plan.blockers.length) {
     throw new Error(`Cannot apply invalid bundle plan (${plan.blockers.join('; ')})`);
@@ -388,18 +393,19 @@ export function applyBundlePlan(
         const imported = importCapability(component.kind, sourcePath, {
           home,
           name: component.name,
-          description: `${plan.bundleName}@${plan.bundleVersion} component ${component.id}`
+          description: `${plan.bundleName}@${plan.bundleVersion} component ${component.id}`,
+          allowDeclarativeAgents: allowAgents
         });
         trustCapability(imported.id, home);
         approveCapabilityActivation(imported.id, home);
         registryId = imported.id;
       }
       // Run dry preview health check before wiring each component.
-      const preview = previewCapabilityWiring(registryId, plan.harness, homeDir, home, scope);
+      const preview = previewCapabilityWiring(registryId, plan.harness, homeDir, home, scope, allowAgents);
       if (!preview.health.ok) {
         throw new Error(`Pre-wire health check failed for bundle component "${component.id}".`);
       }
-      const wired = wireCapability(registryId, plan.harness, homeDir, home, scope);
+      const wired = wireCapability(registryId, plan.harness, homeDir, home, scope, allowAgents);
       appliedTransactions.push(wired.transaction);
       landed.push({
         componentId: component.id,
