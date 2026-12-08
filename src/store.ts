@@ -6,7 +6,7 @@ import type { CapabilityKind, Registry, SkillPermissions, SkillRecord, TrustPoli
 import { normalizeRegistry, logicalPackageId, canonicalSource, validPackageProvenance, normalizeSemVer } from './packages.js';
 import { runtimeEligibility, validPackageLifecycle } from './lifecycle-state.js';
 
-const capabilityKinds: CapabilityKind[] = ['tool', 'mcp', 'prompt-command', 'shell-command', 'agent', 'subagent', 'plugin', 'hook'];
+const capabilityKinds: CapabilityKind[] = ['rule', 'workflow', 'tool', 'mcp', 'prompt-command', 'shell-command', 'agent', 'subagent', 'plugin', 'hook'];
 const registrySnapshots = new WeakMap<Registry, { home: string; revision: string | null }>();
 const transactionFile = (home: string): string => join(home, 'registry-transaction.json');
 const publishingHomes = new Set<string>();

@@ -1,0 +1,476 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative, resolve, sep } from 'node:path';
+import semver from 'semver';
+import { approveCapabilityActivation, capabilitySupport, importCapability, nativeCapabilityTarget, previewCapabilityWiring, restoreWiring, trustCapability, wireCapability, type NativeHarness } from './capabilities.js';
+import { assertNoRawSecrets, impliedPermissionsForKind } from './native_config.js';
+import { importSkills, scanSkills, trustSkill } from './skills.js';
+import { dataHome } from './store.js';
+import type { CapabilityKind } from './types.js';
+
+const allowedBundleKinds: CapabilityKind[] = ['skill', 'rule', 'workflow', 'prompt-command', 'shell-command', 'tool', 'hook', 'mcp', 'plugin', 'agent', 'subagent'];
+
+export type BundleComponentManifest = {
+  id: string;
+  kind: CapabilityKind;
+  name: string;
+  version: string;
+  path: string;
+  description?: string;
+  required?: boolean;
+  dependsOn?: string[];
+  conflictsWith?: string[];
+};
+
+export type BundleManifest = {
+  schemaVersion: 1;
+  name: string;
+  version: string;
+  description: string;
+  publisher?: string;
+  license?: string;
+  minHostVersions?: Partial<Record<NativeHarness, string>>;
+  components: BundleComponentManifest[];
+};
+
+export type BundleComponentPreview = {
+  id: string;
+  kind: CapabilityKind;
+  name: string;
+  version: string;
+  path: string;
+  sha256: string;
+  required: boolean;
+  selected: boolean;
+  support: 'native' | 'partial' | 'unsupported' | 'disabled-by-policy';
+  destination: string | null;
+  permissions: string[];
+  referencedCredentials: string[];
+  dependsOn: string[];
+  conflictsWith: string[];
+  issues: string[];
+};
+
+export type BundlePreviewPlan = {
+  schemaVersion: 1;
+  planId: string;
+  createdAt: string;
+  bundleDir: string;
+  bundleName: string;
+  bundleVersion: string;
+  publisher: string;
+  license: string;
+  harness: NativeHarness;
+  hostVersion: string | null;
+  minHostVersion: string | null;
+  hostCompatible: boolean;
+  valid: boolean;
+  blockers: string[];
+  components: BundleComponentPreview[];
+};
+
+export type BundleInstalledComponent = {
+  componentId: string;
+  kind: CapabilityKind;
+  name: string;
+  version: string;
+  sha256: string;
+  registryId: string;
+  wiringTransaction: string;
+};
+
+export type BundleTransactionRecord = {
+  transactionId: string;
+  planId: string;
+  bundleName: string;
+  bundleVersion: string;
+  harness: NativeHarness;
+  homeDir: string;
+  state: 'applied' | 'rolled-back';
+  appliedAt: string;
+  rolledBackAt?: string;
+  upgradedFromTransactionId?: string;
+  components: BundleInstalledComponent[];
+};
+
+type BundleStateFile = {
+  version: 1;
+  transactions: BundleTransactionRecord[];
+};
+
+const bundlesDir = (home: string): string => join(home, 'bundles');
+const bundlePlansDir = (home: string): string => join(bundlesDir(home), 'plans');
+const bundleStatePath = (home: string): string => join(bundlesDir(home), 'state.json');
+
+function readBundleState(home: string): BundleStateFile {
+  const path = bundleStatePath(home);
+  if (!existsSync(path)) return { version: 1, transactions: [] };
+  const parsed = JSON.parse(readFileSync(path, 'utf8')) as BundleStateFile;
+  if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.transactions)) {
+    throw new Error('Invalid bundle state file.');
+  }
+  return parsed;
+}
+
+function writeBundleState(state: BundleStateFile, home: string): void {
+  mkdirSync(bundlesDir(home), { recursive: true, mode: 0o700 });
+  writeFileSync(bundleStatePath(home), `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
+}
+
+function hashDirectorySafe(rootDir: string, relPath: string): { fullPath: string; sha256: string; referencedCredentials: string[] } {
+  const base = realpathSync(resolve(rootDir));
+  const candidate = resolve(base, relPath);
+  if (candidate !== base && !candidate.startsWith(`${base}${sep}`)) {
+    throw new Error(`Bundle component path escapes bundle root: ${relPath}`);
+  }
+  if (!existsSync(candidate) || lstatSync(candidate).isSymbolicLink() || !lstatSync(candidate).isDirectory()) {
+    throw new Error(`Bundle component directory is missing or invalid: ${relPath}`);
+  }
+  const physical = realpathSync(candidate);
+  if (physical !== base && !physical.startsWith(`${base}${sep}`)) {
+    throw new Error(`Bundle component path resolves outside bundle root: ${relPath}`);
+  }
+  const files: { rel: string; sha256: string; size: number }[] = [];
+  const referenced = new Set<string>();
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const target = join(dir, entry.name);
+      if (entry.isSymbolicLink()) throw new Error(`Bundle component cannot contain symlinks: ${target}`);
+      if (entry.isDirectory()) { walk(target); continue; }
+      if (!entry.isFile()) throw new Error(`Unsupported file entry in bundle component: ${target}`);
+      const bytes = readFileSync(target);
+      const rel = relative(physical, target).split(sep).join('/');
+      if (rel.endsWith('.json')) {
+        const parsed = JSON.parse(bytes.toString('utf8')) as unknown;
+        for (const ref of assertNoRawSecrets(parsed, `${relPath}/${rel}`)) referenced.add(ref);
+      } else {
+        assertNoRawSecrets(bytes.toString('utf8'), `${relPath}/${rel}`);
+      }
+      files.push({ rel, sha256: createHash('sha256').update(bytes).digest('hex'), size: bytes.byteLength });
+    }
+  };
+  walk(physical);
+  if (!files.length) throw new Error(`Bundle component directory is empty: ${relPath}`);
+  const digest = createHash('sha256').update(files.map(f => `${f.rel}\0${f.sha256}\0${f.size}`).join('\n')).digest('hex');
+  return { fullPath: physical, sha256: digest, referencedCredentials: [...referenced].sort() };
+}
+
+function loadBundleManifest(bundleDir: string): BundleManifest {
+  const dir = resolve(bundleDir);
+  if (!existsSync(dir) || lstatSync(dir).isSymbolicLink() || !lstatSync(dir).isDirectory()) {
+    throw new Error(`Bundle directory does not exist: ${bundleDir}`);
+  }
+  const manifestPath = join(dir, 'bundle.json');
+  if (!existsSync(manifestPath) || lstatSync(manifestPath).isSymbolicLink()) {
+    throw new Error('Bundle directory must contain a regular bundle.json manifest.');
+  }
+  const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as Partial<BundleManifest>;
+  if (!parsed || parsed.schemaVersion !== 1 || typeof parsed.name !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(parsed.name) || typeof parsed.version !== 'string' || !semver.valid(parsed.version) || typeof parsed.description !== 'string' || !parsed.description.trim() || !Array.isArray(parsed.components) || !parsed.components.length) {
+    throw new Error('Invalid bundle.json manifest (requires schemaVersion 1, name, valid SemVer version, description, and non-empty components array).');
+  }
+  const seenIds = new Set<string>();
+  for (const component of parsed.components) {
+    if (!component || typeof component.id !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(component.id)) throw new Error('Invalid bundle component id.');
+    if (seenIds.has(component.id)) throw new Error(`Duplicate bundle component id: ${component.id}`);
+    seenIds.add(component.id);
+    if (!allowedBundleKinds.includes(component.kind)) throw new Error(`Unsupported component kind in bundle: ${component.kind}`);
+    if (typeof component.name !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(component.name)) throw new Error(`Invalid component name: ${component.name}`);
+    if (typeof component.version !== 'string' || !semver.valid(component.version)) throw new Error(`Invalid SemVer version for component ${component.id}`);
+    if (typeof component.path !== 'string' || !component.path.trim()) throw new Error(`Missing component path for ${component.id}`);
+  }
+  return parsed as BundleManifest;
+}
+
+export function previewBundlePlan(
+  bundleDir: string,
+  options: {
+    harness: NativeHarness;
+    hostVersion?: string;
+    includeOptional?: string[];
+    excludeOptional?: string[];
+    homeDir?: string;
+    home?: string;
+  }
+): BundlePreviewPlan {
+  const home = options.home ?? dataHome();
+  const homeDir = resolve(options.homeDir ?? process.env.HOME ?? process.cwd());
+  const manifest = loadBundleManifest(bundleDir);
+  const harness = options.harness;
+  const minHostVersion = manifest.minHostVersions?.[harness] ?? null;
+  const hostVersion = options.hostVersion ?? null;
+  const hostCompatible = !minHostVersion || !hostVersion ? true : semver.gte(semver.coerce(hostVersion) ?? '0.0.0', semver.coerce(minHostVersion) ?? '0.0.0');
+  const blockers: string[] = [];
+  if (!hostCompatible) {
+    blockers.push(`Host ${harness} version ${hostVersion} does not meet minimum required floor ${minHostVersion}.`);
+  }
+
+  const includeOptional = options.includeOptional ? new Set(options.includeOptional) : null;
+  const excludeOptional = new Set(options.excludeOptional ?? []);
+  const componentMap = new Map(manifest.components.map(c => [c.id, c]));
+
+  const previews: BundleComponentPreview[] = manifest.components.map(component => {
+    const required = component.required !== false;
+    const rawSupport = component.kind === 'agent' || component.kind === 'subagent'
+      ? 'disabled-by-policy' as const
+      : capabilitySupport(component.kind, harness);
+    const issues: string[] = [];
+    let sha256 = '';
+    let referencedCredentials: string[] = [];
+    try {
+      const hashed = hashDirectorySafe(bundleDir, component.path);
+      sha256 = hashed.sha256;
+      referencedCredentials = hashed.referencedCredentials;
+    } catch (error) {
+      issues.push(error instanceof Error ? error.message : 'Component validation failed.');
+    }
+
+    let selected: boolean;
+    if (required) {
+      selected = true;
+    } else if (excludeOptional.has(component.id)) {
+      selected = false;
+    } else if (includeOptional) {
+      selected = includeOptional.has(component.id);
+    } else {
+      selected = rawSupport === 'native';
+    }
+
+    if (selected && rawSupport !== 'native') {
+      issues.push(required
+        ? `Required component "${component.id}" (${component.kind}) is ${rawSupport} on ${harness}.`
+        : `Selected optional component "${component.id}" (${component.kind}) is ${rawSupport} on ${harness}.`);
+    }
+
+    const targetRoot = rawSupport === 'native' ? nativeCapabilityTarget(component.kind, harness, homeDir) : undefined;
+    const destination = targetRoot ? relative(homeDir, targetRoot) || '.' : null;
+
+    return {
+      id: component.id,
+      kind: component.kind,
+      name: component.name,
+      version: component.version,
+      path: component.path,
+      sha256,
+      required,
+      selected,
+      support: rawSupport,
+      destination,
+      permissions: impliedPermissionsForKind(component.kind),
+      referencedCredentials,
+      dependsOn: component.dependsOn ?? [],
+      conflictsWith: component.conflictsWith ?? [],
+      issues
+    };
+  });
+
+  const selectedIds = new Set(previews.filter(c => c.selected).map(c => c.id));
+  for (const preview of previews) {
+    if (!preview.selected) continue;
+    for (const dep of preview.dependsOn) {
+      if (!componentMap.has(dep)) {
+        preview.issues.push(`Missing declared dependency "${dep}" in bundle manifest.`);
+      } else if (!selectedIds.has(dep)) {
+        preview.issues.push(`Required dependency "${dep}" is not selected.`);
+      }
+    }
+    for (const conflict of preview.conflictsWith) {
+      if (selectedIds.has(conflict)) {
+        preview.issues.push(`Selected component "${preview.id}" conflicts with selected component "${conflict}".`);
+      }
+    }
+    blockers.push(...preview.issues);
+  }
+
+  const planId = `bundle-plan--${createHash('sha256').update(JSON.stringify({
+    bundleName: manifest.name,
+    bundleVersion: manifest.version,
+    harness,
+    components: previews.filter(c => c.selected).map(c => ({ id: c.id, sha256: c.sha256 }))
+  })).digest('hex').slice(0, 16)}`;
+
+  const plan: BundlePreviewPlan = {
+    schemaVersion: 1,
+    planId,
+    createdAt: new Date().toISOString(),
+    bundleDir: resolve(bundleDir),
+    bundleName: manifest.name,
+    bundleVersion: manifest.version,
+    publisher: manifest.publisher ?? 'not-asserted',
+    license: manifest.license ?? 'not-declared',
+    harness,
+    hostVersion,
+    minHostVersion,
+    hostCompatible,
+    valid: blockers.length === 0,
+    blockers,
+    components: previews
+  };
+
+  mkdirSync(bundlePlansDir(home), { recursive: true, mode: 0o700 });
+  writeFileSync(join(bundlePlansDir(home), `${planId}.json`), `${JSON.stringify(plan, null, 2)}\n`, { mode: 0o600 });
+  return plan;
+}
+
+function loadPreparedBundlePlan(planId: string, home: string): BundlePreviewPlan {
+  if (!/^bundle-plan--[a-f0-9]{16}$/.test(planId)) throw new Error(`Invalid bundle plan ID: ${planId}`);
+  const path = join(bundlePlansDir(home), `${planId}.json`);
+  if (!existsSync(path)) throw new Error(`Prepared bundle plan not found: ${planId}`);
+  return JSON.parse(readFileSync(path, 'utf8')) as BundlePreviewPlan;
+}
+
+export function applyBundlePlan(
+  planId: string,
+  options: {
+    approveComponentHashes: Record<string, string>;
+    homeDir?: string;
+    home?: string;
+    failAtComponentIndex?: number;
+  }
+): BundleTransactionRecord {
+  const home = options.home ?? dataHome();
+  const homeDir = resolve(options.homeDir ?? process.env.HOME ?? process.cwd());
+  const plan = loadPreparedBundlePlan(planId, home);
+  if (!plan.valid || plan.blockers.length) {
+    throw new Error(`Cannot apply invalid bundle plan (${plan.blockers.join('; ')})`);
+  }
+  const selected = plan.components.filter(c => c.selected);
+  if (!selected.length) throw new Error('Bundle plan selects no components to apply.');
+
+  // Verify explicit per-component exact-hash approval (zero trust inheritance) and re-check disk bytes before any write.
+  const verifiedPaths = new Map<string, string>();
+  for (const component of selected) {
+    if (options.approveComponentHashes[component.id] !== component.sha256) {
+      throw new Error(`Component "${component.id}" requires explicit exact-hash approval (${component.sha256}); trust is never inherited across a bundle.`);
+    }
+    const fresh = hashDirectorySafe(plan.bundleDir, component.path);
+    if (fresh.sha256 !== component.sha256) {
+      throw new Error(`Bundle component "${component.id}" changed on disk after preview; re-run preview before applying.`);
+    }
+    verifiedPaths.set(component.id, fresh.fullPath);
+  }
+
+  // Handle upgrade cleanly: if an older applied version of this bundle exists on the same harness, remember it.
+  const state = readBundleState(home);
+  const previousApplied = [...state.transactions].reverse().find(tx => tx.bundleName === plan.bundleName && tx.harness === plan.harness && tx.state === 'applied');
+  let rolledBackPrevious = false;
+  if (previousApplied) {
+    for (const comp of [...previousApplied.components].reverse()) {
+      restoreWiring(comp.wiringTransaction, home, previousApplied.homeDir);
+    }
+    rolledBackPrevious = true;
+  }
+
+  const landed: BundleInstalledComponent[] = [];
+  const appliedTransactions: string[] = [];
+
+  try {
+    selected.forEach((component, index) => {
+      if (options.failAtComponentIndex !== undefined && index === options.failAtComponentIndex) {
+        throw new Error(`Injected bundle apply failure at component index ${index} (${component.id}).`);
+      }
+      const sourcePath = verifiedPaths.get(component.id)!;
+      let registryId: string;
+      if (component.kind === 'skill') {
+        const scan = scanSkills(dirname(sourcePath), [{ path: sourcePath, harness: `bundle:${plan.bundleName}` }]);
+        const imported = importSkills(scan, home);
+        const skill = imported.skills.find(s => s.name === component.name);
+        if (!skill) throw new Error(`Failed to stage skill component "${component.id}".`);
+        trustSkill(skill.id, home);
+        registryId = skill.id;
+      } else {
+        const imported = importCapability(component.kind, sourcePath, {
+          home,
+          name: component.name,
+          description: `${plan.bundleName}@${plan.bundleVersion} component ${component.id}`
+        });
+        trustCapability(imported.id, home);
+        approveCapabilityActivation(imported.id, home);
+        registryId = imported.id;
+      }
+      // Run dry preview health check before wiring each component.
+      const preview = previewCapabilityWiring(registryId, plan.harness, homeDir, home);
+      if (!preview.health.ok) {
+        throw new Error(`Pre-wire health check failed for bundle component "${component.id}".`);
+      }
+      const wired = wireCapability(registryId, plan.harness, homeDir, home);
+      appliedTransactions.push(wired.transaction);
+      landed.push({
+        componentId: component.id,
+        kind: component.kind,
+        name: component.name,
+        version: component.version,
+        sha256: component.sha256,
+        registryId,
+        wiringTransaction: wired.transaction
+      });
+    });
+  } catch (error) {
+    // Atomic rollback of every component wired during this failed bundle apply.
+    for (const txId of [...appliedTransactions].reverse()) {
+      try { restoreWiring(txId, home, homeDir); } catch { /* Best-effort restore of remaining components. */ }
+    }
+    // If we had rolled back a previous version for an upgrade, re-wire the previous version so upgrade failure leaves prior state intact!
+    if (rolledBackPrevious && previousApplied) {
+      const restoredComps: BundleInstalledComponent[] = [];
+      for (const comp of previousApplied.components) {
+        try {
+          const rewired = wireCapability(comp.registryId, previousApplied.harness, previousApplied.homeDir, home);
+          restoredComps.push({ ...comp, wiringTransaction: rewired.transaction });
+        } catch { /* Preserve original error if rewire fails. */ }
+      }
+      if (restoredComps.length === previousApplied.components.length) {
+        previousApplied.components = restoredComps;
+        writeBundleState(state, home);
+      }
+    }
+    throw error;
+  }
+
+  if (previousApplied) {
+    previousApplied.state = 'rolled-back';
+    previousApplied.rolledBackAt = new Date().toISOString();
+  }
+
+  const record: BundleTransactionRecord = {
+    transactionId: `bundle-tx--${randomUUID()}`,
+    planId,
+    bundleName: plan.bundleName,
+    bundleVersion: plan.bundleVersion,
+    harness: plan.harness,
+    homeDir,
+    state: 'applied',
+    appliedAt: new Date().toISOString(),
+    ...(previousApplied ? { upgradedFromTransactionId: previousApplied.transactionId } : {}),
+    components: landed
+  };
+  state.transactions.push(record);
+  writeBundleState(state, home);
+  return record;
+}
+
+export function rollbackBundle(
+  transactionId: string,
+  options: { home?: string; homeDir?: string } = {}
+): { transactionId: string; harness: NativeHarness; restoredComponents: number } {
+  const home = options.home ?? dataHome();
+  const state = readBundleState(home);
+  const record = state.transactions.find(tx => tx.transactionId === transactionId);
+  if (!record) throw new Error(`Unknown bundle transaction: ${transactionId}`);
+  if (record.state === 'rolled-back') throw new Error(`Bundle transaction is already rolled back: ${transactionId}`);
+  const targetHome = resolve(options.homeDir ?? record.homeDir);
+  for (const comp of [...record.components].reverse()) {
+    restoreWiring(comp.wiringTransaction, home, targetHome);
+  }
+  record.state = 'rolled-back';
+  record.rolledBackAt = new Date().toISOString();
+  writeBundleState(state, home);
+  return { transactionId, harness: record.harness, restoredComponents: record.components.length };
+}
+
+export function listBundleStatus(home = dataHome()): { version: 1; transactions: Omit<BundleTransactionRecord, 'homeDir'>[] } {
+  const state = readBundleState(home);
+  return {
+    version: 1,
+    transactions: state.transactions.map(({ homeDir: _homeDir, ...rest }) => rest)
+  };
+}

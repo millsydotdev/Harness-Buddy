@@ -9,12 +9,13 @@ import { approveSkill, checkSourceUpdates, createSkillSource, getSkill, importSk
 import { dataHome, readRegistry, rebuildIndex, searchIndex, writeRegistry, recentHookActivity, recentSkillToolTraces, skillPermissions, isExecutableResource, transactionDiagnostics } from './store.js';
 import { resolveSkills } from './resolver.js';
 import { approveReviewGroup, applyRuntimeTrustPlan, restoreRuntimeTrustPlan, reviewReport } from './review.js';
-import { codexConsolidateApply, codexConsolidationDryRun, codexGatewayConnected, codexPromptHookConnected, codexHome, connectCodex, connectCodexMcp, connectHarnessMcpAll, connectPromptHooksAll, connectUserGateways, disconnectCodex, disconnectCodexMcp, findExecutable, harnessStatus, preflightCodexMcp, recordHarnessVerification, runPromptHook, restoreCodex, writeReviewSummary } from './harness.js';
+import { antigravityConsolidateApply, antigravityConsolidationDryRun, buildAntigravityPlugin, codexConsolidateApply, codexConsolidationDryRun, codexGatewayConnected, codexPromptHookConnected, codexHome, connectAntigravity, connectAntigravityHooks, connectCodex, connectCodexMcp, connectGemini, connectHarnessMcpAll, connectPromptHooksAll, connectUserGateways, disconnectAntigravity, disconnectCodex, disconnectCodexMcp, findExecutable, formatAntigravityPreInvocation, formatAntigravitySessionStart, harnessCapabilityMatrix, harnessStatus, preflightCodexMcp, recordHarnessVerification, restoreAntigravityConsolidation, runPromptHook, restoreCodex, writeReviewSummary } from './harness.js';
 import { syncDryRun, syncPull, syncPush } from './remote.js';
 import { runMcpServer } from './mcp.js';
 import { initializeProject } from './project.js';
-import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, discoverPlugins, importCapability, inspectCapability, nativeCapabilityTarget, nativeSkillLinked, knownNativeSkillPublications, pluginStatus, restoreWiring, searchCapabilities, setPluginEnabled, trustCapability, wireCapability, type NativeHarness } from './capabilities.js';
-import { approveMemory, deleteMemory, listMemories, proposeMemory, rejectMemory, searchMemories, type MemoryScope } from './memory.js';
+import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, discoverPlugins, importCapability, inspectCapability, nativeCapabilityTarget, nativeSkillLinked, knownNativeSkillPublications, pluginStatus, previewCapabilityWiring, restoreWiring, searchCapabilities, setPluginEnabled, trustCapability, wireCapability, type NativeHarness } from './capabilities.js';
+import { applyBundlePlan, listBundleStatus, previewBundlePlan, rollbackBundle } from './bundles.js';
+import { approveMemory, deleteMemory, listMemories, listMemoryConsent, proposeMemory, pruneExpiredMemories, rejectMemory, searchMemories, setMemoryConsent, setMemoryEnabled, type MemoryScope } from './memory.js';
 import { evaluateResolverFile, evaluateSkillUseFiles } from './evaluation.js';
 import { applyApprovedUpdate, applySourceRelocation, approveSource, approvedSourceVersions, approvedSources, diffApprovedUpdateCandidate, discoverRequiredSkill, inspectApprovedUpdatePlan, installApprovedSkill, outdatedApprovedSource, outdatedApprovedSources, planApprovedUpdate, planSourceRelocation, refreshApprovedSource, revokeSource, searchApprovedSources } from './approved_sources.js';
 import { createLocalBackup, listLocalBackups, restoreLocalBackup, runMaintenance, verifyLocalBackup } from './maintenance.js';
@@ -313,28 +314,88 @@ async function main(): Promise<void> {
     }
     case 'memory': {
       const [action, first] = rest;
+      if (action === 'consent') {
+        if (first === 'list') { output(listMemoryConsent(home)); return; }
+        if (first === 'set') {
+          const scopeArg = flagValue('--scope', 'user');
+          if (!['user', 'project', 'profile'].includes(scopeArg)) throw new Error('Memory scope must be user, project, or profile.');
+          const optIn = rest.includes('--opt-in') ? true : rest.includes('--opt-out') ? false : undefined;
+          if (optIn === undefined) throw new Error('Specify --opt-in or --opt-out.');
+          const rawHarnesses = flagValue('--harnesses', '');
+          const allowedHarnesses = rawHarnesses ? rawHarnesses.split(',').map(s => s.trim()).filter(Boolean) : [];
+          output(setMemoryConsent({ scope: scopeArg as MemoryScope, ...(scopeArg === 'project' ? { projectPath: flagValue('--project', '') } : {}), ...(scopeArg === 'profile' ? { profileName: flagValue('--profile', '') } : {}), optIn, allowedHarnesses, home }));
+          return;
+        }
+        throw new Error('Usage: skill-manager memory consent list | set --scope user|project|profile [--project <path>] [--profile <name>] --opt-in|--opt-out [--harnesses h1,h2]');
+      }
+      if (action === 'enable' && first) { output(setMemoryEnabled(first, true, home)); return; }
+      if (action === 'disable' && first) { output(setMemoryEnabled(first, false, home)); return; }
+      if (action === 'prune') { output(pruneExpiredMemories(home)); return; }
       const scopeArg = flagValue('--scope', 'user');
-      if (!['user', 'project'].includes(scopeArg)) throw new Error('Memory scope must be user or project.');
+      if (!['user', 'project', 'profile'].includes(scopeArg)) throw new Error('Memory scope must be user, project, or profile.');
       const scope = scopeArg as MemoryScope;
       const projectPath = flagValue('--project', '');
-      const options = { scope, ...(scope === 'project' ? { projectPath } : {}), home };
-      if (action === 'list' || action === 'proposals') { output(listMemories({ ...options, pending: action === 'proposals' })); return; }
-      if (action === 'search') { output(searchMemories(taskText(rest.slice(1), ['--scope', '--project']), options)); return; }
+      const profileName = flagValue('--profile', '');
+      const options = { scope, ...(scope === 'project' ? { projectPath } : {}), ...(scope === 'profile' ? { profileName } : {}), home };
+      if (action === 'list' || action === 'proposals') { output(listMemories({ ...options, pending: action === 'proposals', includeDisabled: rest.includes('--include-disabled'), includeExpired: rest.includes('--include-expired') })); return; }
+      if (action === 'search') {
+        const harness = flagValue('--harness', '');
+        output(searchMemories(taskText(rest.slice(1), ['--scope', '--project', '--profile', '--harness'], ['--require-consent']), { ...options, ...(harness ? { harness } : {}), ...(rest.includes('--require-consent') ? { requireConsent: true } : {}) }));
+        return;
+      }
       if (action === 'approve' && first) { output(approveMemory(first, home)); return; }
       if (action === 'reject' && first) { output({ rejected: rejectMemory(first, home) }); return; }
       if (action === 'delete' && first) { output({ deleted: deleteMemory(first, home) }); return; }
       if (action === 'propose') {
         const body = flagValue('--body', '');
-        const title = taskText(rest.slice(1), ['--body', '--scope', '--project']);
-        output({ id: proposeMemory({ scope, title, body, ...(scope === 'project' ? { projectPath } : {}), home }), status: 'pending' }); return;
+        const provenance = flagValue('--provenance', 'cli');
+        const expiresAt = flagValue('--expires-at', '');
+        const title = taskText(rest.slice(1), ['--body', '--scope', '--project', '--profile', '--provenance', '--expires-at']);
+        output({ id: proposeMemory({ scope, title, body, ...(scope === 'project' ? { projectPath } : {}), ...(scope === 'profile' ? { profileName } : {}), provenance, ...(expiresAt ? { expiresAt } : {}), home }), status: 'pending' }); return;
       }
-      throw new Error('Usage: skill-manager memory list|proposals [--scope user|project] [--project path] | search <query> | propose <title> --body <summary> | approve|reject|delete <id>');
+      throw new Error('Usage: skill-manager memory list|proposals [--scope user|project|profile] [--project path] [--profile name] | search <query> | propose <title> --body <summary> | approve|reject|enable|disable|delete <id> | prune | consent list|set');
+    }
+    case 'bundle': {
+      const [action, first] = rest;
+      if (action === 'status') { output(listBundleStatus(home)); return; }
+      if (action === 'preview' && first) {
+        const harness = flagValue('--harness', '') as NativeHarness;
+        if (!nativeHarnesses.includes(harness)) throw new Error(`Supported bundle harnesses: ${nativeHarnesses.join(', ')}.`);
+        const hostVersion = flagValue('--host-version', '');
+        const includeOptional = flagValues('--include');
+        const excludeOptional = flagValues('--exclude');
+        output(previewBundlePlan(first, { harness, ...(hostVersion ? { hostVersion } : {}), ...(includeOptional.length ? { includeOptional } : {}), ...(excludeOptional.length ? { excludeOptional } : {}), homeDir: process.env.HOME ?? process.cwd(), home }));
+        return;
+      }
+      if (action === 'apply') {
+        const planId = flagValue('--plan-id', '');
+        if (!planId) throw new Error('Applying a bundle requires --plan-id <id> from `bundle preview`.');
+        const approvals = flagValues('--approve');
+        const approveComponentHashes: Record<string, string> = {};
+        for (const pair of approvals) {
+          const [id, sha] = String(pair).split('=');
+          if (!id || !sha) throw new Error('Each --approve flag must use <component-id>=<sha256>.');
+          approveComponentHashes[id] = sha;
+        }
+        output(applyBundlePlan(planId, { approveComponentHashes, homeDir: process.env.HOME ?? process.cwd(), home }));
+        return;
+      }
+      if (action === 'rollback' && first) {
+        output(rollbackBundle(first, { home, homeDir: process.env.HOME ?? process.cwd() }));
+        return;
+      }
+      throw new Error('Usage: skill-manager bundle preview <dir> --harness <harness> [--host-version <ver>] [--include <id>] [--exclude <id>] | apply --plan-id <id> --approve <component>=<sha256>... | status | rollback <transaction-id>');
     }
     case 'capability': {
       const [action, first, second] = rest;
       if (action === 'list' || action === 'status') { output(capabilityStatus(readRegistry())); return; }
       if (action === 'search') { output(searchCapabilities(rest.slice(1).join(' '), readRegistry())); return; }
       if (action === 'inspect' && first) { output(inspectCapability(first, home)); return; }
+      if (action === 'preview' && first && second) {
+        if (!nativeHarnesses.includes(second as NativeHarness)) throw new Error(`Supported harnesses: ${nativeHarnesses.join(', ')}.`);
+        output(previewCapabilityWiring(first, second as NativeHarness, process.env.HOME ?? process.cwd(), home));
+        return;
+      }
       if (action === 'import') {
         const kind = first as import('./types.js').CapabilityKind;
         const source = second ?? '';
@@ -353,7 +414,7 @@ async function main(): Promise<void> {
         return;
       }
       if (action === 'restore' && first) { output(restoreWiring(first, home)); return; }
-      throw new Error('Usage: skill-manager capability list | import <kind> <directory> | trust <id> | approve-activation <id> | wire <id> <harness> | restore <transaction>');
+      throw new Error('Usage: skill-manager capability list | import <kind> <directory> | preview <id> <harness> | trust <id> | approve-activation <id> | wire <id> <harness> | restore <transaction>');
     }
     case 'plugin': {
       const [action, first, second] = rest;
@@ -371,7 +432,7 @@ async function main(): Promise<void> {
       if (['list', 'status'].includes(action ?? '')) { output(pluginStatus(home, process.env.HOME ?? process.cwd())); return; }
       if (action === 'review' && first) { output(inspectCapability(first, home)); return; }
       if (action === 'install' && first && second) {
-        if (!['codex', 'claude', 'gemini', 'opencode'].includes(second)) throw new Error('Supported plugin harnesses: codex, claude, gemini, opencode.');
+        if (!['codex', 'claude', 'gemini', 'opencode', 'antigravity'].includes(second)) throw new Error('Supported plugin harnesses: codex, claude, gemini, opencode, antigravity.');
         const record = readRegistry(home).capabilities.find(item => item.id === first && item.kind === 'plugin');
         if (!record) throw new Error(`Unknown plugin capability: ${first}`);
         output(wireCapability(first, second as NativeHarness, process.env.HOME ?? process.cwd(), home));
@@ -571,12 +632,22 @@ async function main(): Promise<void> {
     }
     case 'hook': {
       if (process.env.SKILL_MANAGER_SKIP_PROMPT_HOOK === '1') return;
-      if (rest[0] !== 'prompt') throw new Error('Usage: skill-manager hook prompt [--harness codex|claude|gemini]');
+      if (!['prompt', 'session-start'].includes(rest[0] ?? '')) throw new Error('Usage: skill-manager hook prompt|session-start [--harness codex|claude|gemini|antigravity]');
       try {
-        const payload = JSON.parse(await readStdin()) as { prompt?: unknown; session_id?: unknown };
+        const raw = await readStdin();
+        const payload = (raw.trim() ? JSON.parse(raw) : {}) as Record<string, unknown>;
+        const harness = flagValue('--harness', 'codex');
+        if (!['codex', 'claude', 'gemini', 'antigravity'].includes(harness)) throw new Error('Unsupported prompt hook harness.');
+        if (rest[0] === 'session-start') {
+          if (harness === 'antigravity') console.log(JSON.stringify(formatAntigravitySessionStart(payload, home)));
+          return;
+        }
+        if (harness === 'antigravity') {
+          const out = formatAntigravityPreInvocation(payload, home);
+          if (out.injectSteps?.length) console.log(JSON.stringify(out));
+          return;
+        }
         if (typeof payload.prompt === 'string') {
-          const harness = flagValue('--harness', 'codex');
-          if (!['codex', 'claude', 'gemini'].includes(harness)) throw new Error('Unsupported prompt hook harness.');
           const { result } = runPromptHook(payload.prompt, typeof payload.session_id === 'string' ? payload.session_id : undefined, home, harness);
           if (result?.context) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: harness === 'gemini' ? 'BeforeAgent' : 'UserPromptSubmit', additionalContext: result.context } }));
         }
@@ -762,37 +833,64 @@ async function main(): Promise<void> {
         else output(rows);
         return;
       }
+      if (action === 'matrix') {
+        output(harnessCapabilityMatrix(undefined, process.cwd(), home));
+        return;
+      }
+      if (action === 'build-plugin' && target === 'antigravity') {
+        const outputDir = flagValue('--output', '');
+        if (!outputDir) throw new Error('Usage: skill-manager harness build-plugin antigravity --output <directory> [--cli <path>] [--name <name>]');
+        const cliCommand = flagValue('--cli', '');
+        const pluginName = flagValue('--name', '');
+        output(buildAntigravityPlugin(outputDir, { ...(cliCommand ? { cliCommand } : {}), ...(pluginName ? { pluginName } : {}) }));
+        return;
+      }
       if (action === 'connect') {
-        if (!['codex', '--all'].includes(target ?? '')) throw new Error('Usage: skill-manager harness connect codex|--all');
+        const dryRun = rest.includes('--dry-run');
+        if (target === 'antigravity') {
+          output({ ...connectAntigravity(undefined, dryRun), nativeLinks: linkPersonalGateway(['antigravity'], dryRun) });
+          return;
+        }
+        if (target === 'gemini') {
+          output({ ...connectGemini(undefined, dryRun), nativeLinks: linkPersonalGateway(['gemini'], dryRun) });
+          return;
+        }
+        if (!['codex', '--all'].includes(target ?? '')) throw new Error('Usage: skill-manager harness connect codex|antigravity|gemini|--all [--dry-run]');
         preflightCodexMcp();
-        const nativeLinks = linkPersonalGateway(target === '--all' ? nativeHarnesses : ['codex']);
-        const codexGateway = connectCodex();
-        const codexMcp = connectCodexMcp();
-        const userGateways = target === '--all' ? connectUserGateways() : [];
-        const promptHooks = target === '--all' ? connectPromptHooksAll() : [];
-        const harnessMcp = target === '--all' ? connectHarnessMcpAll() : [];
+        const nativeLinks = linkPersonalGateway(target === '--all' ? nativeHarnesses : ['codex'], dryRun);
+        const codexGateway = dryRun ? { connected: codexGatewayConnected(), path: join(codexHome(), 'AGENTS.md'), dryRun: true } : connectCodex();
+        const codexMcp = dryRun ? { dryRun: true } : connectCodexMcp();
+        const userGateways = target === '--all' ? connectUserGateways(undefined, dryRun) : [];
+        const promptHooks = target === '--all' ? [...connectPromptHooksAll(undefined, dryRun), connectAntigravityHooks(undefined, dryRun)] : [];
+        const harnessMcp = target === '--all' ? connectHarnessMcpAll(undefined, dryRun) : [];
         const mcpOnly = target === '--all' ? harnessStatus().filter(item => ['aider', 'openai-agents-sdk'].includes(item.id)).map(item => ({ id: item.id, configured: item.mcpConfigured, connection: item.connected, reason: 'No client-specific MCP auto-link is implemented.' })) : [];
         output({ codex: { gateway: codexGateway, mcp: codexMcp }, nativeLinks, userGateways, promptHooks, harnessMcp, mcpOnly });
         return;
       }
       if (action === 'disconnect') {
-        if (target !== 'codex') throw new Error('Usage: skill-manager harness disconnect codex');
+        if (target === 'antigravity') { output(disconnectAntigravity()); return; }
+        if (target !== 'codex') throw new Error('Usage: skill-manager harness disconnect codex|antigravity');
         const mcp = disconnectCodexMcp();
         output({ mcp, gateway: disconnectCodex() });
         return;
       }
       if (action === 'restore') {
-        if (target !== 'codex') throw new Error('Usage: skill-manager harness restore codex [transaction-id]');
+        if (target === 'antigravity') { output(restoreAntigravityConsolidation(rest[2], home)); return; }
+        if (target !== 'codex') throw new Error('Usage: skill-manager harness restore codex|antigravity [transaction-id]');
         output(await restoreCodex(rest[2]));
         return;
       }
       if (action === 'consolidate') {
-        if (target !== 'codex' || !['--dry-run', '--apply'].some(item => rest.includes(item))) throw new Error('Usage: skill-manager harness consolidate codex --dry-run|--apply');
+        if (target === 'antigravity' && ['--dry-run', '--apply'].some(item => rest.includes(item))) {
+          output(rest.includes('--apply') ? antigravityConsolidateApply(undefined, home) : antigravityConsolidationDryRun(undefined, home));
+          return;
+        }
+        if (target !== 'codex' || !['--dry-run', '--apply'].some(item => rest.includes(item))) throw new Error('Usage: skill-manager harness consolidate codex|antigravity --dry-run|--apply');
         const plan = await codexConsolidationDryRun();
         output(rest.includes('--apply') ? await codexConsolidateApply(plan) : plan);
         return;
       }
-      throw new Error('Usage: skill-manager harness list|detect|status|connect codex|--all|record-verification <harness> --route native-skills|mcp --version <version> --skill-id <id> --sha256 <hash> --observed [--permissions-verified]|disconnect codex|consolidate codex --dry-run|--apply');
+      throw new Error('Usage: skill-manager harness list|detect|status|matrix|build-plugin antigravity --output <dir>|connect codex|antigravity|gemini|--all [--dry-run]|record-verification <harness> --route native-skills|mcp --version <version> --skill-id <id> --sha256 <hash> --observed [--permissions-verified]|disconnect codex|antigravity|consolidate codex|antigravity --dry-run|--apply|restore codex|antigravity [transaction-id]');
     }
     case 'migrate': {
       if (rest[0] === 'restore') {

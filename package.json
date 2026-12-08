@@ -19,6 +19,7 @@
   "files": [
     "dist/approved_sources.js",
     "dist/archive.js",
+    "dist/bundles.js",
     "dist/capabilities.js",
     "dist/cli.js",
     "dist/codex.js",
@@ -35,6 +36,7 @@
     "dist/maintenance.js",
     "dist/mcp.js",
     "dist/memory.js",
+    "dist/native_config.js",
     "dist/packages.js",
     "dist/product.js",
     "dist/project.js",
