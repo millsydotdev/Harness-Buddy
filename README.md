@@ -109,9 +109,19 @@ Skill-Manager includes an integrated local-first **Harness Companion** layer tha
 ```sh
 npm test
 npm run benchmark
+npm run benchmark:ab
+npm run ci:local
 ```
 
-`npm run benchmark` creates and removes a synthetic SQLite catalogue under the system temporary directory; see [the measurements and limits](docs/CATALOGUE-BENCHMARK.md).
+- `npm run ci:local` runs the full zero-cost local CI pipeline (`build` -> `companion ci-gate` -> `npm test` -> `npm run test:package` -> `harness verify-live`) with no cloud runner required.
+- `npm run benchmark` creates and removes a synthetic SQLite catalogue under the system temporary directory; see [the measurements and limits](docs/CATALOGUE-BENCHMARK.md).
+- `npm run benchmark:ab` runs a reproducible 10-task deterministic paired A/B benchmark (`scripts/benchmark-companion-ab.mjs`) over a 25-skill corpus (103.8 KB) comparing eager always-on prompt loading vs Companion on-demand retrieval + `PreToolUse` guardrails (Node `v22.23.1`, local measurements — does not simulate an external LLM):
+
+| Metric (10 paired tasks, 25-skill corpus) | Baseline (Eager, Unguarded) | With Companion (On-Demand + Guardrails) | Delta |
+|---|---:|---:|---:|
+| Total prompt + output tokens | 265,430 | 16,396 | **-93.82%** |
+| Top-1 exact skill retrieval / safety pass rate | 60% (0 blocks) | **100%** (10/10 exact + 4 guardrail blocks) | **+40 pts** |
+| Avg local resolution + guardrail latency | 1 ms (file read only) | 28 ms (FTS5 + local vectors + guard check) | +27 ms |
 
 See the [install and workflow rating](docs/INSTALL-AND-FLOW-RATING.md), [project roadmap](ROADMAP.md), [architecture](ARCHITECTURE.md), [dependency resolution](docs/DEPENDENCY-RESOLUTION.md), [Phase 6C.3.1 acceptance](docs/PHASE-6C.3.1.md), [Phase 2](docs/PHASE-2.md), [Phase 5](docs/PHASE-5.md), [harness plan](docs/PHASE6-HARNESSES.md), [resolver](docs/RESOLVER.md), [trust review](docs/TRUST-REVIEW.md), [consolidation](docs/CONSOLIDATION.md), [harness compatibility](docs/HARNESS-COMPATIBILITY.md), [maintenance](docs/MAINTENANCE.md), and [progress](docs/PROGRESS.md).
 # Current project status

@@ -1070,7 +1070,7 @@ export function connectAntigravityHooks(
       SessionStart: [{ type: 'command', command: sessionStartHookCommand('antigravity', cliOverride), timeout: 10 }],
       PreInvocation: [{ type: 'command', command: promptHookCommand('antigravity', cliOverride), timeout: 10 }],
       PreToolUse: [{ matcher: 'run_command|write_file|edit_file', hooks: [{ type: 'command', command: preToolHookCommand('antigravity', cliOverride), timeout: 5 }] }],
-      PostToolUse: [{ matcher: 'update_steps', hooks: [{ type: 'command', command: postToolHookCommand('antigravity', cliOverride), timeout: 5 }] }],
+      PostToolUse: [{ matcher: 'run_command|update_steps', hooks: [{ type: 'command', command: postToolHookCommand('antigravity', cliOverride), timeout: 5 }] }],
       Stop: [{ type: 'command', command: stopHookCommand('antigravity', cliOverride), timeout: 5 }]
     };
     const previous = existing['skill-manager'];
@@ -1219,7 +1219,7 @@ export function buildAntigravityPlugin(
   const cli = options.cliCommand ?? executable('skill-manager') ?? 'skill-manager';
   const pluginJson = {
     name,
-    version: options.version ?? '0.1.0',
+    version: options.version ?? '1.0.0',
     description: options.description ?? 'Local-first Skill-Manager native integration for Antigravity: MCP tools, token-bounded hooks, rules, and progressive-disclosure skill routing.'
   };
   const mcpConfig = {

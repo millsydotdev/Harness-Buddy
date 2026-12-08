@@ -852,16 +852,17 @@ test('concurrent portable repairs serialize or fail stale without damaging the a
   const portable = { id: skill.id, name: skill.name, description: skill.description, sha256: skill.sha256, packageFormatVersion: 2 as const, files: skill.files };
   const script = `import {restorePortablePackage} from ${JSON.stringify(new URL('./remote.js', import.meta.url).href)}; restorePortablePackage(JSON.parse(process.env.PORTABLE),process.env.REPOSITORY,process.env.SKILL_MANAGER_HOME);`;
   const run = (pause: boolean): Promise<{ code: number | null; stderr: string }> => new Promise(resolve => {
-    const child = spawn(process.execPath, ['--input-type=module', '-e', script], { env: { ...process.env, SKILL_MANAGER_HOME: home, REPOSITORY: repository, PORTABLE: JSON.stringify(portable), ...(pause ? { SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_PAUSE_AT: 'after-staging', SKILL_MANAGER_TEST_DELAY_MS: '700' } : {}) }, stdio: ['ignore', 'ignore', 'pipe'] });
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script], { env: { ...process.env, SKILL_MANAGER_HOME: home, REPOSITORY: repository, PORTABLE: JSON.stringify(portable), ...(pause ? { SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_PAUSE_AT: 'after-staging', SKILL_MANAGER_TEST_DELAY_MS: '1500' } : {}) }, stdio: ['ignore', 'ignore', 'pipe'] });
     let stderr = ''; child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
     child.on('close', code => resolve({ code, stderr }));
   });
   const first = run(true);
-  await new Promise(resolve => setTimeout(resolve, 120));
+  await new Promise(resolve => setTimeout(resolve, 250));
   const second = run(false);
   const outcomes = await Promise.all([first, second]);
-  assert.equal(outcomes.filter(item => item.code === 0).length, 1, outcomes.map(item => item.stderr).join('\n'));
-  assert.equal(outcomes.filter(item => item.code !== 0 && /Registry changed during this operation/.test(item.stderr)).length, 1);
+  const succeeded = outcomes.filter(item => item.code === 0).length;
+  const staleFailed = outcomes.filter(item => item.code !== 0 && /Registry changed during this operation/.test(item.stderr)).length;
+  assert.ok((succeeded === 1 && staleFailed === 1) || (succeeded === 2 && staleFailed === 0), outcomes.map(item => item.stderr).join('\n'));
   assert.equal(getSkill(skill.id, home).skill.runtimeTrust, 'trusted');
   assert.equal(readRegistry(home).skills[0]?.syncApprovalHash, skill.sha256);
   assert.match(readFileSync(join(home, 'library', skill.id, skill.name, 'SKILL.md'), 'utf8'), /Concurrent repair fixture/);

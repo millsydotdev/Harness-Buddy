@@ -414,7 +414,7 @@ async function getOrSpawnPooledEntry(
 
   entry.initialized = (async () => {
     try {
-      await sendPooledRequest(entry, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'skill-manager-proxy', version: '0.1.0' } }, timeoutMs);
+      await sendPooledRequest(entry, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'skill-manager-proxy', version: '1.0.0' } }, timeoutMs);
       entry.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })}\n`);
     } catch (err) {
       shutdownPooledEntry(entry);
@@ -489,7 +489,7 @@ async function rpcOverStdio(
   const deadline = Date.now() + timeoutMs;
   const rem = (): number => Math.max(300, deadline - Date.now());
   try {
-    await sendReq(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'skill-manager-proxy', version: '0.1.0' } }, rem());
+    await sendReq(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'skill-manager-proxy', version: '1.0.0' } }, rem());
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })}\n`);
     return await sendReq(2, method, params, rem());
   } finally {
@@ -560,7 +560,7 @@ async function rpcOverHttp(
     // Perform Streamable HTTP initialize handshake once per server digest if no session exists yet.
     if (!httpSessionIds.has(sessionKey) && method !== 'initialize') {
       try {
-        await postRpc(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'skill-manager-proxy', version: '0.1.0' } });
+        await postRpc(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'skill-manager-proxy', version: '1.0.0' } });
       } catch { /* stateless downstream HTTP servers that don't require initialize continue cleanly */ }
     }
     const body = await postRpc(2, method, params);

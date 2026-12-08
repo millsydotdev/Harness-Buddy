@@ -634,7 +634,9 @@ export function formatPreToolHookOutput(
   home = dataHome()
 ): Record<string, unknown> {
   const result = evaluatePreToolUse(harness, payload, home);
-  if (result.decision === 'allow') return {};
+  if (result.decision === 'allow') {
+    return harness === 'antigravity' ? { decision: 'allow' } : {};
+  }
   const reason = `Companion security guardrail (${result.profile}${result.ruleId ? `/${result.ruleId}` : ''}): ${result.reason ?? 'Tool invocation blocked.'}`;
   if (harness === 'gemini') {
     // Gemini BeforeTool hooks only support allow|deny, so a confirmation request is a conservative deny.

@@ -3,9 +3,39 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      cross_platform:
+        description: Run full Linux, macOS, and Windows Node 22/24 matrix
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  test:
+  test-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.x
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: node dist/cli.js companion ci-gate --json
+      - run: npm test
+      - run: npm audit --audit-level=high
+      - run: npm pack --dry-run --json
+      - run: npm run test:package
+
+  test-cross-platform:
+    if: github.event_name == 'workflow_dispatch' && inputs.cross_platform == true
     strategy:
       fail-fast: false
       matrix:
@@ -21,6 +51,4 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm test
-      - run: npm audit --audit-level=high
-      - run: npm pack --dry-run --json
       - run: npm run test:package

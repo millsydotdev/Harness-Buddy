@@ -282,12 +282,17 @@ test('Security Guardrails: PreToolUse blocks destructive commands, raw secrets, 
     }, home);
     assert.equal(pipeSh.decision, 'deny');
 
-    // Safe command allowed
+    // Safe command allowed — and Antigravity PreToolUse requires explicit { decision: 'allow' }
     const safeCmd = evaluatePreToolUse('antigravity', {
       toolCall: { name: 'run_command', args: { CommandLine: 'npm test' } },
       cwd: project
     }, home);
     assert.equal(safeCmd.decision, 'allow');
+    const safeAgyOut = formatPreToolHookOutput('antigravity', {
+      toolCall: { name: 'run_command', args: { CommandLine: 'npm test' } },
+      cwd: project
+    }, home);
+    assert.deepEqual(safeAgyOut, { decision: 'allow' });
 
     // Risky git push --force asks in balanced, denies in strict
     const forceBalanced = formatPreToolHookOutput('antigravity', {

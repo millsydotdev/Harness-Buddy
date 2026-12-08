@@ -1,6 +1,6 @@
 {
   "name": "skill-manager",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Local-first manager for Agent Skills packages",
   "type": "module",
   "exports": {
@@ -15,6 +15,8 @@
     "test:package": "npm run build && node scripts/verify-packed-install.mjs",
     "benchmark": "node scripts/benchmark-catalogue.mjs",
     "benchmark:discovery": "npm run build && node scripts/benchmark-discovery.mjs",
+    "benchmark:ab": "npm run build && node scripts/benchmark-companion-ab.mjs",
+    "ci:local": "npm run build && node dist/cli.js companion ci-gate --json && npm test && npm run test:package && node dist/cli.js harness verify-live --json",
     "prepack": "npm run build"
   },
   "files": [
@@ -27,6 +29,8 @@
     "dist/capabilities.js",
     "dist/ci_gate.js",
     "dist/cli.js",
+    "dist/cli_companion.js",
+    "dist/cli_governance.js",
     "dist/codex.js",
     "dist/collections_lint.js",
     "dist/companion.js",

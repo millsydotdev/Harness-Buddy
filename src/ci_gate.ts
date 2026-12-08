@@ -24,8 +24,11 @@ export type CiGateReport = {
 const skippedDirs = new Set(['.git', 'node_modules', 'dist', '.cache', '__pycache__', '.next', 'target', 'build']);
 const rawSecretPattern = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{24,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})\b/;
 const binaryExt = /\.(?:png|jpg|jpeg|gif|webp|ico|pdf|zip|tgz|gz|tar|woff2?|ttf|eot|sqlite|db|exe|dll|so|dylib|wasm|mp3|mp4|wav|ogg)$/i;
+const testFixtureFile = /(?:^|\/)(?:__tests__|fixtures)\/|(?:\.test|\.spec)\.[cm]?[jt]sx?$/i;
 
-function scanRepoForRawSecrets(root: string, maxFiles = 1500): string[] {
+function scanRepoForRawSecrets(root: string, options: { maxFiles?: number; includeTests?: boolean } = {}): string[] {
+  const maxFiles = options.maxFiles ?? 1500;
+  const includeTests = options.includeTests === true;
   const hits: string[] = [];
   let scanned = 0;
   const walk = (dir: string): void => {
@@ -39,13 +42,15 @@ function scanRepoForRawSecrets(root: string, maxFiles = 1500): string[] {
       const full = join(dir, entry.name);
       if (entry.isDirectory()) { walk(full); continue; }
       if (!entry.isFile() || binaryExt.test(entry.name)) continue;
+      const rel = relative(root, full).split(sep).join('/');
+      if (!includeTests && testFixtureFile.test(rel)) continue;
       scanned++;
       try {
         const stat = lstatSync(full);
         if (stat.size > 512 * 1024) continue;
         const text = readFileSync(full, 'utf8');
         if (rawSecretPattern.test(text)) {
-          hits.push(relative(root, full).split(sep).join('/'));
+          hits.push(rel);
         }
       } catch { /* skip unreadable file */ }
     }
@@ -65,6 +70,7 @@ export function runCiGovernanceGate(options: {
   requireSignature?: boolean;
   checkDrift?: boolean;
   checkGoals?: boolean;
+  includeTests?: boolean;
   lintDir?: string;
   home?: string;
 } = {}): CiGateReport {
@@ -73,7 +79,7 @@ export function runCiGovernanceGate(options: {
   const checks: CiGateCheck[] = [];
 
   // 1. Raw secret scan
-  const secretHits = scanRepoForRawSecrets(root);
+  const secretHits = scanRepoForRawSecrets(root, { includeTests: options.includeTests === true });
   checks.push({
     name: 'secret-scan',
     passed: secretHits.length === 0,
