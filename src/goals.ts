@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -396,6 +396,40 @@ export function recordVerificationResult(options: {
   } finally {
     db.close();
   }
+}
+
+/**
+ * Runs one explicit, user-supplied verification command (no shell, bounded time and output) in the project
+ * and records the real exit status against the current git HEAD. CLI-only; never exposed through runtime MCP.
+ */
+export function runVerificationCheck(options: {
+  projectPath?: string;
+  checkName: string;
+  argv: string[];
+  timeoutMs?: number;
+  harness?: string;
+  home?: string;
+}): VerificationRecord & { exitCode: number | null; timedOut: boolean; durationMs: number } {
+  const [bin, ...args] = options.argv;
+  if (!bin || /[\0\r\n]/.test(bin) || options.argv.some(a => /\0/.test(a))) throw new Error('Verification run requires a command, e.g. goal run npm-test -- npm test');
+  const cwd = resolve(options.projectPath ?? process.cwd());
+  const timeoutMs = Math.max(1000, Math.min(1_800_000, options.timeoutMs ?? 600_000));
+  const started = Date.now();
+  const proc = spawnSync(bin, args, { cwd, shell: false, encoding: 'utf8', timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
+  const durationMs = Date.now() - started;
+  const timedOut = proc.error !== undefined && (proc.error as NodeJS.ErrnoException).code === 'ETIMEDOUT';
+  const passed = !proc.error && proc.status === 0;
+  const detail = proc.error ? (timedOut ? `timed out after ${timeoutMs}ms` : `could not start: ${(proc.error as NodeJS.ErrnoException).code ?? 'error'}`) : `exit ${proc.status}`;
+  const record = recordVerificationResult({
+    ...(options.projectPath ? { projectPath: options.projectPath } : {}),
+    checkName: options.checkName,
+    command: 'user-supplied',
+    passed,
+    harness: options.harness ?? 'cli-run',
+    summary: detail,
+    ...(options.home ? { home: options.home } : {})
+  });
+  return { ...record, exitCode: proc.status, timedOut, durationMs };
 }
 
 export function listVerifications(options: { projectPath?: string; limit?: number; home?: string } = {}): VerificationRecord[] {

@@ -277,8 +277,8 @@ export function listAuditEvents(options: {
   }
 }
 
-const shellToolNames = new Set(['run_command', 'bash', 'shell', 'exec_command', 'terminal', 'execute_command']);
-const writeToolNames = new Set(['write_file', 'edit_file', 'replace_file_content', 'multi_replace_file_content', 'write', 'edit', 'multiedit', 'create_file']);
+const shellToolNames = new Set(['run_command', 'bash', 'shell', 'exec_command', 'terminal', 'execute_command', 'run_shell_command']);
+const writeToolNames = new Set(['write_file', 'edit_file', 'replace_file_content', 'multi_replace_file_content', 'write', 'edit', 'multiedit', 'create_file', 'replace', 'notebookedit']);
 
 const catastrophicCommandRules: { id: string; pattern: RegExp; reason: string }[] = [
   { id: 'cmd-rm-root-or-home', pattern: /\brm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|-r\s+-f|-f\s+-r)\s+(?:\/(?:\s|$|\*)|~(?:\/|\s|$)|\$HOME(?:\/|\s|$)|\.\.(?:\/|\s|$))/i, reason: 'Blocked catastrophic recursive delete targeting root, home, or parent directory.' },
@@ -447,6 +447,10 @@ export function formatPreToolHookOutput(
   const result = evaluatePreToolUse(harness, payload, home);
   if (result.decision === 'allow') return {};
   const reason = `Companion security guardrail (${result.profile}${result.ruleId ? `/${result.ruleId}` : ''}): ${result.reason ?? 'Tool invocation blocked.'}`;
+  if (harness === 'gemini') {
+    // Gemini BeforeTool hooks only support allow|deny, so a confirmation request is a conservative deny.
+    return { decision: 'deny', reason: result.decision === 'ask' ? `${reason} Confirmation is not available in this harness; ask the user or relax the project policy (guard policy set --profile fast).` : reason };
+  }
   if (harness === 'claude') {
     return {
       hookSpecificOutput: {

@@ -9,7 +9,7 @@ import { approveSkill, checkSourceUpdates, createSkillSource, getSkill, importSk
 import { dataHome, readRegistry, rebuildIndex, searchIndex, writeRegistry, recentHookActivity, recentSkillToolTraces, skillPermissions, isExecutableResource, transactionDiagnostics } from './store.js';
 import { resolveSkills } from './resolver.js';
 import { approveReviewGroup, applyRuntimeTrustPlan, restoreRuntimeTrustPlan, reviewReport } from './review.js';
-import { antigravityConsolidateApply, antigravityConsolidationDryRun, buildAntigravityPlugin, codexConsolidateApply, codexConsolidationDryRun, codexGatewayConnected, codexPromptHookConnected, codexHome, connectAntigravity, connectAntigravityHooks, connectCodex, connectCodexMcp, connectGemini, connectHarnessMcpAll, connectPromptHooksAll, connectUserGateways, disconnectAntigravity, disconnectCodex, disconnectCodexMcp, findExecutable, formatAntigravityPreInvocation, formatAntigravitySessionStart, harnessCapabilityMatrix, harnessStatus, preflightCodexMcp, recordHarnessVerification, restoreAntigravityConsolidation, runPromptHook, restoreCodex, writeReviewSummary } from './harness.js';
+import { connectGuardHooksAll, disconnectGuardHooksAll, antigravityConsolidateApply, antigravityConsolidationDryRun, buildAntigravityPlugin, codexConsolidateApply, codexConsolidationDryRun, codexGatewayConnected, codexPromptHookConnected, codexHome, connectAntigravity, connectAntigravityHooks, connectCodex, connectCodexMcp, connectGemini, connectHarnessMcpAll, connectPromptHooksAll, connectUserGateways, disconnectAntigravity, disconnectCodex, disconnectCodexMcp, findExecutable, formatAntigravityPreInvocation, formatAntigravitySessionStart, harnessCapabilityMatrix, harnessStatus, preflightCodexMcp, recordHarnessVerification, restoreAntigravityConsolidation, runPromptHook, restoreCodex, writeReviewSummary } from './harness.js';
 import { syncDryRun, syncPull, syncPush } from './remote.js';
 import { runMcpServer } from './mcp.js';
 import { initializeProject } from './project.js';
@@ -21,7 +21,7 @@ import { addTask, checkTaskCompletionGate, deleteTask, listTasks, setTaskGatePol
 import { addContext, buildCrossHarnessHandoff, deleteContext, listContext, searchContext, setContextEnabled, type ContextKind, type ContextScope } from './context.js';
 import { approveLspServer, detectProjectLsp, listLspServers, queryLspServer, registerLspPreset, registerLspServer, removeLspServer, type LspOperation } from './lsp.js';
 import { checkNativeDrift, formatPreToolHookOutput, getProjectSecurityPolicy, listAuditEvents, setProjectSecurityPolicy, type AuditCategory, type SecurityPolicyProfile } from './security_guard.js';
-import { addMilestone, checkGoalAndVerificationGate, createGoal, formatUnifiedStopGateHookOutput, getLatestCheckpoint, listCheckpoints, listGoals, listVerifications, recordVerificationResult, saveCheckpoint, updateGoal, updateMilestone, type GoalStatus, type MilestoneStatus } from './goals.js';
+import { addMilestone, checkGoalAndVerificationGate, createGoal, formatUnifiedStopGateHookOutput, getLatestCheckpoint, listCheckpoints, listGoals, listVerifications, recordVerificationResult, runVerificationCheck, saveCheckpoint, updateGoal, updateMilestone, type GoalStatus, type MilestoneStatus } from './goals.js';
 import { approveMemory, deleteMemory, listMemories, listMemoryConsent, proposeMemory, pruneExpiredMemories, rejectMemory, searchMemories, setMemoryConsent, setMemoryEnabled, type MemoryScope } from './memory.js';
 import { evaluateResolverFile, evaluateSkillUseFiles } from './evaluation.js';
 import { applyApprovedUpdate, applySourceRelocation, approveSource, approvedSourceVersions, approvedSources, diffApprovedUpdateCandidate, discoverRequiredSkill, inspectApprovedUpdatePlan, installApprovedSkill, outdatedApprovedSource, outdatedApprovedSources, planApprovedUpdate, planSourceRelocation, refreshApprovedSource, revokeSource, searchApprovedSources } from './approved_sources.js';
@@ -576,6 +576,14 @@ async function main(): Promise<void> {
         }
         throw new Error('Usage: skill-manager guard policy get|set [--profile strict|balanced|fast] [--project <dir>]');
       }
+      if (action === 'install') {
+        output(connectGuardHooksAll(undefined, rest.includes('--dry-run')));
+        return;
+      }
+      if (action === 'uninstall') {
+        output(disconnectGuardHooksAll());
+        return;
+      }
       if (action === 'audit') {
         const category = flagValue('--category', '') as AuditCategory | '';
         const limit = Number(sub && !sub.startsWith('--') ? sub : flagValue('--limit', '30'));
@@ -587,7 +595,7 @@ async function main(): Promise<void> {
         }));
         return;
       }
-      throw new Error('Usage: skill-manager guard policy get|set --profile strict|balanced|fast | guard audit [limit] [--category pre-tool|stop-gate|drift|policy|lsp]');
+      throw new Error('Usage: skill-manager guard install [--dry-run] | uninstall | policy get|set --profile strict|balanced|fast | guard audit [limit] [--category pre-tool|stop-gate|drift|policy|lsp]');
     }
     case 'goal': {
       const [action, first, second] = rest;
@@ -656,6 +664,16 @@ async function main(): Promise<void> {
           ...(summary ? { summary } : {}),
           home
         }));
+        return;
+      }
+      if (action === 'run' && first) {
+        const sep = rest.indexOf('--');
+        const argv = sep >= 0 ? rest.slice(sep + 1) : [];
+        if (!argv.length) throw new Error('Usage: skill-manager goal run <check-name> [--timeout <seconds>] -- <command> [args...]');
+        const timeoutRaw = flagValue('--timeout', '');
+        const result = runVerificationCheck({ projectPath, checkName: first, argv, ...(timeoutRaw ? { timeoutMs: Number(timeoutRaw) * 1000 } : {}), home });
+        output(result);
+        if (!result.passed) process.exitCode = 1;
         return;
       }
       if (action === 'verifications') {
@@ -1231,7 +1249,7 @@ async function main(): Promise<void> {
           return;
         }
         if (target === 'gemini') {
-          output({ ...connectGemini(undefined, dryRun), nativeLinks: linkPersonalGateway(['gemini'], dryRun) });
+          output({ ...connectGemini(undefined, dryRun), guardHooks: connectGuardHooksAll(undefined, dryRun).filter(item => item.harness === 'gemini'), nativeLinks: linkPersonalGateway(['gemini'], dryRun) });
           return;
         }
         if (!['codex', '--all'].includes(target ?? '')) throw new Error('Usage: skill-manager harness connect codex|antigravity|gemini|--all [--dry-run]');
@@ -1240,7 +1258,7 @@ async function main(): Promise<void> {
         const codexGateway = dryRun ? { connected: codexGatewayConnected(), path: join(codexHome(), 'AGENTS.md'), dryRun: true } : connectCodex();
         const codexMcp = dryRun ? { dryRun: true } : connectCodexMcp();
         const userGateways = target === '--all' ? connectUserGateways(undefined, dryRun) : [];
-        const promptHooks = target === '--all' ? [...connectPromptHooksAll(undefined, dryRun), connectAntigravityHooks(undefined, dryRun)] : [];
+        const promptHooks = target === '--all' ? [...connectPromptHooksAll(undefined, dryRun), ...connectGuardHooksAll(undefined, dryRun), connectAntigravityHooks(undefined, dryRun)] : [];
         const harnessMcp = target === '--all' ? connectHarnessMcpAll(undefined, dryRun) : [];
         const mcpOnly = target === '--all' ? harnessStatus().filter(item => ['aider', 'openai-agents-sdk'].includes(item.id)).map(item => ({ id: item.id, configured: item.mcpConfigured, connection: item.connected, reason: 'No client-specific MCP auto-link is implemented.' })) : [];
         output({ codex: { gateway: codexGateway, mcp: codexMcp }, nativeLinks, userGateways, promptHooks, harnessMcp, mcpOnly });

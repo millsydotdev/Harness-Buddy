@@ -71,4 +71,8 @@ Per-case candidate outcomes: `positive-copy`, `positive-a11y`, `positive-review`
 
 `npm test` on clean baseline commit `61990bb562cd4461bc512135b822dd33206ed823` passed 235/235 tests. The isolated candidate, including the preserved five-file changes, required-skill resolution, receipt verification, and new purge regressions, passed 247/247 tests. The earlier six-failure note was incorrect for the current baseline and is superseded by these reruns.
 
-The synthetic timing sample is noisy and small; the ranges overlap, so this does not establish a speedup or a material regression. The candidate result is not a 10/10 score. The fixture set is small and not held out; alias, quarantine, stale-hash, conflict, and compatibility cases still need explicit labels. Matched real coding tasks remain deferred until Kinora's quota is free; practical utility is unproven.
+The synthetic timing sample is noisy and small; the ranges overlap, so this does not establish a speedup or a material regression. The candidate result is not a 10/10 score. The six-case scorecard is small and not held out; additional alias, quarantine, stale-hash, conflict, compatibility, and multi-page integrity coverage lives in dedicated lifecycle and receipt fixtures rather than this relevance corpus. Matched real coding tasks remain deferred until Kinora's quota is free; practical utility is unproven.
+
+### Current integration candidate
+
+At candidate `392c991e9b8aa38a5b1f3d7b920a399af7671602` plus its reviewed local changes, `npm test` passed 268/268 on the declared Node 24.15.0 runtime, `npm run test:package` verified the packed `skill-manager@0.1.0` install without the Codex SDK, `npm audit` found no vulnerabilities, and the supplied handoff verifier passed 7/7. These gates validate implementation and packaging; they do not replace held-out relevance labels, live host observations, or the deferred paired coding-utility trials.

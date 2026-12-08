@@ -218,7 +218,7 @@ export function connectUserGateways(home = process.env.HOME ?? homedir(), dryRun
 
 export function connectPromptHooksAll(home = process.env.HOME ?? homedir(), dryRun = false): { harness: string; path: string; action: 'added' | 'would-add' | 'already-configured' | 'skipped' | 'error'; reason?: string }[] {
   const targets = [
-    { harness: 'claude', path: join(process.env.CLAUDE_CONFIG_DIR ?? home, 'settings.json'), event: 'UserPromptSubmit' },
+    { harness: 'claude', path: claudeSettingsPath(home), event: 'UserPromptSubmit' },
     { harness: 'gemini', path: join(home, '.gemini/settings.json'), event: 'BeforeAgent' }
   ];
   return targets.map(({ harness, path, event }) => {
@@ -254,6 +254,115 @@ export function connectPromptHooksAll(home = process.env.HOME ?? homedir(), dryR
     } catch (error) {
       return { harness, path, action: 'error' as const, reason: error instanceof Error ? error.message : 'Could not update harness settings.' };
     }
+  });
+}
+
+const guardHookPattern = /^\s*(?:"([^"]+)"|'([^']+)'|(\S+))\s+hook (?:pre-tool|post-tool|stop) --harness (?:claude|gemini)\s*$/;
+
+function isGuardHookCommand(command: string): boolean {
+  const match = guardHookPattern.exec(command);
+  const executable = match?.[1] ?? match?.[2] ?? match?.[3];
+  return executable?.replaceAll('\\', '/').split('/').at(-1)?.replace(/\.(?:cmd|exe)$/i, '') === 'skill-manager';
+}
+
+const claudeSettingsPath = (home: string): string => join(process.env.CLAUDE_CONFIG_DIR ?? join(home, '.claude'), 'settings.json');
+
+function guardHookSpec(harness: 'claude' | 'gemini', home: string, cli?: string): { path: string; events: { event: string; matcher?: string; command: string; timeout: number }[] } {
+  const bin = cli ?? executable('skill-manager') ?? 'skill-manager';
+  if (harness === 'claude') {
+    return {
+      path: claudeSettingsPath(home),
+      events: [
+        { event: 'PreToolUse', matcher: 'Bash|Write|Edit|MultiEdit|NotebookEdit', command: preToolHookCommand('claude', bin), timeout: 10 },
+        { event: 'PostToolUse', matcher: 'TodoWrite|TaskCreate|TaskUpdate', command: postToolHookCommand('claude', bin), timeout: 10 },
+        { event: 'Stop', command: stopHookCommand('claude', bin), timeout: 10 }
+      ]
+    };
+  }
+  return {
+    path: join(home, '.gemini/settings.json'),
+    events: [
+      { event: 'BeforeTool', matcher: 'run_shell_command|write_file|replace', command: preToolHookCommand('gemini', bin), timeout: 10_000 },
+      { event: 'AfterTool', matcher: 'write_todos', command: postToolHookCommand('gemini', bin), timeout: 10_000 }
+    ]
+  };
+}
+
+/**
+ * Installs the Companion guard hooks (PreToolUse guardrails, todo sync, unified Stop gate) into Claude and
+ * Gemini CLI settings. Idempotent: replaces only previous Skill-Manager guard entries and keeps everything else.
+ */
+export function connectGuardHooksAll(home = process.env.HOME ?? homedir(), dryRun = false, cliOverride?: string): { harness: string; path: string; action: 'added' | 'updated' | 'would-add' | 'already-configured' | 'skipped' | 'error'; events: string[]; reason?: string }[] {
+  return (['claude', 'gemini'] as const).map(harness => {
+    const spec = guardHookSpec(harness, home, cliOverride);
+    const path = spec.path;
+    const events = spec.events.map(item => item.event);
+    if (!existsSync(dirname(path))) return { harness, path, action: 'skipped' as const, events, reason: 'Harness directory not present.' };
+    try {
+      let value: Record<string, unknown> = {};
+      let mode = 0o600;
+      if (existsSync(path)) {
+        const stat = lstatSync(path);
+        if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Refusing to modify a symlinked or non-regular settings file.');
+        mode = Number(stat.mode) & 0o777;
+        const parsed = JSON.parse(readFileSync(path, 'utf8')) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Settings file must contain a JSON object.');
+        value = parsed as Record<string, unknown>;
+      }
+      const hooksValue = value.hooks === undefined ? {} : value.hooks;
+      if (!hooksValue || typeof hooksValue !== 'object' || Array.isArray(hooksValue)) throw new Error('Settings hooks must be an object.');
+      const nextEvents: Record<string, unknown> = { ...(hooksValue as Record<string, unknown>) };
+      let changed = false;
+      let hadPrevious = false;
+      for (const item of spec.events) {
+        const existing = nextEvents[item.event] === undefined ? [] : nextEvents[item.event];
+        if (!Array.isArray(existing)) throw new Error(`${item.event} hooks must be an array.`);
+        const desired = { ...(item.matcher ? { matcher: item.matcher } : {}), hooks: [{ type: 'command', command: item.command, timeout: item.timeout }] };
+        const kept = existing.flatMap(group => {
+          if (!group || typeof group !== 'object' || !Array.isArray((group as { hooks?: unknown }).hooks)) return [group];
+          const remaining = ((group as { hooks: Record<string, unknown>[] }).hooks).filter(hook => !(typeof hook?.command === 'string' && isGuardHookCommand(hook.command)));
+          if (remaining.length !== (group as { hooks: unknown[] }).hooks.length) hadPrevious = true;
+          return remaining.length ? [{ ...(group as Record<string, unknown>), hooks: remaining }] : [];
+        });
+        const next = [...kept, desired];
+        if (JSON.stringify(next) !== JSON.stringify(existing)) changed = true;
+        nextEvents[item.event] = next;
+      }
+      if (!changed) return { harness, path, action: 'already-configured' as const, events };
+      if (!dryRun) atomicWriteFile(path, `${JSON.stringify({ ...value, hooks: nextEvents }, null, 2)}\n`, mode);
+      return { harness, path, action: dryRun ? 'would-add' as const : hadPrevious ? 'updated' as const : 'added' as const, events };
+    } catch (error) {
+      return { harness, path, action: 'error' as const, events, reason: error instanceof Error ? error.message : 'Could not update harness settings.' };
+    }
+  });
+}
+
+export function disconnectGuardHooksAll(home = process.env.HOME ?? homedir()): { harness: string; path: string; removed: number }[] {
+  return (['claude', 'gemini'] as const).map(harness => {
+    const path = guardHookSpec(harness, home).path;
+    if (!existsSync(path)) return { harness, path, removed: 0 };
+    const stat = lstatSync(path);
+    if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Refusing to modify a symlinked or non-regular settings file.');
+    const value = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
+    const hooks = value.hooks;
+    if (!hooks || typeof hooks !== 'object' || Array.isArray(hooks)) return { harness, path, removed: 0 };
+    let removed = 0;
+    const nextEvents: Record<string, unknown> = {};
+    for (const [event, groups] of Object.entries(hooks as Record<string, unknown>)) {
+      if (!Array.isArray(groups)) { nextEvents[event] = groups; continue; }
+      const kept = groups.flatMap(group => {
+        if (!group || typeof group !== 'object' || !Array.isArray((group as { hooks?: unknown }).hooks)) return [group];
+        const remaining = ((group as { hooks: Record<string, unknown>[] }).hooks).filter(hook => {
+          const guard = typeof hook?.command === 'string' && isGuardHookCommand(hook.command);
+          if (guard) removed++;
+          return !guard;
+        });
+        return remaining.length ? [{ ...(group as Record<string, unknown>), hooks: remaining }] : [];
+      });
+      if (kept.length) nextEvents[event] = kept;
+    }
+    if (removed) atomicWriteFile(path, `${JSON.stringify({ ...value, hooks: nextEvents }, null, 2)}\n`, Number(stat.mode) & 0o777);
+    return { harness, path, removed };
   });
 }
 
@@ -1089,7 +1198,7 @@ const matrixKinds: CapabilityKind[] = ['skill', 'rule', 'workflow', 'prompt-comm
 const nativeHarnessIds = new Set<NativeHarness>(['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose']);
 const harnessContractMeta: Record<string, { declaredSupport: 'supported' | 'mcp-only' | 'unsupported'; minimumVersion: string | null; hookEvent: string | null; nativeConfigPaths: string[] }> = {
   antigravity: { declaredSupport: 'supported', minimumVersion: '2.0.0', hookEvent: 'SessionStart + PreInvocation + PreToolUse + PostToolUse + Stop', nativeConfigPaths: ['~/.gemini/config/mcp_config.json', '~/.gemini/config/lsp_config.json', '~/.gemini/config/hooks.json', '~/.gemini/config/skills/', '~/.gemini/config/rules/', '~/.gemini/config/workflows/', '~/.gemini/config/plugins/', '~/.gemini/GEMINI.md'] },
-  gemini: { declaredSupport: 'supported', minimumVersion: '0.50.0', hookEvent: 'BeforeAgent + PreToolUse', nativeConfigPaths: ['~/.gemini/settings.json', '~/.gemini/lsp.json', '~/.gemini/commands/', '~/.gemini/rules/', '~/.gemini/extensions/', '~/.agents/skills/', '~/.gemini/GEMINI.md'] },
+  gemini: { declaredSupport: 'supported', minimumVersion: '0.50.0', hookEvent: 'BeforeAgent + BeforeTool + AfterTool', nativeConfigPaths: ['~/.gemini/settings.json', '~/.gemini/lsp.json', '~/.gemini/commands/', '~/.gemini/rules/', '~/.gemini/extensions/', '~/.agents/skills/', '~/.gemini/GEMINI.md'] },
   codex: { declaredSupport: 'supported', minimumVersion: '0.150.0', hookEvent: 'UserPromptSubmit', nativeConfigPaths: ['~/.codex/config.toml', '~/.codex/lsp.json', '~/.codex/hooks.json', '~/.codex/AGENTS.md', '~/.codex/prompts/', '~/.codex/rules/', '~/.codex/plugins/', '~/.codex/agents/', '~/.agents/skills/'] },
   claude: { declaredSupport: 'supported', minimumVersion: '1.0.0', hookEvent: 'UserPromptSubmit + PreToolUse + PostToolUse + Stop', nativeConfigPaths: ['~/.claude.json', '~/.claude/lsp.json', '~/.claude/settings.json', '~/.claude/CLAUDE.md', '~/.claude/skills/', '~/.claude/rules/', '~/.claude/commands/', '~/.claude/agents/'] },
   opencode: { declaredSupport: 'supported', minimumVersion: '1.15.0', hookEvent: 'opencode.json hooks', nativeConfigPaths: ['~/.config/opencode/opencode.json', '~/.config/opencode/skills/', '~/.config/opencode/rules/', '~/.config/opencode/commands/', '~/.config/opencode/tools/', '~/.config/opencode/plugins/', '~/.config/opencode/agents/'] },

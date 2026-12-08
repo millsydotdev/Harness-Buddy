@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { approveCapabilityActivation, importCapability, restoreWiring, trustCapability, wireCapability } from './capabilities.js';
 import { promptBudgetReport } from './companion.js';
+import { connectGuardHooksAll, disconnectGuardHooksAll } from './harness.js';
 import { addContext } from './context.js';
 import {
   addMilestone,
@@ -15,6 +16,7 @@ import {
   getLatestCheckpoint,
   listCheckpoints,
   recordVerificationResult,
+  runVerificationCheck,
   saveCheckpoint,
   updateMilestone
 } from './goals.js';
@@ -449,6 +451,119 @@ test('Goals, Milestones, SHA-bound Verification Gate, Unified Stop Gate, Cross-H
     assert.equal(mcpDoctor.ok, true);
     const mcpBudget = await mcpSessionCall(home, project, 'prompt_budget');
     assert.equal(mcpBudget.schemaVersion, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function runHook(home: string, hook: string, harness: string, payload: Record<string, unknown>, cwd: string): string {
+  return execFileSync(process.execPath, [cliPath, 'hook', hook, '--harness', harness], {
+    cwd,
+    input: JSON.stringify(payload),
+    encoding: 'utf8',
+    env: { ...process.env, SKILL_MANAGER_HOME: home, SKILL_MANAGER_SKIP_PROMPT_HOOK: '' }
+  }).trim();
+}
+
+test('Guard hooks install into Claude and Gemini idempotently, preserve user hooks, enforce through the real CLI, and uninstall cleanly', () => {
+  const root = mkdtempSync(join(tmpdir(), 'sm-guardhooks-'));
+  const home = join(root, 'sm-home');
+  const user = join(root, 'user');
+  const project = join(root, 'proj');
+  mkdirSync(join(user, '.claude'), { recursive: true });
+  mkdirSync(join(user, '.gemini'), { recursive: true });
+  mkdirSync(project, { recursive: true });
+  const savedClaudeDir = process.env.CLAUDE_CONFIG_DIR;
+  delete process.env.CLAUDE_CONFIG_DIR;
+  try {
+    const userHook = { matcher: 'Bash', hooks: [{ type: 'command', command: 'echo user-hook' }] };
+    const lookalikeHook = { matcher: 'Bash', hooks: [{ type: 'command', command: 'echo hook pre-tool --harness claude' }] };
+    writeFileSync(join(user, '.claude/settings.json'), JSON.stringify({ model: 'x', hooks: { PreToolUse: [userHook, lookalikeHook] } }));
+    writeFileSync(join(user, '.gemini/settings.json'), JSON.stringify({ theme: 'dark' }));
+
+    const dry = connectGuardHooksAll(user, true, '/opt/sm/skill-manager');
+    assert.deepEqual(dry.map(r => r.action), ['would-add', 'would-add']);
+    assert.equal(JSON.parse(readFileSync(join(user, '.gemini/settings.json'), 'utf8')).hooks, undefined);
+
+    const first = connectGuardHooksAll(user, false, '/opt/sm/skill-manager');
+    assert.deepEqual(first.map(r => r.action), ['added', 'added']);
+    const claude = JSON.parse(readFileSync(join(user, '.claude/settings.json'), 'utf8')) as { model: string; hooks: Record<string, { matcher?: string; hooks: { command: string }[] }[]> };
+    assert.equal(claude.model, 'x');
+    assert.equal(claude.hooks.PreToolUse?.length, 3);
+    assert.equal(claude.hooks.PreToolUse?.[0]?.hooks[0]?.command, 'echo user-hook');
+    assert.equal(claude.hooks.PreToolUse?.[1]?.hooks[0]?.command, lookalikeHook.hooks[0]?.command);
+    assert.match(claude.hooks.PreToolUse?.[2]?.hooks[0]?.command ?? '', /hook pre-tool --harness claude$/);
+    assert.ok(claude.hooks.Stop && claude.hooks.PostToolUse);
+    const gemini = JSON.parse(readFileSync(join(user, '.gemini/settings.json'), 'utf8')) as { theme: string; hooks: Record<string, unknown[]> };
+    assert.equal(gemini.theme, 'dark');
+    assert.ok(gemini.hooks.BeforeTool && gemini.hooks.AfterTool);
+
+    assert.deepEqual(connectGuardHooksAll(user, false, '/opt/sm/skill-manager').map(r => r.action), ['already-configured', 'already-configured']);
+    assert.equal(existsSync(join(user, 'settings.json')), false);
+
+    // Real CLI enforcement with each harness payload shape
+    const claudeDeny = JSON.parse(runHook(home, 'pre-tool', 'claude', { tool_name: 'Bash', tool_input: { command: 'rm -rf /' }, cwd: project }, project)) as { hookSpecificOutput: { permissionDecision: string } };
+    assert.equal(claudeDeny.hookSpecificOutput.permissionDecision, 'deny');
+    const geminiDeny = JSON.parse(runHook(home, 'pre-tool', 'gemini', { tool_name: 'run_shell_command', tool_input: { command: 'git push --force' }, cwd: project }, project)) as { decision: string };
+    assert.equal(geminiDeny.decision, 'deny');
+    const geminiWrite = JSON.parse(runHook(home, 'pre-tool', 'gemini', { tool_name: 'write_file', tool_input: { file_path: join(project, '.ssh/id_rsa'), content: 'x' }, cwd: project }, project)) as { decision: string };
+    assert.equal(geminiWrite.decision, 'deny');
+    assert.equal(runHook(home, 'pre-tool', 'claude', { tool_name: 'Bash', tool_input: { command: 'ls -la' }, cwd: project }, project), '{}');
+
+    // Native todo tools feed the shared task store through the installed PostToolUse hook
+    runHook(home, 'post-tool', 'gemini', { tool_name: 'write_todos', tool_input: { todos: [{ description: 'Write docs', status: 'pending' }] }, cwd: project }, project);
+    setTaskGatePolicy(project, true, home);
+    const stop = JSON.parse(runHook(home, 'stop', 'claude', { cwd: project }, project)) as { decision: string; reason: string };
+    assert.equal(stop.decision, 'block');
+    assert.match(stop.reason, /Write docs/);
+
+    const removed = disconnectGuardHooksAll(user);
+    assert.ok(removed.every(r => r.removed > 0));
+    const after = JSON.parse(readFileSync(join(user, '.claude/settings.json'), 'utf8')) as { hooks: Record<string, unknown[]> };
+    assert.equal(after.hooks.PreToolUse?.length, 2);
+    assert.equal(after.hooks.Stop, undefined);
+    assert.equal(JSON.parse(readFileSync(join(user, '.gemini/settings.json'), 'utf8')).hooks.BeforeTool, undefined);
+  } finally {
+    if (savedClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = savedClaudeDir;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('goal run records real exit status against HEAD, handles failure and timeout, and CLI exits non-zero on failure', () => {
+  const root = mkdtempSync(join(tmpdir(), 'sm-run-'));
+  const home = join(root, 'sm-home');
+  const project = join(root, 'proj');
+  mkdirSync(project, { recursive: true });
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: project });
+    execFileSync('git', ['config', 'user.email', 't@e.com'], { cwd: project });
+    execFileSync('git', ['config', 'user.name', 'T'], { cwd: project });
+    writeFileSync(join(project, 'a.txt'), 'a');
+    execFileSync('git', ['add', '.'], { cwd: project });
+    execFileSync('git', ['commit', '-q', '-m', 'i'], { cwd: project });
+    createGoal({ projectPath: project, title: 'Ship', requiredChecks: ['ui-visual'], home });
+
+    const failed = runVerificationCheck({ projectPath: project, checkName: 'ui-visual', argv: [process.execPath, '-e', 'console.error("private-token-value"); process.exit(3)'], home });
+    assert.equal(failed.passed, false);
+    assert.equal(failed.exitCode, 3);
+    assert.match(String(failed.summary), /exit 3/);
+    assert.equal(failed.command, 'user-supplied');
+    assert.doesNotMatch(JSON.stringify(failed), /private-token-value/);
+    assert.equal(checkGoalAndVerificationGate(project, home).allowed, false);
+
+    const timed = runVerificationCheck({ projectPath: project, checkName: 'slow', argv: [process.execPath, '-e', 'setTimeout(()=>{}, 60000)'], timeoutMs: 1000, home });
+    assert.equal(timed.passed, false);
+    assert.equal(timed.timedOut, true);
+
+    const missing = runVerificationCheck({ projectPath: project, checkName: 'nope', argv: ['definitely-not-a-real-binary-xyz'], home });
+    assert.equal(missing.passed, false);
+    assert.match(String(missing.summary), /could not start/);
+
+    const cli = execFileSync(process.execPath, [cliPath, 'goal', 'run', 'ui-visual', '--project', project, '--', process.execPath, '-e', 'process.exit(0)'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home } });
+    assert.equal((JSON.parse(cli) as { passed: boolean }).passed, true);
+    assert.equal(checkGoalAndVerificationGate(project, home).allowed, true);
+
+    assert.throws(() => execFileSync(process.execPath, [cliPath, 'goal', 'run', 'ui-visual', '--project', project, '--', process.execPath, '-e', 'process.exit(2)'], { encoding: 'utf8', stdio: 'pipe', env: { ...process.env, SKILL_MANAGER_HOME: home } }), /./);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
