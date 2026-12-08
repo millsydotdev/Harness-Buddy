@@ -17,6 +17,8 @@ import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, d
 import { applyBundlePlan, listBundleStatus, previewBundlePlan, rollbackBundle } from './bundles.js';
 import { applyCompanionSync, companionStatus, getCompanionProfile, previewCompanionSync, rollbackCompanionSync, setCompanionProfile } from './companion.js';
 import { installOnlinePack, listInstalledPacks, previewOnlinePack } from './packs.js';
+import { addTask, checkTaskCompletionGate, deleteTask, formatStopGateHookOutput, listTasks, setTaskGatePolicy, syncNativeTodoToolEvent, updateTask, type TaskPriority, type TaskStatus } from './tasks.js';
+import { addContext, buildCrossHarnessHandoff, deleteContext, listContext, searchContext, setContextEnabled, type ContextKind, type ContextScope } from './context.js';
 import { approveMemory, deleteMemory, listMemories, listMemoryConsent, proposeMemory, pruneExpiredMemories, rejectMemory, searchMemories, setMemoryConsent, setMemoryEnabled, type MemoryScope } from './memory.js';
 import { evaluateResolverFile, evaluateSkillUseFiles } from './evaluation.js';
 import { applyApprovedUpdate, applySourceRelocation, approveSource, approvedSourceVersions, approvedSources, diffApprovedUpdateCandidate, discoverRequiredSkill, inspectApprovedUpdatePlan, installApprovedSkill, outdatedApprovedSource, outdatedApprovedSources, planApprovedUpdate, planSourceRelocation, refreshApprovedSource, revokeSource, searchApprovedSources } from './approved_sources.js';
@@ -357,6 +359,77 @@ async function main(): Promise<void> {
       }
       throw new Error('Usage: skill-manager memory list|proposals [--scope user|project|profile] [--project path] [--profile name] | search <query> | propose <title> --body <summary> | approve|reject|enable|disable|delete <id> | prune | consent list|set');
     }
+    case 'task': {
+      const [action, first] = rest;
+      const projectPath = flagValue('--project', '') || process.cwd();
+      if (action === 'list') {
+        const statusArg = flagValue('--status', '');
+        output(listTasks({ projectPath, ...(statusArg ? { status: statusArg as TaskStatus } : {}), home }));
+        return;
+      }
+      if (action === 'add') {
+        const title = taskText(rest.slice(1), ['--project', '--status', '--priority', '--acceptance', '--harness'], ['--optional']);
+        const status = flagValue('--status', 'pending') as TaskStatus;
+        const priority = flagValue('--priority', 'normal') as TaskPriority;
+        const acceptanceCheck = flagValue('--acceptance', '');
+        const sourceHarness = flagValue('--harness', 'cli');
+        output(addTask({ projectPath, title, status, priority, required: !rest.includes('--optional'), sourceHarness, ...(acceptanceCheck ? { acceptanceCheck } : {}), home }));
+        return;
+      }
+      if (action === 'update' && first) {
+        const status = flagValue('--status', '');
+        const priority = flagValue('--priority', '');
+        const acceptanceCheck = flagValue('--acceptance', '');
+        output(updateTask({ id: first, ...(status ? { status: status as TaskStatus } : {}), ...(priority ? { priority: priority as TaskPriority } : {}), ...(acceptanceCheck ? { acceptanceCheck } : {}), home }));
+        return;
+      }
+      if (['done', 'block', 'skip'].includes(action ?? '') && first) {
+        const mapped: Record<string, TaskStatus> = { done: 'done', block: 'blocked', skip: 'skipped' };
+        output(updateTask({ id: first, status: mapped[action!]!, home }));
+        return;
+      }
+      if (action === 'delete' && first) { output({ deleted: deleteTask(first, home) }); return; }
+      if (action === 'gate') {
+        const enforce = flagValue('--enforce', '');
+        if (enforce === 'on' || enforce === 'off') {
+          output(setTaskGatePolicy(projectPath, enforce === 'on', home));
+          return;
+        }
+        output(checkTaskCompletionGate(projectPath, home));
+        return;
+      }
+      throw new Error('Usage: skill-manager task list|add <title>|update <id> --status <s...>|done|block|skip|delete <id>|gate [--enforce on|off] [--project <dir>]');
+    }
+    case 'context': {
+      const [action, first] = rest;
+      const projectPath = flagValue('--project', '') || process.cwd();
+      if (action === 'handoff') { output(buildCrossHarnessHandoff(projectPath, home)); return; }
+      if (action === 'add') {
+        const scope = flagValue('--scope', 'project') as ContextScope;
+        const kind = flagValue('--kind', 'convention') as ContextKind;
+        const body = flagValue('--body', '');
+        const title = taskText(rest.slice(1), ['--scope', '--project', '--kind', '--body', '--harness'], ['--pin']);
+        output(addContext({ scope, ...(scope === 'project' ? { projectPath } : {}), kind, title, body, pinned: rest.includes('--pin'), sourceHarness: flagValue('--harness', 'cli'), home }));
+        return;
+      }
+      if (action === 'list') {
+        const scopeArg = flagValue('--scope', '');
+        const kindArg = flagValue('--kind', '');
+        output(listContext({ ...(scopeArg ? { scope: scopeArg as ContextScope } : {}), projectPath, ...(kindArg ? { kind: kindArg as ContextKind } : {}), includeDisabled: rest.includes('--include-disabled'), home }));
+        return;
+      }
+      if (action === 'search') {
+        const scopeArg = flagValue('--scope', '');
+        const kindArg = flagValue('--kind', '');
+        const query = taskText(rest.slice(1), ['--scope', '--project', '--kind']);
+        output(searchContext(query, { ...(scopeArg ? { scope: scopeArg as ContextScope } : {}), projectPath, ...(kindArg ? { kind: kindArg as ContextKind } : {}), home }));
+        return;
+      }
+      if (action === 'enable' && first) { output(setContextEnabled(first, true, home)); return; }
+      if (action === 'disable' && first) { output(setContextEnabled(first, false, home)); return; }
+      if (action === 'delete' && first) { output({ deleted: deleteContext(first, home) }); return; }
+      throw new Error('Usage: skill-manager context add <title> --body <text> [--scope global|project] [--kind architecture|convention|goal|doc-ref|handoff|constraint] [--pin] | list | search <query> | handoff | enable|disable|delete <id>');
+    }
     case 'pack': {
       const [action, source] = rest;
       if (action === 'list') { output(listInstalledPacks(home)); return; }
@@ -464,16 +537,16 @@ async function main(): Promise<void> {
         const scope = flagValue('--scope', 'global') as WiringScope;
         if (!['global', 'project'].includes(scope)) throw new Error('Scope must be global or project.');
         const baseDir = scope === 'project' ? (flagValue('--project', '') || process.cwd()) : (process.env.HOME ?? process.cwd());
-        output(previewCapabilityWiring(first, second as NativeHarness, baseDir, home, scope));
+        output(previewCapabilityWiring(first, second as NativeHarness, baseDir, home, scope, rest.includes('--allow-declarative-agents')));
         return;
       }
       if (action === 'import') {
         const kind = first as import('./types.js').CapabilityKind;
         const source = second ?? '';
-        if (!kind || !source) throw new Error('Usage: skill-manager capability import <kind> <directory> [--name <name>] [--description <text>]');
+        if (!kind || !source) throw new Error('Usage: skill-manager capability import <kind> <directory> [--name <name>] [--description <text>] [--allow-declarative-agents]');
         const name = flagValue('--name', '');
         const description = flagValue('--description', '');
-        output(importCapability(kind, source, { ...(name ? { name } : {}), ...(description ? { description } : {}), home }));
+        output(importCapability(kind, source, { ...(name ? { name } : {}), ...(description ? { description } : {}), allowDeclarativeAgents: rest.includes('--allow-declarative-agents'), home }));
         return;
       }
       if (action === 'trust' && first) { output(trustCapability(first, home)); return; }
@@ -484,7 +557,7 @@ async function main(): Promise<void> {
         const scope = flagValue('--scope', 'global') as WiringScope;
         if (!['global', 'project'].includes(scope)) throw new Error('Scope must be global or project.');
         const baseDir = scope === 'project' ? (flagValue('--project', '') || process.cwd()) : (process.env.HOME ?? process.cwd());
-        output(wireCapability(first, second as NativeHarness, baseDir, home, scope));
+        output(wireCapability(first, second as NativeHarness, baseDir, home, scope, rest.includes('--allow-declarative-agents')));
         return;
       }
       if (action === 'restore' && first) {
@@ -710,7 +783,7 @@ async function main(): Promise<void> {
     }
     case 'hook': {
       if (process.env.SKILL_MANAGER_SKIP_PROMPT_HOOK === '1') return;
-      if (!['prompt', 'session-start'].includes(rest[0] ?? '')) throw new Error('Usage: skill-manager hook prompt|session-start [--harness codex|claude|gemini|antigravity]');
+      if (!['prompt', 'session-start', 'post-tool', 'stop'].includes(rest[0] ?? '')) throw new Error('Usage: skill-manager hook prompt|session-start|post-tool|stop [--harness codex|claude|gemini|antigravity]');
       try {
         const raw = await readStdin();
         const payload = (raw.trim() ? JSON.parse(raw) : {}) as Record<string, unknown>;
@@ -718,6 +791,18 @@ async function main(): Promise<void> {
         if (!['codex', 'claude', 'gemini', 'antigravity'].includes(harness)) throw new Error('Unsupported prompt hook harness.');
         if (rest[0] === 'session-start') {
           if (harness === 'antigravity') console.log(JSON.stringify(formatAntigravitySessionStart(payload, home)));
+          return;
+        }
+        if (rest[0] === 'post-tool') {
+          syncNativeTodoToolEvent(payload, harness, home);
+          console.log('{}');
+          return;
+        }
+        if (rest[0] === 'stop') {
+          if (harness === 'antigravity' || harness === 'claude') {
+            const out = formatStopGateHookOutput(harness, payload, home);
+            if (Object.keys(out).length) console.log(JSON.stringify(out));
+          }
           return;
         }
         if (harness === 'antigravity') {

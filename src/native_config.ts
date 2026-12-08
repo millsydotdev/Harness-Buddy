@@ -1,3 +1,4 @@
+import { parseDocument } from 'yaml';
 import type { CapabilityKind } from './types.js';
 
 const rawSecretLiteral = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{24,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})\b/;
@@ -136,6 +137,84 @@ function validateAntigravityHandler(handler: unknown, label: string): void {
   if (row.timeout !== undefined && (typeof row.timeout !== 'number' || !Number.isFinite(row.timeout) || row.timeout <= 0 || row.timeout > 300)) {
     throw new Error(`Antigravity hook handler timeout in ${label} must be between 1 and 300 seconds.`);
   }
+}
+
+/**
+ * Safely merges incoming MCP server definitions into a Codex TOML config file without overwriting
+ * existing `[mcp_servers.<name>]` entries or modifying unrelated TOML lines.
+ */
+export function mergeCodexTomlMcp(existingToml: string, incomingServers: Record<string, unknown>): string {
+  assertNoRawSecrets(incomingServers, 'codex.mcpServers');
+  const existingNames = new Set<string>();
+  for (const match of existingToml.matchAll(/^\s*\[mcp_servers\.(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9._-]+))(?:\.[^\]]+)?\]/gm)) {
+    const found = match[1] ?? match[2] ?? match[3];
+    if (found) existingNames.add(found);
+  }
+  const tomlString = (s: string): string => JSON.stringify(s);
+  const blocks: string[] = [];
+  for (const [name, raw] of Object.entries(incomingServers)) {
+    if (!/^[A-Za-z0-9._-]{1,64}$/.test(name)) throw new Error(`Invalid Codex MCP server name: ${name}`);
+    if (existingNames.has(name)) throw new Error(`MCP server already exists in codex config: ${name}`);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`Invalid MCP server object: ${name}`);
+    const server = raw as Record<string, unknown>;
+    const endpoint = typeof server.url === 'string' ? server.url : typeof server.serverUrl === 'string' ? server.serverUrl : undefined;
+    if (!endpoint && typeof server.command !== 'string') throw new Error(`MCP server needs a URL or local command: ${name}`);
+    if (endpoint && !['http:', 'https:'].includes(new URL(endpoint).protocol)) throw new Error(`MCP server URL must use HTTP or HTTPS: ${name}`);
+    const lines = [`[mcp_servers.${tomlString(name)}]`];
+    if (endpoint) {
+      lines.push(`url = ${tomlString(endpoint)}`);
+    } else {
+      lines.push(`command = ${tomlString(server.command as string)}`);
+      if (server.args !== undefined) {
+        if (!Array.isArray(server.args) || server.args.some(a => typeof a !== 'string')) throw new Error(`MCP server arguments must be strings: ${name}`);
+        lines.push(`args = [${(server.args as string[]).map(tomlString).join(', ')}]`);
+      }
+      if (typeof server.cwd === 'string') lines.push(`cwd = ${tomlString(server.cwd)}`);
+    }
+    if (server.env !== undefined) {
+      if (!server.env || typeof server.env !== 'object' || Array.isArray(server.env)) throw new Error(`Invalid MCP environment for ${name}`);
+      const entries = Object.entries(server.env as Record<string, unknown>);
+      if (entries.some(([, v]) => typeof v !== 'string')) throw new Error(`MCP environment values must be strings: ${name}`);
+      if (entries.length) {
+        lines.push(`[mcp_servers.${tomlString(name)}.env]`);
+        for (const [k, v] of entries) lines.push(`${tomlString(k)} = ${tomlString(v as string)}`);
+      }
+    }
+    blocks.push(lines.join('\n'));
+  }
+  const base = existingToml.trimEnd();
+  return `${base ? `${base}\n\n` : ''}${blocks.join('\n\n')}\n`;
+}
+
+/**
+ * Safely merges incoming MCP server definitions into a Goose YAML config file while preserving
+ * comments and unrelated keys, refusing duplicate extension names or raw secrets.
+ */
+export function mergeGooseYamlMcp(existingYaml: string, incomingServers: Record<string, unknown>): string {
+  assertNoRawSecrets(incomingServers, 'goose.mcpServers');
+  const document = parseDocument(existingYaml);
+  if (document.errors.length) throw new Error('Existing Goose config could not be parsed as YAML.');
+  const data = document.toJS() as Record<string, unknown> | null;
+  if (data !== null && (typeof data !== 'object' || Array.isArray(data))) throw new Error('Goose config must contain a YAML object.');
+  const existingExtensions = (data?.extensions && typeof data.extensions === 'object' && !Array.isArray(data.extensions))
+    ? (data.extensions as Record<string, unknown>)
+    : {};
+  for (const [name, raw] of Object.entries(incomingServers)) {
+    if (!/^[A-Za-z0-9._-]{1,64}$/.test(name)) throw new Error(`Invalid Goose MCP extension name: ${name}`);
+    if (Object.hasOwn(existingExtensions, name)) throw new Error(`MCP server already exists in goose config: ${name}`);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`Invalid MCP server object: ${name}`);
+    const server = raw as Record<string, unknown>;
+    const endpoint = typeof server.url === 'string' ? server.url : typeof server.serverUrl === 'string' ? server.serverUrl : undefined;
+    if (!endpoint && typeof server.command !== 'string') throw new Error(`MCP server needs a URL or local command: ${name}`);
+    if (endpoint && !['http:', 'https:'].includes(new URL(endpoint).protocol)) throw new Error(`MCP server URL must use HTTP or HTTPS: ${name}`);
+    if (server.args !== undefined && (!Array.isArray(server.args) || server.args.some(a => typeof a !== 'string'))) throw new Error(`MCP server arguments must be strings: ${name}`);
+    const env = server.env && typeof server.env === 'object' && !Array.isArray(server.env) ? server.env as Record<string, string> : {};
+    const entry = endpoint
+      ? { type: 'streamable_http', name, enabled: true, uri: endpoint, timeout: 300 }
+      : { type: 'stdio', name, enabled: true, cmd: server.command, args: Array.isArray(server.args) ? server.args : [], envs: env, timeout: 300 };
+    document.setIn(['extensions', name], entry);
+  }
+  return document.toString();
 }
 
 export function impliedPermissionsForKind(kind: CapabilityKind): string[] {
