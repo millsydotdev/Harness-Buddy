@@ -15,6 +15,7 @@ export function routeSkillTask(task: string, options: ResolveOptions = {}): Skil
   }
   const cards: SearchHit[] = [];
   for (const candidate of resolved.candidates) {
+    if (cards.length >= 5) break;
     if (!candidate.runtimeEligible) continue;
     try {
       const skill = trustedSkill(candidate.contentId, options.home, candidate.logicalId);
@@ -22,6 +23,7 @@ export function routeSkillTask(task: string, options: ResolveOptions = {}): Skil
     } catch { /* Stale or revoked candidates stay out of runtime discovery. */ }
   }
   for (const item of resolved.skills) {
+    if (cards.length >= 5) break;
     if (cards.some(card => card.id === item.id && card.logicalId === item.logicalId)) continue;
     try {
       const skill = trustedSkill(item.id, options.home, item.logicalId);

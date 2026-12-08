@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { extname } from 'node:path';
 import { unpackSkillArchive } from './archive.js';
 import { fetchNpmArchiveWithIntegrity, fetchPublicHttps, type HttpsTransport } from './sources.js';
-import { dataHome, readRegistry, indexedTrustedSkill, writeRegistry, rebuildIndex, readTrustPolicy, skillPermissions, isExecutableResource } from './store.js';
+import { dataHome, readRegistry, readRegistryReadOnly, indexedTrustedSkill, writeRegistry, rebuildIndex, readTrustPolicy, skillPermissions, isExecutableResource } from './store.js';
 import { recordAuditEvent } from './security_guard.js';
 import { syncSkillVectorIncremental } from './vector_search.js';
 import { runtimeEligibility } from './lifecycle-state.js';
@@ -457,7 +457,7 @@ function verifySkillPackage(skill: SkillRecord, home: string): { skill: SkillRec
   return { skill, path, content: bytes.toString('utf8'), resources: skill.files.filter(file => file.path !== 'SKILL.md').map(file => file.path) };
 }
 
-export function getSkill(id: string, home = dataHome(), registry = readRegistry(home)): { skill: SkillRecord; path: string; content: string; resources: string[] } {
+export function getSkill(id: string, home = dataHome(), registry = readRegistryReadOnly(home)): { skill: SkillRecord; path: string; content: string; resources: string[] } {
   if (!/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id)) throw new RetrievalError('INVALID_ARGUMENTS', 'Skill content ID is invalid.');
   const skill = registry.skills.find(record => record.id === id);
   if (!skill) throw new RetrievalError('UNKNOWN_PACKAGE', `Unknown skill content ID: ${id}`);
@@ -468,7 +468,7 @@ export function trustedIndexedSkill(id: string, home = dataHome(), logicalId?: s
   const record = indexedTrustedSkill(id, home);
   if (!record) throw new Error(`Skill is not trusted for runtime use: ${id}`);
   const result = verifySkillPackage(record, home);
-  const eligibility = runtimeEligibility(readRegistry(home), result.skill, { ...(logicalId ? { logicalId } : {}), integrityVerified: true });
+  const eligibility = runtimeEligibility(readRegistryReadOnly(home), result.skill, { ...(logicalId ? { logicalId } : {}), integrityVerified: true });
   if (!eligibility.eligible) {
     const code = eligibility.reason === 'untrusted-or-revoked' || eligibility.reason === 'quarantined' ? 'RUNTIME_TRUST_REQUIRED' : eligibility.reason === 'integrity-unverified' ? 'INTEGRITY_FAILURE' : 'PERMISSION_DENIED';
     throw new RetrievalError(code, eligibility.reason === 'untrusted-or-revoked' || eligibility.reason === 'quarantined' ? `Skill is not trusted for runtime use (${eligibility.reason}): ${id}` : `Skill is not available for runtime use (${eligibility.reason}): ${id}`);
@@ -604,7 +604,7 @@ export function skillRoutingMetadataFromContent(content: string): SkillRoutingMe
 
 export function trustedSkill(id: string, home = dataHome(), logicalId?: string): ReturnType<typeof getSkill> {
   const result = getSkill(id, home);
-  const eligibility = runtimeEligibility(readRegistry(home), result.skill, { ...(logicalId ? { logicalId } : {}), integrityVerified: true });
+  const eligibility = runtimeEligibility(readRegistryReadOnly(home), result.skill, { ...(logicalId ? { logicalId } : {}), integrityVerified: true });
   if (!eligibility.eligible) {
     const code = eligibility.reason === 'untrusted-or-revoked' || eligibility.reason === 'quarantined' ? 'RUNTIME_TRUST_REQUIRED' : eligibility.reason === 'integrity-unverified' ? 'INTEGRITY_FAILURE' : 'PERMISSION_DENIED';
     throw new RetrievalError(code, eligibility.reason === 'untrusted-or-revoked' || eligibility.reason === 'quarantined' ? `Skill is not trusted for runtime use (${eligibility.reason}): ${id}` : `Skill is not available for runtime use (${eligibility.reason}): ${id}`);

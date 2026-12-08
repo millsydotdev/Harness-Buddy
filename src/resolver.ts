@@ -1,4 +1,4 @@
-import { dataHome, estimateTokens, readRegistry, searchTrustedSkills } from './store.js';
+import { dataHome, estimateTokens, readRegistryReadOnly, searchTrustedSkills } from './store.js';
 import { getSkill, skillRoutingMetadataFromContent, trustedIndexedSkill, trustedSkillResourcePaths } from './skills.js';
 import { localVectorCandidateScores } from './vector_search.js';
 import { performance } from 'node:perf_hooks';
@@ -108,7 +108,7 @@ function resolveSkillsInternal(task: string, options: ResolveOptions = {}, candi
   const maxRootCandidates = options.maxRootCandidates ?? (options.maxCandidates === undefined ? 5 : Math.max(1, Math.min(Math.floor(options.maxCandidates), 5)));
   const preferredIds = new Set((options.preferredIds ?? []).filter(id => /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id)));
   if (options.pack !== undefined && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(options.pack)) throw new Error('Pack names must be lowercase identifiers.');
-  const registry = readRegistry(home);
+  const registry = readRegistryReadOnly(home);
   const requirements = options.requiredSkills ? requiredRoots(options.requiredSkills, registry) : { roots: [], results: [] };
   const selectorKey = (value: RequiredSkillSelector): string => typeof value === 'string' ? value : value && typeof value === 'object' && 'logicalId' in value ? `${value.logicalId}:${value.contentId ?? ''}:${value.range ?? ''}` : value && typeof value === 'object' ? value.contentId : String(value);
   if (options.requiredSkills && new Set(options.requiredSkills.map(selectorKey)).size !== options.requiredSkills.length) throw new Error('Required skill selectors must be unique.');
@@ -203,20 +203,29 @@ function resolveSkillsInternal(task: string, options: ResolveOptions = {}, candi
       const packMember = packIds.has(skill.id) && relevance > 0;
       const score = relevance + (continued ? 100 : 0) + (preferred || packMember ? 20 : 0) + 3 + (relevance > 0 && skill.sources.some(source => source.harness.toLowerCase().includes(harness.toLowerCase())) ? 2 : 0);
       const reasons = [...(exact ? ['Exact skill name match.'] : []), ...(overlapName.length ? [`Name matches: ${overlapName.join(', ')}.`] : []), ...(overlapDescription.length ? [`Description matches: ${overlapDescription.join(', ')}.`] : []), ...(overlapTags.length ? [`Routing tags match: ${overlapTags.join(', ')}.`] : []), ...(overlapText.length ? [`Package text matches: ${overlapText.join(', ')}.`] : []), ...(continued ? ['Carried forward from the active session for a short follow-up.'] : []), ...(preferred ? ['Preferred skill or pack member.'] : []), ...(packMember ? [`Relevant member of pack ${options.pack}.`] : [])];
-      const enoughEvidence = exact || overlapName.length > 0 || overlapDescription.length > 0 || overlapTags.length > 0 || overlapText.length >= 3 || preferredIds.has(skill.id);
+      const enoughEvidence = exact || overlapName.length > 0 || overlapDescription.length > 0 || overlapTags.length > 0 || (terms.length < 20 && overlapText.length >= 3) || preferredIds.has(skill.id);
       return { skill, score, relevance, reasons, enoughEvidence };
-    }).filter(item => (item.relevance >= 10 && item.enoughEvidence) || preferredIds.has(item.skill.id)).sort((a, b) => b.score - a.score || a.skill.name.localeCompare(b.skill.name) || a.skill.id.localeCompare(b.skill.id));
-  // shortcut: long prompts can contain multiple intents, so allow their weaker specialists through.
-  const minimumScore = (scored[0]?.score ?? 0) * (terms.length >= 8 ? 0.3 : 0.5);
+    }).filter(item => (item.relevance >= (terms.length >= 20 ? 18 : 10) && item.enoughEvidence) || preferredIds.has(item.skill.id)).sort((a, b) => b.score - a.score || a.skill.name.localeCompare(b.skill.name) || a.skill.id.localeCompare(b.skill.id));
+  // shortcut: long prompts can contain multiple intents, while very long backlogs stay tight to avoid noise.
+  const minimumScore = (scored[0]?.score ?? 0) * (terms.length >= 20 ? 0.6 : terms.length >= 8 ? 0.3 : 0.5);
   const dependencyCatalog = createDependencyCatalog(home);
   const relevant = scored.filter(item => item.score >= minimumScore);
+  const byContentId = new Map<string, typeof dependencyCatalog.candidates>();
+  const byName = new Map<string, typeof dependencyCatalog.candidates>();
+  for (const row of dependencyCatalog.candidates) {
+    const listById = byContentId.get(row.contentId);
+    if (listById) listById.push(row); else byContentId.set(row.contentId, [row]);
+    const listByName = byName.get(row.name);
+    if (listByName) listByName.push(row); else byName.set(row.name, [row]);
+  }
   const candidateByIdentity = new Map<string, ResolveCandidate>();
   for (const item of relevant) {
-    const ownRelations = dependencyCatalog.candidates.filter(row => row.contentId === item.skill.id);
+    const ownRelations = byContentId.get(item.skill.id) ?? [];
     const ownLogicalIds = new Set(ownRelations.map(row => row.logicalId));
-    for (const relation of dependencyCatalog.candidates.filter(row => row.contentId === item.skill.id || row.name === item.skill.name && !ownLogicalIds.has(row.logicalId))) {
-    const key = `${relation.logicalId}\0${relation.contentId}`;
-    candidateByIdentity.set(key, { name: relation.name, namespace: relation.namespace ?? '', logicalId: relation.logicalId, contentId: relation.contentId, contentHash: relation.contentHash, version: relation.version, score: item.score, reasons: item.reasons, selected: relation.selected ?? false, pinned: relation.pinned ?? false, archived: relation.archived ?? false, runtimeEligible: relation.eligible !== false });
+    const related = [...ownRelations, ...(byName.get(item.skill.name) ?? []).filter(row => !ownLogicalIds.has(row.logicalId))];
+    for (const relation of related) {
+      const key = `${relation.logicalId}\0${relation.contentId}`;
+      candidateByIdentity.set(key, { name: relation.name, namespace: relation.namespace ?? '', logicalId: relation.logicalId, contentId: relation.contentId, contentHash: relation.contentHash, version: relation.version, score: item.score, reasons: item.reasons, selected: relation.selected ?? false, pinned: relation.pinned ?? false, archived: relation.archived ?? false, runtimeEligible: relation.eligible !== false });
     }
   }
   const candidates = [...candidateByIdentity.values()].sort((a, b) => b.score - a.score || a.name.localeCompare(b.name) || a.namespace.localeCompare(b.namespace) || a.logicalId.localeCompare(b.logicalId) || (a.version ?? '').localeCompare(b.version ?? '') || a.contentId.localeCompare(b.contentId));

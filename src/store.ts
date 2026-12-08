@@ -268,6 +268,38 @@ export function estimateTokens(text: string): number {
   return Math.ceil(Math.max(Buffer.byteLength(text, 'utf8') / 4, unicode + ascii / 4));
 }
 
+type CachedRegistrySnapshot = { ino: number; size: number; mtimeMs: number; ctimeMs: number; registry: Registry };
+const readOnlyRegistryCache = new Map<string, CachedRegistrySnapshot>();
+
+export function invalidateRegistryReadCache(home?: string): void {
+  if (home) readOnlyRegistryCache.delete(home);
+  else readOnlyRegistryCache.clear();
+}
+
+export function readRegistryReadOnly(home = dataHome()): Registry {
+  const registryPath = join(home, 'registry.json');
+  if (!existsSync(transactionFile(home))) {
+    try {
+      const stat = statSync(registryPath);
+      const cached = readOnlyRegistryCache.get(home);
+      if (cached && cached.ino === stat.ino && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs && cached.ctimeMs === stat.ctimeMs) {
+        return cached.registry;
+      }
+      const registry = readRegistry(home);
+      const after = statSync(registryPath);
+      if (after.ino === stat.ino && after.size === stat.size && after.mtimeMs === stat.mtimeMs && after.ctimeMs === stat.ctimeMs) {
+        readOnlyRegistryCache.set(home, { ino: after.ino, size: after.size, mtimeMs: after.mtimeMs, ctimeMs: after.ctimeMs, registry });
+      }
+      return registry;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return readRegistry(home);
+      throw error;
+    }
+  }
+  readOnlyRegistryCache.delete(home);
+  return readRegistry(home);
+}
+
 export function readRegistry(home = dataHome()): Registry {
   const registryPath = join(home, 'registry.json');
   const unsupportedSchema = (): Error => new RetrievalError('UNSUPPORTED_SCHEMA', 'Unsupported skill registry version. Run `skill-manager compatibility --json` and upgrade Skill-Manager before accessing this registry; stored data was not changed.');
@@ -278,28 +310,33 @@ export function readRegistry(home = dataHome()): Registry {
       if (Number.isSafeInteger(value?.version) && ![1, 2, 3, 4].includes(value.version as number)) throw unsupportedSchema();
     } catch (error) { if (error instanceof Error && /Unsupported skill registry version/.test(error.message)) throw error; }
   };
-  try {
-    const stat = statSync(registryPath);
-    if (stat.size <= 16 * 1024 * 1024) assertVersion(readFileSync(registryPath, 'utf8'));
-  } catch (error) {
-    if (error instanceof Error && /Unsupported skill registry version/.test(error.message)) throw error;
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { /* Let the normal validation/recovery path report corruption or oversize data. */ }
-  }
-  try {
-    const journal = readFileSync(transactionFile(home), 'utf8');
-    if (Buffer.byteLength(journal) <= 34 * 1024 * 1024) {
-      const entry = JSON.parse(journal) as { before?: unknown; after?: unknown };
-      if (typeof entry.before === 'string') assertVersion(entry.before);
-      if (typeof entry.after === 'string') assertVersion(entry.after);
+  if (existsSync(transactionFile(home))) {
+    try {
+      const stat = statSync(registryPath);
+      if (stat.size <= 16 * 1024 * 1024) assertVersion(readFileSync(registryPath, 'utf8'));
+    } catch (error) {
+      if (error instanceof Error && /Unsupported skill registry version/.test(error.message)) throw error;
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { /* Let the normal validation/recovery path report corruption or oversize data. */ }
     }
-  } catch (error) {
-    if (error instanceof Error && /Unsupported skill registry version/.test(error.message)) throw error;
+    try {
+      const journal = readFileSync(transactionFile(home), 'utf8');
+      if (Buffer.byteLength(journal) <= 34 * 1024 * 1024) {
+        const entry = JSON.parse(journal) as { before?: unknown; after?: unknown };
+        if (typeof entry.before === 'string') assertVersion(entry.before);
+        if (typeof entry.after === 'string') assertVersion(entry.after);
+      }
+    } catch (error) {
+      if (error instanceof Error && /Unsupported skill registry version/.test(error.message)) throw error;
+    }
+    recoverRegistryTransaction(home);
   }
-  recoverRegistryTransaction(home);
   const revisionBefore = currentRegistryRevision(home);
   try {
     if (statSync(registryPath).size > 16 * 1024 * 1024) throw new Error('Skill registry exceeds its 16 MiB limit.');
     const value: unknown = JSON.parse(readFileSync(registryPath, 'utf8'));
+    if (typeof value === 'object' && value !== null && 'version' in value && Number.isSafeInteger((value as { version?: unknown }).version) && ![1, 2, 3, 4].includes((value as { version: number }).version)) {
+      throw unsupportedSchema();
+    }
     if (currentRegistryRevision(home) !== revisionBefore) throw new Error('Registry changed while it was being read; retry the operation.');
     if (typeof value === 'object' && value !== null && 'version' in value && 'skills' in value && Array.isArray(value.skills)) {
       const version = value.version;
@@ -335,15 +372,18 @@ export function readRegistry(home = dataHome()): Registry {
         }
         if (!capability.files.length || !capability.sources.every(source => typeof source.path === 'string' && typeof source.harness === 'string' && typeof source.firstSeen === 'string')) throw new Error('Invalid capability package files or provenance.');
       }
+      const skillsById = new Map(registry.skills.map(record => [record.id, record]));
       const packageVersions = new Set<string>();
+      const coveredSkills = new Set<string>();
       for (const item of registry.packageVersions) {
-        const skill = registry.skills.find(record => record.id === item.contentId);
+        const skill = skillsById.get(item.contentId);
         const key = `${item.logicalId}\0${item.version ?? item.contentId}`;
         if (!skill || item.contentHash !== skill.sha256 || item.name !== skill.name || typeof item.publisherDeclared !== 'boolean' || canonicalSource(item.namespace) !== item.namespace || item.logicalId !== logicalPackageId(item.namespace, item.name) || (item.version !== null && normalizeSemVer(item.version) !== item.version) || !Array.isArray(item.provenance) || !item.provenance.length || item.provenance.some(source => !validPackageProvenance(source, item.contentHash))) throw new Error('Invalid immutable package version record.');
         if (packageVersions.has(key)) throw new Error('Conflicting immutable package version records.');
         packageVersions.add(key);
+        coveredSkills.add(item.contentId);
       }
-      if (registry.skills.some(skill => !registry.packageVersions.some(item => item.contentId === skill.id && item.contentHash === skill.sha256))) throw new Error('Registry skill is missing immutable package version metadata.');
+      if (registry.skills.some(skill => !coveredSkills.has(skill.id))) throw new Error('Registry skill is missing immutable package version metadata.');
       if (version !== 4) writeRegistry(registry, home, revisionBefore);
       else registrySnapshots.set(registry, { home, revision: revisionBefore });
       return registry;
@@ -375,17 +415,21 @@ export function transactionDiagnostics(home = dataHome()): { pendingRecovery: bo
 }
 
 export function writeRegistry(registry: Registry, home = dataHome(), expectedRevision?: string | null, packageTransaction?: { id: string; moves?: { staged: string; target: string }[]; operations?: PackageOperation[] }): void {
+  readOnlyRegistryCache.delete(home);
   if (registry.version !== 4 || !Array.isArray(registry.packageVersions)) throw new Error('Registry writes require the current versioned package schema.');
   if (!validPackageLifecycle(registry.packageLifecycle, registry)) throw new Error('Invalid package lifecycle registry.');
+  const skillsById = new Map(registry.skills.map(record => [record.id, record]));
   const packageVersionKeys = new Set<string>();
+  const coveredSkills = new Set<string>();
   for (const item of registry.packageVersions) {
-    const skill = registry.skills.find(record => record.id === item.contentId);
+    const skill = skillsById.get(item.contentId);
     const key = `${item.logicalId}\0${item.version ?? item.contentId}`;
     if (!skill || item.contentHash !== skill.sha256 || item.name !== skill.name || typeof item.publisherDeclared !== 'boolean' || canonicalSource(item.namespace) !== item.namespace || item.logicalId !== logicalPackageId(item.namespace, item.name) || (item.version !== null && normalizeSemVer(item.version) !== item.version) || !Array.isArray(item.provenance) || !item.provenance.length || item.provenance.some(source => !validPackageProvenance(source, item.contentHash))) throw new Error('Invalid immutable package version record.');
     if (packageVersionKeys.has(key)) throw new Error('Conflicting immutable package version records.');
     packageVersionKeys.add(key);
+    coveredSkills.add(item.contentId);
   }
-  if (registry.skills.some(skill => !registry.packageVersions.some(item => item.contentId === skill.id && item.contentHash === skill.sha256))) throw new Error('Registry skill is missing immutable package version metadata.');
+  if (registry.skills.some(skill => !coveredSkills.has(skill.id))) throw new Error('Registry skill is missing immutable package version metadata.');
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const target = join(home, 'registry.json');
   const expected = expectedRevision === undefined
@@ -563,7 +607,7 @@ function syncIndexIfStale(home: string): void {
 }
 
 export function readTrustPolicy(home = dataHome()): TrustPolicy {
-  const policy = readRegistry(home).trustPolicy;
+  const policy = readRegistryReadOnly(home).trustPolicy;
   if (policy === undefined) return { version: 1, skills: {} };
   if (policy.version !== 1 || !policy.skills || typeof policy.skills !== 'object' || Array.isArray(policy.skills)) throw new Error('Invalid local trust policy.');
   for (const [id, entry] of Object.entries(policy.skills)) {
@@ -878,8 +922,11 @@ function searchRows(query: string, limit: number, home: string, trustedOnly: boo
   const db = new DatabaseSync(join(home, 'index.sqlite'), { readOnly: true });
   try {
     return withCurrentIndex(db, home, () => {
-      const terms = query.match(/[\p{L}\p{N}_-]+/gu) ?? [];
-      if (!terms.length) return [];
+      const rawTerms = [...new Set(query.match(/[\p{L}\p{N}_-]+/gu) ?? [])];
+      if (!rawTerms.length) return [];
+      const terms = rawTerms.length > 24
+        ? [...rawTerms].sort((a, b) => b.length - a.length).slice(0, 24)
+        : rawTerms;
       const phrases = terms.map(term => `"${term.replaceAll('"', '""')}"*`);
       const trusted = trustedOnly ? ' AND s.runtime_trusted = 1 AND s.instruction_loading = 1 AND s.runtime_eligible = 1' : '';
       const select = `SELECT s.id, s.name, s.description, s.sha256, s.record_json, s.preferred, skill_search.body AS search_body, rank AS score FROM skill_search JOIN skills s USING (id) WHERE skill_search MATCH ?${trusted} ORDER BY rank LIMIT ?`;
@@ -919,17 +966,19 @@ export function searchIndex(query: string, limit = 20, home = dataHome(), truste
 }
 
 export function searchTrustedSkills(query: string, limit = 100, home = dataHome()): (SearchHit & { preferred: boolean; skill: SkillRecord; textMatches: string[]; searchText: string })[] {
-  const terms = [...new Set(query.match(/[\p{L}\p{N}_-]+/gu) ?? [])].map(term => term.toLowerCase());
+  const allTerms = [...new Set(query.match(/[\p{L}\p{N}_-]+/gu) ?? [])].map(term => term.toLowerCase());
+  const terms = allTerms.length > 32 ? [...allTerms].sort((a, b) => b.length - a.length).slice(0, 32) : allTerms;
   const indexed = searchRows(query, limit, home, true, true).map(({ record_json, preferred, search_body, ...hit }) => {
-    const words = search_body.toLowerCase().match(/[\p{L}\p{N}_-]+/gu) ?? [];
-    const textMatches = terms.filter(term => words.some(word => word === term || (term.length >= 4 && word.startsWith(term))));
+    const wordSet = new Set(search_body.toLowerCase().match(/[\p{L}\p{N}_-]+/gu) ?? []);
+    const uniqueWords = [...wordSet];
+    const textMatches = terms.filter(term => wordSet.has(term) || (term.length >= 4 && uniqueWords.some(word => word.startsWith(term))));
     return { ...hit, preferred: preferred === 1, skill: JSON.parse(record_json) as SkillRecord, textMatches, searchText: search_body };
   });
   syncIndexIfStale(home);
   const db = new DatabaseSync(join(home, 'index.sqlite'), { readOnly: true });
   try {
     const metadata = withCurrentIndex(db, home, () => {
-      const prefixes = [...new Set(terms.flatMap(term => term.length >= 5 ? [term, term.slice(0, -1)] : [term]).filter(term => term.length >= 2))].slice(0, 64);
+      const prefixes = [...new Set(terms.flatMap(term => term.length >= 5 ? [term, term.slice(0, -1)] : [term]).filter(term => term.length >= 2))].slice(0, 24);
       if (!prefixes.length) return [];
       const conditions = prefixes.flatMap(() => ['lower(s.name) LIKE ?', 'lower(s.description) LIKE ?']);
       const rank = prefixes.flatMap(() => ['(lower(s.name) LIKE ?)', '(lower(s.description) LIKE ?)']).join(' + ');
@@ -950,7 +999,7 @@ export function indexedTrustedSkill(id: string, home = dataHome()): SkillRecord 
     const row = db.prepare('SELECT record_json FROM skills WHERE id = ? AND runtime_trusted = 1 AND instruction_loading = 1 AND runtime_eligible = 1').get(id) as { record_json: string } | undefined;
     if (!row) return undefined;
     const skill = JSON.parse(row.record_json) as SkillRecord;
-    return runtimeEligibility(readRegistry(home), skill).eligible ? skill : undefined;
+    return runtimeEligibility(readRegistryReadOnly(home), skill).eligible ? skill : undefined;
   }); } finally { db.close(); }
 }
 
@@ -961,6 +1010,6 @@ export function findIndexedTrustedSkill(reference: string, home = dataHome()): S
     const row = db.prepare('SELECT record_json FROM skills WHERE (id = ? OR name = ?) AND runtime_trusted = 1 AND instruction_loading = 1 AND runtime_eligible = 1 ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, id LIMIT 1').get(reference, reference, reference) as { record_json: string } | undefined;
     if (!row) return undefined;
     const skill = JSON.parse(row.record_json) as SkillRecord;
-    return runtimeEligibility(readRegistry(home), skill).eligible ? skill : undefined;
+    return runtimeEligibility(readRegistryReadOnly(home), skill).eligible ? skill : undefined;
   }); } finally { db.close(); }
 }

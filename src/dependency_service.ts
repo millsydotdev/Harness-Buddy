@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { estimateTokens, isExecutableResource, readRegistry, registryRevision } from './store.js';
+import { estimateTokens, isExecutableResource, readRegistryReadOnly, registryRevision } from './store.js';
 import { parseDependencyDeclarations, resolveDependencyLock, type DependencyCandidate, type DependencyLimits, type DependencyRoot, type PackageLock } from './dependencies.js';
 import { runtimeEligibility } from './lifecycle-state.js';
 import { skillRoutingMetadataFromContent, trustedIndexedSkill, trustedSkillResourcePaths } from './skills.js';
@@ -11,7 +11,7 @@ const currentRevision = (home: string): string => existsSync(join(home, 'registr
 
 export function createDependencyCatalog(home: string): DependencyCatalog {
   const revision = currentRevision(home);
-  const registry = readRegistry(home);
+  const registry = readRegistryReadOnly(home);
   const skills = new Map(registry.skills.map(skill => [skill.id, skill]));
   const candidates: DependencyCandidate[] = registry.packageVersions.map(version => {
     const skill = skills.get(version.contentId);
@@ -29,7 +29,7 @@ export function createDependencyCatalog(home: string): DependencyCatalog {
     if (cached) return cached;
     const packageData = trustedIndexedSkill(base.contentId, home, base.logicalId);
     if (packageData.skill.sha256 !== base.contentHash || packageData.skill.name !== base.name) throw new Error('Package identity changed during dependency resolution.');
-    const registryNow = readRegistry(home);
+    const registryNow = readRegistryReadOnly(home);
     const current = registryNow.packageVersions.find(item => item.logicalId === base.logicalId && item.contentId === base.contentId);
     if (!current || current.contentHash !== base.contentHash || current.version !== base.version) throw new Error('Package identity changed during dependency resolution.');
     const resources = trustedSkillResourcePaths(packageData, home).map(path => packageData.skill.files.find(file => file.path === path)).filter((file): file is NonNullable<typeof file> => !!file);

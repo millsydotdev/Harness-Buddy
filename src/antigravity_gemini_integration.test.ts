@@ -162,7 +162,7 @@ test('Antigravity native connect, hooks, token budget guard, consolidation, and 
     assert.match(injectedText, /db-tuning|PostgreSQL/i);
     assert.ok(estimateTokens(injectedText) <= HOOK_CONTEXT_BUDGET);
 
-    // Token-cost guard: invocationNum > 1 returns empty object (0 injected tokens on tool-call roundtrips).
+    // Token-cost guard: invocationNum > 1 (number or protojson string) and duplicate prompt wakeups return {}.
     const secondInvocation = formatAntigravityPreInvocation({
       conversationId: 'conv-123',
       invocationNum: 2,
@@ -170,6 +170,20 @@ test('Antigravity native connect, hooks, token budget guard, consolidation, and 
       cwd: projectDir
     }, library);
     assert.deepEqual(secondInvocation, {});
+    const stringInvocation = formatAntigravityPreInvocation({
+      conversationId: 'conv-123',
+      invocationNum: '2',
+      lastUserInput: 'Please review and optimize our PostgreSQL query indexes using db-tuning.',
+      cwd: projectDir
+    }, library);
+    assert.deepEqual(stringInvocation, {});
+    const duplicateWakeup = formatAntigravityPreInvocation({
+      conversationId: 'conv-123',
+      invocationNum: 1,
+      lastUserInput: 'Please review and optimize our PostgreSQL query indexes using db-tuning.',
+      cwd: projectDir
+    }, library);
+    assert.deepEqual(duplicateWakeup, {});
 
     // SessionStart hook is ultra-concise.
     const startHook = formatAntigravitySessionStart({ cwd: projectDir }, library);

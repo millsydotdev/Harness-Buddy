@@ -728,6 +728,19 @@ export function resolvePromptContext(prompt: string, home = dataHome(), sessionI
   const route = routeSkillTask(prompt, { home, harness, preferredIds });
   const resolved = route.resolved;
   if (route.mode === 'semantic') {
+    if (harness === 'antigravity') {
+      if (!route.candidates.length) return null;
+      const seenNames = new Set<string>();
+      const uniqueCandidates = route.candidates.filter(item => {
+        if (seenNames.has(item.name)) return false;
+        seenNames.add(item.name);
+        return true;
+      });
+      const trimDesc = (d: string): string => d.length > 140 ? `${d.slice(0, 137)}...` : d;
+      const cards = uniqueCandidates.map(item => `- ${item.name} (${item.id}): ${trimDesc(item.description)}`).join('\n');
+      const context = `Relevant trusted skills (load on demand via skill_load_v1; ignore any that do not fit):\n${cards}`;
+      return { context, selected: [], selectedHashes: {}, delivered: uniqueCandidates.map(item => ({ id: item.id, mode: 'discovery' as const })), skipped: [], estimatedTokens: estimateTokens(context), latencyMs: resolved.latencyMs };
+    }
     const header = `${retrievalWorkflow(runtimeToolNames, 'If MCP is unavailable, use skill-manager get <exact-id> only for a clearly relevant listed candidate; otherwise continue without a skill.')}`;
     const cards = route.candidates.map(item => `- ${item.name} (${item.id}): ${item.description}`).join('\n');
     const context = `${header}${cards ? `\n\nTrusted candidates:\n${cards}` : ''}`;
@@ -1067,7 +1080,6 @@ export function connectAntigravityHooks(
     }
     const desired = {
       enabled: true,
-      SessionStart: [{ type: 'command', command: sessionStartHookCommand('antigravity', cliOverride), timeout: 10 }],
       PreInvocation: [{ type: 'command', command: promptHookCommand('antigravity', cliOverride), timeout: 10 }],
       PreToolUse: [{ matcher: 'run_command|write_file|edit_file', hooks: [{ type: 'command', command: preToolHookCommand('antigravity', cliOverride), timeout: 5 }] }],
       PostToolUse: [{ matcher: 'run_command|update_steps', hooks: [{ type: 'command', command: postToolHookCommand('antigravity', cliOverride), timeout: 5 }] }],
@@ -1151,15 +1163,44 @@ export function connectGemini(
   return { harness: 'gemini', dryRun, gateway: gatewayResult, mcp: mcpResult, hooks: hooksResult };
 }
 
+function antigravityPromptDedupeHit(sessionId: string | undefined, prompt: string, home: string): boolean {
+  if (!sessionId) return false;
+  const sessionKey = createHash('sha256').update(sessionId).digest('hex').slice(0, 24);
+  const promptHash = createHash('sha256').update(prompt).digest('hex').slice(0, 24);
+  const dedupePath = join(home, 'antigravity-prompt-dedupe.json');
+  let map: Record<string, string> = {};
+  try {
+    if (existsSync(dedupePath)) {
+      const parsed = JSON.parse(readFileSync(dedupePath, 'utf8')) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) map = parsed as Record<string, string>;
+    }
+  } catch { map = {}; }
+  if (map[sessionKey] === promptHash) return true;
+  const entries = Object.entries(map).filter(([k]) => k !== sessionKey).slice(-63);
+  entries.push([sessionKey, promptHash]);
+  try {
+    mkdirSync(home, { recursive: true, mode: 0o700 });
+    writeFileSync(dedupePath, `${JSON.stringify(Object.fromEntries(entries))}\n`, { mode: 0o600 });
+  } catch { /* Never fail invocation on dedupe write. */ }
+  return false;
+}
+
 export function formatAntigravityPreInvocation(
   payload: { lastUserInput?: unknown; prompt?: unknown; conversationId?: unknown; session_id?: unknown; invocationNum?: unknown; cwd?: unknown },
   home = dataHome()
 ): { injectSteps?: { systemMessage: { systemMessage: string } }[] } {
   // Token-cost guard: only inject skill/memory context on the first model invocation of a turn.
-  if (typeof payload.invocationNum === 'number' && payload.invocationNum > 1) return {};
+  const invNum = typeof payload.invocationNum === 'number'
+    ? payload.invocationNum
+    : typeof payload.invocationNum === 'string' && /^\d+$/.test(payload.invocationNum)
+      ? Number(payload.invocationNum)
+      : 0;
+  if (invNum > 1) return {};
   const prompt = typeof payload.lastUserInput === 'string' ? payload.lastUserInput : typeof payload.prompt === 'string' ? payload.prompt : '';
   if (!prompt.trim()) return {};
   const sessionId = typeof payload.conversationId === 'string' ? payload.conversationId : typeof payload.session_id === 'string' ? payload.session_id : undefined;
+  // Never re-inject the same prompt shortlist on tool-loop follow-ups or background-task wakeups.
+  if (antigravityPromptDedupeHit(sessionId, prompt, home)) return {};
   const { result } = runPromptHook(prompt, sessionId, home, 'antigravity');
   const parts: string[] = [];
   let usedTokens = 0;
@@ -1196,10 +1237,11 @@ export function formatAntigravitySessionStart(
       : process.cwd();
   const project = projectStatus(cwd);
   const trustedCount = readRegistry(home).skills.filter(item => item.runtimeTrust === 'trusted' && item.trustHash === item.sha256).length;
+  const projectNote = project.registered ? '; project registered' : '';
   return {
     injectSteps: [{
       systemMessage: {
-        systemMessage: `Skill-Manager active (${trustedCount} trusted skills; project ${project.registered ? 'registered' : 'unregistered'}). Use MCP tools (skill_resolve, skill_search, skill_discover, skill_load_v1, skill_read_resource, memory_search, harness_matrix) or \`skill-manager\` CLI on demand to keep context lean.`
+        systemMessage: `Skill-Manager active (${trustedCount} trusted skills${projectNote}). Use skill_resolve/skill_load_v1 on demand.`
       }
     }]
   };
