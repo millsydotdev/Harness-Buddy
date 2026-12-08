@@ -27,7 +27,7 @@ import { listSecretBackends } from './secrets.js';
 import { addTrustedPublisherKey, generatePublisherKeyPair, listTrustedPublisherKeys, removeTrustedPublisherKey } from './signatures.js';
 import { deleteSkillFeedback, recentSkillFeedback } from './feedback.js';
 import { normalizeRegistry } from './packages.js';
-import { applyPackageLifecycle, applyUntrustedRemoval, diffPackageVersions, packageLifecycleHistory, packageLifecycleStatus, planPackageLifecycle, planUntrustedRemoval, type LifecycleIntent } from './lifecycle.js';
+import { applyPackageLifecycle, applyUntrustedRemoval, dedupeDuplicateSkillGroups, diffPackageVersions, packageLifecycleHistory, packageLifecycleStatus, planPackageLifecycle, planUntrustedRemoval, type LifecycleIntent } from './lifecycle.js';
 import { runtimeEligibility } from './lifecycle-state.js';
 import type { DependencyRoot } from './dependencies.js';
 import { compatibilityReport } from './compatibility.js';
@@ -498,6 +498,10 @@ async function main(): Promise<void> {
     case 'packages': {
       const [action, identity, contentArg] = rest;
       const contentId = ['deselect', 'unpin', 'status', 'history'].includes(action ?? '') ? undefined : contentArg;
+      if (action === 'dedupe') {
+        output(dedupeDuplicateSkillGroups(home, { apply: rest.includes('--apply') }));
+        return;
+      }
       if (action === 'purge-untrusted') {
         if (rest.includes('--apply')) {
           const planId = flagValue('--plan-id', '');

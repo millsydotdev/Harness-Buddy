@@ -1,3 +1,5 @@
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { dataHome, estimateTokens, readRegistryReadOnly, searchTrustedSkills } from './store.js';
 import { getSkill, skillRoutingMetadataFromContent, trustedIndexedSkill, trustedSkillResourcePaths } from './skills.js';
 import { localVectorCandidateScores } from './vector_search.js';
@@ -9,14 +11,263 @@ import type { PackageVersionRecord, Registry } from './types.js';
 
 export type RequiredSkillSelector = string | DependencyRoot;
 export type RequiredSkillResult = { selector: RequiredSkillSelector; status: 'exact-verified' | 'required-unavailable'; contentId?: string; logicalId?: string; version?: string | null; reason?: string };
-export type ResolveOptions = { harness?: string; budget?: number; maxCandidates?: number; maxRootCandidates?: number; dependencyLimits?: DependencyLimits; home?: string; preferredIds?: string[]; pack?: string; requiredSkills?: RequiredSkillSelector[] };
+export type ResolveOptions = { harness?: string; budget?: number; maxCandidates?: number; maxRootCandidates?: number; dependencyLimits?: DependencyLimits; home?: string; cwd?: string; preferredIds?: string[]; pack?: string; requiredSkills?: RequiredSkillSelector[] };
 export type ResolvedSkill = { id: string; logicalId?: string; namespace?: string; version?: string | null; contentHash?: string; name: string; score: number; estimatedTokens: number; reasons: string[]; dependencies: string[]; dependencyEdges: { logicalId: string; contentId: string; range?: string }[]; resourcePaths: string[]; role?: 'root' | 'required-dependency' | 'shared-dependency'; selected?: boolean; pinned?: boolean; required?: boolean; stage?: 'plan' | 'investigate' | 'implement' | 'verify' };
 export type ResolveCandidate = { name: string; description?: string; namespace: string; logicalId: string; contentId: string; contentHash: string; version: string | null; score: number; reasons: string[]; selected: boolean; pinned: boolean; archived: boolean; runtimeEligible: boolean };
 type ResolveResult = { task: string; harness: string; budget: number; estimatedTokens: number; latencyMs: number; candidates: ResolveCandidate[]; candidatesTruncated: boolean; ambiguities: { displayName: string; logicalIds: string[]; contentIds: string[] }[]; resolutionStatus: 'exact-verified' | 'similar-only' | 'required-unavailable' | 'no-match'; recommendationStatus: 'similar-only' | 'none'; requirements: RequiredSkillResult[]; recommendations: ResolvedSkill[]; skills: ResolvedSkill[]; stages: { stage: 'plan' | 'investigate' | 'implement' | 'verify'; skills: string[] }[]; dependencyPlan: (DependencyPlanResult & { skippedRoots: { id: string; reason: string; conflicts: DependencyPlanResult['conflicts'] }[]; rootCandidatesTruncated: boolean }) | null };
 
 const tokens = (value: string): string[] => [...new Set((value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter(word => word.length > 1))];
-const lowSignal = new Set('a an and are as at be been being by can could did do does for from had has have how i if in into is it its may might me my no not of on one or our please should that the their them then there these this those to we what when where which who why will with would you your use using review draft plan create write writes writing written design test audit analyze analyse compare implement debug refactor explain summarize summarise research investigate outline build document secure improve suggest recommend check add continue extend finish fix update code small identify concise checklist cases reviewed command line data flow local reduce user brief about good name sound natural specific generic call action rewrite tell short codex skill skills resolver resolvers working work'.split(' '));
-const matches = (left: string, right: string): boolean => left === right || (left.length >= 4 && right.length >= 4 && (left.startsWith(right) || right.startsWith(left)));
+const lowSignal = new Set((
+  'a an and are as at be been being by can could did do does for from had has have how i if in into is it its may might me my no not of on one or our please should that the their them then there these this those to we what when where which who why will with would you your ' +
+  'use using review draft plan create write writes writing written design test audit analyze analyse compare implement debug refactor explain summarize summarise research investigate outline build document secure improve suggest recommend check add continue extend finish fix update code small identify concise checklist cases reviewed command line data flow local reduce user brief about good name sound natural specific generic call action rewrite tell short codex skill skills resolver resolvers working work ' +
+  'vs just wrong picking pick issues issue problem problems bug bugs error errors lots really actually some more most very like want need needs make get got still also even only all any every other another each both same different thing things stuff sort sorts kind kinds part parts way ways time times case example examples response responses output input calls right left bad best better new old full real live current existing whole entire single multi base mode modes type types tool tools app apps project projects file files folder settings config option options feature features system list item items group groups grouping break breaking chunk chunks step steps turn turns chat message session sessions agent agents hook hooks prompt prompts context source sources please thanks help wtf shit damn crap fucking ' +
+  'run running non guide guides expert modern comprehensive complete pattern patterns standard standards template templates setup basic basics advanced simple fast safe clean practice practices custom default common core main auto automatic smart pro max plus helper helpers'
+).split(' '));
+
+const safeSuffixes = new Set(['s', 'es', 'ed', 'ing', 'er', 'ers', 'ion', 'ly', 'al', 'ic', 'y']);
+const matches = (left: string, right: string): boolean => {
+  if (left === right) return true;
+  if (left.length < 4 || right.length < 4) return false;
+  const [shorter, longer] = left.length <= right.length ? [left, right] : [right, left];
+  const diff = longer.length - shorter.length;
+  if (diff <= 3 && longer.startsWith(shorter)) {
+    const tail = longer.slice(shorter.length);
+    if (safeSuffixes.has(tail)) return true;
+  }
+  // Handle silent-e / y->ies / -ize->-ization stems (e.g., optimize/optimization, serialize/serialization, query/queries)
+  if (shorter.endsWith('e') && longer.startsWith(shorter.slice(0, -1))) {
+    const tail = longer.slice(shorter.length - 1);
+    if (['ed', 'ing', 'er', 'ers', 'ion', 'ation', 'ations'].includes(tail)) return true;
+  }
+  if (shorter.endsWith('y') && longer === `${shorter.slice(0, -1)}ies`) return true;
+  if (shorter.length >= 6 && longer.length >= 6 && diff <= 5 && shorter.slice(0, -1) === longer.slice(0, shorter.length - 1)) {
+    const tail = longer.slice(shorter.length - 1);
+    if (['ation', 'ations', 'ing', 'ed', 'er', 'ers', 'ies', 'ity', 'ive', 'al'].includes(tail)) return true;
+  }
+  return false;
+};
+
+// Single-word generic English skill names must not get +100 exact-name bonus from ordinary prose.
+const genericSingleWordSkillNames = new Set([
+  'access', 'accessibility', 'animation', 'audit', 'benchmark', 'blueprint', 'brainstorming',
+  'check', 'compositing', 'config', 'configure', 'council', 'crosspost', 'debug', 'design',
+  'docs', 'documentation', 'export', 'grilling', 'guide', 'handoff', 'import', 'index',
+  'input', 'layout', 'lint', 'loop', 'memory', 'mobile', 'notes', 'onboarding', 'plan',
+  'profile', 'prototype', 'query', 'refactor', 'release', 'review', 'search', 'security',
+  'settings', 'setup', 'state', 'sync', 'test', 'testing', 'ui', 'verify', 'workflow'
+]);
+
+type EcosystemGate = {
+  id: string;
+  skillPattern: RegExp;
+  descPattern?: RegExp;
+  promptPattern: RegExp;
+  workspaceTags: string[];
+};
+
+const ecosystemGates: EcosystemGate[] = [
+  {
+    id: 'unreal-engine',
+    skillPattern: /^(?:ue|unreal)-|^unreal$/i,
+    descPattern: /\b(?:unreal\s+engine|ultra\s+dynamic\s+sky|metahuman|uobject|usavegame|unreal\s+insights|\.utrace)\b/i,
+    promptPattern: /\b(?:unreal\s+engine|ue[45]|uproject|uobject|uproperty|ufunction|usavegame|niagara|metahuman|ultra\s+dynamic\s+sky|nanite|unreal\s+insights|\.utrace|umg|slate\s+ui|unreal\s+c\+\+|blueprint\s+(?:graph|class|actor|node))\b|(?:^|[\s`])ue-[a-z0-9-]+/i,
+    workspaceTags: ['unreal']
+  },
+  {
+    id: 'godot',
+    skillPattern: /^(?:godot|gdscript|gdextension)-|^(?:beehave|limboai|popochiu|phantom-camera)$/i,
+    descPattern: /\b(?:godot\s*[34]|gdscript|characterbody[23]d|animationtree|tilemaplayer|gdextension)\b/i,
+    promptPattern: /\b(?:godot|gdscript|gdextension|characterbody[23]d|animationtree|tilemaplayer|navigationagent[23]d|beehave|limboai|popochiu|phantom[- ]camera|res:\/\/|\.tscn|\.tres)\b/i,
+    workspaceTags: ['godot']
+  },
+  {
+    id: 'react-native',
+    skillPattern: /^(?:react-native|mobile-expo|expo)-/i,
+    descPattern: /\b(?:react\s+native|expo\s+sdk|expo\s+router|metro\s+bundler)\b/i,
+    promptPattern: /\b(?:react[- ]native|expo\b|nativewind|metro\s+bundler|cocoapods|xcode|ios\s+app|android\s+app|apk|ipa)\b/i,
+    workspaceTags: ['react-native', 'expo']
+  },
+  {
+    id: 'electron',
+    skillPattern: /^(?:desktop-)?electron(?:-|$)/i,
+    descPattern: /\belectron\s+\d|electron\s+forge|contextbridge\b/i,
+    promptPattern: /\b(?:electron|electron-builder|electron\s+forge|contextbridge|ipcmain|ipcrenderer)\b/i,
+    workspaceTags: ['electron']
+  },
+  {
+    id: 'unity',
+    skillPattern: /^unity-/i,
+    promptPattern: /\b(?:unity\s*[36]|unity3d|monobehaviour|scriptableobject|prefab|ur[p]|hdrp)\b/i,
+    workspaceTags: ['unity']
+  },
+  {
+    id: 'blender',
+    skillPattern: /^blender(?:-|$)|^geometry-nodes$/i,
+    promptPattern: /\b(?:blender|bpy|geometry\s+nodes|eevee|cycles\s+render)\b/i,
+    workspaceTags: ['blender']
+  },
+  {
+    id: 'bioinformatics',
+    skillPattern: /(?:^|-)ngs(?:-|$)|bioinformatics/i,
+    promptPattern: /\b(?:ngs|fastq|bam|vcf|genomics|bioinformatics|sequencing)\b/i,
+    workspaceTags: ['bioinformatics']
+  },
+  {
+    id: 'react',
+    skillPattern: /^react(?:-|$)/i,
+    promptPattern: /\b(?:react|jsx|tsx|next\.?js|vite|frontend)\b/i,
+    workspaceTags: ['react', 'nextjs']
+  },
+  {
+    id: 'nextjs',
+    skillPattern: /^next(?:js)?-/i,
+    promptPattern: /\b(?:next\.?js|nextjs|app\s+router|rsc|server\s+actions?)\b/i,
+    workspaceTags: ['nextjs']
+  },
+  {
+    id: 'vue',
+    skillPattern: /^(?:vue|nuxt)-/i,
+    promptPattern: /\b(?:vue|nuxt|pinia|vitepress)\b/i,
+    workspaceTags: ['vue']
+  },
+  {
+    id: 'angular',
+    skillPattern: /^angular-/i,
+    promptPattern: /\b(?:angular|ngrx|rxjs)\b/i,
+    workspaceTags: ['angular']
+  },
+  {
+    id: 'svelte',
+    skillPattern: /^svelte-/i,
+    promptPattern: /\b(?:svelte|sveltekit)\b/i,
+    workspaceTags: ['svelte']
+  },
+  {
+    id: 'astro',
+    skillPattern: /^astro-/i,
+    promptPattern: /\b(?:astro|mdx\s+islands?)\b/i,
+    workspaceTags: ['astro']
+  },
+  {
+    id: 'laravel',
+    skillPattern: /^laravel(?:-|$)/i,
+    promptPattern: /\b(?:laravel|eloquent|artisan|blade\s+template|livewire)\b/i,
+    workspaceTags: ['laravel']
+  },
+  {
+    id: 'django',
+    skillPattern: /^django(?:-|$)/i,
+    promptPattern: /\b(?:django|queryset|drf|django\s+rest)\b/i,
+    workspaceTags: ['django']
+  },
+  {
+    id: 'springboot',
+    skillPattern: /^(?:springboot|spring|quarkus)-/i,
+    promptPattern: /\b(?:spring\s*boot|springboot|quarkus|maven|gradle|jakarta\s+ee|hibernate)\b/i,
+    workspaceTags: ['java', 'spring']
+  },
+  {
+    id: 'kotlin-android',
+    skillPattern: /^(?:kotlin|android)-/i,
+    promptPattern: /\b(?:kotlin|jetpack\s+compose|android\s+studio|gradle\s+kotlin|adb)\b/i,
+    workspaceTags: ['kotlin', 'android']
+  },
+  {
+    id: 'wordpress',
+    skillPattern: /^wordpress(?:-|$)/i,
+    promptPattern: /\b(?:wordpress|wpgraphql|woocommerce|acf\s+pro|faust\.js)\b/i,
+    workspaceTags: ['wordpress']
+  },
+  {
+    id: 'shopify',
+    skillPattern: /^shopify(?:-|$)/i,
+    promptPattern: /\b(?:shopify|liquid\s+template|storefront\s+api)\b/i,
+    workspaceTags: ['shopify']
+  },
+  {
+    id: 'doku',
+    skillPattern: /^doku(?:-|$)/i,
+    promptPattern: /\b(?:doku|jokul|qris)\b/i,
+    workspaceTags: ['doku']
+  },
+  {
+    id: 'threejs-webxr',
+    skillPattern: /^(?:threejs|webxr|web-3d)-/i,
+    promptPattern: /\b(?:three\.?js|babylon\.?js|react[- ]three[- ]fiber|r3f|webxr|webgl|glsl|shader)\b/i,
+    workspaceTags: ['threejs']
+  },
+  {
+    id: 'web3',
+    skillPattern: /^(?:blockchain|web3|solidity)-/i,
+    promptPattern: /\b(?:web3|solidity|wagmi|viem|ethers\.js|smart\s+contract|evm|blockchain|erc-?20)\b/i,
+    workspaceTags: ['web3']
+  },
+  {
+    id: 'healthcare',
+    skillPattern: /^healthcare(?:-|$)/i,
+    promptPattern: /\b(?:hipaa|fhir|hl7|ehr|clinical|healthcare|medical\s+record)\b/i,
+    workspaceTags: ['healthcare']
+  }
+];
+
+const workspaceStackCache = new Map<string, { at: number; tags: Set<string> }>();
+
+function detectWorkspaceStack(cwd?: string): Set<string> {
+  if (!cwd) return new Set();
+  const cached = workspaceStackCache.get(cwd);
+  if (cached && Date.now() - cached.at < 30_000) return cached.tags;
+  const tags = new Set<string>();
+  try {
+    if (existsSync(cwd)) {
+      const entries = readdirSync(cwd);
+      if (entries.some(name => name.endsWith('.uproject'))) tags.add('unreal');
+      if (existsSync(join(cwd, 'project.godot'))) tags.add('godot');
+      if (existsSync(join(cwd, 'Cargo.toml')) || existsSync(join(cwd, 'src-tauri', 'Cargo.toml'))) tags.add('rust');
+      if (existsSync(join(cwd, 'src-tauri', 'tauri.conf.json')) || existsSync(join(cwd, 'tauri.conf.json'))) tags.add('tauri');
+      if (existsSync(join(cwd, 'tsconfig.json'))) tags.add('typescript');
+      if (existsSync(join(cwd, 'pyproject.toml')) || existsSync(join(cwd, 'requirements.txt'))) tags.add('python');
+      if (existsSync(join(cwd, 'go.mod'))) tags.add('golang');
+      if (existsSync(join(cwd, 'Dockerfile'))) tags.add('docker');
+      if (existsSync(join(cwd, 'artisan')) && existsSync(join(cwd, 'composer.json'))) tags.add('laravel');
+      if (existsSync(join(cwd, 'manage.py'))) tags.add('django');
+      if (existsSync(join(cwd, 'pom.xml')) || existsSync(join(cwd, 'build.gradle')) || existsSync(join(cwd, 'build.gradle.kts'))) tags.add('java');
+      const pkgPath = join(cwd, 'package.json');
+      if (existsSync(pkgPath)) {
+        tags.add('node');
+        try {
+          const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { dependencies?: Record<string, string>; devDependencies?: Record<string, string> };
+          const deps = { ...pkg.dependencies, ...pkg.devDependencies };
+          if ('react' in deps) tags.add('react');
+          if ('next' in deps) tags.add('nextjs');
+          if ('vue' in deps || 'nuxt' in deps) tags.add('vue');
+          if ('svelte' in deps) tags.add('svelte');
+          if ('tailwindcss' in deps) tags.add('tailwind');
+          if ('typescript' in deps) tags.add('typescript');
+          if ('@tauri-apps/api' in deps || '@tauri-apps/cli' in deps) tags.add('tauri');
+          if ('electron' in deps) tags.add('electron');
+          if ('react-native' in deps) tags.add('react-native');
+          if ('expo' in deps) tags.add('expo');
+          if ('three' in deps || '@react-three/fiber' in deps) tags.add('threejs');
+          if ('playwright' in deps || '@playwright/test' in deps) tags.add('playwright');
+        } catch { /* ignore invalid package.json */ }
+      }
+    }
+  } catch { /* ignore unreadable cwd */ }
+  workspaceStackCache.set(cwd, { at: Date.now(), tags });
+  return tags;
+}
+
+function blockedByEcosystemGate(skillName: string, skillDescription: string, task: string, workspaceTags: Set<string>): boolean {
+  for (const gate of ecosystemGates) {
+    const belongsToEcosystem = gate.skillPattern.test(skillName) || (gate.descPattern ? gate.descPattern.test(skillDescription) : false);
+    if (!belongsToEcosystem) continue;
+    const workspaceMatches = gate.workspaceTags.some(tag => workspaceTags.has(tag));
+    if (workspaceMatches || gate.promptPattern.test(task)) return false;
+    return true;
+  }
+  return false;
+}
+
 const taskTerms = (task: string): string[] => {
   const terms = tokens(task).filter(term => !lowSignal.has(term) && !/^\d+$/u.test(term));
   if (/\b(?:accessible|accessibility|a11y|wcag|screen reader|keyboard navigation)\b/i.test(task)) terms.push('accessibility', 'accessible', 'a11y', 'wcag', 'keyboard', 'screen', 'reader');
@@ -24,6 +275,11 @@ const taskTerms = (task: string): string[] => {
   if (/\b(?:headlines?|call to action|ctas?|taglines?|copywriting|brand voice)\b/i.test(task)) terms.push('copywriting', 'copy', 'headline', 'tone', 'voice', 'cta');
   if (/\b(?:password reset|account recovery|token handling|abuse paths?)\b/i.test(task)) terms.push('security', 'authentication', 'threat');
   if (/\b(?:rag|retrieval[ -]augmented generation)\b/i.test(task)) terms.push('retrieval', 'vector', 'embedding', 'semantic');
+  if (/\b(?:dockerfile|docker-compose|container(?:ize|ization)?|distroless)\b/i.test(task)) terms.push('docker', 'container');
+  if (/\b(?:postgresql|psql|pgvector)\b/i.test(task)) terms.push('postgres', 'postgresql');
+  if (/\b(?:k8s|kubectl|helm\s+chart)\b/i.test(task)) terms.push('kubernetes');
+  if (/\b(?:tailwindcss)\b/i.test(task)) terms.push('tailwind');
+  if (/\b(?:sqlite3)\b/i.test(task)) terms.push('sqlite');
   return [...new Set(terms)];
 };
 const negativeTerms = (task: string): Set<string> => new Set([...(task.matchAll(/\b(?:do\s+not\s+(?:(?:use|using|choose|select|apply|perform|include|run)\s+){0,2}|not\s+(?:(?:use|using|choose|select|apply|perform|include|run)\s+){0,2}|without\s+|except\s+|avoid\s+|exclude\s+|instead of\s+)(?:(?:the|a|an|any|full|complete|entire)\s+)*([\p{L}\p{N}-]+(?:\s+[\p{L}\p{N}-]+){0,2})/giu))].flatMap(match => tokens(match[1] ?? '')));
@@ -184,7 +440,14 @@ function resolveSkillsInternal(task: string, options: ResolveOptions = {}, candi
     const loadedSkill = trustedIndexedSkill(id, home);
     if (loadedSkill) candidateHits.set(id, { ...loadedSkill.skill, score: 0, preferred: true, skill: loadedSkill.skill, textMatches: [], searchText: loadedSkill.content });
   }
+  const workspaceTags = detectWorkspaceStack(options.cwd);
+  const taskLower = task.toLowerCase();
+  const hasWordBoundaryPhrase = (phrase: string): boolean => {
+    const escaped = phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(?<![a-z0-9-])${escaped}(?![a-z0-9-])`, 'i').test(taskLower);
+  };
   const scored = [...candidateHits.values()].filter(hit => hit.skill.name !== 'skill-manager')
+    .filter(hit => preferredIds.has(hit.skill.id) || !blockedByEcosystemGate(hit.skill.name, hit.skill.description, task, workspaceTags))
     .map(hit => {
       const skill = hit.skill;
       const nameTokens = tokens(skill.name);
@@ -195,19 +458,27 @@ function resolveSkillsInternal(task: string, options: ResolveOptions = {}, candi
       const overlapDescription = terms.filter(term => descriptionTokens.some(value => matches(value, term)));
       const overlapTags = terms.filter(term => tagTokens.some(value => matches(value, term)));
       const overlapText = terms.filter(term => hit.textMatches.includes(term) && !/^\d+$/u.test(term));
-      const mentioned = task.toLowerCase().includes(skill.name.replaceAll('-', ' ')) || task.toLowerCase().includes(skill.name);
+      const slugMentioned = hasWordBoundaryPhrase(skill.name);
+      const spacedMentioned = skill.name.includes('-') && hasWordBoundaryPhrase(skill.name.replaceAll('-', ' '));
+      const explicitlyInvokedGeneric = !skill.name.includes('-') && genericSingleWordSkillNames.has(skill.name)
+        && (new RegExp('`' + skill.name + '`', 'i').test(task) || new RegExp(`\\b(?:use|apply|run|load)\\s+(?:the\\s+)?${skill.name}\\s+skill\\b`, 'i').test(task));
+      const mentioned = (slugMentioned && (!genericSingleWordSkillNames.has(skill.name) || explicitlyInvokedGeneric)) || spacedMentioned;
       const exact = mentioned && !nameTokens.every(term => negatives.has(term));
-      const relevance = (exact ? 100 : 0) + overlapName.length * 12 + overlapDescription.length * 10 + overlapTags.length * 14 + overlapText.length * 5;
+      const workspaceOverlap = workspaceTags.size > 0 && nameTokens.some(t => workspaceTags.has(t));
+      const relevance = (exact ? 100 : 0) + overlapName.length * 12 + overlapDescription.length * 10 + overlapTags.length * 14 + Math.min(overlapText.length, 3) * 5;
       const continued = preferredIds.has(skill.id);
       const preferred = hit.preferred && relevance > 0;
       const packMember = packIds.has(skill.id) && relevance > 0;
-      const score = relevance + (continued ? 100 : 0) + (preferred || packMember ? 20 : 0) + 3 + (relevance > 0 && skill.sources.some(source => source.harness.toLowerCase().includes(harness.toLowerCase())) ? 2 : 0);
-      const reasons = [...(exact ? ['Exact skill name match.'] : []), ...(overlapName.length ? [`Name matches: ${overlapName.join(', ')}.`] : []), ...(overlapDescription.length ? [`Description matches: ${overlapDescription.join(', ')}.`] : []), ...(overlapTags.length ? [`Routing tags match: ${overlapTags.join(', ')}.`] : []), ...(overlapText.length ? [`Package text matches: ${overlapText.join(', ')}.`] : []), ...(continued ? ['Carried forward from the active session for a short follow-up.'] : []), ...(preferred ? ['Preferred skill or pack member.'] : []), ...(packMember ? [`Relevant member of pack ${options.pack}.`] : [])];
+      const stackBonus = workspaceOverlap && relevance > 0 ? 8 : 0;
+      const score = relevance + stackBonus + (continued ? 100 : 0) + (preferred || packMember ? 20 : 0) + 3 + (relevance > 0 && skill.sources.some(source => source.harness.toLowerCase().includes(harness.toLowerCase())) ? 2 : 0);
+      const reasons = [...(exact ? ['Exact skill name match.'] : []), ...(overlapName.length ? [`Name matches: ${overlapName.join(', ')}.`] : []), ...(overlapDescription.length ? [`Description matches: ${overlapDescription.join(', ')}.`] : []), ...(overlapTags.length ? [`Routing tags match: ${overlapTags.join(', ')}.`] : []), ...(overlapText.length ? [`Package text matches: ${overlapText.join(', ')}.`] : []), ...(workspaceOverlap && relevance > 0 ? ['Matches active workspace stack.'] : []), ...(continued ? ['Carried forward from the active session for a short follow-up.'] : []), ...(preferred ? ['Preferred skill or pack member.'] : []), ...(packMember ? [`Relevant member of pack ${options.pack}.`] : [])];
       const enoughEvidence = exact || overlapName.length > 0 || overlapDescription.length > 0 || overlapTags.length > 0 || (terms.length < 20 && overlapText.length >= 3) || preferredIds.has(skill.id);
       return { skill, score, relevance, reasons, enoughEvidence };
     }).filter(item => (item.relevance >= (terms.length >= 20 ? 18 : 10) && item.enoughEvidence) || preferredIds.has(item.skill.id)).sort((a, b) => b.score - a.score || a.skill.name.localeCompare(b.skill.name) || a.skill.id.localeCompare(b.skill.id));
-  // shortcut: long prompts can contain multiple intents, while very long backlogs stay tight to avoid noise.
-  const minimumScore = (scored[0]?.score ?? 0) * (terms.length >= 20 ? 0.6 : terms.length >= 8 ? 0.3 : 0.5);
+  // shortcut: long prompts can contain multiple intents; cap exact-match top base so one +100 hit doesn't hide sibling domain skills.
+  const topScore = scored[0]?.score ?? 0;
+  const topBase = terms.length >= 8 ? Math.min(topScore, 65) : topScore;
+  const minimumScore = topBase * (terms.length >= 20 ? 0.55 : terms.length >= 9 ? 0.38 : 0.5);
   const dependencyCatalog = createDependencyCatalog(home);
   const relevant = scored.filter(item => item.score >= minimumScore);
   const byContentId = new Map<string, typeof dependencyCatalog.candidates>();
@@ -232,8 +503,24 @@ function resolveSkillsInternal(task: string, options: ResolveOptions = {}, candi
   }
   const rawCandidates = [...candidateByIdentity.values()].sort((a, b) => b.score - a.score || a.name.localeCompare(b.name) || a.namespace.localeCompare(b.namespace) || a.logicalId.localeCompare(b.logicalId) || (a.version ?? '').localeCompare(b.version ?? '') || a.contentId.localeCompare(b.contentId));
   const identitiesByName = new Map<string, Set<string>>();
-  for (const candidate of rawCandidates.filter(candidate => candidate.runtimeEligible)) identitiesByName.set(candidate.name, (identitiesByName.get(candidate.name) ?? new Set()).add(candidate.logicalId));
-  const ambiguousNames = new Set([...identitiesByName].filter(([, identities]) => identities.size > 1).map(([name]) => name));
+  const candidatesByName = new Map<string, ResolveCandidate[]>();
+  for (const candidate of rawCandidates.filter(candidate => candidate.runtimeEligible)) {
+    identitiesByName.set(candidate.name, (identitiesByName.get(candidate.name) ?? new Set()).add(candidate.logicalId));
+    const list = candidatesByName.get(candidate.name);
+    if (list) list.push(candidate); else candidatesByName.set(candidate.name, [candidate]);
+  }
+  const canonicalWinnerByName = new Map<string, ResolveCandidate>();
+  const ambiguousNames = new Set<string>();
+  for (const [name, identities] of identitiesByName) {
+    if (identities.size <= 1) continue;
+    const rows = candidatesByName.get(name) ?? [];
+    const chosen = rows.filter(row => row.pinned || row.selected);
+    if (chosen.length === 1) {
+      canonicalWinnerByName.set(name, chosen[0]!);
+    } else {
+      ambiguousNames.add(name);
+    }
+  }
   // Diversity-first ordering: surface distinct skill names (preferring unambiguous roots first) so duplicate copies of one ambiguous name do not starve other matching domains out of the shortlist.
   const distinctPrimary: ResolveCandidate[] = [];
   const duplicateOverflow: ResolveCandidate[] = [];
@@ -242,6 +529,9 @@ function resolveSkillsInternal(task: string, options: ResolveOptions = {}, candi
     const aAmb = ambiguousNames.has(a.name) ? 1 : 0;
     const bAmb = ambiguousNames.has(b.name) ? 1 : 0;
     if (aAmb !== bAmb) return aAmb - bAmb;
+    const aCanon = canonicalWinnerByName.get(a.name)?.contentId === a.contentId ? 1 : 0;
+    const bCanon = canonicalWinnerByName.get(b.name)?.contentId === b.contentId ? 1 : 0;
+    if (aCanon !== bCanon) return bCanon - aCanon;
     return b.score - a.score || a.name.localeCompare(b.name) || a.namespace.localeCompare(b.namespace) || a.logicalId.localeCompare(b.logicalId) || (a.version ?? '').localeCompare(b.version ?? '') || a.contentId.localeCompare(b.contentId);
   });
   for (const candidate of prioritized) {

@@ -740,18 +740,20 @@ export function isSubstantialPrompt(prompt: string): boolean {
   return words.length >= 12 || /\b(?:add|continue|extend|finish|fix|implement|update)\b/i.test(prompt) || workVerbs.test(prompt) || /```|\bfunction\s*\(|\bclass\s+\w+/i.test(prompt);
 }
 
-export function resolvePromptContext(prompt: string, home = dataHome(), sessionId?: string, harness = 'codex'): { context: string; selected: string[]; selectedHashes: Record<string, string>; delivered: { id: string; mode: 'instructions' | 'discovery' }[]; skipped: { id: string; reason: string }[]; estimatedTokens: number; latencyMs: number } | null {
+export function resolvePromptContext(prompt: string, home = dataHome(), sessionId?: string, harness = 'codex', cwd?: string): { context: string; selected: string[]; selectedHashes: Record<string, string>; delivered: { id: string; mode: 'instructions' | 'discovery' }[]; skipped: { id: string; reason: string }[]; estimatedTokens: number; latencyMs: number } | null {
   const continuation = /^\s*(?:continue|carry on|go on|proceed|keep going|finish|same task|do that|next\b|yes\b|okay\b|ok\b)/i.test(prompt);
   const sessionHash = sessionId && sessionId.length <= 1024 ? createHash('sha256').update(sessionId).digest('hex') : undefined;
   const preferredIds = continuation && sessionHash ? lastHookActivityForSession(sessionHash, home)?.delivered.map(item => item.id) ?? [] : [];
   if (!isSubstantialPrompt(prompt) && !preferredIds.length) return null;
-  const route = routeSkillTask(prompt, { home, harness, preferredIds });
+  const route = routeSkillTask(prompt, { home, harness, preferredIds, ...(cwd ? { cwd } : {}) });
   const resolved = route.resolved;
   if (route.mode === 'semantic') {
     if (harness === 'antigravity') {
-      if (!route.candidates.length) return null;
+      // High-precision guard: only inject skills when at least one candidate has strong relevance (>= 28), avoiding weak conversational noise.
+      const strongCandidates = route.candidates.filter(item => item.score >= 28);
+      if (!strongCandidates.length) return null;
       const seenNames = new Set<string>();
-      const uniqueCandidates = route.candidates.filter(item => {
+      const uniqueCandidates = strongCandidates.filter(item => {
         if (seenNames.has(item.name)) return false;
         seenNames.add(item.name);
         return true;
@@ -805,13 +807,13 @@ export function resolvePromptContext(prompt: string, home = dataHome(), sessionI
   return { context: selected.length ? `${header}\n\n${rendered.join('\n\n')}` : '', selected, selectedHashes, delivered, skipped, estimatedTokens: selected.length ? estimatedTokens : 0, latencyMs: resolved.latencyMs };
 }
 
-export function runPromptHook(prompt: string, sessionId?: string, home = dataHome(), harness = 'codex'): { result: ReturnType<typeof resolvePromptContext>; activity: HookActivity } {
+export function runPromptHook(prompt: string, sessionId?: string, home = dataHome(), harness = 'codex', cwd?: string): { result: ReturnType<typeof resolvePromptContext>; activity: HookActivity } {
   const started = Date.now();
   const sessionHash = sessionId && sessionId.length <= 1024 ? createHash('sha256').update(sessionId).digest('hex') : undefined;
   let result: ReturnType<typeof resolvePromptContext> = null;
   let error: string | undefined;
   let fallback: string | undefined;
-  try { result = resolvePromptContext(prompt, home, sessionId, harness); }
+  try { result = resolvePromptContext(prompt, home, sessionId, harness, cwd); }
   catch (reason) { error = reason instanceof Error ? reason.message : 'Skill resolution failed.'; fallback = 'Continue without injected skill context.'; }
   let selected: { id: string; sha256: string }[] = [];
   try {
@@ -1221,14 +1223,14 @@ export function formatAntigravityPreInvocation(
   const sessionId = typeof payload.conversationId === 'string' ? payload.conversationId : typeof payload.session_id === 'string' ? payload.session_id : undefined;
   // Never re-inject the same prompt shortlist on tool-loop follow-ups or background-task wakeups.
   if (antigravityPromptDedupeHit(sessionId, prompt, home)) return {};
-  const { result } = runPromptHook(prompt, sessionId, home, 'antigravity');
+  const cwd = typeof payload.cwd === 'string' && existsSync(payload.cwd) ? payload.cwd : undefined;
+  const { result } = runPromptHook(prompt, sessionId, home, 'antigravity', cwd);
   const parts: string[] = [];
   let usedTokens = 0;
   if (result?.context) {
     parts.push(result.context);
     usedTokens = result.estimatedTokens;
   }
-  const cwd = typeof payload.cwd === 'string' && existsSync(payload.cwd) ? payload.cwd : undefined;
   const remaining = HOOK_CONTEXT_BUDGET - usedTokens;
   if (remaining >= 120 && isSubstantialPrompt(prompt)) {
     const terms = (prompt.toLowerCase().match(/[\p{L}\p{N}]{4,}/gu) ?? []).slice(0, 4).join(' ');

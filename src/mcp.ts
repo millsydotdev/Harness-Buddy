@@ -454,7 +454,7 @@ async function callTool(params: Record<string, unknown>, home: string, runId: st
       if (args.requiredSkills !== undefined) {
         return result(JSON.stringify(resolveSkills(args.query, { harness: harness === 'mcp' ? 'codex' : harness, budget: 6000, maxCandidates: 5, home, requiredSkills: args.requiredSkills as import('./resolver.js').RequiredSkillSelector[] })));
       }
-      return result(compactSkillResolution(retrieval.resolve(args.query, 6000, { maxCandidates: 5, ...(harness && harness !== 'mcp' ? { harness } : {}) })));
+      return result(compactSkillResolution(retrieval.resolve(args.query, 6000, { maxCandidates: 5, cwd: process.cwd(), ...(harness && harness !== 'mcp' ? { harness } : {}) })));
     }
     if (params.name === 'skill_discover' && typeof args.requiredSkill === 'string') return result(JSON.stringify(await discoverRequiredSkill(args.requiredSkill, { home, ...(typeof args.query === 'string' ? { query: args.query } : {}), ...(typeof args.limit === 'number' ? { limit: args.limit } : {}) })));
     if (params.name === 'skill_load' && typeof args.id === 'string') {

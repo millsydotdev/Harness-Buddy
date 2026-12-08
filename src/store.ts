@@ -924,9 +924,7 @@ function searchRows(query: string, limit: number, home: string, trustedOnly: boo
     return withCurrentIndex(db, home, () => {
       const rawTerms = [...new Set(query.match(/[\p{L}\p{N}_-]+/gu) ?? [])];
       if (!rawTerms.length) return [];
-      const terms = rawTerms.length > 24
-        ? [...rawTerms].sort((a, b) => b.length - a.length).slice(0, 24)
-        : rawTerms;
+      const terms = rawTerms.slice(0, 40);
       const phrases = terms.map(term => `"${term.replaceAll('"', '""')}"*`);
       const trusted = trustedOnly ? ' AND s.runtime_trusted = 1 AND s.instruction_loading = 1 AND s.runtime_eligible = 1' : '';
       const select = `SELECT s.id, s.name, s.description, s.sha256, s.record_json, s.preferred, skill_search.body AS search_body, rank AS score FROM skill_search JOIN skills s USING (id) WHERE skill_search MATCH ?${trusted} ORDER BY rank LIMIT ?`;
@@ -967,7 +965,7 @@ export function searchIndex(query: string, limit = 20, home = dataHome(), truste
 
 export function searchTrustedSkills(query: string, limit = 100, home = dataHome()): (SearchHit & { preferred: boolean; skill: SkillRecord; textMatches: string[]; searchText: string })[] {
   const allTerms = [...new Set(query.match(/[\p{L}\p{N}_-]+/gu) ?? [])].map(term => term.toLowerCase());
-  const terms = allTerms.length > 32 ? [...allTerms].sort((a, b) => b.length - a.length).slice(0, 32) : allTerms;
+  const terms = allTerms.slice(0, 48);
   const indexed = searchRows(query, limit, home, true, true).map(({ record_json, preferred, search_body, ...hit }) => {
     const wordSet = new Set(search_body.toLowerCase().match(/[\p{L}\p{N}_-]+/gu) ?? []);
     const uniqueWords = [...wordSet];
@@ -978,7 +976,7 @@ export function searchTrustedSkills(query: string, limit = 100, home = dataHome(
   const db = new DatabaseSync(join(home, 'index.sqlite'), { readOnly: true });
   try {
     const metadata = withCurrentIndex(db, home, () => {
-      const prefixes = [...new Set(terms.flatMap(term => term.length >= 5 ? [term, term.slice(0, -1)] : [term]).filter(term => term.length >= 2))].slice(0, 24);
+      const prefixes = [...new Set(terms.flatMap(term => term.length >= 5 ? [term, term.slice(0, -1)] : [term]).filter(term => term.length >= 2))].slice(0, 36);
       if (!prefixes.length) return [];
       const conditions = prefixes.flatMap(() => ['lower(s.name) LIKE ?', 'lower(s.description) LIKE ?']);
       const rank = prefixes.flatMap(() => ['(lower(s.name) LIKE ?)', '(lower(s.description) LIKE ?)']).join(' + ');

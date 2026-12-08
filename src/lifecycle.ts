@@ -416,3 +416,146 @@ export function lifecycleUninstallTreeTarget(home: string, contentId: string, na
   const target = join('library', contentId, name).split(sep).join('/');
   return { target, rollback: `transactions/${transactionId}/rollback/${contentId}/${name}`, transactionId };
 }
+
+export type DuplicateSkillGroupReport = {
+  name: string;
+  copyCount: number;
+  alreadyResolved: boolean;
+  canonicalLogicalId: string;
+  canonicalContentId: string;
+  canonicalDescription: string;
+  reason: string;
+};
+
+/**
+ * Groups duplicate same-name trusted skills and (on apply=true) selects one canonical winner per
+ * duplicate group in packageLifecycle — eliminating ambiguity without deleting any package files.
+ */
+export function dedupeDuplicateSkillGroups(
+  home = dataHome(),
+  options: { apply?: boolean } = {}
+): {
+  schemaVersion: 1;
+  action: 'dry-run' | 'applied';
+  totalDuplicateGroups: number;
+  totalDuplicateCopies: number;
+  alreadyResolvedGroups: number;
+  resolvedNow: number;
+  groups: DuplicateSkillGroupReport[];
+} {
+  const registry = readRegistry(home);
+  const skillsById = new Map(registry.skills.map(skill => [skill.id, skill]));
+  const byName = new Map<string, typeof registry.packageVersions>();
+  for (const pv of registry.packageVersions) {
+    const skill = skillsById.get(pv.contentId);
+    if (!skill || skill.runtimeTrust !== 'trusted' || skill.trustHash !== skill.sha256) continue;
+    const list = byName.get(pv.name);
+    if (list) list.push(pv); else byName.set(pv.name, [pv]);
+  }
+
+  const isMostlyAscii = (text: string): boolean => {
+    let nonAscii = 0;
+    for (const ch of text) if (ch.codePointAt(0)! > 0x7f) nonAscii++;
+    return nonAscii <= Math.max(2, Math.floor(text.length * 0.1));
+  };
+
+  const groups: DuplicateSkillGroupReport[] = [];
+  let totalDuplicateCopies = 0;
+  let alreadyResolvedGroups = 0;
+  let resolvedNow = 0;
+
+  registry.packageLifecycle ??= { version: 1, packages: {}, history: [] };
+  const now = new Date().toISOString();
+
+  for (const [name, rows] of [...byName.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    const distinctLogicalIds = [...new Set(rows.map(r => r.logicalId))];
+    if (distinctLogicalIds.length <= 1) continue;
+    totalDuplicateCopies += rows.length;
+
+    const alreadySelected = rows.filter(r => {
+      const st = registry.packageLifecycle?.packages[r.logicalId];
+      return st?.pinnedContentId === r.contentId || st?.selectedContentId === r.contentId;
+    });
+    if (alreadySelected.length === 1) {
+      alreadyResolvedGroups++;
+      const win = alreadySelected[0]!;
+      const winSkill = skillsById.get(win.contentId)!;
+      groups.push({
+        name,
+        copyCount: rows.length,
+        alreadyResolved: true,
+        canonicalLogicalId: win.logicalId,
+        canonicalContentId: win.contentId,
+        canonicalDescription: winSkill.description.slice(0, 120),
+        reason: 'Already pinned/selected.'
+      });
+      continue;
+    }
+
+    // Score each candidate copy deterministically: English/ASCII > richer file count > description detail > newest firstSeen
+    const ranked = [...rows].sort((a, b) => {
+      const sa = skillsById.get(a.contentId)!;
+      const sb = skillsById.get(b.contentId)!;
+      const asciiDiff = Number(isMostlyAscii(sb.description)) - Number(isMostlyAscii(sa.description));
+      if (asciiDiff !== 0) return asciiDiff;
+      const filesDiff = sb.files.length - sa.files.length;
+      if (filesDiff !== 0) return filesDiff;
+      const descDiff = Math.min(sb.description.length, 300) - Math.min(sa.description.length, 300);
+      if (descDiff !== 0) return descDiff;
+      const aDate = sa.sources[0]?.firstSeen ?? '';
+      const bDate = sb.sources[0]?.firstSeen ?? '';
+      if (aDate !== bDate) return bDate.localeCompare(aDate);
+      return a.contentId.localeCompare(b.contentId);
+    });
+    const winner = ranked[0]!;
+    const winnerSkill = skillsById.get(winner.contentId)!;
+
+    if (options.apply) {
+      for (const row of rows) {
+        const current = registry.packageLifecycle.packages[row.logicalId];
+        if (row.logicalId === winner.logicalId) {
+          registry.packageLifecycle.packages[row.logicalId] = {
+            selectionManaged: true,
+            selectedContentId: winner.contentId,
+            ...(current?.pinnedContentId ? { pinnedContentId: current.pinnedContentId } : {}),
+            archivedContentIds: (current?.archivedContentIds ?? []).filter(id => id !== winner.contentId)
+          };
+          registry.packageLifecycle.history.push({ operation: 'select', logicalId: winner.logicalId, contentId: winner.contentId, occurredAt: now });
+        } else if (current && (current.selectedContentId === row.contentId || current.pinnedContentId === row.contentId)) {
+          registry.packageLifecycle.packages[row.logicalId] = {
+            selectionManaged: true,
+            archivedContentIds: current.archivedContentIds ?? []
+          };
+        }
+      }
+      resolvedNow++;
+    }
+
+    groups.push({
+      name,
+      copyCount: rows.length,
+      alreadyResolved: false,
+      canonicalLogicalId: winner.logicalId,
+      canonicalContentId: winner.contentId,
+      canonicalDescription: winnerSkill.description.slice(0, 120),
+      reason: isMostlyAscii(winnerSkill.description)
+        ? `Selected richest English copy (${winnerSkill.files.length} file(s)) over ${rows.length - 1} duplicate(s).`
+        : `Selected canonical copy (${winnerSkill.files.length} file(s)) over ${rows.length - 1} duplicate(s).`
+    });
+  }
+
+  if (options.apply && resolvedNow > 0) {
+    registry.packageLifecycle.history = registry.packageLifecycle.history.slice(-1000);
+    writeRegistry(registry, home);
+  }
+
+  return {
+    schemaVersion: 1,
+    action: options.apply ? 'applied' : 'dry-run',
+    totalDuplicateGroups: groups.length,
+    totalDuplicateCopies,
+    alreadyResolvedGroups,
+    resolvedNow,
+    groups: groups.slice(0, 100)
+  };
+}
