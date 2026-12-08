@@ -5,7 +5,7 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { dataHome, isExecutableResource, readRegistry, skillPermissions, writeRegistry } from './store.js';
 import { classifySkillFile, getSkill } from './skills.js';
 import { runtimeEligibility } from './lifecycle-state.js';
-import { assertNoRawSecrets, impliedPermissionsForKind, mergeAntigravityHooks, verifyNativeConfigHealth, type NativeConfigHealthReport } from './native_config.js';
+import { assertNoRawSecrets, impliedPermissionsForKind, mergeAntigravityHooks, redactSecretsInText, verifyNativeConfigHealth, type NativeConfigHealthReport } from './native_config.js';
 import type { CapabilityKind, CapabilityRecord, Registry, SkillFile } from './types.js';
 
 const kinds: CapabilityKind[] = ['skill', 'rule', 'workflow', 'tool', 'mcp', 'prompt-command', 'shell-command', 'agent', 'subagent', 'plugin', 'hook'];
@@ -125,6 +125,7 @@ export function approveCapabilitySync(id: string, home = dataHome()): Capability
 }
 
 export type NativeHarness = 'codex' | 'claude' | 'gemini' | 'opencode' | 'antigravity' | 'melvu' | 'pi' | 'cursor' | 'goose';
+export type WiringScope = 'global' | 'project';
 const nativeRoots: Record<NativeHarness, Partial<Record<CapabilityKind, string>>> = {
   codex: { agent: '.codex/agents', subagent: '.codex/agents', 'prompt-command': '.codex/prompts', rule: '.codex/rules', workflow: '.codex/prompts', skill: '.agents/skills', hook: '.' },
   claude: { agent: '.claude/agents', subagent: '.claude/agents', 'prompt-command': '.claude/commands', rule: '.claude/rules', workflow: '.claude/commands', skill: '.claude/skills', plugin: '.claude/skills', hook: '.', mcp: '.' },
@@ -132,19 +133,34 @@ const nativeRoots: Record<NativeHarness, Partial<Record<CapabilityKind, string>>
   opencode: { agent: '.config/opencode/agents', subagent: '.config/opencode/agents', 'prompt-command': '.config/opencode/commands', 'shell-command': '.config/opencode/commands', rule: '.config/opencode/rules', workflow: '.config/opencode/commands', tool: '.config/opencode/tools', skill: '.config/opencode/skills', plugin: '.config/opencode/plugins', mcp: '.' },
   antigravity: { skill: '.gemini/config/skills', rule: '.gemini/config/rules', workflow: '.gemini/config/workflows', 'prompt-command': '.gemini/config/workflows', plugin: '.gemini/config/plugins', hook: '.', mcp: '.' },
   melvu: { skill: '.melvu/skills' },
-  pi: { skill: '.pi/agent/skills' },
-  cursor: { skill: '.cursor/skills', rule: '.cursor/rules' },
+  pi: { skill: '.pi/agent/skills', mcp: '.' },
+  cursor: { skill: '.cursor/skills', rule: '.cursor/rules', mcp: '.' },
+  goose: { skill: '.agents/skills' }
+};
+const projectNativeRoots: Record<NativeHarness, Partial<Record<CapabilityKind, string>>> = {
+  codex: { agent: '.codex/agents', subagent: '.codex/agents', 'prompt-command': '.codex/prompts', rule: '.codex/rules', workflow: '.codex/prompts', skill: '.agents/skills', hook: '.' },
+  claude: { agent: '.claude/agents', subagent: '.claude/agents', 'prompt-command': '.claude/commands', rule: '.claude/rules', workflow: '.claude/commands', skill: '.claude/skills', plugin: '.claude/skills', hook: '.', mcp: '.' },
+  gemini: { agent: '.gemini/agents', subagent: '.gemini/agents', 'prompt-command': '.gemini/commands', rule: '.gemini/rules', workflow: '.gemini/commands', skill: '.agents/skills', plugin: '.gemini/extensions', hook: '.', mcp: '.' },
+  opencode: { agent: '.opencode/agents', subagent: '.opencode/agents', 'prompt-command': '.opencode/commands', 'shell-command': '.opencode/commands', rule: '.opencode/rules', workflow: '.opencode/commands', tool: '.opencode/tools', skill: '.opencode/skills', plugin: '.opencode/plugins', mcp: '.' },
+  antigravity: { skill: '.agents/skills', rule: '.agents/rules', workflow: '.agents/workflows', 'prompt-command': '.agents/workflows', plugin: '.agents/plugins', hook: '.', mcp: '.' },
+  melvu: { skill: '.melvu/skills' },
+  pi: { skill: '.pi/skills', mcp: '.' },
+  cursor: { skill: '.cursor/skills', rule: '.cursor/rules', mcp: '.' },
   goose: { skill: '.agents/skills' }
 };
 
-export function nativeCapabilityTarget(kind: CapabilityKind, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd()): string | undefined {
-  const root = nativeRoots[harness][kind];
-  return root ? resolve(homeDir, root) : undefined;
+function rootsForScope(scope: WiringScope): Record<NativeHarness, Partial<Record<CapabilityKind, string>>> {
+  return scope === 'project' ? projectNativeRoots : nativeRoots;
 }
 
-export function capabilitySupport(kind: CapabilityKind, harness: NativeHarness): 'native' | 'partial' | 'unsupported' {
+export function nativeCapabilityTarget(kind: CapabilityKind, harness: NativeHarness, baseDir = process.env.HOME ?? process.cwd(), scope: WiringScope = 'global'): string | undefined {
+  const root = rootsForScope(scope)[harness][kind];
+  return root ? resolve(baseDir, root) : undefined;
+}
+
+export function capabilitySupport(kind: CapabilityKind, harness: NativeHarness, scope: WiringScope = 'global'): 'native' | 'partial' | 'unsupported' {
   if (kind === 'agent' || kind === 'subagent') return 'unsupported';
-  if (kind === 'skill' || nativeRoots[harness][kind]) return 'native';
+  if (kind === 'skill' || rootsForScope(scope)[harness][kind]) return 'native';
   if (kind === 'hook' && harness === 'opencode') return 'partial';
   if (kind === 'plugin' && harness !== 'opencode') return 'partial';
   if (kind === 'mcp' && harness === 'codex') return 'partial';
@@ -152,7 +168,7 @@ export function capabilitySupport(kind: CapabilityKind, harness: NativeHarness):
   return 'unsupported';
 }
 
-type WiringSnapshot = { version: 1; id: string; kind: CapabilityKind; harness: NativeHarness; homeDir: string; target: string; createdAt: string; operation?: 'plugin-state'; files: { path: string; existed: boolean; content?: string; mode?: number; afterSha256: string }[] };
+type WiringSnapshot = { version: 1; id: string; kind: CapabilityKind; harness: NativeHarness; scope?: WiringScope; homeDir: string; target: string; createdAt: string; operation?: 'plugin-state'; files: { path: string; existed: boolean; content?: string; mode?: number; afterSha256: string }[] };
 
 function assertNoSymlinkPath(root: string, target: string): void {
   let current = root;
@@ -173,7 +189,7 @@ function readJsonObject(path: string): Record<string, unknown> {
   return record(JSON.parse(readFileSync(path, 'utf8')) as unknown, 'harness');
 }
 
-function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness, homeDir: string, packageRoot: string): { path: string; content: Buffer; mode?: number }[] {
+function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness, homeDir: string, packageRoot: string, scope: WiringScope = 'global'): { path: string; content: Buffer; mode?: number }[] {
   if (capability.kind === 'plugin' && harness === 'claude') {
     const manifestPath = join(packageRoot, '.claude-plugin', 'plugin.json');
     if (!existsSync(manifestPath)) throw new Error('Claude plugin packages require .claude-plugin/plugin.json.');
@@ -253,9 +269,26 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
   const packageConfig = record(JSON.parse(readFileSync(join(packageRoot, configFile), 'utf8')) as unknown, configFile);
   assertNoRawSecrets(packageConfig, configFile);
   const file = capability.kind === 'hook'
-    ? harness === 'codex' ? '.codex/hooks.json' : harness === 'claude' ? '.claude/settings.json' : harness === 'antigravity' ? '.gemini/config/hooks.json' : '.gemini/settings.json'
-    : harness === 'claude' ? '.claude.json' : harness === 'gemini' ? '.gemini/settings.json' : harness === 'antigravity' ? '.gemini/config/mcp_config.json' : '.config/opencode/opencode.json';
-  if (harness === 'opencode' && capability.kind === 'mcp' && existsSync(join(homeDir, '.config/opencode/opencode.jsonc'))) throw new Error('OpenCode JSONC MCP config needs a manual merge; no config was changed.');
+    ? harness === 'codex'
+      ? '.codex/hooks.json'
+      : harness === 'claude'
+        ? '.claude/settings.json'
+        : harness === 'antigravity'
+          ? (scope === 'project' ? '.agents/hooks.json' : '.gemini/config/hooks.json')
+          : '.gemini/settings.json'
+    : harness === 'claude'
+      ? (scope === 'project' ? '.mcp.json' : '.claude.json')
+      : harness === 'gemini'
+        ? '.gemini/settings.json'
+        : harness === 'antigravity'
+          ? (scope === 'project' ? '.agents/mcp_config.json' : '.gemini/config/mcp_config.json')
+          : harness === 'cursor'
+            ? '.cursor/mcp.json'
+            : harness === 'pi'
+              ? (scope === 'project' ? '.pi/mcp.json' : '.pi/agent/mcp.json')
+              : (scope === 'project' ? '.opencode/opencode.json' : '.config/opencode/opencode.json');
+  const openCodeJsonc = scope === 'project' ? '.opencode/opencode.jsonc' : '.config/opencode/opencode.jsonc';
+  if (harness === 'opencode' && capability.kind === 'mcp' && existsSync(join(homeDir, openCodeJsonc))) throw new Error('OpenCode JSONC MCP config needs a manual merge; no config was changed.');
   const outputPath = join(homeDir, file);
   let current = readJsonObject(outputPath);
   if (capability.kind === 'hook') {
@@ -316,7 +349,7 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
   return [{ path: relative(homeDir, outputPath), content: Buffer.from(`${JSON.stringify(current, null, 2)}\n`) }];
 }
 
-export function previewCapabilityWiring(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome()): { harness: NativeHarness; id: string; kind: CapabilityKind; name: string; support: string; target: string; destinations: { path: string; existed: boolean; bytes: number }[]; permissions: string[]; health: NativeConfigHealthReport } {
+export function previewCapabilityWiring(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome(), scope: WiringScope = 'global'): { harness: NativeHarness; scope: WiringScope; id: string; kind: CapabilityKind; name: string; support: string; target: string; destinations: { path: string; existed: boolean; bytes: number }[]; permissions: string[]; health: NativeConfigHealthReport } {
   let capability: CapabilityRecord;
   let packageRoot: string;
   try { ({ capability, path: packageRoot } = inspectCapability(id, home)); }
@@ -328,20 +361,20 @@ export function previewCapabilityWiring(id: string, harness: NativeHarness, home
     packageRoot = verified.path;
   }
   if (capability.kind === 'agent' || capability.kind === 'subagent') throw new Error('Agent and subagent capabilities are disabled; delegation is not supported.');
-  const support = capabilitySupport(capability.kind, harness);
-  const target = nativeCapabilityTarget(capability.kind, harness, homeDir);
-  if (!nativeRoots[harness][capability.kind] || support !== 'native' || !target) throw new Error(`${capability.kind} wiring is not implemented for ${harness}; support is ${support}.`);
-  const payloads = capabilityPayloads(capability, harness, resolve(homeDir), packageRoot);
+  const support = capabilitySupport(capability.kind, harness, scope);
+  const target = nativeCapabilityTarget(capability.kind, harness, homeDir, scope);
+  if (!rootsForScope(scope)[harness][capability.kind] || support !== 'native' || !target) throw new Error(`${capability.kind} wiring is not implemented for ${harness} (${scope}); support is ${support}.`);
+  const payloads = capabilityPayloads(capability, harness, resolve(homeDir), packageRoot, scope);
   const health = verifyNativeConfigHealth(harness, capability.kind, payloads);
   return {
-    harness, id, kind: capability.kind, name: capability.name, support, target,
+    harness, scope, id, kind: capability.kind, name: capability.name, support, target,
     destinations: payloads.map(p => ({ path: p.path, existed: existsSync(resolve(target, p.path)), bytes: p.content.byteLength })),
     permissions: impliedPermissionsForKind(capability.kind),
     health
   };
 }
 
-export function wireCapability(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome()): { transaction: string; harness: NativeHarness; id: string; target: string; support: string; health: NativeConfigHealthReport } {
+export function wireCapability(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome(), scope: WiringScope = 'global'): { transaction: string; harness: NativeHarness; scope: WiringScope; id: string; target: string; support: string; health: NativeConfigHealthReport } {
   let capability: CapabilityRecord;
   let packageRoot: string;
   try { ({ capability, path: packageRoot } = inspectCapability(id, home)); }
@@ -357,15 +390,15 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
   }
   if (capability.kind === 'agent' || capability.kind === 'subagent') throw new Error('Agent and subagent capabilities are disabled; delegation is not supported.');
   if (capability.kind !== 'skill' && (capability.runtimeTrust !== 'trusted' || capability.trustHash !== capability.sha256 || capability.activationHash !== capability.sha256)) throw new Error('Native activation requires exact-hash trust and activation approval.');
-  const support = capabilitySupport(capability.kind, harness);
-  const target = nativeCapabilityTarget(capability.kind, harness, homeDir);
-  const relativeRoot = nativeRoots[harness][capability.kind];
-  if (!relativeRoot || support !== 'native') throw new Error(`${capability.kind} wiring is not implemented for ${harness}; support is ${support}.`);
+  const support = capabilitySupport(capability.kind, harness, scope);
+  const target = nativeCapabilityTarget(capability.kind, harness, homeDir, scope);
+  const relativeRoot = rootsForScope(scope)[harness][capability.kind];
+  if (!relativeRoot || support !== 'native') throw new Error(`${capability.kind} wiring is not implemented for ${harness} (${scope}); support is ${support}.`);
   if (!target) throw new Error(`${capability.kind} wiring is not implemented for ${harness}.`);
-  if (target !== resolve(homeDir) && !target.startsWith(`${resolve(homeDir)}${sep}`)) throw new Error('Harness target escapes the home directory.');
+  if (target !== resolve(homeDir) && !target.startsWith(`${resolve(homeDir)}${sep}`)) throw new Error('Harness target escapes the target directory.');
   assertNoSymlinkPath(resolve(homeDir), target);
   if (existsSync(target) && lstatSync(target).isSymbolicLink()) throw new Error(`Refusing to replace a symlinked harness target: ${target}`);
-  const payloads = capabilityPayloads(capability, harness, resolve(homeDir), packageRoot);
+  const payloads = capabilityPayloads(capability, harness, resolve(homeDir), packageRoot, scope);
   const health = verifyNativeConfigHealth(harness, capability.kind, payloads);
   if (!health.ok) {
     const failed = health.checks.filter(c => !c.passed).map(c => `${c.check}: ${c.detail}`).join('; ');
@@ -374,7 +407,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
   const transaction = randomUUID();
   const backupDir = join(home, 'backups');
   mkdirSync(backupDir, { recursive: true, mode: 0o700 });
-  const snapshot: WiringSnapshot = { version: 1, id, kind: capability.kind, harness, homeDir: resolve(homeDir), target, createdAt: new Date().toISOString(), files: [] };
+  const snapshot: WiringSnapshot = { version: 1, id, kind: capability.kind, harness, scope, homeDir: resolve(homeDir), target, createdAt: new Date().toISOString(), files: [] };
   for (const payload of payloads) {
     const destination = resolve(target, payload.path);
     if (!destination.startsWith(`${target}${sep}`)) throw new Error('Capability file path escapes the harness target.');
@@ -399,7 +432,43 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
     restoreWiring(transaction, home, resolve(homeDir));
     throw error;
   }
-  return { transaction, harness, id, target, support, health };
+  return { transaction, harness, scope, id, target, support, health };
+}
+
+export function loadTrustedCapability(id: string, home = dataHome()): { id: string; kind: CapabilityKind; name: string; description: string; sha256: string; files: { path: string; content: string; size: number }[] } {
+  const { capability, path: packageRoot } = inspectCapability(id, home);
+  if (capability.kind === 'agent' || capability.kind === 'subagent') throw new Error('Agent and subagent capabilities are disabled; delegation is not supported.');
+  if (capability.runtimeTrust !== 'trusted' || capability.trustHash !== capability.sha256) {
+    throw new Error(`Capability is not runtime-trusted for exact hash: ${id}`);
+  }
+  const files = capability.files.map(file => {
+    const raw = readFileSync(join(packageRoot, file.path), 'utf8');
+    return { path: file.path, content: redactSecretsInText(raw), size: file.size };
+  });
+  return { id: capability.id, kind: capability.kind, name: capability.name, description: capability.description, sha256: capability.sha256, files };
+}
+
+export function resolveTrustedCapabilities(query: string, options: { kind?: CapabilityKind; limit?: number; home?: string } = {}): { id: string; kind: CapabilityKind; name: string; description: string; sha256: string; score: number }[] {
+  const home = options.home ?? dataHome();
+  const terms = [...new Set((query.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter(w => w.length > 1))];
+  const registry = readRegistry(home);
+  const scored = registry.capabilities
+    .filter(item => item.runtimeTrust === 'trusted' && item.trustHash === item.sha256 && item.kind !== 'agent' && item.kind !== 'subagent' && (!options.kind || item.kind === options.kind))
+    .map(item => {
+      const hayName = item.name.toLowerCase();
+      const hayDesc = item.description.toLowerCase();
+      let score = 0;
+      for (const t of terms) {
+        if (hayName === t) score += 20;
+        else if (hayName.includes(t)) score += 10;
+        if (hayDesc.includes(t)) score += 6;
+        if (item.kind.toLowerCase().includes(t)) score += 4;
+      }
+      return { id: item.id, kind: item.kind, name: item.name, description: item.description, sha256: item.sha256, score };
+    })
+    .filter(item => !terms.length || item.score > 0)
+    .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+  return scored.slice(0, Math.max(1, Math.min(20, options.limit ?? 10)));
 }
 
 export function nativeSkillLinked(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome()): boolean {
@@ -433,7 +502,8 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
   const backup = join(home, 'backups', `capability-wire-${transaction}.json`);
   if (!existsSync(backup)) throw new Error('No matching capability wiring backup exists.');
   const snapshot = JSON.parse(readFileSync(backup, 'utf8')) as WiringSnapshot;
-  const expectedRoot = nativeRoots[snapshot.harness]?.[snapshot.kind];
+  const snapshotScope: WiringScope = snapshot.scope === 'project' ? 'project' : 'global';
+  const expectedRoot = rootsForScope(snapshotScope)[snapshot.harness]?.[snapshot.kind];
   const expectedTarget = snapshot.operation === 'plugin-state' && snapshot.harness === 'opencode' && snapshot.kind === 'plugin'
     ? resolve(snapshot.homeDir, '.config/opencode')
     : snapshot.operation === 'plugin-state' && snapshot.harness === 'antigravity' && snapshot.kind === 'plugin'

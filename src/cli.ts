@@ -13,8 +13,10 @@ import { antigravityConsolidateApply, antigravityConsolidationDryRun, buildAntig
 import { syncDryRun, syncPull, syncPush } from './remote.js';
 import { runMcpServer } from './mcp.js';
 import { initializeProject } from './project.js';
-import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, discoverPlugins, importCapability, inspectCapability, nativeCapabilityTarget, nativeSkillLinked, knownNativeSkillPublications, pluginStatus, previewCapabilityWiring, restoreWiring, searchCapabilities, setPluginEnabled, trustCapability, wireCapability, type NativeHarness } from './capabilities.js';
+import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, discoverPlugins, importCapability, inspectCapability, loadTrustedCapability, nativeCapabilityTarget, nativeSkillLinked, knownNativeSkillPublications, pluginStatus, previewCapabilityWiring, resolveTrustedCapabilities, restoreWiring, searchCapabilities, setPluginEnabled, trustCapability, wireCapability, type NativeHarness, type WiringScope } from './capabilities.js';
 import { applyBundlePlan, listBundleStatus, previewBundlePlan, rollbackBundle } from './bundles.js';
+import { applyCompanionSync, companionStatus, getCompanionProfile, previewCompanionSync, rollbackCompanionSync, setCompanionProfile } from './companion.js';
+import { installOnlinePack, listInstalledPacks, previewOnlinePack } from './packs.js';
 import { approveMemory, deleteMemory, listMemories, listMemoryConsent, proposeMemory, pruneExpiredMemories, rejectMemory, searchMemories, setMemoryConsent, setMemoryEnabled, type MemoryScope } from './memory.js';
 import { evaluateResolverFile, evaluateSkillUseFiles } from './evaluation.js';
 import { applyApprovedUpdate, applySourceRelocation, approveSource, approvedSourceVersions, approvedSources, diffApprovedUpdateCandidate, discoverRequiredSkill, inspectApprovedUpdatePlan, installApprovedSkill, outdatedApprovedSource, outdatedApprovedSources, planApprovedUpdate, planSourceRelocation, refreshApprovedSource, revokeSource, searchApprovedSources } from './approved_sources.js';
@@ -355,16 +357,74 @@ async function main(): Promise<void> {
       }
       throw new Error('Usage: skill-manager memory list|proposals [--scope user|project|profile] [--project path] [--profile name] | search <query> | propose <title> --body <summary> | approve|reject|enable|disable|delete <id> | prune | consent list|set');
     }
+    case 'pack': {
+      const [action, source] = rest;
+      if (action === 'list') { output(listInstalledPacks(home)); return; }
+      if (action === 'preview' && source) { output(await previewOnlinePack(source)); return; }
+      if (action === 'install' && source) {
+        const expectedDigest = flagValue('--expected-digest', '');
+        output(await installOnlinePack(source, { home, ...(expectedDigest ? { expectedDigest } : {}) }));
+        return;
+      }
+      throw new Error('Usage: skill-manager pack preview <url|npm:pkg@ver|git-url|path> | install <source> [--expected-digest <sha256>] | list');
+    }
+    case 'companion': {
+      const [action, sub] = rest;
+      if (action === 'status') {
+        const projectPath = flagValue('--project', '') || process.cwd();
+        output(companionStatus({ projectPath, home }));
+        return;
+      }
+      if (action === 'profile') {
+        const scope = flagValue('--scope', 'global') as WiringScope;
+        if (!['global', 'project'].includes(scope)) throw new Error('Scope must be global or project.');
+        const projectPath = scope === 'project' ? (flagValue('--project', '') || process.cwd()) : undefined;
+        if (sub === 'get' || !sub) { output(getCompanionProfile({ scope, ...(projectPath ? { projectPath } : {}), home })); return; }
+        if (sub === 'set') {
+          const rawHarnesses = flagValue('--harnesses', '');
+          const harnesses = rawHarnesses ? rawHarnesses.split(',').map(h => h.trim()).filter(Boolean) as NativeHarness[] : undefined;
+          const addIds = flagValues('--add');
+          const removeIds = flagValues('--remove');
+          output(setCompanionProfile({ scope, ...(projectPath ? { projectPath } : {}), ...(harnesses?.length ? { harnesses } : {}), ...(addIds.length ? { addIds } : {}), ...(removeIds.length ? { removeIds } : {}), home }));
+          return;
+        }
+        throw new Error('Usage: skill-manager companion profile get|set --scope global|project [--project <dir>] [--harnesses a,b] [--add <id>] [--remove <id>]');
+      }
+      if (action === 'sync') {
+        if (rest.includes('--apply')) {
+          const planId = flagValue('--plan-id', '');
+          if (!planId) throw new Error('Applying Companion sync requires --plan-id <id> from --dry-run.');
+          output(applyCompanionSync(planId, { home }));
+          return;
+        }
+        if (!rest.includes('--dry-run')) throw new Error('Usage: skill-manager companion sync --scope global|project [--project <dir>] [--harnesses a,b] --dry-run | --apply --plan-id <id>');
+        const scope = flagValue('--scope', 'global') as WiringScope;
+        if (!['global', 'project'].includes(scope)) throw new Error('Scope must be global or project.');
+        const projectPath = scope === 'project' ? (flagValue('--project', '') || process.cwd()) : undefined;
+        const rawHarnesses = flagValue('--harnesses', '');
+        const harnesses = rawHarnesses ? rawHarnesses.split(',').map(h => h.trim()).filter(Boolean) as NativeHarness[] : undefined;
+        output(previewCompanionSync({ scope, ...(projectPath ? { projectPath } : {}), ...(harnesses?.length ? { harnesses } : {}), home }));
+        return;
+      }
+      if (action === 'rollback' && sub) {
+        output(rollbackCompanionSync(sub, { home }));
+        return;
+      }
+      throw new Error('Usage: skill-manager companion status | profile get|set ... | sync --scope global|project --dry-run|--apply --plan-id <id> | rollback <tx-id>');
+    }
     case 'bundle': {
       const [action, first] = rest;
       if (action === 'status') { output(listBundleStatus(home)); return; }
       if (action === 'preview' && first) {
         const harness = flagValue('--harness', '') as NativeHarness;
         if (!nativeHarnesses.includes(harness)) throw new Error(`Supported bundle harnesses: ${nativeHarnesses.join(', ')}.`);
+        const scope = flagValue('--scope', 'global') as WiringScope;
+        if (!['global', 'project'].includes(scope)) throw new Error('Scope must be global or project.');
+        const baseDir = scope === 'project' ? (flagValue('--project', '') || process.cwd()) : (process.env.HOME ?? process.cwd());
         const hostVersion = flagValue('--host-version', '');
         const includeOptional = flagValues('--include');
         const excludeOptional = flagValues('--exclude');
-        output(previewBundlePlan(first, { harness, ...(hostVersion ? { hostVersion } : {}), ...(includeOptional.length ? { includeOptional } : {}), ...(excludeOptional.length ? { excludeOptional } : {}), homeDir: process.env.HOME ?? process.cwd(), home }));
+        output(previewBundlePlan(first, { harness, scope, ...(hostVersion ? { hostVersion } : {}), ...(includeOptional.length ? { includeOptional } : {}), ...(excludeOptional.length ? { excludeOptional } : {}), homeDir: baseDir, home }));
         return;
       }
       if (action === 'apply') {
@@ -377,23 +437,34 @@ async function main(): Promise<void> {
           if (!id || !sha) throw new Error('Each --approve flag must use <component-id>=<sha256>.');
           approveComponentHashes[id] = sha;
         }
-        output(applyBundlePlan(planId, { approveComponentHashes, homeDir: process.env.HOME ?? process.cwd(), home }));
+        const projectDir = flagValue('--project', '');
+        output(applyBundlePlan(planId, { approveComponentHashes, ...(projectDir ? { homeDir: projectDir } : {}), home }));
         return;
       }
       if (action === 'rollback' && first) {
-        output(rollbackBundle(first, { home, homeDir: process.env.HOME ?? process.cwd() }));
+        output(rollbackBundle(first, { home }));
         return;
       }
-      throw new Error('Usage: skill-manager bundle preview <dir> --harness <harness> [--host-version <ver>] [--include <id>] [--exclude <id>] | apply --plan-id <id> --approve <component>=<sha256>... | status | rollback <transaction-id>');
+      throw new Error('Usage: skill-manager bundle preview <dir> --harness <harness> [--scope global|project] [--project <dir>] [--host-version <ver>] [--include <id>] [--exclude <id>] | apply --plan-id <id> --approve <component>=<sha256>... | status | rollback <transaction-id>');
     }
     case 'capability': {
       const [action, first, second] = rest;
       if (action === 'list' || action === 'status') { output(capabilityStatus(readRegistry())); return; }
       if (action === 'search') { output(searchCapabilities(rest.slice(1).join(' '), readRegistry())); return; }
+      if (action === 'resolve') {
+        const kindArg = flagValue('--kind', '');
+        const query = taskText(rest.slice(1), ['--kind']);
+        output(resolveTrustedCapabilities(query, { ...(kindArg ? { kind: kindArg as import('./types.js').CapabilityKind } : {}), home }));
+        return;
+      }
+      if (action === 'load' && first) { output(loadTrustedCapability(first, home)); return; }
       if (action === 'inspect' && first) { output(inspectCapability(first, home)); return; }
       if (action === 'preview' && first && second) {
         if (!nativeHarnesses.includes(second as NativeHarness)) throw new Error(`Supported harnesses: ${nativeHarnesses.join(', ')}.`);
-        output(previewCapabilityWiring(first, second as NativeHarness, process.env.HOME ?? process.cwd(), home));
+        const scope = flagValue('--scope', 'global') as WiringScope;
+        if (!['global', 'project'].includes(scope)) throw new Error('Scope must be global or project.');
+        const baseDir = scope === 'project' ? (flagValue('--project', '') || process.cwd()) : (process.env.HOME ?? process.cwd());
+        output(previewCapabilityWiring(first, second as NativeHarness, baseDir, home, scope));
         return;
       }
       if (action === 'import') {
@@ -410,11 +481,18 @@ async function main(): Promise<void> {
       if (action === 'approve-sync' && first) { output(approveCapabilitySync(first, home)); return; }
       if (action === 'wire' && first && second) {
         if (!['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose'].includes(second)) throw new Error('Supported harnesses: codex, claude, gemini, opencode, antigravity, melvu, pi, cursor, goose.');
-        output(wireCapability(first, second as NativeHarness, process.env.HOME ?? process.cwd(), home));
+        const scope = flagValue('--scope', 'global') as WiringScope;
+        if (!['global', 'project'].includes(scope)) throw new Error('Scope must be global or project.');
+        const baseDir = scope === 'project' ? (flagValue('--project', '') || process.cwd()) : (process.env.HOME ?? process.cwd());
+        output(wireCapability(first, second as NativeHarness, baseDir, home, scope));
         return;
       }
-      if (action === 'restore' && first) { output(restoreWiring(first, home)); return; }
-      throw new Error('Usage: skill-manager capability list | import <kind> <directory> | preview <id> <harness> | trust <id> | approve-activation <id> | wire <id> <harness> | restore <transaction>');
+      if (action === 'restore' && first) {
+        const baseDir = flagValue('--project', '') || (process.env.HOME ?? process.cwd());
+        output(restoreWiring(first, home, baseDir));
+        return;
+      }
+      throw new Error('Usage: skill-manager capability list | resolve <query> [--kind <kind>] | load <id> | import <kind> <directory> | preview <id> <harness> [--scope global|project] | trust <id> | approve-activation <id> | wire <id> <harness> [--scope global|project] | restore <transaction>');
     }
     case 'plugin': {
       const [action, first, second] = rest;

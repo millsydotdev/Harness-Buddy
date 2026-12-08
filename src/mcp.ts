@@ -15,8 +15,11 @@ import { recordSkillFeedback } from './feedback.js';
 import { searchSkillBatch } from './routing.js';
 import { activeAssistantRule } from './guidance.js';
 import { harnessCapabilityMatrix, harnessStatus } from './harness.js';
-import { capabilityStatus, searchCapabilities } from './capabilities.js';
+import { capabilityStatus, loadTrustedCapability, resolveTrustedCapabilities, searchCapabilities } from './capabilities.js';
 import { listBundleStatus } from './bundles.js';
+import { companionStatus } from './companion.js';
+import { listInstalledPacks } from './packs.js';
+import type { CapabilityKind } from './types.js';
 import { initializeProject, projectStatus } from './project.js';
 import { SkillSessions } from './skill_sessions.js';
 import { PRODUCT_VERSION, REGISTRY_SCHEMA_VERSIONS, SOURCE_REGISTRY_SCHEMA_VERSIONS } from './product.js';
@@ -42,6 +45,10 @@ const tools = [
   { name: 'harness_status', description: 'Read detected, connected, MCP-configured, and verified harness status. Does not change harness configuration.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
   { name: 'harness_matrix', description: 'Read the declared supported-harness capability matrix across skills, rules, workflows, commands, hooks, MCPs, plugins, tools, and verification states without returning private paths.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
   { name: 'bundle_status', description: 'Read installed and rolled-back mixed native-component bundle transactions without returning private host paths.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
+  { name: 'companion_status', description: 'Read central Harness Companion status across global and current-project profiles, library counts by kind, anti-overload on-demand savings, installed packs, and connected shared harnesses without private paths.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
+  { name: 'pack_list', description: 'List downloaded/installed online or local packs and their registered component IDs and trust states.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
+  { name: 'capability_resolve', description: 'Search trusted central rules, workflows, prompt commands, hooks, MCP definitions, plugins, or tools on demand without overloading the harness prompt.', inputSchema: { type: 'object', properties: { query: { type: 'string', maxLength: 500 }, kind: { type: 'string', enum: ['rule', 'workflow', 'prompt-command', 'shell-command', 'hook', 'mcp', 'plugin', 'tool'] }, limit: { type: 'integer', minimum: 1, maximum: 20 } }, required: ['query'], additionalProperties: false }, annotations: { readOnlyHint: true } },
+  { name: 'capability_load', description: 'Load one integrity-verified, runtime-trusted rule, workflow, command, hook, MCP definition, plugin, or tool by exact ID on demand. Redacts secrets and never executes code.', inputSchema: { type: 'object', properties: { id: { type: 'string', minLength: 1, maxLength: 140 } }, required: ['id'], additionalProperties: false }, annotations: { readOnlyHint: true } },
   { name: 'project_status', description: 'Check whether the current working project has Skill-Manager guidance registered. Returns a stable hash-derived project ID without the raw path; this ID is not anonymized.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
   { name: 'product_status', description: 'Read bounded Skill-Manager version, schema compatibility and runtime/admin mode information without returning private paths or registry records. Pass clientVersion to compare a known client/CLI version.', inputSchema: { type: 'object', properties: { clientVersion: { type: 'string', maxLength: 64 } }, additionalProperties: false }, annotations: { readOnlyHint: true } },
   { name: 'project_register', description: 'Preview Skill-Manager project registration by default. Set apply=true only when the user asks to initialize or refresh project guidance; this adds or updates only the managed block in the current project AGENTS.md.', inputSchema: { type: 'object', properties: { apply: { type: 'boolean' } }, additionalProperties: false }, annotations: { readOnlyHint: false, destructiveHint: false, title: 'Register current project' } },
@@ -58,7 +65,7 @@ const runtimeInstructions = `Call skill_session_start before loading instruction
 const discoveryNote = 'When an exact required skill is missing and source discovery is appropriate, call skill_discover; it checks trusted local packages before searching registered sources and does not install or trust candidates. Import is a separate explicit source_install action.';
 const toolBudget = 6_000;
 const maxConcurrentToolCalls = 8;
-const runtimeTools = new Set(['skill_search', 'skill_resolve', 'skill_discover', 'dependency_resolve', 'skill_load', 'skill_load_v1', 'skill_read_resource', 'skill_session_start', 'skill_session_status', 'skill_session_close', 'memory_search', 'capability_status', 'harness_status', 'harness_matrix', 'bundle_status', 'project_status', 'product_status']);
+const runtimeTools = new Set(['skill_search', 'skill_resolve', 'skill_discover', 'dependency_resolve', 'skill_load', 'skill_load_v1', 'skill_read_resource', 'skill_session_start', 'skill_session_status', 'skill_session_close', 'memory_search', 'capability_status', 'capability_resolve', 'capability_load', 'harness_status', 'harness_matrix', 'bundle_status', 'companion_status', 'pack_list', 'project_status', 'product_status']);
 type Request = { jsonrpc?: string; id?: string | number | null; method?: string; params?: Record<string, unknown> };
 
 if (!isMainThread && workerData?.skillManagerMcpTool) {
@@ -303,6 +310,16 @@ async function callTool(params: Record<string, unknown>, home: string, runId: st
     if (params.name === 'harness_status') return bounded(JSON.stringify(harnessStatus()));
     if (params.name === 'harness_matrix') return bounded(JSON.stringify(harnessCapabilityMatrix(undefined, process.cwd(), home)));
     if (params.name === 'bundle_status') return bounded(JSON.stringify(listBundleStatus(home)));
+    if (params.name === 'companion_status') return bounded(JSON.stringify(companionStatus({ projectPath: process.cwd(), home })));
+    if (params.name === 'pack_list') return bounded(JSON.stringify(listInstalledPacks(home)));
+    if (params.name === 'capability_resolve' && typeof args.query === 'string') {
+      const kind = typeof args.kind === 'string' ? args.kind as CapabilityKind : undefined;
+      const limit = typeof args.limit === 'number' ? args.limit : 10;
+      return bounded(JSON.stringify({ results: resolveTrustedCapabilities(args.query, { ...(kind ? { kind } : {}), limit, home }) }));
+    }
+    if (params.name === 'capability_load' && typeof args.id === 'string') {
+      return bounded(JSON.stringify(loadTrustedCapability(args.id, home)));
+    }
     if (params.name === 'project_status') return bounded(JSON.stringify(projectStatus(process.cwd())));
     if (params.name === 'product_status') {
       const report = compatibilityReport(home);

@@ -1,0 +1,390 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
+import {
+  capabilitySupport,
+  nativeCapabilityTarget,
+  previewCapabilityWiring,
+  restoreWiring,
+  wireCapability,
+  type NativeHarness,
+  type WiringScope
+} from './capabilities.js';
+import { harnessStatus } from './harness.js';
+import { runtimeEligibility } from './lifecycle-state.js';
+import { listMemories } from './memory.js';
+import { listInstalledPacks } from './packs.js';
+import { dataHome, estimateTokens, readRegistry } from './store.js';
+import type { CapabilityKind } from './types.js';
+
+const allNativeHarnesses: NativeHarness[] = ['antigravity', 'gemini', 'codex', 'claude', 'opencode', 'cursor', 'pi', 'goose', 'melvu'];
+
+export type CompanionProfile = {
+  version: 1;
+  scope: WiringScope;
+  projectKey?: string;
+  harnesses: NativeHarness[];
+  /** Exact skill or capability IDs projected natively into harness dirs/configs. Everything else stays on-demand via MCP to prevent prompt overload. */
+  nativeProjections: string[];
+  updatedAt: string;
+};
+
+export type CompanionSyncItemPreview = {
+  id: string;
+  kind: CapabilityKind;
+  name: string;
+  harness: NativeHarness;
+  action: 'wire-native' | 'serve-on-demand-mcp' | 'unsupported' | 'blocked-untrusted';
+  destination: string | null;
+  permissions: string[];
+  referencedCredentials: string[];
+  reason: string;
+};
+
+export type CompanionSyncPlan = {
+  schemaVersion: 1;
+  planId: string;
+  createdAt: string;
+  scope: WiringScope;
+  projectKey?: string;
+  targetRoot: string;
+  harnesses: NativeHarness[];
+  items: CompanionSyncItemPreview[];
+  valid: boolean;
+  blockers: string[];
+  antiOverload: {
+    centralTrustedSkills: number;
+    centralTrustedCapabilities: number;
+    nativeProjectedCount: number;
+    keptOnDemandCount: number;
+    estimatedPromptTokensSavedPerTurn: number;
+  };
+};
+
+export type CompanionSyncTransaction = {
+  transactionId: string;
+  planId: string;
+  scope: WiringScope;
+  projectKey?: string;
+  targetRoot: string;
+  harnesses: NativeHarness[];
+  state: 'applied' | 'rolled-back';
+  appliedAt: string;
+  rolledBackAt?: string;
+  wirings: {
+    id: string;
+    kind: CapabilityKind;
+    name: string;
+    harness: NativeHarness;
+    wiringTransaction: string;
+  }[];
+};
+
+type TransactionsFile = { version: 1; transactions: CompanionSyncTransaction[] };
+
+const companionDir = (home: string): string => join(home, 'companion');
+const plansDir = (home: string): string => join(companionDir(home), 'plans');
+const transactionsPath = (home: string): string => join(companionDir(home), 'transactions.json');
+
+function projectHash(projectPath: string): string {
+  return createHash('sha256').update(realpathSync(resolve(projectPath))).digest('hex');
+}
+
+function profilePath(scope: WiringScope, home: string, projectPath?: string): string {
+  if (scope === 'global') return join(companionDir(home), 'global.json');
+  if (!projectPath) throw new Error('Project scope requires a project directory.');
+  return join(companionDir(home), 'projects', `${projectHash(projectPath)}.json`);
+}
+
+export function getCompanionProfile(options: { scope: WiringScope; projectPath?: string; home?: string }): CompanionProfile {
+  const home = options.home ?? dataHome();
+  const path = profilePath(options.scope, home, options.projectPath);
+  if (!existsSync(path)) {
+    return {
+      version: 1,
+      scope: options.scope,
+      ...(options.scope === 'project' && options.projectPath ? { projectKey: projectHash(options.projectPath) } : {}),
+      harnesses: ['antigravity', 'gemini', 'codex', 'claude', 'opencode', 'cursor'],
+      nativeProjections: [],
+      updatedAt: new Date(0).toISOString()
+    };
+  }
+  const parsed = JSON.parse(readFileSync(path, 'utf8')) as CompanionProfile;
+  if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.harnesses) || !Array.isArray(parsed.nativeProjections)) {
+    throw new Error('Invalid Companion profile file.');
+  }
+  return parsed;
+}
+
+export function setCompanionProfile(options: {
+  scope: WiringScope;
+  projectPath?: string;
+  harnesses?: NativeHarness[];
+  addIds?: string[];
+  removeIds?: string[];
+  nativeProjections?: string[];
+  home?: string;
+}): CompanionProfile {
+  const home = options.home ?? dataHome();
+  const current = getCompanionProfile({ scope: options.scope, ...(options.projectPath ? { projectPath: options.projectPath } : {}), home });
+  const harnesses = options.harnesses
+    ? [...new Set(options.harnesses.filter(h => allNativeHarnesses.includes(h)))]
+    : current.harnesses;
+  if (!harnesses.length) throw new Error('Companion profile must include at least one supported harness.');
+
+  let nextIds = options.nativeProjections ? [...options.nativeProjections] : [...current.nativeProjections];
+  if (options.addIds?.length) nextIds = [...nextIds, ...options.addIds];
+  if (options.removeIds?.length) {
+    const rm = new Set(options.removeIds);
+    nextIds = nextIds.filter(id => !rm.has(id));
+  }
+  nextIds = [...new Set(nextIds)].sort();
+
+  const next: CompanionProfile = {
+    version: 1,
+    scope: options.scope,
+    ...(options.scope === 'project' && options.projectPath ? { projectKey: projectHash(options.projectPath) } : {}),
+    harnesses,
+    nativeProjections: nextIds,
+    updatedAt: new Date().toISOString()
+  };
+  const path = profilePath(options.scope, home, options.projectPath);
+  mkdirSync(join(path, '..'), { recursive: true, mode: 0o700 });
+  writeFileSync(path, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+  return next;
+}
+
+function readTransactions(home: string): TransactionsFile {
+  const path = transactionsPath(home);
+  if (!existsSync(path)) return { version: 1, transactions: [] };
+  const parsed = JSON.parse(readFileSync(path, 'utf8')) as TransactionsFile;
+  if (!parsed || parsed.version !== 1 || !Array.isArray(parsed.transactions)) throw new Error('Invalid Companion transactions file.');
+  return parsed;
+}
+
+function writeTransactions(file: TransactionsFile, home: string): void {
+  mkdirSync(companionDir(home), { recursive: true, mode: 0o700 });
+  writeFileSync(transactionsPath(home), `${JSON.stringify(file, null, 2)}\n`, { mode: 0o600 });
+}
+
+export function previewCompanionSync(options: {
+  scope: WiringScope;
+  projectPath?: string;
+  homeDir?: string;
+  harnesses?: NativeHarness[];
+  home?: string;
+}): CompanionSyncPlan {
+  const home = options.home ?? dataHome();
+  const profile = getCompanionProfile({ scope: options.scope, ...(options.projectPath ? { projectPath: options.projectPath } : {}), home });
+  const targetRoot = resolve(options.scope === 'project' ? (options.projectPath ?? process.cwd()) : (options.homeDir ?? process.env.HOME ?? process.cwd()));
+  const harnesses = options.harnesses?.length ? [...new Set(options.harnesses)] : profile.harnesses;
+  const registry = readRegistry(home);
+  const items: CompanionSyncItemPreview[] = [];
+  const blockers: string[] = [];
+
+  for (const id of profile.nativeProjections) {
+    const cap = registry.capabilities.find(c => c.id === id);
+    const skill = !cap ? registry.skills.find(s => s.id === id) : undefined;
+    if (!cap && !skill) {
+      blockers.push(`Unknown Companion projection ID: ${id}`);
+      continue;
+    }
+    const kind: CapabilityKind = cap ? cap.kind : 'skill';
+    const name = cap ? cap.name : skill!.name;
+    const isTrustedAndApproved = cap
+      ? (cap.runtimeTrust === 'trusted' && cap.trustHash === cap.sha256 && cap.activationHash === cap.sha256)
+      : runtimeEligibility(registry, skill!).eligible;
+
+    for (const harness of harnesses) {
+      if (!isTrustedAndApproved) {
+        const reason = `Item ${id} is not trusted/activation-approved for native projection.`;
+        items.push({ id, kind, name, harness, action: 'blocked-untrusted', destination: null, permissions: [], referencedCredentials: [], reason });
+        blockers.push(`${harness}:${id}: ${reason}`);
+        continue;
+      }
+      const support = capabilitySupport(kind, harness, options.scope);
+      const target = nativeCapabilityTarget(kind, harness, targetRoot, options.scope);
+      if (support !== 'native' || !target) {
+        items.push({
+          id, kind, name, harness,
+          action: kind === 'skill' || kind === 'rule' || kind === 'workflow' ? 'serve-on-demand-mcp' : 'unsupported',
+          destination: null,
+          permissions: [],
+          referencedCredentials: [],
+          reason: `${kind} is ${support} natively on ${harness} (${options.scope}); available on demand via Companion MCP.`
+        });
+        continue;
+      }
+      try {
+        const preview = previewCapabilityWiring(id, harness, targetRoot, home, options.scope);
+        if (!preview.health.ok) {
+          const reason = `Health check failed for ${id} on ${harness}.`;
+          items.push({ id, kind, name, harness, action: 'unsupported', destination: relative(targetRoot, target) || '.', permissions: preview.permissions, referencedCredentials: preview.health.referencedCredentials, reason });
+          blockers.push(`${harness}:${id}: ${reason}`);
+        } else {
+          items.push({
+            id, kind, name, harness,
+            action: 'wire-native',
+            destination: preview.destinations.map(d => relative(targetRoot, resolve(target, d.path))).join(', '),
+            permissions: preview.permissions,
+            referencedCredentials: preview.health.referencedCredentials,
+            reason: `Native ${options.scope} projection verified for ${harness}.`
+          });
+        }
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : 'Preview failed.';
+        items.push({ id, kind, name, harness, action: 'unsupported', destination: null, permissions: [], referencedCredentials: [], reason });
+        blockers.push(`${harness}:${id}: ${reason}`);
+      }
+    }
+  }
+
+  const centralTrustedSkills = registry.skills.filter(s => runtimeEligibility(registry, s).eligible);
+  const centralTrustedCapabilities = registry.capabilities.filter(c => c.runtimeTrust === 'trusted' && c.trustHash === c.sha256);
+  const projectedSet = new Set(profile.nativeProjections);
+  const offPromptSkills = centralTrustedSkills.filter(s => !projectedSet.has(s.id));
+  const offPromptCaps = centralTrustedCapabilities.filter(c => !projectedSet.has(c.id));
+  const estimatedPromptTokensSavedPerTurn = offPromptSkills.reduce((sum, s) => sum + estimateTokens(`- ${s.name}: ${s.description}`), 0)
+    + offPromptCaps.reduce((sum, c) => sum + estimateTokens(`- ${c.kind}/${c.name}: ${c.description}`), 0);
+
+  const planId = `companion-plan--${createHash('sha256').update(JSON.stringify({
+    scope: options.scope,
+    targetRoot,
+    harnesses,
+    items: items.filter(i => i.action === 'wire-native').map(i => `${i.harness}:${i.id}:${i.destination}`)
+  })).digest('hex').slice(0, 16)}`;
+
+  const plan: CompanionSyncPlan = {
+    schemaVersion: 1,
+    planId,
+    createdAt: new Date().toISOString(),
+    scope: options.scope,
+    ...(options.scope === 'project' && options.projectPath ? { projectKey: projectHash(options.projectPath) } : {}),
+    targetRoot,
+    harnesses,
+    items,
+    valid: blockers.length === 0,
+    blockers,
+    antiOverload: {
+      centralTrustedSkills: centralTrustedSkills.length,
+      centralTrustedCapabilities: centralTrustedCapabilities.length,
+      nativeProjectedCount: profile.nativeProjections.length,
+      keptOnDemandCount: offPromptSkills.length + offPromptCaps.length,
+      estimatedPromptTokensSavedPerTurn
+    }
+  };
+
+  mkdirSync(plansDir(home), { recursive: true, mode: 0o700 });
+  writeFileSync(join(plansDir(home), `${planId}.json`), `${JSON.stringify(plan, null, 2)}\n`, { mode: 0o600 });
+  return plan;
+}
+
+export function applyCompanionSync(
+  planId: string,
+  options: { home?: string; failAtStep?: number } = {}
+): CompanionSyncTransaction {
+  const home = options.home ?? dataHome();
+  if (!/^companion-plan--[a-f0-9]{16}$/.test(planId)) throw new Error(`Invalid Companion sync plan ID: ${planId}`);
+  const planFile = join(plansDir(home), `${planId}.json`);
+  if (!existsSync(planFile)) throw new Error(`Companion sync plan not found: ${planId}`);
+  const plan = JSON.parse(readFileSync(planFile, 'utf8')) as CompanionSyncPlan;
+  if (!plan.valid || plan.blockers.length) throw new Error(`Cannot apply blocked Companion sync plan: ${plan.blockers.join('; ')}`);
+
+  const toWire = plan.items.filter(item => item.action === 'wire-native');
+  const wirings: CompanionSyncTransaction['wirings'] = [];
+
+  try {
+    toWire.forEach((item, index) => {
+      if (options.failAtStep !== undefined && index === options.failAtStep) {
+        throw new Error(`Injected Companion sync failure at step ${index} (${item.harness}:${item.id}).`);
+      }
+      const wired = wireCapability(item.id, item.harness, plan.targetRoot, home, plan.scope);
+      wirings.push({ id: item.id, kind: item.kind, name: item.name, harness: item.harness, wiringTransaction: wired.transaction });
+    });
+  } catch (error) {
+    for (const w of [...wirings].reverse()) {
+      try { restoreWiring(w.wiringTransaction, home, plan.targetRoot); } catch { /* Best-effort rollback of remaining harnesses. */ }
+    }
+    throw error;
+  }
+
+  const record: CompanionSyncTransaction = {
+    transactionId: `companion-tx--${randomUUID()}`,
+    planId,
+    scope: plan.scope,
+    ...(plan.projectKey ? { projectKey: plan.projectKey } : {}),
+    targetRoot: plan.targetRoot,
+    harnesses: plan.harnesses,
+    state: 'applied',
+    appliedAt: new Date().toISOString(),
+    wirings
+  };
+  const file = readTransactions(home);
+  file.transactions.push(record);
+  writeTransactions(file, home);
+  return record;
+}
+
+export function rollbackCompanionSync(
+  transactionId: string,
+  options: { home?: string } = {}
+): { transactionId: string; scope: WiringScope; restoredWirings: number; harnesses: NativeHarness[] } {
+  const home = options.home ?? dataHome();
+  const file = readTransactions(home);
+  const record = file.transactions.find(tx => tx.transactionId === transactionId);
+  if (!record) throw new Error(`Unknown Companion sync transaction: ${transactionId}`);
+  if (record.state === 'rolled-back') throw new Error(`Companion sync transaction is already rolled back: ${transactionId}`);
+  for (const w of [...record.wirings].reverse()) {
+    restoreWiring(w.wiringTransaction, home, record.targetRoot);
+  }
+  record.state = 'rolled-back';
+  record.rolledBackAt = new Date().toISOString();
+  writeTransactions(file, home);
+  return { transactionId, scope: record.scope, restoredWirings: record.wirings.length, harnesses: record.harnesses };
+}
+
+export function companionStatus(options: { projectPath?: string; homeDir?: string; home?: string } = {}): Record<string, unknown> {
+  const home = options.home ?? dataHome();
+  const projectPath = options.projectPath ?? process.cwd();
+  const registry = readRegistry(home);
+  const globalProfile = getCompanionProfile({ scope: 'global', home });
+  const projectProfile = getCompanionProfile({ scope: 'project', projectPath, home });
+  const byKind: Record<string, { total: number; trusted: number }> = {
+    skill: {
+      total: registry.skills.length,
+      trusted: registry.skills.filter(s => runtimeEligibility(registry, s).eligible).length
+    }
+  };
+  for (const cap of registry.capabilities) {
+    byKind[cap.kind] ??= { total: 0, trusted: 0 };
+    byKind[cap.kind]!.total++;
+    if (cap.runtimeTrust === 'trusted' && cap.trustHash === cap.sha256) byKind[cap.kind]!.trusted++;
+  }
+  const memories = listMemories({ home });
+  const packs = listInstalledPacks(home).packs;
+  const transactions = readTransactions(home).transactions;
+  const detectedHarnesses = harnessStatus(options.homeDir, projectPath, home)
+    .filter(h => h.detected || h.mcpConfigured === true)
+    .map(h => ({ id: h.id, connected: h.connected, mcpConfigured: h.mcpConfigured, verified: h.verified }));
+  const totalTrusted = Object.values(byKind).reduce((s, r) => s + r.trusted, 0);
+  const projectedTotal = new Set([...globalProfile.nativeProjections, ...projectProfile.nativeProjections]).size;
+
+  return {
+    schemaVersion: 1,
+    architecture: 'central-companion-shared-across-harnesses',
+    library: byKind,
+    approvedMemories: memories.length,
+    installedPacks: packs.length,
+    profiles: {
+      global: { harnesses: globalProfile.harnesses, nativeProjections: globalProfile.nativeProjections.length },
+      project: { projectKey: projectProfile.projectKey, harnesses: projectProfile.harnesses, nativeProjections: projectProfile.nativeProjections.length }
+    },
+    antiOverload: {
+      totalTrustedAssets: totalTrusted,
+      projectedNativeAssets: projectedTotal,
+      servedOnDemandViaCompanion: Math.max(0, totalTrusted - projectedTotal)
+    },
+    activeSyncTransactions: transactions.filter(t => t.state === 'applied').length,
+    sharedHarnesses: detectedHarnesses
+  };
+}

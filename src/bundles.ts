@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import semver from 'semver';
-import { approveCapabilityActivation, capabilitySupport, importCapability, nativeCapabilityTarget, previewCapabilityWiring, restoreWiring, trustCapability, wireCapability, type NativeHarness } from './capabilities.js';
+import { approveCapabilityActivation, capabilitySupport, importCapability, nativeCapabilityTarget, previewCapabilityWiring, restoreWiring, trustCapability, wireCapability, type NativeHarness, type WiringScope } from './capabilities.js';
 import { assertNoRawSecrets, impliedPermissionsForKind } from './native_config.js';
 import { importSkills, scanSkills, trustSkill } from './skills.js';
 import { dataHome } from './store.js';
@@ -61,6 +61,7 @@ export type BundlePreviewPlan = {
   publisher: string;
   license: string;
   harness: NativeHarness;
+  scope: WiringScope;
   hostVersion: string | null;
   minHostVersion: string | null;
   hostCompatible: boolean;
@@ -85,6 +86,7 @@ export type BundleTransactionRecord = {
   bundleName: string;
   bundleVersion: string;
   harness: NativeHarness;
+  scope?: WiringScope;
   homeDir: string;
   state: 'applied' | 'rolled-back';
   appliedAt: string;
@@ -185,6 +187,7 @@ export function previewBundlePlan(
   bundleDir: string,
   options: {
     harness: NativeHarness;
+    scope?: WiringScope;
     hostVersion?: string;
     includeOptional?: string[];
     excludeOptional?: string[];
@@ -193,7 +196,8 @@ export function previewBundlePlan(
   }
 ): BundlePreviewPlan {
   const home = options.home ?? dataHome();
-  const homeDir = resolve(options.homeDir ?? process.env.HOME ?? process.cwd());
+  const scope: WiringScope = options.scope ?? 'global';
+  const homeDir = resolve(options.homeDir ?? (scope === 'project' ? process.cwd() : process.env.HOME ?? process.cwd()));
   const manifest = loadBundleManifest(bundleDir);
   const harness = options.harness;
   const minHostVersion = manifest.minHostVersions?.[harness] ?? null;
@@ -212,7 +216,7 @@ export function previewBundlePlan(
     const required = component.required !== false;
     const rawSupport = component.kind === 'agent' || component.kind === 'subagent'
       ? 'disabled-by-policy' as const
-      : capabilitySupport(component.kind, harness);
+      : capabilitySupport(component.kind, harness, scope);
     const issues: string[] = [];
     let sha256 = '';
     let referencedCredentials: string[] = [];
@@ -241,7 +245,7 @@ export function previewBundlePlan(
         : `Selected optional component "${component.id}" (${component.kind}) is ${rawSupport} on ${harness}.`);
     }
 
-    const targetRoot = rawSupport === 'native' ? nativeCapabilityTarget(component.kind, harness, homeDir) : undefined;
+    const targetRoot = rawSupport === 'native' ? nativeCapabilityTarget(component.kind, harness, homeDir, scope) : undefined;
     const destination = targetRoot ? relative(homeDir, targetRoot) || '.' : null;
 
     return {
@@ -285,6 +289,7 @@ export function previewBundlePlan(
     bundleName: manifest.name,
     bundleVersion: manifest.version,
     harness,
+    scope,
     components: previews.filter(c => c.selected).map(c => ({ id: c.id, sha256: c.sha256 }))
   })).digest('hex').slice(0, 16)}`;
 
@@ -298,6 +303,7 @@ export function previewBundlePlan(
     publisher: manifest.publisher ?? 'not-asserted',
     license: manifest.license ?? 'not-declared',
     harness,
+    scope,
     hostVersion,
     minHostVersion,
     hostCompatible,
@@ -328,8 +334,9 @@ export function applyBundlePlan(
   }
 ): BundleTransactionRecord {
   const home = options.home ?? dataHome();
-  const homeDir = resolve(options.homeDir ?? process.env.HOME ?? process.cwd());
   const plan = loadPreparedBundlePlan(planId, home);
+  const scope: WiringScope = plan.scope ?? 'global';
+  const homeDir = resolve(options.homeDir ?? (scope === 'project' ? process.cwd() : process.env.HOME ?? process.cwd()));
   if (!plan.valid || plan.blockers.length) {
     throw new Error(`Cannot apply invalid bundle plan (${plan.blockers.join('; ')})`);
   }
@@ -351,7 +358,7 @@ export function applyBundlePlan(
 
   // Handle upgrade cleanly: if an older applied version of this bundle exists on the same harness, remember it.
   const state = readBundleState(home);
-  const previousApplied = [...state.transactions].reverse().find(tx => tx.bundleName === plan.bundleName && tx.harness === plan.harness && tx.state === 'applied');
+  const previousApplied = [...state.transactions].reverse().find(tx => tx.bundleName === plan.bundleName && tx.harness === plan.harness && (tx.scope ?? 'global') === scope && tx.homeDir === homeDir && tx.state === 'applied');
   let rolledBackPrevious = false;
   if (previousApplied) {
     for (const comp of [...previousApplied.components].reverse()) {
@@ -388,11 +395,11 @@ export function applyBundlePlan(
         registryId = imported.id;
       }
       // Run dry preview health check before wiring each component.
-      const preview = previewCapabilityWiring(registryId, plan.harness, homeDir, home);
+      const preview = previewCapabilityWiring(registryId, plan.harness, homeDir, home, scope);
       if (!preview.health.ok) {
         throw new Error(`Pre-wire health check failed for bundle component "${component.id}".`);
       }
-      const wired = wireCapability(registryId, plan.harness, homeDir, home);
+      const wired = wireCapability(registryId, plan.harness, homeDir, home, scope);
       appliedTransactions.push(wired.transaction);
       landed.push({
         componentId: component.id,
@@ -414,7 +421,7 @@ export function applyBundlePlan(
       const restoredComps: BundleInstalledComponent[] = [];
       for (const comp of previousApplied.components) {
         try {
-          const rewired = wireCapability(comp.registryId, previousApplied.harness, previousApplied.homeDir, home);
+          const rewired = wireCapability(comp.registryId, previousApplied.harness, previousApplied.homeDir, home, previousApplied.scope ?? 'global');
           restoredComps.push({ ...comp, wiringTransaction: rewired.transaction });
         } catch { /* Preserve original error if rewire fails. */ }
       }
@@ -437,6 +444,7 @@ export function applyBundlePlan(
     bundleName: plan.bundleName,
     bundleVersion: plan.bundleVersion,
     harness: plan.harness,
+    scope,
     homeDir,
     state: 'applied',
     appliedAt: new Date().toISOString(),
