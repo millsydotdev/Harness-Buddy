@@ -6,12 +6,13 @@ import { dataHome, readRegistry, registryRevision } from './store.js';
 import { importSkills, inspectSourceCandidate, installSourceSkill, parseGitSource, previewSource } from './skills.js';
 import { diffPackageCandidate } from './lifecycle.js';
 import { canonicalSource, logicalPackageId, normalizeSemVer } from './packages.js';
-import type { SkillRecord } from './types.js';
+import type { PackageProvenance, SkillRecord } from './types.js';
 import { fetchNpmCatalogue, type HttpsTransport } from './sources.js';
+import { resolveSkills, type RequiredSkillSelector } from './resolver.js';
 
 export type ApprovedSource = { id: string; generation: string; source: string; approvedAt: string; label: string; type: 'local-directory' | 'local-archive' | 'git' | 'npm' | 'https-archive' | 'npm-tracked'; configRevision: number; canonicalNamespace: string };
 type SourceFile = { version: number; sources: ApprovedSource[] };
-type Candidate = { id: string; name: string; description: string; sha256: string };
+type Candidate = { id: string; name: string; description: string; sha256: string; reviewReasons?: string[]; declaredVersion?: string; sourceRevision?: string; npmIntegrity?: string; verification?: PackageProvenance['verification'] };
 type SourceIndex = { version: 1; entries: { sourceId: string; generation?: string; indexedAt: number; candidates: Candidate[]; configRevision?: number; attemptedAt?: number; failedAt?: number; complete?: boolean; reason?: string; truncated?: boolean }[] };
 type UpdatePlan = { version: 1; planId: string; state: 'prepared' | 'expired' | 'stale' | 'applied' | 'failed' | 'recovery-required'; createdAt: string; expiresAt: string; sourceId: string; generation: string; configRevision: number; namespace: string; source: string; acquisitionSource: string; logicalId: string; name: string; candidateId: string; sha256: string; declaredVersion?: string; sourceRevision?: string; npmIntegrity?: string; expectedRegistryRevision: string; currentContentIds: string[]; selectedContentId?: string; pinnedContentId?: string; error?: string };
 type UpdatePlanFile = { version: 1; plans: UpdatePlan[] };
@@ -176,7 +177,7 @@ function readSourceIndex(home: string): SourceIndex {
     const bytes = readFileSync(path);
     if (bytes.byteLength > maxSourceIndexBytes) throw new Error('Approved source metadata index exceeds its 32 MiB limit.');
     const parsed = JSON.parse(bytes.toString('utf8')) as SourceIndex;
-    if (parsed.version !== 1 || !Array.isArray(parsed.entries) || parsed.entries.length > maxSources || parsed.entries.some(entry => !entry || typeof entry.sourceId !== 'string' || !/^source--[a-f0-9]{16}$/.test(entry.sourceId) || !Number.isSafeInteger(entry.indexedAt) || entry.indexedAt < 0 || (entry.generation !== undefined && !/^[a-f0-9-]{36}$/.test(entry.generation)) || (entry.configRevision !== undefined && (!Number.isSafeInteger(entry.configRevision) || entry.configRevision < 1)) || (entry.complete !== undefined && typeof entry.complete !== 'boolean') || (entry.truncated !== undefined && typeof entry.truncated !== 'boolean') || (entry.attemptedAt !== undefined && !Number.isSafeInteger(entry.attemptedAt)) || (entry.failedAt !== undefined && !Number.isSafeInteger(entry.failedAt)) || (entry.reason !== undefined && (typeof entry.reason !== 'string' || entry.reason.length > 2000)) || !Array.isArray(entry.candidates) || entry.candidates.length > maxIndexedCandidatesPerSource || entry.candidates.some(candidate => !candidate || typeof candidate.id !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(candidate.id) || typeof candidate.name !== 'string' || candidate.name.length > 64 || typeof candidate.description !== 'string' || candidate.description.length > 1024 || !/^[a-f0-9]{64}$/.test(candidate.sha256)))) throw new Error('Invalid approved source metadata index.');
+    if (parsed.version !== 1 || !Array.isArray(parsed.entries) || parsed.entries.length > maxSources || parsed.entries.some(entry => !entry || typeof entry.sourceId !== 'string' || !/^source--[a-f0-9]{16}$/.test(entry.sourceId) || !Number.isSafeInteger(entry.indexedAt) || entry.indexedAt < 0 || (entry.generation !== undefined && !/^[a-f0-9-]{36}$/.test(entry.generation)) || (entry.configRevision !== undefined && (!Number.isSafeInteger(entry.configRevision) || entry.configRevision < 1)) || (entry.complete !== undefined && typeof entry.complete !== 'boolean') || (entry.truncated !== undefined && typeof entry.truncated !== 'boolean') || (entry.attemptedAt !== undefined && !Number.isSafeInteger(entry.attemptedAt)) || (entry.failedAt !== undefined && !Number.isSafeInteger(entry.failedAt)) || (entry.reason !== undefined && (typeof entry.reason !== 'string' || entry.reason.length > 2000)) || !Array.isArray(entry.candidates) || entry.candidates.length > maxIndexedCandidatesPerSource || entry.candidates.some(candidate => !candidate || typeof candidate.id !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(candidate.id) || typeof candidate.name !== 'string' || candidate.name.length > 64 || typeof candidate.description !== 'string' || candidate.description.length > 1024 || !/^[a-f0-9]{64}$/.test(candidate.sha256) || (candidate.reviewReasons !== undefined && (!Array.isArray(candidate.reviewReasons) || candidate.reviewReasons.length > 100 || candidate.reviewReasons.some((reason: unknown) => typeof reason !== 'string' || reason.length > 500))) || (candidate.declaredVersion !== undefined && typeof candidate.declaredVersion !== 'string') || (candidate.sourceRevision !== undefined && typeof candidate.sourceRevision !== 'string') || (candidate.npmIntegrity !== undefined && typeof candidate.npmIntegrity !== 'string') || (candidate.verification !== undefined && !['content-hash', 'npm-integrity', 'git-revision', 'unknown'].includes(candidate.verification))))) throw new Error('Invalid approved source metadata index.');
     return parsed;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { version: 1, entries: [] };
@@ -470,7 +471,7 @@ export function revokeSource(id: string, home = dataHome()): boolean {
   });
 }
 
-export async function searchApprovedSources(query: string, options: { home?: string; limit?: number } = {}): Promise<{ query: string; searchedSources: number; candidates: { sourceId: string; id: string; name: string; description: string; sha256: string; score: number }[]; failedSources: { sourceId: string; reason: string }[] }> {
+export async function searchApprovedSources(query: string, options: { home?: string; limit?: number } = {}): Promise<{ query: string; searchedSources: number; candidates: { sourceId: string; id: string; name: string; description: string; sha256: string; score: number; reviewReasons: string[]; declaredVersion?: string; sourceRevision?: string; npmIntegrity?: string; verification?: PackageProvenance['verification'] }[]; failedSources: { sourceId: string; reason: string }[] }> {
   const text = query.trim();
   if (!text || text.length > 500) throw new Error('Source search query must contain 1–500 characters.');
   if (options.limit !== undefined && (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > 20)) throw new Error('Source search result limit must be an integer from 1 to 20.');
@@ -480,7 +481,7 @@ export async function searchApprovedSources(query: string, options: { home?: str
   const sources = approvedSources(home).slice(0, maxSources);
   const current = readSourceIndex(home);
   const entries = new Map(current.entries.filter(entry => sources.some(source => source.id === entry.sourceId)).map(entry => [entry.sourceId, entry]));
-  const candidates: { sourceId: string; id: string; name: string; description: string; sha256: string; score: number }[] = [];
+  const candidates: { sourceId: string; id: string; name: string; description: string; sha256: string; score: number; reviewReasons: string[]; declaredVersion?: string; sourceRevision?: string; npmIntegrity?: string; verification?: PackageProvenance['verification'] }[] = [];
   const failedSources: { sourceId: string; reason: string }[] = [];
   for (const source of sources) {
     try {
@@ -489,7 +490,7 @@ export async function searchApprovedSources(query: string, options: { home?: str
         const attemptedAt = Date.now();
         const preview = await previewSource(source.source);
         const truncated = preview.valid.length > maxIndexedCandidatesPerSource;
-        entry = { sourceId: source.id, generation: source.generation, indexedAt: Date.now(), attemptedAt, configRevision: source.configRevision, complete: preview.complete, truncated, ...(!preview.complete ? { reason: preview.incompleteReasons.join('; ') } : {}), candidates: preview.valid.slice(0, maxIndexedCandidatesPerSource).map(({ id, name, description, sha256 }) => ({ id, name, description, sha256 })) };
+        entry = { sourceId: source.id, generation: source.generation, indexedAt: Date.now(), attemptedAt, configRevision: source.configRevision, complete: preview.complete, truncated, ...(!preview.complete ? { reason: preview.incompleteReasons.join('; ') } : {}), candidates: preview.valid.slice(0, maxIndexedCandidatesPerSource).map(({ id, name, description, sha256, reviewReasons, declaredVersion, sourceRevision, npmIntegrity, verification }) => ({ id, name, description, sha256, reviewReasons, ...(declaredVersion ? { declaredVersion } : {}), ...(sourceRevision ? { sourceRevision } : {}), ...(npmIntegrity ? { npmIntegrity } : {}), ...(verification ? { verification } : {}) })) };
         entries.set(source.id, entry);
       }
       if (entry.complete === false) failedSources.push({ sourceId: source.id, reason: 'Source scan was incomplete; cached candidates may be stale.' });
@@ -497,7 +498,7 @@ export async function searchApprovedSources(query: string, options: { home?: str
       for (const skill of entry.candidates) {
         const words = new Set(`${skill.name.replaceAll('-', ' ')} ${skill.description}`.toLowerCase().match(/[\p{L}\p{N}]{2,}/gu) ?? []);
         const score = terms.filter(term => [...words].some(word => word === term || word.length >= 4 && term.length >= 4 && (word.startsWith(term) || term.startsWith(word)))).length;
-        if (score) candidates.push({ sourceId: source.id, id: skill.id, name: skill.name, description: skill.description, sha256: skill.sha256, score });
+        if (score) candidates.push({ sourceId: source.id, id: skill.id, name: skill.name, description: skill.description, sha256: skill.sha256, score, reviewReasons: skill.reviewReasons ?? [], ...(skill.declaredVersion ? { declaredVersion: skill.declaredVersion } : {}), ...(skill.sourceRevision ? { sourceRevision: skill.sourceRevision } : {}), ...(skill.npmIntegrity ? { npmIntegrity: skill.npmIntegrity } : {}), ...(skill.verification ? { verification: skill.verification } : {}) });
       }
     } catch { failedSources.push({ sourceId: source.id, reason: 'Could not scan this approved source; check connectivity and source contents.' }); }
   }
@@ -520,6 +521,50 @@ export async function searchApprovedSources(query: string, options: { home?: str
   return { query: text, searchedSources: sources.length, candidates: candidates.slice(0, limit), failedSources };
 }
 
+export async function discoverRequiredSkill(selector: RequiredSkillSelector, options: { home?: string; query?: string; limit?: number } = {}) {
+  const home = options.home ?? dataHome();
+  const query = (options.query ?? (typeof selector === 'string' ? selector : '')).trim();
+  if (!query || query.length > 500) throw new Error('Skill discovery requires a 1–500 character query.');
+  const registry = readRegistry(home);
+  const local = registry.skills.length ? resolveSkills(query, { home, requiredSkills: [selector], maxCandidates: 5 }) : undefined;
+  const requirement = local?.requirements[0] ?? { selector, status: 'required-unavailable' as const, reason: 'not-found' };
+  if (requirement?.status === 'exact-verified') return {
+    status: 'already-available', query, requirement,
+    recommendations: local?.recommendations.map(({ id, name, score, reasons }) => ({ id, name, score, reasons })) ?? [],
+    searchedSources: 0, candidates: [], failedSources: [], automaticInstall: false
+  };
+  for (const source of approvedSources(home)) await refreshApprovedSource(source.id, home);
+  const results = await searchApprovedSources(query, { home, ...(options.limit === undefined ? {} : { limit: options.limit }) });
+  const sources = new Map(approvedSources(home).map(source => [source.id, source]));
+  const candidates = results.candidates.map(candidate => {
+    const source = sources.get(candidate.sourceId);
+    const exact = typeof selector === 'string' && (selector.toLowerCase() === candidate.name.toLowerCase() || selector === candidate.id);
+    return {
+      ...candidate, requiredMatch: exact ? 'exact-name' : 'similar-only',
+      source: source ? { id: source.id, label: source.label, type: source.type } : { id: candidate.sourceId, label: 'revoked-or-changed', type: 'unknown' },
+      metadata: {
+        version: candidate.declaredVersion ?? null, publisher: 'not-asserted', license: 'not-declared',
+        compatibility: 'not-declared', dependencies: 'not-inspected', conflicts: 'not-evaluated',
+        integrity: { sha256: candidate.sha256, verification: candidate.verification ?? 'content-hash' },
+        validation: candidate.reviewReasons.length ? { status: 'requires-review', reasons: candidate.reviewReasons } : { status: 'scan-valid', reasons: [] },
+        destination: 'private-library-as-untrusted', installation: 'separate-explicit-source-install'
+      }
+    };
+  });
+  const activeSources = new Set(approvedSources(home).map(source => source.id));
+  const failedSourceIds = new Set(results.failedSources.map(source => source.sourceId));
+  const safeCandidates = candidates.filter(candidate => activeSources.has(candidate.sourceId) && !failedSourceIds.has(candidate.sourceId));
+  const status = safeCandidates.some(candidate => candidate.requiredMatch === 'exact-name') ? 'exact-candidate-found'
+    : safeCandidates.length ? 'similar-candidates-only'
+      : results.failedSources.length ? 'source-unavailable' : 'no-candidate';
+  return {
+    status, query, requirement,
+    recommendations: local?.recommendations.map(({ id, name, score, reasons }) => ({ id, name, score, reasons })) ?? [],
+    searchedSources: results.searchedSources, candidates: safeCandidates,
+    failedSources: results.failedSources, automaticInstall: false
+  };
+}
+
 export async function refreshApprovedSource(id: string, home = dataHome()): Promise<{ sourceId: string; configRevision: number; attemptedAt: number; lastSuccessfulRefresh?: number; lastFailedRefresh?: number; complete: boolean; scanComplete: boolean; indexComplete: boolean; truncated: boolean; candidateCount: number; stale: boolean; reason?: string }> {
   const source = approvedSources(home).find(item => item.id === id);
   if (!source) throw new Error(`Approved source not found: ${id}`);
@@ -529,7 +574,7 @@ export async function refreshApprovedSource(id: string, home = dataHome()): Prom
   try {
     const preview = await previewSource(source.source);
     const truncated = preview.valid.length > maxIndexedCandidatesPerSource;
-    const entry = { sourceId: id, generation: source.generation, indexedAt: preview.complete ? attemptedAt : (previous?.indexedAt ?? 0), attemptedAt, configRevision: source.configRevision, ...(preview.complete ? {} : { failedAt: attemptedAt, reason: preview.incompleteReasons.join('; ') }), complete: preview.complete, truncated, candidates: preview.valid.slice(0, maxIndexedCandidatesPerSource).map(({ id: candidateId, name, description, sha256 }) => ({ id: candidateId, name, description, sha256 })) };
+    const entry = { sourceId: id, generation: source.generation, indexedAt: preview.complete ? attemptedAt : (previous?.indexedAt ?? 0), attemptedAt, configRevision: source.configRevision, ...(preview.complete ? {} : { failedAt: attemptedAt, reason: preview.incompleteReasons.join('; ') }), complete: preview.complete, truncated, candidates: preview.valid.slice(0, maxIndexedCandidatesPerSource).map(({ id: candidateId, name, description, sha256, reviewReasons, declaredVersion, sourceRevision, npmIntegrity, verification }) => ({ id: candidateId, name, description, sha256, reviewReasons, ...(declaredVersion ? { declaredVersion } : {}), ...(sourceRevision ? { sourceRevision } : {}), ...(npmIntegrity ? { npmIntegrity } : {}), ...(verification ? { verification } : {}) })) };
     sourceTestPoint('source-refresh-before-cache-publication', home);
     withSourceLock(home, () => {
       const current = readApprovedSources(home).find(item => item.id === id);

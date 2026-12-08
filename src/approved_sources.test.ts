@@ -7,9 +7,9 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { afterEach, test } from 'node:test';
-import { applyApprovedUpdate, applySourceRelocation, approveSource, approvedSources, diffApprovedUpdateCandidate, inspectApprovedUpdatePlan, installApprovedSkill, outdatedApprovedSource, outdatedApprovedSources, planApprovedUpdate, planSourceRelocation, refreshApprovedSource, revokeSource, searchApprovedSources } from './approved_sources.js';
+import { applyApprovedUpdate, applySourceRelocation, approveSource, approvedSources, diffApprovedUpdateCandidate, discoverRequiredSkill, inspectApprovedUpdatePlan, installApprovedSkill, outdatedApprovedSource, outdatedApprovedSources, planApprovedUpdate, planSourceRelocation, refreshApprovedSource, revokeSource, searchApprovedSources } from './approved_sources.js';
 import { readRegistry } from './store.js';
-import { previewSource } from './skills.js';
+import { importSkills, previewSource, scanSkills, trustSkill } from './skills.js';
 import { applyPackageLifecycle, planPackageLifecycle } from './lifecycle.js';
 import type { HttpsTransport } from './sources.js';
 
@@ -73,6 +73,67 @@ test('harness source search only scans approved sources and installs only the se
   assert.equal(installed.id, results.candidates[0]!.id);
   assert.equal(installed.runtimeTrust, 'untrusted');
   assert.deepEqual(readRegistry(home).skills.map(skill => skill.name), ['meeting-synthesis']);
+});
+
+test('required-skill discovery checks trusted local content first and stops before approved sources', async () => {
+  const local = temp(), source = temp(), home = join(temp(), 'private-library');
+  makeSkill(local, 'impeccable', 'Exact installed skill.', 'Use the exact local package.');
+  const imported = importSkills(scanSkills(local, [{ path: local, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(imported.id, home);
+  makeSkill(source, 'impeccable-copy', 'A similar remote candidate.', 'Similar content must remain a separate option.');
+  approveSource(source, home);
+
+  const result = await discoverRequiredSkill('impeccable', { home });
+  assert.equal(result.status, 'already-available');
+  assert.equal(result.requirement!.status, 'exact-verified');
+  assert.equal(result.searchedSources, 0);
+  assert.deepEqual(result.candidates, []);
+  assert.deepEqual(readRegistry(home).skills.map(skill => skill.id), [imported.id]);
+});
+
+test('missing-skill discovery returns exact-hash review metadata without installing or trusting', async () => {
+  const source = temp(), home = join(temp(), 'private-library'), cliHome = temp();
+  makeSkill(source, 'design-polish', 'Polish visual design and page hierarchy.', 'Review typography, spacing, and color.');
+  const approved = approveSource(source, home);
+  const result = await discoverRequiredSkill('impeccable', { home, query: 'impeccable visual design polish' });
+  assert.equal(result.status, 'similar-candidates-only');
+  assert.equal(result.requirement!.status, 'required-unavailable');
+  assert.equal(result.automaticInstall, false);
+  assert.equal(result.candidates.length, 1);
+  const candidate = result.candidates[0]!;
+  assert.equal(candidate.requiredMatch, 'similar-only');
+  assert.equal(candidate.source.id, approved.id);
+  assert.equal(candidate.metadata.license, 'not-declared');
+  assert.equal(candidate.metadata.dependencies, 'not-inspected');
+  assert.equal(candidate.metadata.destination, 'private-library-as-untrusted');
+  assert.equal(readRegistry(home).skills.length, 0);
+  assert.equal(JSON.stringify(result).includes(source), false);
+
+  const cli = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'discover', 'impeccable', '--query', 'impeccable visual design polish', '--json'], { encoding: 'utf8', env: { ...process.env, HOME: cliHome, SKILL_MANAGER_HOME: home } });
+  assert.equal(cli.status, 0, cli.stderr);
+  assert.equal(JSON.parse(cli.stdout).status, 'similar-candidates-only');
+
+  const messages = [
+    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', clientInfo: { name: 'codex' } } },
+    { jsonrpc: '2.0', method: 'notifications/initialized' },
+    { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'skill_discover', arguments: { requiredSkill: 'impeccable', query: 'impeccable visual design polish' } } }
+  ].map(message => JSON.stringify(message)).join('\n') + '\n';
+  const mcp = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], { encoding: 'utf8', input: messages, env: { ...process.env, HOME: cliHome, SKILL_MANAGER_HOME: home } });
+  assert.equal(mcp.status, 0, mcp.stderr);
+  const responses = mcp.stdout.trim().split('\n').map(line => JSON.parse(line));
+  assert.ok(responses.find(item => item.id === 2).result.tools.some((tool: { name: string }) => tool.name === 'skill_discover'));
+  const discovery = JSON.parse(responses.find(item => item.id === 3).result.content[0].text);
+  assert.equal(discovery.status, 'similar-candidates-only');
+  assert.equal(discovery.automaticInstall, false);
+  assert.equal(readRegistry(home).skills.length, 0);
+
+  rmSync(source, { recursive: true, force: true });
+  const unavailable = await discoverRequiredSkill('impeccable', { home, query: 'impeccable visual design polish' });
+  assert.equal(unavailable.status, 'source-unavailable');
+  assert.deepEqual(unavailable.candidates, []);
+  assert.ok(unavailable.failedSources.length > 0);
+  assert.equal(readRegistry(home).skills.length, 0);
 });
 
 test('independent CLI processes preserve concurrent source registrations', async () => {
