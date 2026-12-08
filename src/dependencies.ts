@@ -4,6 +4,10 @@ import { parseDocument } from 'yaml';
 const packageId = /^pkg--[a-f0-9]{32}$/;
 const skillId = /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/;
 const skillName = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const normalizedVersion = (value: string): string | null => {
+  const parsed = semver.parse(value);
+  return parsed ? `${parsed.version}${parsed.build.length ? `+${parsed.build.join('.')}` : ''}` : null;
+};
 
 export type DependencyDeclaration = { name: string; logicalId?: never; contentId?: never; range?: string } | { name?: never; logicalId: string; contentId?: never; range?: string } | { name?: never; logicalId?: never; contentId: string; range?: never };
 export type DependencyCandidate = {
@@ -86,11 +90,16 @@ export function resolveDependencyLock(roots: DependencyRoot[], candidates: Depen
   for (const [name, value] of Object.entries(maxima)) if (!Number.isSafeInteger(value) || value < 1 || value > maximumLimits[name as keyof DependencyLimits]) throw new Error(`${name} must be a positive safe integer no greater than ${maximumLimits[name as keyof DependencyLimits]}.`);
   if (!Array.isArray(roots) || roots.length < 1 || roots.length > 32) throw new Error('Dependency resolution requires between 1 and 32 root packages.');
   const empty = (status: PackageLock['status'], conflicts: DependencyConflict[] = [], reason?: NonNullable<PackageLock['reason']>, usage = zeroUsage()): PackageLock => ({ schemaVersion: 1, status, roots: [], packages: [], usage, conflicts, ...(reason ? { reason } : {}) });
-  const validCandidate = (item: DependencyCandidate): boolean => packageId.test(item.logicalId) && skillName.test(item.name) && skillId.test(item.contentId) && /^[a-f0-9]{64}$/.test(item.contentHash) && (item.version === null || semver.valid(item.version) === item.version) && ['manifestBytes', 'packageBytes', 'resourceBytes', 'executableBytes', 'instructionTokens'].every(key => item[key as keyof DependencyCandidate] === undefined || Number.isSafeInteger(item[key as keyof DependencyCandidate]) && Number(item[key as keyof DependencyCandidate]) >= 0) && (item.dependencies === undefined || Array.isArray(item.dependencies)) && (item.conflicts === undefined || Array.isArray(item.conflicts));
+  const validCandidate = (item: DependencyCandidate): boolean => packageId.test(item.logicalId) && skillName.test(item.name) && skillId.test(item.contentId) && /^[a-f0-9]{64}$/.test(item.contentHash) && (item.version === null || normalizedVersion(item.version) === item.version) && ['manifestBytes', 'packageBytes', 'resourceBytes', 'executableBytes', 'instructionTokens'].every(key => item[key as keyof DependencyCandidate] === undefined || Number.isSafeInteger(item[key as keyof DependencyCandidate]) && Number(item[key as keyof DependencyCandidate]) >= 0) && (item.dependencies === undefined || Array.isArray(item.dependencies)) && (item.conflicts === undefined || Array.isArray(item.conflicts));
   if (candidates.some(item => !validCandidate(item))) throw new Error('Dependency catalog contains invalid package metadata.');
   const unique = new Map<string, DependencyCandidate>();
+  const immutable = new Map<string, DependencyCandidate>();
   for (const item of candidates) {
-    const key = `${item.logicalId}\0${item.contentId}`;
+    const contentKey = `${item.logicalId}\0${item.contentId}`;
+    const previousContent = immutable.get(contentKey);
+    if (previousContent && (previousContent.contentHash !== item.contentHash || previousContent.name !== item.name)) throw new Error('Dependency catalog contains conflicting immutable package metadata.');
+    immutable.set(contentKey, item);
+    const key = `${contentKey}\0${item.version ?? ''}`;
     const previous = unique.get(key);
     if (previous && (previous.contentHash !== item.contentHash || previous.version !== item.version || previous.name !== item.name)) throw new Error('Dependency catalog contains conflicting immutable package metadata.');
     unique.set(key, item);

@@ -30,6 +30,22 @@ test('dependency lock chooses the highest compatible versions and has determinis
   assert.deepEqual(plan, resolveDependencyLock([{ logicalId: app.logicalId }], [notes, engine2, app, engine1]));
 });
 
+test('dependency lock preserves canonical SemVer build metadata', () => {
+  const build = candidate('engine', logical('2'), '2', '3.0.0+build.5');
+  const plan = resolveDependencyLock([{ logicalId: build.logicalId }], [build]);
+  assert.equal(plan.status, 'resolved');
+  assert.equal(plan.packages[0]?.version, '3.0.0+build.5');
+});
+
+test('dependency lock resolves distinct versions that share identical package content', () => {
+  const older = candidate('engine', logical('2'), '2', '1.0.0');
+  const newer = { ...older, version: '1.1.0' };
+  const plan = resolveDependencyLock([{ logicalId: older.logicalId, range: '1.x' }], [older, newer]);
+  assert.equal(plan.status, 'resolved');
+  assert.equal(plan.packages[0]?.contentId, older.contentId);
+  assert.equal(plan.packages[0]?.version, '1.1.0');
+});
+
 test('dependency lock reports missing, incompatible, ambiguous, cyclic, and bounded plans', () => {
   const app = candidate('app', logical('1'), '1', null, [{ name: 'missing' }]);
   const missing = resolveDependencyLock([{ logicalId: app.logicalId }], [app]);

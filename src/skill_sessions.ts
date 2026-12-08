@@ -1,6 +1,6 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomUUID, type Hash } from 'node:crypto';
 
-type Read = { kind: 'instructions' | 'package' | 'resource'; skillId: string; logicalId?: string; path?: string; sha256: string; totalCharacters: number; ranges: [number, number][]; calls: number };
+type Read = { kind: 'instructions' | 'package' | 'resource'; skillId: string; logicalId?: string; path?: string; sha256: string; totalCharacters: number; ranges: [number, number][]; calls: number; receivedCharacters: number; verified: boolean; hasher?: Hash };
 type Session = { projectId?: string; startedAt: string; startedMs: number; reads: Map<string, Read>; calls: number; closed?: boolean };
 type ReadAuthorization = 'authorized' | 'revoked' | 'identity-changed';
 
@@ -46,6 +46,8 @@ export class SkillSessions {
     let totalCharacters: number;
     let offset: number;
     let length: number;
+    let chunk: string;
+    let paged = false;
     let value: Record<string, unknown> = {};
     try {
       const parsed: unknown = JSON.parse(output);
@@ -53,28 +55,37 @@ export class SkillSessions {
     } catch { /* Plain-text compatibility instructions are recorded below. */ }
 
     if (tool === 'skill_load') {
-      kind = 'instructions'; sha256 = hash(output); totalCharacters = output.length; offset = 0; length = output.length;
+      kind = 'instructions'; sha256 = hash(output); totalCharacters = output.length; offset = 0; chunk = output; length = output.length;
     } else if (tool === 'skill_load_v1' && typeof value.packageSha256 === 'string') {
-      kind = 'package'; sha256 = value.packageSha256;
-      if (value.id !== args.id || typeof value.offset !== 'number' || typeof value.totalCharacters !== 'number' || typeof value.chunk !== 'string') throw new Error('Invalid skill package page for receipt.');
-      offset = value.offset; totalCharacters = value.totalCharacters; length = value.chunk.length;
+      kind = 'package'; sha256 = value.packageSha256; paged = true;
+      if (value.id !== args.id || typeof value.offset !== 'number' || typeof value.totalCharacters !== 'number' || typeof value.chunk !== 'string' || typeof value.complete !== 'boolean' || value.complete !== (value.offset + value.chunk.length === value.totalCharacters) || value.nextOffset !== (value.complete ? null : value.offset + value.chunk.length) || value.offset !== (args.offset ?? 0)) throw new Error('Invalid skill package page for receipt.');
+      offset = value.offset; totalCharacters = value.totalCharacters; chunk = value.chunk; length = chunk.length;
     } else if (tool === 'skill_read_resource' && typeof value.resourceSha256 === 'string') {
-      kind = 'resource'; sha256 = value.resourceSha256;
-      if (value.id !== args.id || value.path !== args.path || typeof value.offset !== 'number' || typeof value.totalCharacters !== 'number' || typeof value.chunk !== 'string') throw new Error('Invalid skill resource page for receipt.');
-      path = args.path as string; offset = value.offset; totalCharacters = value.totalCharacters; length = value.chunk.length;
+      kind = 'resource'; sha256 = value.resourceSha256; paged = true;
+      if (value.id !== args.id || value.path !== args.path || typeof value.offset !== 'number' || typeof value.totalCharacters !== 'number' || typeof value.chunk !== 'string' || typeof value.complete !== 'boolean' || value.complete !== (value.offset + value.chunk.length === value.totalCharacters) || value.nextOffset !== (value.complete ? null : value.offset + value.chunk.length) || value.offset !== (args.offset ?? 0)) throw new Error('Invalid skill resource page for receipt.');
+      path = args.path as string; offset = value.offset; totalCharacters = value.totalCharacters; chunk = value.chunk; length = chunk.length;
     } else if (tool === 'skill_load_v1' && value.formatVersion === 1 && value.id === args.id) {
-      kind = 'package'; sha256 = hash(output); totalCharacters = output.length; offset = 0; length = output.length;
+      kind = 'package'; sha256 = hash(output); totalCharacters = output.length; offset = 0; chunk = output; length = output.length;
     } else if (tool === 'skill_read_resource' && typeof args.path === 'string') {
-      kind = 'resource'; path = args.path; sha256 = hash(output); totalCharacters = output.length; offset = 0; length = output.length;
+      kind = 'resource'; path = args.path; sha256 = hash(output); totalCharacters = output.length; offset = 0; chunk = output; length = output.length;
     } else throw new Error('Skill read could not be recorded in the session receipt.');
 
-    if (!/^[a-f0-9]{64}$/.test(sha256) || !Number.isSafeInteger(offset) || !Number.isSafeInteger(totalCharacters) || offset < 0 || totalCharacters < 0 || length < 0 || offset + length > totalCharacters) throw new Error('Invalid skill read coverage for receipt.');
+    if (!/^[a-f0-9]{64}$/.test(sha256) || !Number.isSafeInteger(offset) || !Number.isSafeInteger(totalCharacters) || offset < 0 || totalCharacters < 0 || length < 0 || paged && length === 0 && offset < totalCharacters || offset + length > totalCharacters) throw new Error('Invalid skill read coverage for receipt.');
     const logicalId = typeof args.logicalId === 'string' ? args.logicalId : undefined;
     const key = `${kind}\0${args.id}\0${logicalId ?? ''}\0${path ?? ''}\0${sha256}`;
-    const read = session.reads.get(key) ?? { kind, skillId: args.id, ...(logicalId ? { logicalId } : {}), ...(path ? { path } : {}), sha256, totalCharacters, ranges: [], calls: 0 };
+    const read = session.reads.get(key) ?? { kind, skillId: args.id, ...(logicalId ? { logicalId } : {}), ...(path ? { path } : {}), sha256, totalCharacters, ranges: [], calls: 0, receivedCharacters: 0, verified: false };
     if (!session.reads.has(key) && session.reads.size >= SESSION_LIMITS.reads) throw new Error('Skill receipt session read limit reached.');
-    if (read.totalCharacters !== totalCharacters) throw new Error('Skill read length changed during receipt session.');
+    if (read.totalCharacters !== totalCharacters || read.sha256 !== sha256) throw new Error('Skill read identity or checksum changed during receipt session.');
     if (read.ranges.length >= SESSION_LIMITS.ranges) throw new Error('Skill receipt session range limit reached.');
+    if (paged && offset !== read.receivedCharacters) throw new Error('Skill pages must be received once, in offset order; restart the receipt session after a duplicate or out-of-order page.');
+    if (!paged && read.calls > 0) throw new Error('Duplicate complete skill read in one receipt session.');
+    read.hasher ??= createHash('sha256');
+    read.hasher.update(chunk!);
+    read.receivedCharacters = Math.max(read.receivedCharacters, offset + length);
+    if (read.receivedCharacters === totalCharacters) {
+      if (read.hasher.copy().digest('hex') !== sha256) throw new Error('Skill page checksum does not match the complete package or resource.');
+      read.verified = true;
+    }
     let from = offset, to = offset + length;
     const merged: [number, number][] = [];
     let inserted = false;
@@ -111,11 +122,11 @@ export class SkillSessions {
         if (from > end) contiguous = false;
         if (to > end) { receivedCharacters += to - Math.max(from, end); end = to; }
       }
-      const complete = read.totalCharacters === 0 || (contiguous && end === read.totalCharacters);
+      const complete = read.verified && (read.totalCharacters === 0 || (contiguous && end === read.totalCharacters));
       return { kind: read.kind, skillId: read.skillId, ...(read.logicalId ? { logicalId: read.logicalId } : {}), ...(read.path && read.authorization === 'authorized' ? { path: read.path } : {}), sha256: read.sha256, totalCharacters: read.totalCharacters, receivedCharacters, calls: read.calls, complete, authorization: read.authorization };
     });
     const denied = all.some(read => read.authorization !== 'authorized');
-    return { ...(session.projectId ? { projectId: session.projectId } : {}), startedAt: session.startedAt, state: session.closed ? 'closed' : denied ? all.some(read => read.authorization === 'identity-changed') ? 'identity-changed' : 'revoked' : all.length === 0 ? 'no-reads' : all.every(read => read.ranges.length === 1 && read.ranges[0]![0] === 0 && read.ranges[0]![1] === read.totalCharacters) ? 'completed' : 'partial', readCount: all.length, allReadsComplete: all.length > 0 && !denied && all.every(read => read.totalCharacters === 0 || (read.ranges.length === 1 && read.ranges[0]![0] === 0 && read.ranges[0]![1] === read.totalCharacters)), offset, nextOffset: offset + reads.length < all.length ? offset + reads.length : null, reads };
+    return { ...(session.projectId ? { projectId: session.projectId } : {}), startedAt: session.startedAt, state: session.closed ? 'closed' : denied ? all.some(read => read.authorization === 'identity-changed') ? 'identity-changed' : 'revoked' : all.length === 0 ? 'no-reads' : all.every(read => read.verified && read.ranges.length === 1 && read.ranges[0]![0] === 0 && read.ranges[0]![1] === read.totalCharacters) ? 'completed' : 'partial', readCount: all.length, allReadsComplete: all.length > 0 && !denied && all.every(read => read.verified && (read.totalCharacters === 0 || (read.ranges.length === 1 && read.ranges[0]![0] === 0 && read.ranges[0]![1] === read.totalCharacters))), offset, nextOffset: offset + reads.length < all.length ? offset + reads.length : null, reads };
   }
 
   private expire(): void {

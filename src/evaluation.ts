@@ -1,24 +1,26 @@
 import { readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { resolveSkills, resolveSkillsForEvaluation } from './resolver.js';
+import { resolveSkills, resolveSkillsForEvaluation, type RequiredSkillSelector } from './resolver.js';
 import { readRegistry, skillPermissions } from './store.js';
 import type { SkillToolTrace } from './store.js';
 import type { SkillRecord } from './types.js';
 
-export type ResolverEvalCase = { task: string; expected: string | string[] | null };
+export type ResolverEvalCase = { task: string; expected: string | string[] | null; requiredSkills?: RequiredSkillSelector[] };
 
 type ResolverEvalCaseResult = ResolverEvalCase & {
   selected: string[];
   missingExpected: string[];
   precisionAtK: number | null;
   recallAtK: number | null;
-  result: 'top-1' | 'top-k' | 'miss' | 'false-positive' | 'correct-none' | 'skipped-missing';
+  resolutionStatus: string;
+  result: 'top-1' | 'top-k' | 'miss' | 'false-positive' | 'correct-none' | 'skipped-missing' | 'required-unavailable';
 };
 
 type ResolverEvalResult = {
   total: number;
   evaluated: number;
   skippedMissing: number;
+  requiredUnavailable: number;
   top1: number;
   topK: number;
   topKLimit: number;
@@ -35,7 +37,9 @@ function parseCases(value: unknown): ResolverEvalCase[] {
     const expected = item && typeof item === 'object' ? item.expected : undefined;
     const validName = (name: unknown): name is string => typeof name === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name);
     if (!item || typeof item !== 'object' || typeof item.task !== 'string' || !item.task.trim() || item.task.length > 2000 || !(expected === null || validName(expected) || (Array.isArray(expected) && expected.length > 0 && expected.length <= 20 && expected.every(validName)))) throw new Error(`Invalid resolver evaluation case ${index + 1}.`);
-    return { task: item.task.trim(), expected: Array.isArray(expected) ? [...new Set(expected)] : expected };
+    const requiredSkills = item.requiredSkills;
+    if (requiredSkills !== undefined && (!Array.isArray(requiredSkills) || requiredSkills.length < 1 || requiredSkills.length > 10 || requiredSkills.some((selector: unknown) => typeof selector !== 'string' && (!selector || typeof selector !== 'object' || Array.isArray(selector))))) throw new Error(`Invalid resolver evaluation case ${index + 1}.`);
+    return { task: item.task.trim(), expected: Array.isArray(expected) ? [...new Set(expected)] : expected, ...(requiredSkills ? { requiredSkills: requiredSkills as RequiredSkillSelector[] } : {}) };
   });
 }
 
@@ -49,6 +53,7 @@ export function evaluateResolver(cases: unknown, options: { home?: string; top?:
   const names = new Set([...registry.skills.filter((skill: SkillRecord) => skill.runtimeTrust === 'trusted' && skill.trustHash === skill.sha256 && skillPermissions(skill, options.home, registry.trustPolicy).instructionLoading).map(skill => skill.name), ...provisionalNames]);
   let evaluated = 0;
   let skippedMissing = 0;
+  let requiredUnavailable = 0;
   let top1 = 0;
   let topK = 0;
   let precisionAtKTotal = 0;
@@ -56,34 +61,37 @@ export function evaluateResolver(cases: unknown, options: { home?: string; top?:
   let missingExpected = 0;
   let negativeFalsePositives = 0;
   const results = inputs.map(input => {
-    const resolveOptions = { ...(options.home ? { home: options.home } : {}), maxCandidates: topKLimit };
-    const selected = (candidateIds.length ? resolveSkillsForEvaluation(input.task, candidateIds, resolveOptions) : resolveSkills(input.task, resolveOptions)).skills.map(skill => skill.name);
+    const resolveOptions = { ...(options.home ? { home: options.home } : {}), maxCandidates: topKLimit, ...(input.requiredSkills ? { requiredSkills: input.requiredSkills } : {}) };
+    const resolved = candidateIds.length ? resolveSkillsForEvaluation(input.task, candidateIds, resolveOptions) : resolveSkills(input.task, resolveOptions);
+    const selected = resolved.skills.map(skill => skill.name);
     if (input.expected === null) {
       const falsePositive = selected.length > 0;
       if (falsePositive) negativeFalsePositives++;
-      return { ...input, selected, missingExpected: [], precisionAtK: null, recallAtK: null, result: falsePositive ? 'false-positive' as const : 'correct-none' as const };
+      return { ...input, selected, missingExpected: [], precisionAtK: null, recallAtK: null, resolutionStatus: resolved.resolutionStatus, result: falsePositive ? 'false-positive' as const : 'correct-none' as const };
     }
     const expected = Array.isArray(input.expected) ? input.expected : [input.expected];
     const availableExpected = expected.filter(name => names.has(name));
     const unavailableExpected = expected.filter(name => !names.has(name));
     missingExpected += unavailableExpected.length;
-    if (!availableExpected.length) {
+    if (!availableExpected.length && !input.requiredSkills) {
       skippedMissing++;
-      return { ...input, selected, missingExpected: unavailableExpected, precisionAtK: null, recallAtK: null, result: 'skipped-missing' as const };
+      return { ...input, selected, missingExpected: unavailableExpected, precisionAtK: null, recallAtK: null, resolutionStatus: resolved.resolutionStatus, result: 'skipped-missing' as const };
     }
     evaluated++;
     const hits = selected.filter(name => availableExpected.includes(name)).length;
     const precisionAtK = hits / topKLimit;
-    const recallAtK = hits / availableExpected.length;
+    const recallAtK = hits / (availableExpected.length || (input.requiredSkills ? Math.max(1, unavailableExpected.length) : availableExpected.length));
     precisionAtKTotal += precisionAtK;
     recallAtKTotal += recallAtK;
     const firstRelevant = selected[0] !== undefined && availableExpected.includes(selected[0]);
     if (firstRelevant) top1++;
     if (hits) topK++;
-    return { ...input, selected, missingExpected: unavailableExpected, precisionAtK, recallAtK, result: firstRelevant ? 'top-1' as const : hits ? 'top-k' as const : 'miss' as const };
+    const requiredMiss = !!input.requiredSkills && resolved.resolutionStatus === 'required-unavailable';
+    if (requiredMiss) requiredUnavailable++;
+    return { ...input, selected, missingExpected: unavailableExpected, precisionAtK, recallAtK, resolutionStatus: resolved.resolutionStatus, result: requiredMiss ? 'required-unavailable' as const : firstRelevant ? 'top-1' as const : hits ? 'top-k' as const : 'miss' as const };
   });
   const average = (total: number): number => evaluated ? Math.round(total / evaluated * 10_000) / 10_000 : 0;
-  return { total: inputs.length, evaluated, skippedMissing, top1, topK, topKLimit, precisionAtK: average(precisionAtKTotal), recallAtK: average(recallAtKTotal), missingExpected, negativeFalsePositives, cases: results };
+  return { total: inputs.length, evaluated, skippedMissing, requiredUnavailable, top1, topK, topKLimit, precisionAtK: average(precisionAtKTotal), recallAtK: average(recallAtKTotal), missingExpected, negativeFalsePositives, cases: results };
 }
 
 export function evaluateResolverFile(path: string, options: { home?: string; top?: number; candidateIds?: string[] } = {}): ReturnType<typeof evaluateResolver> {

@@ -1,0 +1,8 @@
+[
+  { "caseId": "positive-copy", "task": "Rewrite this product headline to be specific and natural, with a clear call to action.", "expected": "antislop" },
+  { "caseId": "positive-a11y", "task": "Make this dialog accessible with keyboard navigation, focus order, and screen-reader labels.", "expected": "accessibility" },
+  { "caseId": "positive-review", "task": "Review this code diff for correctness, regressions, and edge cases.", "expected": "code-review" },
+  { "caseId": "positive-research", "task": "Compare primary sources and evidence for a grounded research summary.", "expected": "research" },
+  { "caseId": "negative-calculation", "task": "What is 17 multiplied by 24?", "expected": null },
+  { "caseId": "required-impeccable-missing", "task": "Use the required Impeccable skill to polish this landing page interface, visual hierarchy, typography, spacing, color, and copy.", "expected": "impeccable", "requiredSkills": ["impeccable"] }
+]

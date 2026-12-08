@@ -19,10 +19,10 @@ Harness adapters are optional clients of Skill-Manager's local infrastructure. T
    The normal resolver may include a schema-versioned `dependencyPlan` containing the complete locally satisfiable closure and dependency edges. `dependency_resolve` is also available as a read-only MCP plan operation; it does not install, select, trust, or activate packages. A plan is not an authorization token, and every later package/resource delivery rechecks current state.
 3. **Load:** request an exact package ID and active transfer session. Verify the package ID, content hash, offset sequence, total character count, and completion marker.
 4. **Read a resource:** request an exact relative resource path using the session. The server rechecks trust, permission, path membership, executable policy, and file hash for every read.
-5. **Finish:** inspect transfer receipt status. A complete receipt proves character coverage only; it does not prove the harness understood or followed the skill.
+5. **Finish:** inspect transfer receipt status. A complete receipt proves that the server received each page once, in offset order, and verified the assembled content checksum and coverage. It does not prove the client received, understood, or followed the skill.
 6. **Administer:** import, create, approve, quarantine, wire, restore, or sync only through a distinct user-approved administrative action.
 
-The current session receipt implementation is in-memory and is lost when the server restarts. Its status is diagnostic evidence, not an authorization token. An empty session reports `no-reads` and `allReadsComplete: false`; current authorization is rechecked for recorded reads and resource paths are omitted when access is revoked or package identity changed. Receipts prove only server-side character transfer coverage, not harness receipt, understanding, application, or execution.
+The current session receipt implementation is in-memory and is lost when the server restarts. Its status is diagnostic evidence, not an authorization token. An empty session reports `no-reads` and `allReadsComplete: false`; current authorization is rechecked for recorded reads and resource paths are omitted when access is revoked or package identity changed. Duplicate or out-of-order page records and assembled-checksum mismatches fail the read instead of completing a receipt. Receipts prove server-side checksum-verified coverage, not harness receipt, understanding, application, or execution.
 
 ## Contract requirements
 

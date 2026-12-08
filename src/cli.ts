@@ -46,6 +46,17 @@ function flagValue(name: string, fallback: string): string {
   return index >= 0 ? positional[index + 1] ?? fallback : fallback;
 }
 
+function flagValues(name: string): string[] {
+  const values: string[] = [];
+  for (let index = 0; index < positional.length; index++) if (positional[index] === name) {
+    const value = positional[++index];
+    if (!value || value.startsWith('--')) throw new Error(`${name} requires a value.`);
+    try { values.push(value.startsWith('{') ? JSON.parse(value) as string : value); }
+    catch { throw new Error(`${name} object selectors must be valid JSON.`); }
+  }
+  return values;
+}
+
 function page<T>(rows: T[], values: string[], defaultLimit: number, maximum: number): { items: T[]; total: number; offset: number; limit: number; nextOffset: number | null; truncated: boolean } {
   const parsed = (flag: string, fallback: number): number => {
     const raw = flagValue(flag, String(fallback));
@@ -156,7 +167,7 @@ function linkPersonalGateway(targets: NativeHarness[] = nativeHarnesses, dryRun 
 async function main(): Promise<void> {
   if (command === '--version' || command === '-V' || command === 'version') { output(json ? { schemaVersion: 1, product: 'skill-manager', version: PRODUCT_VERSION } : PRODUCT_VERSION); return; }
   if (!command || ['help', '--help', '-h'].includes(command)) {
-    output('skill-manager init [--project [path]] [--dry-run]|scan|import --all|dependencies resolve <logical-id|content-id> [roots...]|packages list|show|versions|status|history|outdated --source <source-id>|--all [--offset N --limit N]|update <logical-id> --source <source-id> --candidate <content-id>|--version <exact-version> --dry-run|--apply --plan-id <id>|update-plan <plan-id>|update-diff --plan-id <id>|provenance|diff <old-content-id> <new-content-id>|select|deselect|pin|unpin|archive|unarchive|uninstall|rollback <logical-id> [content-id] --dry-run|--apply --plan-id <id>|purge-untrusted --dry-run|--apply --plan-id <id>|migrate --dry-run|--apply|sources list|add|show|versions|relocate|refresh|revoke|search|install ...|memory ...|feedback list|delete <id>|maintenance run|backup|backups|verify <id>|stages|restore <id> (disabled)|capability ...|plugin ...|create <name> --description <text> --instructions <file> [--identity <key>]|install <source> [--dry-run]|updates <source> (report only; --apply disabled)|eval <cases.json>|eval-use <cases.json> <traces.json>|activity [tools] [limit]|migrate ...|sync ...');
+    output('skill-manager init [--project [path]] [--dry-run]|resolve <task> [--require <skill-name|logical-id|content-id|selector-json>]|explain <task>|scan|import --all|dependencies resolve <logical-id|content-id> [roots...]|packages list|show|versions|status|history|outdated --source <source-id>|--all [--offset N --limit N]|update <logical-id> --source <source-id> --candidate <content-id>|--version <exact-version> --dry-run|--apply --plan-id <id>|update-plan <plan-id>|update-diff --plan-id <id>|provenance|diff <old-content-id> <new-content-id>|select|deselect|pin|unpin|archive|unarchive|uninstall|rollback <logical-id> [content-id] --dry-run|--apply --plan-id <id>|purge-untrusted --dry-run|--apply --plan-id <id>|migrate --dry-run|--apply|sources list|add|show|versions|relocate|refresh|revoke|search|install ...|memory ...|feedback list|delete <id>|maintenance run|backup|backups|verify <id>|stages|restore <id> (disabled)|capability ...|plugin ...|create <name> --description <text> --instructions <file> [--identity <key>]|install <source> [--dry-run]|updates <source> (report only; --apply disabled)|eval <cases.json>|eval-use <cases.json> <traces.json>|activity [tools] [limit]|migrate ...|sync ...');
     return;
   }
   switch (command) {
@@ -427,13 +438,15 @@ async function main(): Promise<void> {
       return;
     }
     case 'resolve': {
-      const task = taskText(rest, ['--harness', '--budget', '--max', '--pack']);
-      output(resolveSkills(task, { harness: flagValue('--harness', 'codex'), budget: Number(flagValue('--budget', '6000')), maxCandidates: Number(flagValue('--max', '5')), ...(positional.includes('--pack') ? { pack: flagValue('--pack', '') } : {}) }));
+      const task = taskText(rest, ['--harness', '--budget', '--max', '--pack', '--require']);
+      const requiredSkills = flagValues('--require');
+      output(resolveSkills(task, { harness: flagValue('--harness', 'codex'), budget: Number(flagValue('--budget', '6000')), maxCandidates: Number(flagValue('--max', '5')), ...(positional.includes('--pack') ? { pack: flagValue('--pack', '') } : {}), ...(requiredSkills.length ? { requiredSkills: requiredSkills as import('./resolver.js').RequiredSkillSelector[] } : {}) }));
       return;
     }
     case 'explain': {
-      const task = taskText(rest, ['--harness', '--budget', '--max', '--pack']);
-      const result = resolveSkills(task, { harness: flagValue('--harness', 'codex'), budget: Number(flagValue('--budget', '6000')), maxCandidates: Number(flagValue('--max', '5')), ...(positional.includes('--pack') ? { pack: flagValue('--pack', '') } : {}) });
+      const task = taskText(rest, ['--harness', '--budget', '--max', '--pack', '--require']);
+      const requiredSkills = flagValues('--require');
+      const result = resolveSkills(task, { harness: flagValue('--harness', 'codex'), budget: Number(flagValue('--budget', '6000')), maxCandidates: Number(flagValue('--max', '5')), ...(positional.includes('--pack') ? { pack: flagValue('--pack', '') } : {}), ...(requiredSkills.length ? { requiredSkills: requiredSkills as import('./resolver.js').RequiredSkillSelector[] } : {}) });
       const registry = readRegistry(home);
       const policy = registry.trustPolicy ?? { version: 1 as const, skills: {} };
       const selectedIds = new Set(result.skills.map(skill => skill.id));

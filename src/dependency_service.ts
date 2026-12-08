@@ -22,7 +22,7 @@ export function createDependencyCatalog(home: string): DependencyCatalog {
   });
   const loaded = new Map<string, DependencyCandidate>();
   const loadCandidate = (base: DependencyCandidate): DependencyCandidate => {
-    const key = `${base.logicalId}\0${base.contentId}`;
+    const key = `${base.logicalId}\0${base.contentId}\0${base.version ?? ''}`;
     const cached = loaded.get(key);
     if (cached) return cached;
     const packageData = trustedIndexedSkill(base.contentId, home, base.logicalId);

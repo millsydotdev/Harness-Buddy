@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "task": "Verify the production Welcome journey",
+  "owner": "Visual",
+  "base": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "candidate": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "harness": "Codex Desktop / pinned fixture",
+  "requirements": [
+    { "id": "onboarding-remote", "outcome": "Every Welcome action is reachable by remote", "proof": ["local", "native"] }
+  ],
+  "evidence": [
+    { "id": "onboarding-remote", "kind": "local", "status": "pass", "tested": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "observed": "Generated fixture passes.", "reference": "local evidence report" }
+  ]
+}

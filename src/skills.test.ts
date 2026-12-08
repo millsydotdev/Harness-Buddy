@@ -22,6 +22,7 @@ import { evaluateResolver, evaluateSkillUse, runSkillUseEvaluation } from './eva
 import { routeSkillTask, searchSkillBatch } from './routing.js';
 import { SkillSessions } from './skill_sessions.js';
 import { canonicalSource, legacyPackageVersions, logicalPackageId } from './packages.js';
+import { applyPackageLifecycle, planPackageLifecycle } from './lifecycle.js';
 
 const temporaryDirectories: string[] = [];
 const temp = (): string => {
@@ -46,6 +47,30 @@ function withReceiptSession(messages: Record<string, unknown>[]): Record<string,
   return result;
 }
 afterEach(() => { for (const path of temporaryDirectories.splice(0)) rmSync(path, { recursive: true, force: true }); });
+
+async function withMcpSession(home: string, run: (request: (method: string, params?: Record<string, unknown>) => Promise<{ content?: { text?: string }[]; isError?: boolean } | undefined>) => Promise<void>): Promise<void> {
+  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', join(process.cwd(), 'dist/cli.js'), 'mcp', 'serve', '--admin'], { cwd: temp(), env: { ...process.env, SKILL_MANAGER_HOME: home }, stdio: ['pipe', 'pipe', 'pipe'] });
+  const lines = createInterface({ input: child.stdout });
+  const replies = lines[Symbol.asyncIterator]();
+  let requestId = 0;
+  const request = async (method: string, params?: Record<string, unknown>) => {
+    const id = ++requestId;
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, ...(params ? { params } : {}) })}\n`);
+    const line = await replies.next();
+    assert.equal(line.done, false);
+    const reply = JSON.parse(line.value) as { id: number; result?: { content?: { text?: string }[]; isError?: boolean } };
+    assert.equal(reply.id, id);
+    return reply.result;
+  };
+  try {
+    await request('initialize', { protocolVersion: '2025-06-18' });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+    await run(request);
+  } finally {
+    lines.close();
+    child.kill();
+  }
+}
 
 function createSkill(root: string, directory: string, name: string, description: string, extra: Record<string, string> = {}): string {
   const target = join(root, directory);
@@ -392,23 +417,37 @@ test('skill receipt sessions reject untracked reads and report gaps until every 
   sessions.start('project-id', testSessionId);
   assert.throws(() => sessions.start(undefined, testSessionId), /new UUID/);
   const args = { id: 'sample--1234567890abcdef', sessionId: testSessionId };
-  const packagePage = (offset: number, chunk: string) => JSON.stringify({ id: args.id, packageSha256: 'a'.repeat(64), offset, totalCharacters: 12, chunk });
+  const wholePackage = 'abcdefghijkl';
+  const packageSha256 = createHash('sha256').update(wholePackage).digest('hex');
+  const packagePage = (offset: number, chunk: string) => JSON.stringify({ id: args.id, packageSha256, offset, totalCharacters: 12, chunk, complete: offset + chunk.length === 12, nextOffset: offset + chunk.length === 12 ? null : offset + chunk.length });
   sessions.record(testSessionId, 'skill_load_v1', args, packagePage(0, 'abcd'));
-  sessions.record(testSessionId, 'skill_load_v1', args, packagePage(8, 'ijkl'));
+  assert.throws(() => sessions.record(testSessionId, 'skill_load_v1', { ...args, offset: 8 }, packagePage(8, 'ijkl')), /in offset order/);
+  assert.throws(() => sessions.record(testSessionId, 'skill_load_v1', args, packagePage(0, 'abcd')), /in offset order/);
   const incomplete = sessions.status(testSessionId) as { allReadsComplete: boolean; reads: { receivedCharacters: number; complete: boolean }[] };
   assert.equal(incomplete.allReadsComplete, false);
-  assert.equal(incomplete.reads[0]?.receivedCharacters, 8);
-  sessions.record(testSessionId, 'skill_load_v1', args, packagePage(4, 'efgh'));
+  assert.equal(incomplete.reads[0]?.receivedCharacters, 4);
+  sessions.record(testSessionId, 'skill_load_v1', { ...args, offset: 4 }, packagePage(4, 'efgh'));
+  sessions.record(testSessionId, 'skill_load_v1', { ...args, offset: 8 }, packagePage(8, 'ijkl'));
   const complete = sessions.status(testSessionId) as { allReadsComplete: boolean; reads: { calls: number; complete: boolean }[] };
   assert.equal(complete.allReadsComplete, true);
   assert.equal(complete.reads[0]?.calls, 3);
   assert.equal((sessions.status(testSessionId, 0, 20, () => 'revoked') as { state: string }).state, 'revoked');
   assert.equal((sessions.status(testSessionId, 0, 20, () => 'identity-changed') as { state: string }).state, 'identity-changed');
   const resourceSession = sessions.start(undefined, '123e4567-e89b-42d3-a456-426614174001').sessionId;
-  sessions.record(resourceSession, 'skill_read_resource', { id: args.id, path: 'private/guide.md' }, JSON.stringify({ id: args.id, path: 'private/guide.md', resourceSha256: 'b'.repeat(64), offset: 0, totalCharacters: 4, chunk: 'text' }));
+  sessions.record(resourceSession, 'skill_read_resource', { id: args.id, path: 'private/guide.md' }, JSON.stringify({ id: args.id, path: 'private/guide.md', resourceSha256: createHash('sha256').update('text').digest('hex'), offset: 0, totalCharacters: 4, chunk: 'text', complete: true, nextOffset: null }));
   const deniedPage = sessions.status(resourceSession, 0, 20, () => 'revoked') as { reads: { path?: string; authorization: string }[] };
   assert.equal(deniedPage.reads[0]?.authorization, 'revoked');
   assert.equal('path' in deniedPage.reads[0]!, false);
+});
+
+test('skill receipt sessions reject paged content whose assembled checksum is wrong', () => {
+  const sessions = new SkillSessions();
+  const session = sessions.start(undefined, '223e4567-e89b-42d3-a456-426614174001').sessionId;
+  const id = 'sample--1234567890abcdef';
+  const expected = createHash('sha256').update('good').digest('hex');
+  const wrong = JSON.stringify({ id, packageSha256: expected, offset: 0, totalCharacters: 4, chunk: 'evil', complete: true, nextOffset: null });
+  assert.throws(() => sessions.record(session, 'skill_load_v1', { id, sessionId: session }, wrong), /checksum/);
+  assert.equal((sessions.status(session) as { allReadsComplete: boolean }).allReadsComplete, false);
 });
 
 test('skill receipt sessions do not evict live sessions and expose explicit close state', () => {
@@ -906,6 +945,7 @@ test('MCP stdio tools use runtime trust and keep supporting-resource access sepa
     { jsonrpc: '2.0', id: 7, method: 'tools/list', params: { _meta: modernMeta } },
     { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'skill_session_start', arguments: { sessionId: testSessionId }, _meta: modernMeta } },
     { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'skill_resolve', arguments: { query: 'A local MCP test capability.' }, _meta: modernMeta } },
+    { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'skill_resolve', arguments: { query: 'A local MCP test capability.', requiredSkills: ['impeccable'] }, _meta: modernMeta } },
     { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'skill_load_v1', arguments: { id: skill.id, sessionId: testSessionId }, _meta: modernMeta } }
   ]);
   assert.equal(modern.status, 0, modern.stderr);
@@ -917,6 +957,11 @@ test('MCP stdio tools use runtime trust and keep supporting-resource access sepa
   assert.equal(modernResolve?.resultType, 'complete');
   assert.equal(modernResolve?.isError, false);
   assert.match(modernResolve?.content?.[0]?.text ?? '', new RegExp(skill.id));
+  const modernRequiredResolve = modernReplies.find(reply => reply.id === 11)?.result;
+  const requiredResult = JSON.parse(modernRequiredResolve?.content?.[0]?.text ?? '{}') as ReturnType<typeof resolveSkills>;
+  assert.equal(requiredResult.resolutionStatus, 'required-unavailable');
+  assert.equal(requiredResult.requirements[0]?.status, 'required-unavailable');
+  assert.ok(requiredResult.recommendations.some(item => item.id === skill.id));
   const modernLoad = modernReplies.find(reply => reply.id === 9)?.result;
   assert.equal(modernLoad?.resultType, 'complete');
   assert.equal(modernLoad?.isError, false);
@@ -1097,7 +1142,7 @@ test('MCP receipts verify complete paged skill and resource delivery and project
   }
 });
 
-test('MCP pages large trusted skill packages without splitting Unicode or exceeding budget', () => {
+test('MCP pages large trusted skill packages without splitting Unicode or exceeding budget', async () => {
   const root = temp();
   const source = createSkill(root, 'large-skill', 'large-skill', 'Large MCP package instructions.');
   const instructions = `---\nname: large-skill\ndescription: Large MCP package instructions.\n---\n\n${'Follow every complete instruction. 🙂 漢字 '.repeat(3000)}`;
@@ -1105,37 +1150,26 @@ test('MCP pages large trusted skill packages without splitting Unicode or exceed
   const home = join(temp(), 'mcp-large-skill-home');
   const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
   trustSkill(skill.id, home);
-  const call = (args: Record<string, unknown>) => {
-    const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], {
-      encoding: 'utf8', input: withReceiptSession([
-        { jsonrpc:'2.0', id:1, method:'initialize', params:{protocolVersion:'2025-06-18'} },
-        { jsonrpc:'2.0', method:'notifications/initialized' },
-        { jsonrpc:'2.0', id:2, method:'tools/call', params:{name:'skill_load_v1', arguments:{id:skill.id, ...args}} }
-      ]).map(message => JSON.stringify(message)).join('\n') + '\n', env: { ...process.env, SKILL_MANAGER_HOME: home }
-    });
-    assert.equal(result.status, 0, result.stderr);
-    const reply = JSON.parse(result.stdout.trim().split('\n').at(-1)!) as {result:{content:{text:string}[];isError?:boolean}};
-    assert.equal(reply.result.isError, false);
-    const text = reply.result.content[0]!.text;
-    assert.ok(estimateTokens(text) <= 6000);
-    return JSON.parse(text) as {formatVersion?:number;id?:string;packageSha256?:string;offset?:number;chunk?:string;nextOffset?:number|null;totalCharacters?:number;complete?:boolean};
-  };
-  let page = call({});
-  assert.equal(page.complete, false);
-  let assembled = '';
-  while (page.complete !== true) {
-    assert.equal(page.offset, assembled.length);
-    assembled += page.chunk;
-    assert.ok(page.totalCharacters! > page.offset!);
-    assert.ok(page.nextOffset !== null && page.nextOffset !== undefined);
-    page = call({offset: page.nextOffset});
-  }
-  assembled += page.chunk;
-  assert.equal(page.offset, assembled.length - page.chunk!.length);
-  assert.equal(assembled.length, page.totalCharacters);
-  assert.equal(page.nextOffset, null);
-  assert.equal(createHash('sha256').update(assembled).digest('hex'), page.packageSha256);
-  assert.deepEqual(JSON.parse(assembled), loadTrustedSkill(skill.id, home));
+  await withMcpSession(home, async request => {
+    const session = JSON.parse((await request('tools/call', { name: 'skill_session_start', arguments: {} }))!.content![0]!.text!) as { sessionId: string };
+    let offset: number | undefined;
+    let page: { packageSha256: string; offset: number; chunk: string; nextOffset: number | null; totalCharacters: number; complete: boolean };
+    let assembled = '';
+    do {
+      const text = (await request('tools/call', { name: 'skill_load_v1', arguments: { id: skill.id, sessionId: session.sessionId, ...(offset === undefined ? {} : { offset }) } }))!.content![0]!.text!;
+      assert.ok(estimateTokens(text) <= 6000);
+      page = JSON.parse(text) as typeof page;
+      assert.equal(page.offset, assembled.length);
+      assembled += page.chunk;
+      if (!page.complete) { assert.ok(page.nextOffset !== null); offset = page.nextOffset!; }
+    } while (!page.complete);
+    assert.equal(assembled.length, page.totalCharacters);
+    assert.equal(page.nextOffset, null);
+    assert.equal(createHash('sha256').update(assembled).digest('hex'), page.packageSha256);
+    assert.deepEqual(JSON.parse(assembled), loadTrustedSkill(skill.id, home));
+    const receipt = JSON.parse((await request('tools/call', { name: 'skill_session_status', arguments: { sessionId: session.sessionId } }))!.content![0]!.text!) as { allReadsComplete: boolean };
+    assert.equal(receipt.allReadsComplete, true);
+  });
 });
 
 test('MCP memory proposals stay pending and invisible to search', () => {
@@ -1206,7 +1240,7 @@ test('MCP lets the harness create and review a skill without granting runtime tr
   assert.equal(readdirSync(join(home, 'authored')).length, 1);
 });
 
-test('MCP keeps legacy loads bounded and pages large permitted resources', () => {
+test('MCP keeps legacy loads bounded and pages large permitted resources', async () => {
   const root = temp();
   const resource = 'y'.repeat(24_001);
   createSkill(root, 'oversized', 'oversized', 'A large capability.', { 'references/large.md': resource });
@@ -1216,38 +1250,29 @@ test('MCP keeps legacy loads bounded and pages large permitted resources', () =>
   const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
   trustSkill(skill.id, home);
   setSkillPermission(skill.id, 'supportingResources', true, home);
-  const input = withReceiptSession([
-    { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
-    { jsonrpc: '2.0', method: 'notifications/initialized' },
-    { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'skill_load', arguments: { id: skill.id } } },
-    { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'skill_read_resource', arguments: { id: skill.id, path: 'references/large.md' } } }
-  ]).map(message => JSON.stringify(message)).join('\n');
-  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], { encoding: 'utf8', input: `${input}\n`, env: { ...process.env, SKILL_MANAGER_HOME: home } });
-  assert.equal(result.status, 0, result.stderr);
-  const replies = result.stdout.trim().split('\n').map(line => JSON.parse(line) as { id: number; result?: { isError?: boolean; content?: { text?: string }[] } });
-  const legacy = replies.find(item => item.id === 2)?.result;
-  assert.equal(legacy?.isError, true);
-  assert.match(legacy?.content?.[0]?.text ?? '', /6000-token per-call context budget/);
-  const firstReply = replies.find(item => item.id === 3)?.result;
-  assert.equal(firstReply?.isError, false);
-  const first = JSON.parse(firstReply?.content?.[0]?.text ?? '{}') as {resourceSha256?:string;offset?:number;chunk?:string;nextOffset?:number|null;complete?:boolean};
-  assert.equal(first.complete, false);
-  assert.ok(estimateTokens(firstReply?.content?.[0]?.text ?? '') <= 6000);
-  const nextInput = withReceiptSession([
-    { jsonrpc:'2.0', id:1, method:'initialize', params:{protocolVersion:'2025-06-18'} },
-    { jsonrpc:'2.0', method:'notifications/initialized' },
-    { jsonrpc:'2.0', id:4, method:'tools/call', params:{name:'skill_read_resource', arguments:{id:skill.id,path:'references/large.md',offset:first.nextOffset}} }
-  ]).map(message => JSON.stringify(message)).join('\n') + '\n';
-  const nextResult = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], { encoding:'utf8', input:nextInput, env:{...process.env,SKILL_MANAGER_HOME:home} });
-  assert.equal(nextResult.status, 0, nextResult.stderr);
-  const last = JSON.parse(nextResult.stdout.trim().split('\n').at(-1)!) as {result:{content:{text:string}[];isError?:boolean}};
-  assert.equal(last.result.isError, false);
-  const second = JSON.parse(last.result.content[0]!.text) as {resourceSha256?:string;offset?:number;chunk?:string;nextOffset?:number|null;complete?:boolean};
-  const assembled = `${first.chunk}${second.chunk}`;
-  assert.equal(second.offset, first.nextOffset);
-  assert.equal(second.complete, true);
-  assert.equal(assembled, resource);
-  assert.equal(createHash('sha256').update(assembled).digest('hex'), first.resourceSha256);
+  await withMcpSession(home, async request => {
+    const session = JSON.parse((await request('tools/call', { name: 'skill_session_start', arguments: {} }))!.content![0]!.text!) as { sessionId: string };
+    const legacy = await request('tools/call', { name: 'skill_load', arguments: { id: skill.id, sessionId: session.sessionId } });
+    assert.equal(legacy?.isError, true);
+    assert.match(legacy?.content?.[0]?.text ?? '', /6000-token per-call context budget/);
+    let offset: number | undefined;
+    let assembled = '';
+    let expectedHash = '';
+    let page: { resourceSha256: string; offset: number; chunk: string; nextOffset: number | null; complete: boolean };
+    do {
+      const text = (await request('tools/call', { name: 'skill_read_resource', arguments: { id: skill.id, path: 'references/large.md', sessionId: session.sessionId, ...(offset === undefined ? {} : { offset }) } }))!.content![0]!.text!;
+      assert.ok(estimateTokens(text) <= 6000);
+      page = JSON.parse(text) as typeof page;
+      if (!expectedHash) expectedHash = page.resourceSha256;
+      assert.equal(page.offset, assembled.length);
+      assembled += page.chunk;
+      if (!page.complete) { assert.ok(page.nextOffset !== null); offset = page.nextOffset!; }
+    } while (!page.complete);
+    assert.equal(assembled, resource);
+    assert.equal(createHash('sha256').update(assembled).digest('hex'), expectedHash);
+    const receipt = JSON.parse((await request('tools/call', { name: 'skill_session_status', arguments: { sessionId: session.sessionId } }))!.content![0]!.text!) as { allReadsComplete: boolean };
+    assert.equal(receipt.allReadsComplete, true);
+  });
 });
 
 test('MCP enforces per-call output budgets without exhausting long sessions and honors cancellation', () => {
@@ -1536,6 +1561,103 @@ test('resolver evaluation separates hits, misses, no-skill false positives, and 
   assert.equal(result.negativeFalsePositives, 0);
   assert.equal(result.skippedMissing, 1);
   assert.deepEqual(result.cases.map(item => item.result), ['top-1', 'correct-none', 'skipped-missing']);
+});
+
+test('required resolution reports unavailable separately from a similar trusted recommendation', () => {
+  const root = temp();
+  createSkill(root, 'antislop', 'antislop', 'Polish landing page interfaces with clear typography, spacing, color, and copy.');
+  const home = join(temp(), 'required-missing-home');
+  const antislop = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(antislop.id, home);
+
+  const result = resolveSkills('Use the required Impeccable skill to polish this landing page interface, visual hierarchy, typography, spacing, color, and copy.', { home, requiredSkills: ['impeccable'] });
+  assert.equal(result.resolutionStatus, 'required-unavailable');
+  assert.equal(result.requirements[0]?.status, 'required-unavailable');
+  assert.ok(result.recommendations.some(skill => skill.id === antislop.id));
+  assert.equal(result.skills.some(skill => skill.required), false);
+});
+
+test('only an exact trusted required skill is marked as satisfying the requirement', () => {
+  const root = temp();
+  createSkill(root, 'impeccable', 'impeccable', 'Polish landing page interfaces with visual hierarchy and typography.');
+  createSkill(root, 'antislop', 'antislop', 'Polish landing page copy and layout.');
+  const home = join(temp(), 'required-exact-home');
+  const skills = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills;
+  for (const skill of skills) trustSkill(skill.id, home);
+
+  const result = resolveSkills('Use the required Impeccable skill to polish this landing page interface.', { home, requiredSkills: ['impeccable'] });
+  assert.equal(result.resolutionStatus, 'exact-verified');
+  assert.equal(result.requirements[0]?.status, 'exact-verified');
+  assert.equal(result.skills.find(skill => skill.id === skills.find(item => item.name === 'impeccable')?.id)?.required, true);
+  assert.ok(!result.recommendations.some(skill => skill.name === 'impeccable'));
+});
+
+test('an untrusted exact-name package cannot satisfy a required skill', () => {
+  const root = temp();
+  createSkill(root, 'impeccable', 'impeccable', 'Polish landing page interfaces and visual hierarchy.');
+  createSkill(root, 'antislop', 'antislop', 'Polish landing page interfaces with typography, spacing, and color.');
+  const home = join(temp(), 'required-untrusted-home');
+  const skills = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills;
+  trustSkill(skills.find(skill => skill.name === 'antislop')!.id, home);
+
+  const result = resolveSkills('Use the required Impeccable skill to polish this landing page interface.', { home, requiredSkills: ['impeccable'] });
+  assert.equal(result.resolutionStatus, 'required-unavailable');
+  assert.equal(result.requirements[0]?.status, 'required-unavailable');
+  assert.ok(result.recommendations.some(skill => skill.name === 'antislop'));
+  assert.ok(!result.skills.some(skill => skill.name === 'impeccable'));
+});
+
+test('required name resolution preserves a selected and pinned semantic version', () => {
+  const root = temp();
+  const directory = createSkill(root, 'pinned-skill', 'pinned-skill', 'Version one instructions.');
+  const home = join(temp(), 'required-pin-home');
+  const identity = `local:${'c'.repeat(64)}`;
+  const provenance = (declaredVersion: string) => ({ sourceType: 'local' as const, canonicalSource: identity, declaredVersion, contentHash: '', acquiredAt: new Date().toISOString(), verification: 'content-hash' as const });
+  const first = importSkills(scanSkills(root, [{ path: root, harness: 'fixture', provenance: provenance('1.0.0') }]), home).skills[0]!;
+  trustSkill(first.id, home);
+  writeFileSync(join(directory, 'SKILL.md'), '---\nname: pinned-skill\ndescription: Version two instructions.\n---\n\nVersion two instructions.\n');
+  const second = importSkills(scanSkills(root, [{ path: root, harness: 'fixture', provenance: provenance('2.0.0') }]), home).skills.find(skill => skill.id !== first.id)!;
+  trustSkill(second.id, home);
+  const logicalId = logicalPackageId(identity, 'pinned-skill');
+  const apply = (operation: 'select' | 'pin', contentId: string) => {
+    const intent = { operation, logicalId, contentId };
+    const plan = planPackageLifecycle(intent, home);
+    applyPackageLifecycle(intent, plan.planId, home);
+  };
+  apply('select', first.id);
+  apply('pin', first.id);
+
+  const result = resolveSkills('Use the pinned-skill package instructions.', { home, requiredSkills: ['pinned-skill'] });
+  assert.equal(result.resolutionStatus, 'exact-verified');
+  assert.equal(result.requirements[0]?.contentId, first.id);
+  assert.equal(result.requirements[0]?.version, '1.0.0');
+});
+
+test('required unavailable cases count as misses in resolver evaluation', () => {
+  const root = temp();
+  createSkill(root, 'antislop', 'antislop', 'Polish landing page interfaces with typography, spacing, color, and copy.');
+  const home = join(temp(), 'required-evaluation-home');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(skill.id, home);
+  const result = evaluateResolver([{ task: 'Use the required Impeccable skill to polish this landing page interface.', expected: 'impeccable', requiredSkills: ['impeccable'] }], { home });
+  assert.equal(result.evaluated, 1);
+  assert.equal(result.requiredUnavailable, 1);
+  assert.equal(result.cases[0]?.result, 'required-unavailable');
+  assert.equal(result.cases[0]?.recallAtK, 0);
+});
+
+test('CLI resolve accepts an exact required selector and reports similar-only output separately', () => {
+  const root = temp();
+  createSkill(root, 'antislop', 'antislop', 'Polish landing page interfaces with typography, spacing, color, and copy.');
+  const home = join(temp(), 'required-cli-home');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(skill.id, home);
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'resolve', 'polish this landing page', '--require', 'impeccable', '--json'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home } });
+  assert.equal(result.status, 0, result.stderr);
+  const resolved = JSON.parse(result.stdout) as ReturnType<typeof resolveSkills>;
+  assert.equal(resolved.resolutionStatus, 'required-unavailable');
+  assert.equal(resolved.requirements[0]?.status, 'required-unavailable');
+  assert.ok(resolved.recommendations.some(item => item.id === skill.id));
 });
 
 test('resolver evaluation can shadow-test an untrusted draft without granting or loading runtime trust', () => {
@@ -1970,6 +2092,10 @@ test('package identities retain multiple versions, source distinctions, aliases,
   assert.notEqual(registry.skills.find(item => item.id !== first.id)?.runtimeTrust, 'trusted');
   assert.equal(registry.skills.find(item => item.id === first.id)?.runtimeTrust, 'trusted');
   assert.equal(versions.every(item => item.contentHash === item.provenance[0]?.contentHash), true);
+  const exactRange = resolveSkills('Use the versioned package instructions.', { home, requiredSkills: [{ logicalId: logicalPackageId('npm:@owner/versioned', 'versioned'), range: '1.x' }] });
+  assert.equal(exactRange.resolutionStatus, 'exact-verified');
+  assert.equal(exactRange.requirements[0]?.contentId, first.id);
+  assert.equal(exactRange.requirements[0]?.version, '1.2.3');
   const other = importSkills(scanSkills(root, [{ path: root, harness: 'fixture', provenance: provenance('npm:@other/versioned', '2.0.0-beta.1') }]), home);
   const allVersions = readRegistry(home).packageVersions.filter(item => item.name === 'versioned');
   assert.equal(allVersions.length, 5);

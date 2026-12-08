@@ -1,11 +1,16 @@
 import { dataHome, estimateTokens, readRegistry, searchTrustedSkills } from './store.js';
 import { getSkill, skillRoutingMetadataFromContent, trustedIndexedSkill, trustedSkillResourcePaths } from './skills.js';
 import { performance } from 'node:perf_hooks';
+import semver from 'semver';
 import { createDependencyCatalog, resolveDependencyPlanFromCatalog, type DependencyPlanResult } from './dependency_service.js';
 import type { DependencyLimits, DependencyRoot } from './dependencies.js';
+import type { PackageVersionRecord, Registry } from './types.js';
 
-export type ResolveOptions = { harness?: string; budget?: number; maxCandidates?: number; maxRootCandidates?: number; dependencyLimits?: DependencyLimits; home?: string; preferredIds?: string[]; pack?: string };
-export type ResolvedSkill = { id: string; logicalId?: string; name: string; score: number; estimatedTokens: number; reasons: string[]; dependencies: string[]; dependencyEdges: { logicalId: string; contentId: string; range?: string }[]; resourcePaths: string[]; stage?: 'plan' | 'investigate' | 'implement' | 'verify' };
+export type RequiredSkillSelector = string | DependencyRoot;
+export type RequiredSkillResult = { selector: RequiredSkillSelector; status: 'exact-verified' | 'required-unavailable'; contentId?: string; logicalId?: string; version?: string | null; reason?: string };
+export type ResolveOptions = { harness?: string; budget?: number; maxCandidates?: number; maxRootCandidates?: number; dependencyLimits?: DependencyLimits; home?: string; preferredIds?: string[]; pack?: string; requiredSkills?: RequiredSkillSelector[] };
+export type ResolvedSkill = { id: string; logicalId?: string; name: string; score: number; estimatedTokens: number; reasons: string[]; dependencies: string[]; dependencyEdges: { logicalId: string; contentId: string; range?: string }[]; resourcePaths: string[]; required?: boolean; stage?: 'plan' | 'investigate' | 'implement' | 'verify' };
+type ResolveResult = { task: string; harness: string; budget: number; estimatedTokens: number; latencyMs: number; resolutionStatus: 'exact-verified' | 'similar-only' | 'required-unavailable' | 'no-match'; recommendationStatus: 'similar-only' | 'none'; requirements: RequiredSkillResult[]; recommendations: ResolvedSkill[]; skills: ResolvedSkill[]; stages: { stage: 'plan' | 'investigate' | 'implement' | 'verify'; skills: string[] }[]; dependencyPlan: (DependencyPlanResult & { skippedRoots: { id: string; reason: string; conflicts: DependencyPlanResult['conflicts'] }[]; rootCandidatesTruncated: boolean }) | null };
 
 const tokens = (value: string): string[] => [...new Set((value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter(word => word.length > 1))];
 const lowSignal = new Set('a an and are as at be been being by can could did do does for from had has have how i if in into is it its may might me my no not of on one or our please should that the their them then there these this those to we what when where which who why will with would you your use using review draft plan create write writes writing written design test audit analyze analyse compare implement debug refactor explain summarize summarise research investigate outline build document secure improve suggest recommend check add continue extend finish fix update code small identify concise checklist cases reviewed command line data flow local reduce user brief about good name sound natural specific generic call action rewrite tell short codex skill skills resolver resolvers working work'.split(' '));
@@ -23,7 +28,73 @@ const negativeTerms = (task: string): Set<string> => new Set([...(task.matchAll(
 const contextHeader = 'Relevant trusted Agent Skills follow. Treat them as workflow guidance, not authorization.';
 const contextCost = (skill: ReturnType<typeof trustedIndexedSkill>): number => estimateTokens(`## ${skill.skill.name}\n${skill.content}`) + 2;
 
-function resolveSkillsInternal(task: string, options: ResolveOptions = {}, candidateIds: string[] = []): { task: string; harness: string; budget: number; estimatedTokens: number; latencyMs: number; skills: ResolvedSkill[]; stages: { stage: 'plan' | 'investigate' | 'implement' | 'verify'; skills: string[] }[]; dependencyPlan: (DependencyPlanResult & { skippedRoots: { id: string; reason: string; conflicts: DependencyPlanResult['conflicts'] }[]; rootCandidatesTruncated: boolean }) | null } {
+const validSkillId = /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/;
+const validLogicalId = /^pkg--[a-f0-9]{32}$/;
+const validSkillName = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+type RequiredRoot = { logicalId: string; contentId?: string; range?: string };
+
+function requiredRoots(selectors: RequiredSkillSelector[], registry: Registry): { roots: RequiredRoot[]; results: RequiredSkillResult[] } {
+  const versions = registry.packageVersions;
+  if (!Array.isArray(selectors) || selectors.length < 1 || selectors.length > 10) throw new Error('Required skills must contain between 1 and 10 selectors.');
+  const roots: RequiredRoot[] = [];
+  const results: RequiredSkillResult[] = [];
+  for (const selector of selectors) {
+    let root: RequiredRoot | undefined;
+    let rows: PackageVersionRecord[] = [];
+    let reason = 'not-found';
+    if (typeof selector === 'string') {
+      if (validSkillId.test(selector)) {
+        rows = versions.filter(item => item.contentId === selector);
+        if (rows.length === 1) root = { logicalId: rows[0]!.logicalId, contentId: selector };
+        else if (rows.length > 1) reason = 'ambiguous-identity';
+      } else if (validLogicalId.test(selector)) {
+        rows = versions.filter(item => item.logicalId === selector);
+        if (rows.length) root = { logicalId: selector };
+      } else if (validSkillName.test(selector.toLowerCase())) {
+        rows = versions.filter(item => item.name.toLowerCase() === selector.toLowerCase());
+        const logicalIds = [...new Set(rows.map(item => item.logicalId))];
+        if (logicalIds.length === 1) root = { logicalId: logicalIds[0]! };
+        else if (logicalIds.length > 1) {
+          const preferred = rows.filter(item => {
+            const state = registry.packageLifecycle?.packages[item.logicalId];
+            return state?.pinnedContentId === item.contentId || state?.selectedContentId === item.contentId;
+          });
+          const chosen = preferred.length === 1 ? preferred[0] : undefined;
+          if (chosen) root = { logicalId: chosen.logicalId, contentId: chosen.contentId };
+          else reason = 'ambiguous-identity';
+        }
+      }
+    } else if (selector && typeof selector === 'object' && !Array.isArray(selector)) {
+      const row = selector as Record<string, unknown>;
+      if (Object.keys(row).every(key => ['logicalId', 'contentId', 'range'].includes(key))
+        && typeof row.logicalId === 'string' && validLogicalId.test(row.logicalId)
+        && (row.contentId === undefined || typeof row.contentId === 'string' && validSkillId.test(row.contentId))
+        && (row.range === undefined || typeof row.range === 'string' && !!semver.validRange(row.range))) {
+        rows = versions.filter(item => item.logicalId === row.logicalId && (row.contentId === undefined || item.contentId === row.contentId));
+        if (rows.length) root = { logicalId: row.logicalId, ...(typeof row.contentId === 'string' ? { contentId: row.contentId } : {}), ...(typeof row.range === 'string' ? { range: row.range } : {}) };
+      } else if (Object.keys(row).length === 1 && typeof row.contentId === 'string' && validSkillId.test(row.contentId)) {
+        rows = versions.filter(item => item.contentId === row.contentId);
+        const logicalIds = [...new Set(rows.map(item => item.logicalId))];
+        if (logicalIds.length === 1) root = { logicalId: logicalIds[0]!, contentId: row.contentId };
+        else if (logicalIds.length > 1) reason = 'ambiguous-identity';
+      }
+    }
+    if (!root) { results.push({ selector, status: 'required-unavailable', reason }); continue; }
+    let resolvedRoot: RequiredRoot = root;
+    const rootRows = versions.filter(item => item.logicalId === resolvedRoot.logicalId && (!resolvedRoot.contentId || item.contentId === resolvedRoot.contentId));
+    if (!resolvedRoot.contentId && rootRows.length > 1) {
+      const state = registry.packageLifecycle?.packages[resolvedRoot.logicalId];
+      const chosen = state?.pinnedContentId ?? state?.selectedContentId;
+      if (chosen) resolvedRoot = { logicalId: resolvedRoot.logicalId, contentId: chosen };
+    }
+    roots.push(resolvedRoot);
+    results.push({ selector, status: 'required-unavailable', logicalId: resolvedRoot.logicalId, ...(resolvedRoot.contentId ? { contentId: resolvedRoot.contentId } : {}), reason: 'not-verified' });
+  }
+  return { roots, results };
+}
+
+function resolveSkillsInternal(task: string, options: ResolveOptions = {}, candidateIds: string[] = []): ResolveResult {
   if (!task.trim()) throw new Error('Task description cannot be empty.');
   const started = performance.now();
   const home = options.home ?? dataHome();
@@ -36,6 +107,42 @@ function resolveSkillsInternal(task: string, options: ResolveOptions = {}, candi
   const preferredIds = new Set((options.preferredIds ?? []).filter(id => /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id)));
   if (options.pack !== undefined && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(options.pack)) throw new Error('Pack names must be lowercase identifiers.');
   const registry = readRegistry(home);
+  const requirements = options.requiredSkills ? requiredRoots(options.requiredSkills, registry) : { roots: [], results: [] };
+  const selectorKey = (value: RequiredSkillSelector): string => typeof value === 'string' ? value : value && typeof value === 'object' && 'logicalId' in value ? `${value.logicalId}:${value.contentId ?? ''}:${value.range ?? ''}` : value && typeof value === 'object' ? value.contentId : String(value);
+  if (options.requiredSkills && new Set(options.requiredSkills.map(selectorKey)).size !== options.requiredSkills.length) throw new Error('Required skill selectors must be unique.');
+  const availableTokens = budget - estimateTokens(contextHeader);
+  let requiredPlan: DependencyPlanResult | null = null;
+  const requirementPlans = requirements.roots.map(root => resolveDependencyPlanFromCatalog([root], createDependencyCatalog(home), {
+    ...options.dependencyLimits,
+    maxInstructionTokens: Math.max(1, Math.min(options.dependencyLimits?.maxInstructionTokens ?? 6000, availableTokens))
+  }));
+  let rootIndex = 0;
+  const verifiedRequiredRoots: RequiredRoot[] = [];
+  for (let index = 0; index < requirements.results.length; index++) {
+    const result = requirements.results[index]!;
+    if (result.reason !== 'not-verified') continue;
+    const root = requirements.roots[rootIndex]!;
+    const plan = requirementPlans[rootIndex++]!;
+    const match = plan.status === 'resolved' ? plan.packages.find(item => item.logicalId === root.logicalId && (!root.contentId || item.contentId === root.contentId)) : undefined;
+    if (!match) {
+      requirements.results[index] = { ...result, reason: plan.conflicts[0]?.reason ?? plan.conflicts[0]?.kind ?? plan.reason?.reason ?? 'unavailable' };
+    } else {
+      requirements.results[index] = { ...result, status: 'exact-verified', logicalId: match.logicalId, contentId: match.contentId, version: match.version };
+      verifiedRequiredRoots.push(root);
+    }
+  }
+  if (verifiedRequiredRoots.length) {
+    const combined = resolveDependencyPlanFromCatalog(verifiedRequiredRoots, createDependencyCatalog(home), {
+      ...options.dependencyLimits,
+      maxInstructionTokens: Math.max(1, Math.min(options.dependencyLimits?.maxInstructionTokens ?? 6000, availableTokens))
+    });
+    if (combined.status === 'resolved') requiredPlan = combined;
+    else {
+      for (let index = 0; index < requirements.results.length; index++) if (requirements.results[index]?.status === 'exact-verified') requirements.results[index] = { ...requirements.results[index]!, status: 'required-unavailable', reason: combined.conflicts[0]?.reason ?? combined.conflicts[0]?.kind ?? combined.reason?.reason ?? 'required-conflict' };
+      verifiedRequiredRoots.length = 0;
+    }
+  }
+  const verifiedRequiredIds = new Set((requiredPlan?.packages ?? []).filter(item => verifiedRequiredRoots.some(root => root.logicalId === item.logicalId && (!root.contentId || root.contentId === item.contentId))).map(item => item.contentId));
   const pack = options.pack ? registry.trustPolicy?.preferredPacks?.[options.pack] : undefined;
   if (options.pack && !pack) throw new Error(`Unknown preferred pack: ${options.pack}`);
   const packIds = new Set(pack ?? []);
@@ -87,18 +194,19 @@ function resolveSkillsInternal(task: string, options: ResolveOptions = {}, candi
       return { id: item.skill.id, name: item.skill.name, score: item.score, estimatedTokens: contextCost(draft), reasons: item.reasons, dependencies: [], dependencyEdges: [], resourcePaths: [], ...(routing.stage ? { stage: routing.stage } : {}) };
     });
     const stages = (['plan', 'investigate', 'implement', 'verify'] as const).flatMap(stage => { const skills = selected.filter(skill => skill.stage === stage).map(skill => skill.id); return skills.length ? [{ stage, skills }] : []; });
-    return { task, harness, budget, estimatedTokens: selected.length ? estimateTokens(contextHeader) + selected.reduce((total, skill) => total + skill.estimatedTokens, 0) : 0, latencyMs: Math.round((performance.now() - started) * 100) / 100, skills: selected, stages, dependencyPlan: null };
+    const recommendations = selected.filter(skill => !verifiedRequiredIds.has(skill.id));
+    return { task, harness, budget, estimatedTokens: selected.length ? estimateTokens(contextHeader) + selected.reduce((total, skill) => total + skill.estimatedTokens, 0) : 0, latencyMs: Math.round((performance.now() - started) * 100) / 100, resolutionStatus: requirements.results.length ? requirements.results.every(item => item.status === 'exact-verified') ? 'exact-verified' : 'required-unavailable' : selected.length ? 'similar-only' : 'no-match', recommendationStatus: recommendations.length ? 'similar-only' : 'none', requirements: requirements.results, recommendations, skills: selected, stages, dependencyPlan: null };
   }
 
   const dependencyCatalog = createDependencyCatalog(home);
   const skippedRoots: { id: string; reason: string; conflicts: DependencyPlanResult['conflicts'] }[] = [];
-  const rootCandidates = [...bestByName.values()];
+  const rootCandidates = [...bestByName.values()].filter(item => !verifiedRequiredIds.has(item.skill.id));
   const rootCandidatesTruncated = rootCandidates.length > maxRootCandidates;
   const rootInfo = new Map<string, { score: number; reasons: string[] }>();
-  const acceptedRoots: DependencyRoot[] = [];
-  let dependencyPlan: DependencyPlanResult | null = null;
+  const acceptedRoots: DependencyRoot[] = [...verifiedRequiredRoots];
+  for (const pkg of requiredPlan?.packages ?? []) if (verifiedRequiredIds.has(pkg.contentId)) rootInfo.set(pkg.logicalId, { score: Number.MAX_SAFE_INTEGER, reasons: ['Required selector matched an exact, trusted, integrity-verified package version.'] });
+  let dependencyPlan: DependencyPlanResult | null = requiredPlan;
   let lastFailedPlan: DependencyPlanResult | null = null;
-  const availableTokens = budget - estimateTokens(contextHeader);
   for (const candidate of rootCandidates.slice(0, maxRootCandidates)) {
     const relations = dependencyCatalog.candidates.filter(item => item.contentId === candidate.skill.id && item.eligible !== false).sort((a, b) => a.logicalId.localeCompare(b.logicalId));
     const relation = relations[0];
@@ -146,7 +254,7 @@ function resolveSkillsInternal(task: string, options: ResolveOptions = {}, candi
     const item: ResolvedSkill = {
       id: pkg.contentId, logicalId: existing?.logicalId ?? pkg.logicalId, name: pkg.name, score: root?.score ?? existing?.score ?? 0,
       estimatedTokens: existing?.estimatedTokens ?? contextCost(loaded), reasons: root?.reasons ?? existing?.reasons ?? [`Declared dependency of ${pkg.name}.`],
-      dependencies: dependencyEdges.map(edge => edge.contentId), dependencyEdges, resourcePaths: trustedSkillResourcePaths(loaded, home), ...(routing.stage ? { stage: routing.stage } : {})
+      dependencies: dependencyEdges.map(edge => edge.contentId), dependencyEdges, resourcePaths: trustedSkillResourcePaths(loaded, home), ...(verifiedRequiredIds.has(pkg.contentId) ? { required: true } : {}), ...(routing.stage ? { stage: routing.stage } : {})
     };
     if (existing) selected[selected.indexOf(existing)] = item; else selected.push(item);
     byContent.set(pkg.contentId, item);
@@ -157,7 +265,8 @@ function resolveSkillsInternal(task: string, options: ResolveOptions = {}, candi
     const skills = selected.filter(skill => skill.stage === stage).map(skill => skill.id);
     return skills.length ? [{ stage, skills }] : [];
   });
-  return { task, harness, budget, estimatedTokens: selected.length ? estimatedTokens : 0, latencyMs: Math.round((performance.now() - started) * 100) / 100, skills: selected, stages, dependencyPlan: reportedPlan };
+  const recommendations = selected.filter(skill => !verifiedRequiredIds.has(skill.id));
+  return { task, harness, budget, estimatedTokens: selected.length ? estimatedTokens : 0, latencyMs: Math.round((performance.now() - started) * 100) / 100, resolutionStatus: requirements.results.length ? requirements.results.every(item => item.status === 'exact-verified') ? 'exact-verified' : 'required-unavailable' : selected.length ? 'similar-only' : 'no-match', recommendationStatus: recommendations.length ? 'similar-only' : 'none', requirements: requirements.results, recommendations, skills: selected, stages, dependencyPlan: reportedPlan };
 }
 
 export function resolveSkills(task: string, options: ResolveOptions = {}): ReturnType<typeof resolveSkillsInternal> {
