@@ -18,16 +18,36 @@ Skill-Manager integrates natively with both **Antigravity** (`agy` / `antigravit
 
 ## Runtime MCP Tools (Default `skill-manager mcp serve`)
 
-Runtime mode exposes bounded, read-only discovery, integrity-checked loading, receipts, capability inspection, and opt-in approved memory lookup:
+Runtime mode exposes bounded, read-only discovery, integrity-checked loading, receipts, capability inspection, online-pack listing, and opt-in approved memory lookup — so heavy libraries live in the Companion ("we are the overload") instead of bloating every harness's prompt:
 
-- `project_status`, `product_status`
+- `project_status`, `product_status`, `companion_status`
 - `skill_session_start`, `skill_session_status`, `skill_session_close`
 - `skill_resolve` (with exact `requiredSkills` support), `skill_search`, `skill_discover`, `dependency_resolve`
 - `skill_load_v1`, `skill_load`, `skill_read_resource`
+- `capability_resolve`, `capability_load` (on-demand integrity-verified rules, workflows, commands, hooks, MCP definitions, plugins, tools)
 - `memory_search` (approved, enabled, non-expired, opt-in scoped memories only)
-- `harness_status`, `harness_matrix`, `capability_status`, `bundle_status`
+- `harness_status`, `harness_matrix`, `capability_status`, `bundle_status`, `pack_list`
 
 Write/administrative MCP tools (`memory_propose`, `source_install`, `skill_create`, `skill_review`, `package_diff`, `project_register`, etc.) remain gated behind `skill-manager mcp serve --admin` or explicit local CLI commands.
+
+## Online Packs & Multi-Harness Global/Project Companion Sync
+
+```bash
+# Preview and download/install online packs (HTTPS archive, npm:<pkg>@<ver>, Git URL, or local pack)
+skill-manager pack preview https://example.com/team-pack-1.0.0.tar.gz --json
+skill-manager pack install https://example.com/team-pack-1.0.0.tar.gz --expected-digest <sha256> --json
+skill-manager pack list --json
+
+# Manage one shared Companion profile across all installed harnesses (global OR per-project)
+skill-manager companion profile set --scope global --harnesses antigravity,gemini,codex,claude,opencode,cursor --add <id> --json
+skill-manager companion profile set --scope project --project . --harnesses antigravity,claude,codex --add <id> --json
+
+# Preview & atomically sync native assets across ALL target harnesses (keeping the rest on-demand via MCP)
+skill-manager companion sync --scope project --project . --dry-run --json
+skill-manager companion sync --apply --plan-id <plan-id> --json
+skill-manager companion rollback <transaction-id> --json
+skill-manager companion status --project . --json
+```
 
 ## Token Cost Controls
 
