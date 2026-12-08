@@ -1110,7 +1110,15 @@ async function main(): Promise<void> {
       }
       if (action === 'ui-check' && first) {
         const checkName = flagValue('--check', 'ui-qa');
-        const report = await runUiQaCheck({ url: first, projectPath, checkName, home });
+        const maxDiffRaw = flagValue('--max-diff-pct', '');
+        const report = await runUiQaCheck({
+          url: first,
+          projectPath,
+          checkName,
+          updateBaselines: rest.includes('--update-baselines'),
+          ...(maxDiffRaw ? { maxDiffPct: Number(maxDiffRaw) } : {}),
+          home
+        });
         output(report);
         if (!report.passed) process.exitCode = 1;
         return;
@@ -1867,7 +1875,10 @@ async function main(): Promise<void> {
       return;
     }
     case 'sync': {
-      output(rest.includes('--push') ? syncPush() : rest.includes('--pull') ? syncPull() : syncDryRun());
+      const includeState = rest.includes('--include-state');
+      const passphrase = flagValue('--passphrase', '') || process.env.SKILL_MANAGER_SYNC_PASSPHRASE;
+      const syncOpts = { ...(includeState ? { includeState: true } : {}), ...(passphrase ? { passphrase } : {}) };
+      output(rest.includes('--push') ? syncPush(syncOpts) : rest.includes('--pull') ? syncPull(syncOpts) : syncDryRun());
       return;
     }
     case 'maintenance': {

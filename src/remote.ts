@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { dataHome, readRegistry, rebuildIndex, writeRegistry, skillPermissions } from './store.js';
 import { getSkill } from './skills.js';
 import { inspectCapability } from './capabilities.js';
+import { exportEncryptedStateBundle, importEncryptedStateBundle } from './state_sync.js';
 import type { CapabilityKind, CapabilityRecord, PackageVersionRecord, SkillRecord } from './types.js';
 import { legacyPackageVersions, mergePackageVersion, logicalPackageId, canonicalSource, validPackageProvenance, normalizeSemVer } from './packages.js';
 
@@ -196,10 +197,35 @@ export function syncDryRun(): { repository: { name: string; url: string; visibil
   return { repository: remote, branch: repositoryBranch(), approved: packages.length, pendingReview: registry.skills.length + registry.capabilities.length - packages.length, packages: packages.map(pkg => ({ id: pkg.id, ...(pkg.kind ? { kind: pkg.kind } : {}), name: pkg.name, files: pkg.files.length })), action: 'dry-run' };
 }
 
-export function syncPush(): { repository: string; branch: string; synced: number; files: number; pushed: boolean } {
+export type SyncOptions = {
+  includeState?: boolean;
+  passphrase?: string;
+};
+
+export function stageEncryptedStateForSync(repoRoot: string, passphrase: string, home = dataHome()): { relativePath: string; bundleSha256: string } {
+  const dest = join(repoRoot, 'library', 'companion-state.enc.json');
+  safePath(repoRoot, dest);
+  mkdirSync(dirname(dest), { recursive: true });
+  const exported = exportEncryptedStateBundle({ outputPath: dest, passphrase, home });
+  return { relativePath: 'library/companion-state.enc.json', bundleSha256: exported.plaintextSha256 };
+}
+
+export function restoreEncryptedStateFromSync(repoRoot: string, passphrase: string, home = dataHome()): { restored: boolean; counts?: Record<string, number> } {
+  const src = join(repoRoot, 'library', 'companion-state.enc.json');
+  if (!existsSync(src)) return { restored: false };
+  safePath(repoRoot, src);
+  const imported = importEncryptedStateBundle({ inputPath: src, passphrase, apply: true, home });
+  return { restored: true, counts: imported.imported };
+}
+
+export function syncPush(options: SyncOptions = {}): { repository: string; branch: string; synced: number; files: number; pushed: boolean; stateSynced?: boolean } {
   const remote = verifyRepository();
   const packages = approvedPackages();
-  if (!packages.length) return { repository: remote.name, branch: repositoryBranch(), synced: 0, files: 0, pushed: false };
+  const passphrase = options.passphrase ?? process.env.SKILL_MANAGER_SYNC_PASSPHRASE;
+  if (options.includeState && (!passphrase || passphrase.length < 8)) {
+    throw new Error('Encrypted state sync requires --passphrase (or SKILL_MANAGER_SYNC_PASSPHRASE) of at least 8 characters.');
+  }
+  if (!packages.length && !options.includeState) return { repository: remote.name, branch: repositoryBranch(), synced: 0, files: 0, pushed: false };
   const root = repositoryRoot(remote);
   verifyPushDestinations(root, remote);
   checkoutLibraryBranch(root, remote);
@@ -250,6 +276,12 @@ export function syncPush(): { repository: string; branch: string; synced: number
   }
   writeFileSync(manifestPath, manifestContent);
   allowed.push('library/manifest.json');
+  let stateSynced = false;
+  if (options.includeState && passphrase) {
+    const stagedState = stageEncryptedStateForSync(root, passphrase, dataHome());
+    allowed.push(stagedState.relativePath);
+    stateSynced = true;
+  }
   const status = porcelainPaths(execFileSync('git', ['-C', root, 'status', '--porcelain=v1', '-z', '--untracked-files=all'], { encoding: 'utf8' }));
   const allowedSet = new Set(allowed);
   if (status.some(path => !allowedSet.has(path))) throw new Error('Sync stopped because unrelated or unapproved working-tree changes exist.');
@@ -263,7 +295,7 @@ export function syncPush(): { repository: string; branch: string; synced: number
     verifyPushDestinations(root, remote);
     execFileSync('git', ['-C', root, 'push', 'origin', `HEAD:refs/heads/${repositoryBranch()}`], { stdio: 'inherit' });
   }
-  return { repository: remote.name, branch: execFileSync('git', ['-C', root, 'branch', '--show-current'], { encoding: 'utf8' }).trim(), synced: packages.length, files: staged.length, pushed: pending > 0 };
+  return { repository: remote.name, branch: execFileSync('git', ['-C', root, 'branch', '--show-current'], { encoding: 'utf8' }).trim(), synced: packages.length, files: staged.length, pushed: pending > 0, ...(options.includeState ? { stateSynced } : {}) };
 }
 
 export function restorePortablePackage(portable: PortablePackage, root: string, home = dataHome()): boolean {
@@ -334,7 +366,7 @@ export function restorePortablePackages(packages: PortablePackage[], root: strin
   return { restored, skipped };
 }
 
-export function syncPull(): { repository: string; restored: number; skipped: number } {
+export function syncPull(options: SyncOptions = {}): { repository: string; restored: number; skipped: number; stateRestored?: boolean } {
   const remote = verifyRepository();
   const root = repositoryRoot(remote);
   checkoutLibraryBranch(root, remote);
@@ -344,5 +376,14 @@ export function syncPull(): { repository: string; restored: number; skipped: num
   if (!existsSync(manifestPath)) throw new Error('Private repository has no portable skill manifest.');
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { version: number; repository: string; packages: PortablePackage[] };
   if (manifest.version !== 1 || manifest.repository.toLowerCase() !== remote.name.toLowerCase() || !Array.isArray(manifest.packages)) throw new Error('Invalid portable library manifest.');
-  return { repository: remote.name, ...restorePortablePackages(manifest.packages, root, dataHome()) };
+  const restored = restorePortablePackages(manifest.packages, root, dataHome());
+  let stateRestored: boolean | undefined;
+  if (options.includeState) {
+    const passphrase = options.passphrase ?? process.env.SKILL_MANAGER_SYNC_PASSPHRASE;
+    if (!passphrase || passphrase.length < 8) {
+      throw new Error('Encrypted state pull requires --passphrase (or SKILL_MANAGER_SYNC_PASSPHRASE) of at least 8 characters.');
+    }
+    stateRestored = restoreEncryptedStateFromSync(root, passphrase, dataHome()).restored;
+  }
+  return { repository: remote.name, ...restored, ...(stateRestored !== undefined ? { stateRestored } : {}) };
 }
