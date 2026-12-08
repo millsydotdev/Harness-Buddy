@@ -98,9 +98,13 @@ function compactSkillResolution(value: SkillResolution): string {
 }
 
 
-if (!isMainThread && workerData?.skillManagerMcpTool) {
-  const data = workerData as { params: Record<string, unknown>; home: string; runId: string; harness: string; mode: 'runtime' | 'admin' };
-  void callTool(data.params, data.home, data.runId, data.harness, data.mode).then(value => parentPort?.postMessage(value), error => parentPort?.postMessage({ content: [{ type: 'text', text: error instanceof Error ? error.message : 'Tool call failed.' }], isError: true }));
+if (!isMainThread && workerData?.skillManagerMcpPoolWorker) {
+  parentPort?.on('message', (data: { jobId: number; params: Record<string, unknown>; home: string; runId: string; harness: string; mode: 'runtime' | 'admin' }) => {
+    void callTool(data.params, data.home, data.runId, data.harness, data.mode).then(
+      value => parentPort?.postMessage({ jobId: data.jobId, value }),
+      error => parentPort?.postMessage({ jobId: data.jobId, value: { content: [{ type: 'text', text: error instanceof Error ? error.message : 'Tool call failed.' }], isError: true } })
+    );
+  });
 }
 
 export async function dispatchMcpRequest(
@@ -163,6 +167,26 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
   const configuredCaseId = process.env.SKILL_MANAGER_TRACE_CASE_ID;
   const traceCaseId = configuredCaseId && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(configuredCaseId) ? configuredCaseId : undefined;
   const active = new Map<string, Worker>();
+  const idleWorkers: Worker[] = [];
+  const maxIdleWorkers = 4;
+  let nextWorkerJobId = 1;
+  const spawnPoolWorker = (): Worker => {
+    const w = new Worker(new URL(import.meta.url), { workerData: { skillManagerMcpPoolWorker: true } });
+    w.unref();
+    return w;
+  };
+  const acquireWorker = (): Worker => idleWorkers.pop() ?? spawnPoolWorker();
+  const releaseWorker = (w: Worker): void => {
+    if (idleWorkers.length < maxIdleWorkers) {
+      w.removeAllListeners('message');
+      w.removeAllListeners('error');
+      w.removeAllListeners('exit');
+      w.unref();
+      idleWorkers.push(w);
+    } else {
+      void w.terminate();
+    }
+  };
   const cancelled = new Set<string>();
   const tasks = new Set<Promise<void>>();
   const skillSessions = new SkillSessions(Date.now, home);
@@ -202,6 +226,10 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
     });
   });
   await Promise.allSettled(tasks);
+  while (idleWorkers.length) {
+    const w = idleWorkers.pop();
+    if (w) await w.terminate().catch(() => undefined);
+  }
   await closeLspPool();
   await closeMcpProxyPool();
 
@@ -274,6 +302,7 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
           }
         }
         initialized = true;
+        if (idleWorkers.length === 0) idleWorkers.push(spawnPoolWorker());
         respond({ protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'skill-manager', version: PRODUCT_VERSION }, instructions: mode === 'admin' ? instructions : runtimeInstructions });
       } else if (request.method === 'ping') respond({});
       else if (!initialized && !modern) process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: request.id, error: { code: -32002, message: 'Server not initialized.' } })}\n`);
@@ -344,12 +373,28 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
             return;
           }
         }
-        const worker = new Worker(new URL(import.meta.url), { workerData: { skillManagerMcpTool: true, params: request.params ?? {}, home, runId: traceRunId, harness, mode } });
+        const worker = acquireWorker();
+        worker.ref();
+        const jobId = nextWorkerJobId++;
         active.set(requestKey, worker);
+        let workerHealthy = true;
         const toolResult = await new Promise<{ content: { type: 'text'; text: string }[]; isError?: boolean; delivery?: ReceiptDelivery }>((resolveResult, reject) => {
-          worker.once('message', resolveResult);
-          worker.once('error', reject);
-          worker.once('exit', code => reject(new Error(`MCP tool worker exited before returning a result (code ${code}).`)));
+          const onMessage = (msg: { jobId?: number; value?: { content: { type: 'text'; text: string }[]; isError?: boolean; delivery?: ReceiptDelivery } }): void => {
+            if (msg?.jobId !== jobId || !msg.value) return;
+            cleanup();
+            resolveResult(msg.value);
+          };
+          const onError = (err: Error): void => { workerHealthy = false; cleanup(); reject(err); };
+          const onExit = (code: number): void => { workerHealthy = false; cleanup(); reject(new Error(`MCP tool worker exited before returning a result (code ${code}).`)); };
+          const cleanup = (): void => {
+            worker.off('message', onMessage);
+            worker.off('error', onError);
+            worker.off('exit', onExit);
+          };
+          worker.on('message', onMessage);
+          worker.once('error', onError);
+          worker.once('exit', onExit);
+          worker.postMessage({ jobId, params: request.params ?? {}, home, runId: traceRunId, harness, mode });
         }).catch(error => {
           if (active.get(requestKey) === worker) active.delete(requestKey);
           if (cancelled.delete(requestKey)) return undefined;
@@ -357,7 +402,12 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
         });
         if (!toolResult) return;
         if (active.get(requestKey) === worker) active.delete(requestKey);
-        if (cancelled.delete(requestKey)) return;
+        if (cancelled.delete(requestKey)) {
+          void worker.terminate();
+          return;
+        }
+        if (workerHealthy) releaseWorker(worker);
+        else void worker.terminate();
         const output = toolResult.content.map(item => item.text).join('\n');
         const outputTokens = estimateTokens(output);
         if (outputTokens > toolBudget) {

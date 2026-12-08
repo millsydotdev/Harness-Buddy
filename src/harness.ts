@@ -35,16 +35,26 @@ const runtimeCommand = (...args: string[]): { command: string; args: string[]; e
   return { command: launch.node, args: [launch.entryPoint, ...args], env: launch.env };
 };
 const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
-const promptHookCommand = (harness = 'codex', cliOverride?: string): string => {
-  if (cliOverride) return `${cliOverride} hook prompt --harness ${harness}`;
-  const launch = runtimeCommand('hook', 'prompt', '--harness', harness);
-  return `SKILL_MANAGER_HOME=${shellQuote(launch.env.SKILL_MANAGER_HOME)} ${shellQuote(launch.command)} ${launch.args.map(shellQuote).join(' ')}`;
+const winQuote = (value: string): string => `"${value.replaceAll('"', '\\"')}"`;
+const quoteExecutable = (value: string, platform: NodeJS.Platform = process.platform): string => {
+  if (!/\s/.test(value)) return value;
+  return platform === 'win32' ? winQuote(value) : shellQuote(value);
 };
-const sessionStartHookCommand = (harness = 'antigravity', cliOverride?: string): string => `${cliOverride ?? executable('skill-manager') ?? 'skill-manager'} hook session-start --harness ${harness}`;
-const preToolHookCommand = (harness = 'antigravity', cliOverride?: string): string => `${cliOverride ?? executable('skill-manager') ?? 'skill-manager'} hook pre-tool --harness ${harness}`;
-const postToolHookCommand = (harness = 'antigravity', cliOverride?: string): string => `${cliOverride ?? executable('skill-manager') ?? 'skill-manager'} hook post-tool --harness ${harness}`;
-const stopHookCommand = (harness = 'antigravity', cliOverride?: string): string => `${cliOverride ?? executable('skill-manager') ?? 'skill-manager'} hook stop --harness ${harness}`;
-const isPromptHook = (command: unknown): boolean => typeof command === 'string' && (/(?:^|\/)skill-manager hook prompt(?: --harness (?:codex|claude|gemini|antigravity))?$/.test(command) || /(?:^|\s)'[^']*cli\.js' 'hook' 'prompt' '--harness' '(?:codex|claude|gemini|antigravity)'$/.test(command));
+export function formatPromptHookCommand(harness = 'codex', options: { cliOverride?: string; platform?: NodeJS.Platform } = {}): string {
+  const platform = options.platform ?? process.platform;
+  if (options.cliOverride) return `${quoteExecutable(options.cliOverride, platform)} hook prompt --harness ${harness}`;
+  const launch = runtimeCommand('hook', 'prompt', '--harness', harness);
+  if (platform === 'win32') {
+    return `set "SKILL_MANAGER_HOME=${launch.env.SKILL_MANAGER_HOME.replaceAll('"', '')}" && ${winQuote(launch.command)} ${launch.args.map(winQuote).join(' ')}`;
+  }
+  return `SKILL_MANAGER_HOME=${shellQuote(launch.env.SKILL_MANAGER_HOME)} ${shellQuote(launch.command)} ${launch.args.map(shellQuote).join(' ')}`;
+}
+const promptHookCommand = (harness = 'codex', cliOverride?: string): string => formatPromptHookCommand(harness, ...(cliOverride ? [{ cliOverride }] : []));
+const sessionStartHookCommand = (harness = 'antigravity', cliOverride?: string): string => `${quoteExecutable(cliOverride ?? executable('skill-manager') ?? 'skill-manager')} hook session-start --harness ${harness}`;
+const preToolHookCommand = (harness = 'antigravity', cliOverride?: string): string => `${quoteExecutable(cliOverride ?? executable('skill-manager') ?? 'skill-manager')} hook pre-tool --harness ${harness}`;
+const postToolHookCommand = (harness = 'antigravity', cliOverride?: string): string => `${quoteExecutable(cliOverride ?? executable('skill-manager') ?? 'skill-manager')} hook post-tool --harness ${harness}`;
+const stopHookCommand = (harness = 'antigravity', cliOverride?: string): string => `${quoteExecutable(cliOverride ?? executable('skill-manager') ?? 'skill-manager')} hook stop --harness ${harness}`;
+const isPromptHook = (command: unknown): boolean => typeof command === 'string' && (/(?:^|[\\/])skill-manager(?:\.cmd|\.exe)?["']?\s+hook prompt(?: --harness (?:codex|claude|gemini|antigravity))?$/.test(command) || /(?:^|\s)['"][^'"]*cli\.js['"] ['"]?hook['"]? ['"]?prompt['"]? ['"]?--harness['"]? ['"]?(?:codex|claude|gemini|antigravity)['"]?$/.test(command));
 const harnesses = ['codex', 'claude', 'gemini', 'antigravity', 'melvu', 'openai-agents-sdk', 'custom'];
 export function findExecutable(name: string, env: NodeJS.ProcessEnv = process.env, platform = process.platform): string | undefined {
   const configured = name === 'codex' ? env.CODEX_CLI_PATH : undefined;
@@ -177,7 +187,7 @@ function atomicWriteFile(filePath: string, content: string, mode = 0o600): void 
   const tempPath = join(dir, `.skill-manager-${randomUUID()}.tmp`);
   try {
     writeFileSync(tempPath, content, { flag: 'wx', mode });
-    chmodSync(tempPath, mode);
+    try { chmodSync(tempPath, mode); } catch { /* Windows/FS chmod no-op */ }
     renameSync(tempPath, filePath);
   } catch (error) {
     try { unlinkSync(tempPath); } catch { /* ignore cleanup failure */ }
@@ -267,7 +277,8 @@ export function connectPromptHooksAll(home = process.env.HOME ?? homedir(), dryR
           const remaining = ((group as { hooks: Record<string, unknown>[] }).hooks).filter(hook => !isPromptHook(hook?.command));
           return remaining.length ? [{ ...(group as Record<string, unknown>), hooks: remaining }] : [];
         });
-        const nextEvents = { ...events, [event]: [...remainingGroups, { hooks: [{ type: 'command', command, timeout: 10_000 }] }] };
+        const timeout = harness === 'gemini' ? 10_000 : 10;
+        const nextEvents = { ...events, [event]: [...remainingGroups, { hooks: [{ type: 'command', command, timeout }] }] };
         atomicWriteFile(path, `${JSON.stringify({ ...value, hooks: nextEvents }, null, 2)}\n`, mode);
       }
       return { harness, path, action: dryRun ? 'would-add' as const : 'added' as const };
@@ -410,11 +421,17 @@ export function connectGuardHooksAll(home = process.env.HOME ?? homedir(), dryRu
       for (const item of spec.events) {
         const existing = nextEvents[item.event] === undefined ? [] : nextEvents[item.event];
         if (!Array.isArray(existing)) throw new Error(`${item.event} hooks must be an array.`);
-        const desired = { ...(item.matcher ? { matcher: item.matcher } : {}), hooks: [{ type: 'command', command: item.command, timeout: item.timeout }] };
+        // Cursor uses flat { command, timeout } hook entries rather than Claude's nested { hooks: [...] } wrapper.
+        const desired = harness === 'cursor'
+          ? { command: item.command, timeout: item.timeout }
+          : { ...(item.matcher ? { matcher: item.matcher } : {}), hooks: [{ type: 'command', command: item.command, timeout: item.timeout }] };
         const kept = existing.flatMap(group => {
-          if (!group || typeof group !== 'object' || !Array.isArray((group as { hooks?: unknown }).hooks)) return [group];
-          const remaining = ((group as { hooks: Record<string, unknown>[] }).hooks).filter(hook => !(typeof hook?.command === 'string' && isGuardHookCommand(hook.command)));
-          if (remaining.length !== (group as { hooks: unknown[] }).hooks.length) hadPrevious = true;
+          if (!group || typeof group !== 'object') return [group];
+          const rec = group as { command?: unknown; hooks?: unknown };
+          if (typeof rec.command === 'string' && isGuardHookCommand(rec.command)) { hadPrevious = true; return []; }
+          if (!Array.isArray(rec.hooks)) return [group];
+          const remaining = (rec.hooks as Record<string, unknown>[]).filter(hook => !(typeof hook?.command === 'string' && isGuardHookCommand(hook.command)));
+          if (remaining.length !== rec.hooks.length) hadPrevious = true;
           return remaining.length ? [{ ...(group as Record<string, unknown>), hooks: remaining }] : [];
         });
         const next = [...kept, desired];
@@ -508,8 +525,11 @@ export function disconnectGuardHooksAll(home = process.env.HOME ?? homedir()): {
     for (const [event, groups] of Object.entries(hooks as Record<string, unknown>)) {
       if (!Array.isArray(groups)) { nextEvents[event] = groups; continue; }
       const kept = groups.flatMap(group => {
-        if (!group || typeof group !== 'object' || !Array.isArray((group as { hooks?: unknown }).hooks)) return [group];
-        const remaining = ((group as { hooks: Record<string, unknown>[] }).hooks).filter(hook => {
+        if (!group || typeof group !== 'object') return [group];
+        const rec = group as { command?: unknown; hooks?: unknown };
+        if (typeof rec.command === 'string' && isGuardHookCommand(rec.command)) { removed++; return []; }
+        if (!Array.isArray(rec.hooks)) return [group];
+        const remaining = (rec.hooks as Record<string, unknown>[]).filter(hook => {
           const guard = typeof hook?.command === 'string' && isGuardHookCommand(hook.command);
           if (guard) removed++;
           return !guard;

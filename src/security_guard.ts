@@ -495,22 +495,28 @@ export function evaluatePreToolUse(
     toolCall?: { name?: unknown; args?: unknown };
     tool_name?: unknown;
     tool_input?: unknown;
+    command?: unknown;
     cwd?: unknown;
     workspacePaths?: unknown;
   },
   home = dataHome()
 ): PreToolEvaluation {
+  const topLevelCommand = typeof payload.command === 'string' && payload.command.trim() ? payload.command : '';
   const rawName = typeof payload.toolCall?.name === 'string'
     ? payload.toolCall.name
     : typeof payload.tool_name === 'string'
       ? payload.tool_name
-      : '';
+      : topLevelCommand
+        ? 'run_command'
+        : '';
   const normalizedName = rawName.toLowerCase().replace(/[^a-z_]/g, '');
   const args = (payload.toolCall?.args && typeof payload.toolCall.args === 'object'
     ? payload.toolCall.args
     : payload.tool_input && typeof payload.tool_input === 'object'
       ? payload.tool_input
-      : {}) as Record<string, unknown>;
+      : topLevelCommand
+        ? { command: topLevelCommand }
+        : {}) as Record<string, unknown>;
   const cwd = typeof payload.cwd === 'string' && payload.cwd.trim() ? payload.cwd : process.cwd();
   const policy = getProjectSecurityPolicy(cwd, home);
   const projectBlueprint = loadProjectBlueprintPolicy(cwd);
@@ -605,12 +611,16 @@ export function evaluatePreToolUse(
         }
       }
       if (policy.blockOutsideWorkspace) {
+        const normPath = (p: string): string => {
+          const r = resolve(p).replaceAll('\\', '/');
+          return /^[A-Za-z]:\//.test(r) ? r.toLowerCase() : r;
+        };
         const roots = [
-          resolve(cwd),
-          ...(Array.isArray(payload.workspacePaths) ? payload.workspacePaths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0).map(p => resolve(p)) : [])
+          normPath(cwd),
+          ...(Array.isArray(payload.workspacePaths) ? payload.workspacePaths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0).map(normPath) : [])
         ];
-        const resolvedTarget = resolve(cwd, targetPath);
-        const insideAny = roots.some(root => resolvedTarget === root || resolvedTarget.startsWith(`${root}${sep}`));
+        const resolvedTarget = normPath(resolve(cwd, targetPath));
+        const insideAny = roots.some(root => resolvedTarget === root || resolvedTarget.startsWith(`${root}/`));
         if (!insideAny) {
           return finalize('deny', 'write-outside-workspace', `Strict workspace confinement blocked writing outside project workspace (${basename(targetPath)}).`, basename(targetPath));
         }
@@ -628,6 +638,7 @@ export function formatPreToolHookOutput(
     toolCall?: { name?: unknown; args?: unknown };
     tool_name?: unknown;
     tool_input?: unknown;
+    command?: unknown;
     cwd?: unknown;
     workspacePaths?: unknown;
   },
@@ -635,9 +646,18 @@ export function formatPreToolHookOutput(
 ): Record<string, unknown> {
   const result = evaluatePreToolUse(harness, payload, home);
   if (result.decision === 'allow') {
-    return harness === 'antigravity' ? { decision: 'allow' } : {};
+    if (harness === 'antigravity') return { decision: 'allow' };
+    if (harness === 'cursor') return { permission: 'allow' };
+    return {};
   }
   const reason = `Companion security guardrail (${result.profile}${result.ruleId ? `/${result.ruleId}` : ''}): ${result.reason ?? 'Tool invocation blocked.'}`;
+  if (harness === 'cursor') {
+    return {
+      permission: result.decision,
+      userMessage: reason,
+      agentMessage: reason
+    };
+  }
   if (harness === 'gemini') {
     // Gemini BeforeTool hooks only support allow|deny, so a confirmation request is a conservative deny.
     return { decision: 'deny', reason: result.decision === 'ask' ? `${reason} Confirmation is not available in this harness; ask the user or relax the project policy (guard policy set --profile fast).` : reason };

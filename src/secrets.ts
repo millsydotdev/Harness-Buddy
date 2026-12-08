@@ -109,7 +109,7 @@ export function resolveSecretReference(
         "$sig = '[DllImport(\"advapi32.dll\", SetLastError=true, CharSet=CharSet.Unicode)] public static extern bool CredRead(string target, int type, int reservedFlag, out IntPtr credentialPtr); [DllImport(\"advapi32.dll\")] public static extern void CredFree(IntPtr cred); [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public struct CREDENTIAL { public int Flags; public int Type; public string TargetName; public string Comment; public long LastWritten; public int CredentialBlobSize; public IntPtr CredentialBlob; public int Persist; public int AttributeCount; public IntPtr Attributes; public string TargetAlias; public string UserName; }';",
         "$t = Add-Type -MemberDefinition $sig -Name WinCred -Namespace SkillManager -PassThru;",
         `$ptr = [IntPtr]::Zero; if (-not $t::CredRead('${target}', 1, 0, [ref]$ptr)) { throw 'Credential not found'; }`,
-        "try { $c = [Runtime.InteropServices.Marshal]::PtrToStructure($ptr, [Type]($t.GetNestedType('CREDENTIAL'))); [Runtime.InteropServices.Marshal]::PtrToStringUni($c.CredentialBlob, $c.CredentialBlobSize / 2) } finally { $t::CredFree($ptr) }"
+        "try { $c = [Runtime.InteropServices.Marshal]::PtrToStructure($ptr, [Type]($t.GetNestedType('CREDENTIAL'))); if ($c.CredentialBlob -eq [IntPtr]::Zero -or $c.CredentialBlobSize -le 0) { '' } else { [Runtime.InteropServices.Marshal]::PtrToStringUni($c.CredentialBlob, [int]($c.CredentialBlobSize / 2)) } } finally { $t::CredFree($ptr) }"
       ].join(' ');
       return run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psScript], timeoutMs);
     }

@@ -16,6 +16,7 @@
     "benchmark": "node scripts/benchmark-catalogue.mjs",
     "benchmark:discovery": "npm run build && node scripts/benchmark-discovery.mjs",
     "benchmark:ab": "npm run build && node scripts/benchmark-companion-ab.mjs",
+    "benchmark:live-ab": "npm run build && node scripts/benchmark-real-llm-ab.mjs",
     "ci:local": "npm run build && node dist/cli.js companion ci-gate --json && npm test && npm run test:package && node dist/cli.js harness verify-live --json",
     "prepack": "npm run build"
   },

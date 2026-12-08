@@ -55,6 +55,7 @@ async function runFastHook(sub: 'pre-tool' | 'post-tool' | 'stop'): Promise<void
   } catch (error) {
     if (process.env.SKILL_MANAGER_HOOK_DEBUG) console.error(error);
     else if (sub === 'pre-tool' && harness === 'antigravity') console.log(JSON.stringify({ decision: 'allow' }));
+    else if (sub === 'pre-tool' && harness === 'cursor') console.log(JSON.stringify({ permission: 'allow' }));
     else if (sub === 'stop' && harness === 'antigravity') console.log(JSON.stringify({ decision: 'allow' }));
   }
 }
