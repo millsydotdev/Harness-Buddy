@@ -344,6 +344,23 @@ function discoverPackComponents(root: string, allowDeclarativeAgents = false): I
     }
   }
 
+  // 6b. lsp.json / lsp_config.json / .lsp.json or lsps/<name>/lsp.json
+  for (const fileName of ['lsp.json', 'lsp_config.json', '.lsp.json']) {
+    const path = join(root, fileName);
+    if (existsSync(path) && lstatSync(path).isFile()) {
+      add('lsp', sanitizeName(basename(root)), `LSP server definitions from ${fileName}.`, path);
+      break;
+    }
+  }
+  const lspsDir = join(root, 'lsps');
+  if (existsSync(lspsDir) && lstatSync(lspsDir).isDirectory()) {
+    for (const entry of readdirSync(lspsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      const lspPath = join(lspsDir, entry.name, 'lsp.json');
+      if (existsSync(lspPath) && lstatSync(lspPath).isFile()) add('lsp', entry.name, `LSP capability ${entry.name}.`, join(lspsDir, entry.name));
+    }
+  }
+
   // 7. hooks.json or hooks/<name>/hooks.json
   const rootHooks = join(root, 'hooks.json');
   if (existsSync(rootHooks) && lstatSync(rootHooks).isFile() && !existsSync(join(root, 'plugin.json'))) {

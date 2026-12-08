@@ -6,9 +6,10 @@ import { dataHome, isExecutableResource, readRegistry, skillPermissions, writeRe
 import { classifySkillFile, getSkill } from './skills.js';
 import { runtimeEligibility } from './lifecycle-state.js';
 import { assertNoRawSecrets, impliedPermissionsForKind, mergeAntigravityHooks, mergeCodexTomlMcp, mergeGooseYamlMcp, redactSecretsInText, renderMarkdownAgentToCodexToml, toggleCodexTomlPlugin, verifyNativeConfigHealth, type NativeConfigHealthReport } from './native_config.js';
+import { mergeNativeLspConfig } from './lsp.js';
 import type { CapabilityKind, CapabilityRecord, Registry, SkillFile } from './types.js';
 
-const kinds: CapabilityKind[] = ['skill', 'rule', 'workflow', 'tool', 'mcp', 'prompt-command', 'shell-command', 'agent', 'subagent', 'plugin', 'hook'];
+const kinds: CapabilityKind[] = ['skill', 'rule', 'workflow', 'tool', 'mcp', 'lsp', 'prompt-command', 'shell-command', 'agent', 'subagent', 'plugin', 'hook'];
 const skippedDirs = new Set(['.git', 'node_modules', '.cache', '__pycache__']);
 const sensitivePath = /(^|\/)(\.env(?:\..*)?|credentials?(?:\..*)?|secrets?(?:\..*)?|id_(?:rsa|ed25519)|[^/]*(?:private[-_]?key|token|secret)[^/]*)$/i;
 const sensitiveContent = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{24,}|AKIA[0-9A-Z]{16})\b|["'](?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|client[_-]?secret|secret|token|authorization|x-api-key)["']\s*:\s*["'](?!\$\{)[^"']{8,}["']/i;
@@ -127,26 +128,26 @@ export function approveCapabilitySync(id: string, home = dataHome()): Capability
 export type NativeHarness = 'codex' | 'claude' | 'gemini' | 'opencode' | 'antigravity' | 'melvu' | 'pi' | 'cursor' | 'goose';
 export type WiringScope = 'global' | 'project';
 const nativeRoots: Record<NativeHarness, Partial<Record<CapabilityKind, string>>> = {
-  codex: { agent: '.codex/agents', subagent: '.codex/agents', 'prompt-command': '.codex/prompts', rule: '.codex/rules', workflow: '.codex/prompts', skill: '.agents/skills', plugin: '.codex/plugins', hook: '.', mcp: '.' },
-  claude: { agent: '.claude/agents', subagent: '.claude/agents', 'prompt-command': '.claude/commands', rule: '.claude/rules', workflow: '.claude/commands', skill: '.claude/skills', plugin: '.claude/skills', hook: '.', mcp: '.' },
-  gemini: { agent: '.gemini/agents', subagent: '.gemini/agents', 'prompt-command': '.gemini/commands', rule: '.gemini/rules', workflow: '.gemini/commands', skill: '.agents/skills', plugin: '.gemini/extensions', hook: '.', mcp: '.' },
-  opencode: { agent: '.config/opencode/agents', subagent: '.config/opencode/agents', 'prompt-command': '.config/opencode/commands', 'shell-command': '.config/opencode/commands', rule: '.config/opencode/rules', workflow: '.config/opencode/commands', tool: '.config/opencode/tools', skill: '.config/opencode/skills', plugin: '.config/opencode/plugins', hook: '.', mcp: '.' },
-  antigravity: { agent: '.gemini/config/agents', subagent: '.gemini/config/agents', skill: '.gemini/config/skills', rule: '.gemini/config/rules', workflow: '.gemini/config/workflows', 'prompt-command': '.gemini/config/workflows', plugin: '.gemini/config/plugins', hook: '.', mcp: '.' },
-  melvu: { agent: '.melvu/agents', subagent: '.melvu/agents', skill: '.melvu/skills', rule: '.melvu/rules', workflow: '.melvu/commands', 'prompt-command': '.melvu/commands', plugin: '.melvu/plugins', hook: '.', mcp: '.' },
-  pi: { agent: '.pi/agent/agents', subagent: '.pi/agent/agents', skill: '.pi/agent/skills', rule: '.pi/agent/rules', workflow: '.pi/agent/commands', 'prompt-command': '.pi/agent/commands', plugin: '.pi/agent/plugins', hook: '.', mcp: '.' },
-  cursor: { agent: '.cursor/agents', subagent: '.cursor/agents', skill: '.cursor/skills', rule: '.cursor/rules', workflow: '.cursor/commands', 'prompt-command': '.cursor/commands', plugin: '.cursor/plugins', hook: '.', mcp: '.' },
-  goose: { agent: '.config/goose/agents', subagent: '.config/goose/agents', skill: '.agents/skills', rule: '.config/goose/rules', workflow: '.config/goose/recipes', 'prompt-command': '.config/goose/recipes', plugin: '.config/goose/plugins', hook: '.', mcp: '.' }
+  codex: { agent: '.codex/agents', subagent: '.codex/agents', 'prompt-command': '.codex/prompts', rule: '.codex/rules', workflow: '.codex/prompts', skill: '.agents/skills', plugin: '.codex/plugins', hook: '.', mcp: '.', lsp: '.' },
+  claude: { agent: '.claude/agents', subagent: '.claude/agents', 'prompt-command': '.claude/commands', rule: '.claude/rules', workflow: '.claude/commands', skill: '.claude/skills', plugin: '.claude/skills', hook: '.', mcp: '.', lsp: '.' },
+  gemini: { agent: '.gemini/agents', subagent: '.gemini/agents', 'prompt-command': '.gemini/commands', rule: '.gemini/rules', workflow: '.gemini/commands', skill: '.agents/skills', plugin: '.gemini/extensions', hook: '.', mcp: '.', lsp: '.' },
+  opencode: { agent: '.config/opencode/agents', subagent: '.config/opencode/agents', 'prompt-command': '.config/opencode/commands', 'shell-command': '.config/opencode/commands', rule: '.config/opencode/rules', workflow: '.config/opencode/commands', tool: '.config/opencode/tools', skill: '.config/opencode/skills', plugin: '.config/opencode/plugins', hook: '.', mcp: '.', lsp: '.' },
+  antigravity: { agent: '.gemini/config/agents', subagent: '.gemini/config/agents', skill: '.gemini/config/skills', rule: '.gemini/config/rules', workflow: '.gemini/config/workflows', 'prompt-command': '.gemini/config/workflows', plugin: '.gemini/config/plugins', hook: '.', mcp: '.', lsp: '.' },
+  melvu: { agent: '.melvu/agents', subagent: '.melvu/agents', skill: '.melvu/skills', rule: '.melvu/rules', workflow: '.melvu/commands', 'prompt-command': '.melvu/commands', plugin: '.melvu/plugins', hook: '.', mcp: '.', lsp: '.' },
+  pi: { agent: '.pi/agent/agents', subagent: '.pi/agent/agents', skill: '.pi/agent/skills', rule: '.pi/agent/rules', workflow: '.pi/agent/commands', 'prompt-command': '.pi/agent/commands', plugin: '.pi/agent/plugins', hook: '.', mcp: '.', lsp: '.' },
+  cursor: { agent: '.cursor/agents', subagent: '.cursor/agents', skill: '.cursor/skills', rule: '.cursor/rules', workflow: '.cursor/commands', 'prompt-command': '.cursor/commands', plugin: '.cursor/plugins', hook: '.', mcp: '.', lsp: '.' },
+  goose: { agent: '.config/goose/agents', subagent: '.config/goose/agents', skill: '.agents/skills', rule: '.config/goose/rules', workflow: '.config/goose/recipes', 'prompt-command': '.config/goose/recipes', plugin: '.config/goose/plugins', hook: '.', mcp: '.', lsp: '.' }
 };
 const projectNativeRoots: Record<NativeHarness, Partial<Record<CapabilityKind, string>>> = {
-  codex: { agent: '.codex/agents', subagent: '.codex/agents', 'prompt-command': '.codex/prompts', rule: '.codex/rules', workflow: '.codex/prompts', skill: '.agents/skills', plugin: '.codex/plugins', hook: '.', mcp: '.' },
-  claude: { agent: '.claude/agents', subagent: '.claude/agents', 'prompt-command': '.claude/commands', rule: '.claude/rules', workflow: '.claude/commands', skill: '.claude/skills', plugin: '.claude/skills', hook: '.', mcp: '.' },
-  gemini: { agent: '.gemini/agents', subagent: '.gemini/agents', 'prompt-command': '.gemini/commands', rule: '.gemini/rules', workflow: '.gemini/commands', skill: '.agents/skills', plugin: '.gemini/extensions', hook: '.', mcp: '.' },
-  opencode: { agent: '.opencode/agents', subagent: '.opencode/agents', 'prompt-command': '.opencode/commands', 'shell-command': '.opencode/commands', rule: '.opencode/rules', workflow: '.opencode/commands', tool: '.opencode/tools', skill: '.opencode/skills', plugin: '.opencode/plugins', hook: '.', mcp: '.' },
-  antigravity: { agent: '.agents/agents', subagent: '.agents/agents', skill: '.agents/skills', rule: '.agents/rules', workflow: '.agents/workflows', 'prompt-command': '.agents/workflows', plugin: '.agents/plugins', hook: '.', mcp: '.' },
-  melvu: { agent: '.melvu/agents', subagent: '.melvu/agents', skill: '.melvu/skills', rule: '.melvu/rules', workflow: '.melvu/commands', 'prompt-command': '.melvu/commands', plugin: '.melvu/plugins', hook: '.', mcp: '.' },
-  pi: { agent: '.pi/agents', subagent: '.pi/agents', skill: '.pi/skills', rule: '.pi/rules', workflow: '.pi/commands', 'prompt-command': '.pi/commands', plugin: '.pi/plugins', hook: '.', mcp: '.' },
-  cursor: { agent: '.cursor/agents', subagent: '.cursor/agents', skill: '.cursor/skills', rule: '.cursor/rules', workflow: '.cursor/commands', 'prompt-command': '.cursor/commands', plugin: '.cursor/plugins', hook: '.', mcp: '.' },
-  goose: { agent: '.goose/agents', subagent: '.goose/agents', skill: '.agents/skills', rule: '.goose/rules', workflow: '.goose/recipes', 'prompt-command': '.goose/recipes', plugin: '.goose/plugins', hook: '.', mcp: '.' }
+  codex: { agent: '.codex/agents', subagent: '.codex/agents', 'prompt-command': '.codex/prompts', rule: '.codex/rules', workflow: '.codex/prompts', skill: '.agents/skills', plugin: '.codex/plugins', hook: '.', mcp: '.', lsp: '.' },
+  claude: { agent: '.claude/agents', subagent: '.claude/agents', 'prompt-command': '.claude/commands', rule: '.claude/rules', workflow: '.claude/commands', skill: '.claude/skills', plugin: '.claude/skills', hook: '.', mcp: '.', lsp: '.' },
+  gemini: { agent: '.gemini/agents', subagent: '.gemini/agents', 'prompt-command': '.gemini/commands', rule: '.gemini/rules', workflow: '.gemini/commands', skill: '.agents/skills', plugin: '.gemini/extensions', hook: '.', mcp: '.', lsp: '.' },
+  opencode: { agent: '.opencode/agents', subagent: '.opencode/agents', 'prompt-command': '.opencode/commands', 'shell-command': '.opencode/commands', rule: '.opencode/rules', workflow: '.opencode/commands', tool: '.opencode/tools', skill: '.opencode/skills', plugin: '.opencode/plugins', hook: '.', mcp: '.', lsp: '.' },
+  antigravity: { agent: '.agents/agents', subagent: '.agents/agents', skill: '.agents/skills', rule: '.agents/rules', workflow: '.agents/workflows', 'prompt-command': '.agents/workflows', plugin: '.agents/plugins', hook: '.', mcp: '.', lsp: '.' },
+  melvu: { agent: '.melvu/agents', subagent: '.melvu/agents', skill: '.melvu/skills', rule: '.melvu/rules', workflow: '.melvu/commands', 'prompt-command': '.melvu/commands', plugin: '.melvu/plugins', hook: '.', mcp: '.', lsp: '.' },
+  pi: { agent: '.pi/agents', subagent: '.pi/agents', skill: '.pi/skills', rule: '.pi/rules', workflow: '.pi/commands', 'prompt-command': '.pi/commands', plugin: '.pi/plugins', hook: '.', mcp: '.', lsp: '.' },
+  cursor: { agent: '.cursor/agents', subagent: '.cursor/agents', skill: '.cursor/skills', rule: '.cursor/rules', workflow: '.cursor/commands', 'prompt-command': '.cursor/commands', plugin: '.cursor/plugins', hook: '.', mcp: '.', lsp: '.' },
+  goose: { agent: '.goose/agents', subagent: '.goose/agents', skill: '.agents/skills', rule: '.goose/rules', workflow: '.goose/recipes', 'prompt-command': '.goose/recipes', plugin: '.goose/plugins', hook: '.', mcp: '.', lsp: '.' }
 };
 
 function rootsForScope(scope: WiringScope): Record<NativeHarness, Partial<Record<CapabilityKind, string>>> {
@@ -220,7 +221,7 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
       assertNoRawSecrets(parsedMcp, 'mcp_config.json');
     }
   }
-  if (capability.kind !== 'mcp' && capability.kind !== 'hook') {
+  if (capability.kind !== 'mcp' && capability.kind !== 'hook' && capability.kind !== 'lsp') {
     return capability.files.map(file => {
       if (capability.kind === 'skill') return { path: join(capability.name, file.path), content: readFileSync(join(packageRoot, file.path)), ...(file.mode === undefined ? {} : { mode: file.mode }) };
       if (capability.kind === 'rule') {
@@ -267,6 +268,35 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
       }
       return { path: join(capability.name, file.path), content: readFileSync(join(packageRoot, file.path)) };
     });
+  }
+  if (capability.kind === 'lsp') {
+    const lspFile = capability.files.length === 1 && ['lsp.json', 'lsp_config.json', '.lsp.json'].includes(capability.files[0]!.path)
+      ? capability.files[0]!.path
+      : undefined;
+    if (!lspFile) throw new Error('lsp package must contain only lsp.json, lsp_config.json, or .lsp.json.');
+    const packageConfig = record(JSON.parse(readFileSync(join(packageRoot, lspFile), 'utf8')) as unknown, lspFile);
+    const openCodeJsonc = scope === 'project' ? '.opencode/opencode.jsonc' : '.config/opencode/opencode.jsonc';
+    if (harness === 'opencode' && existsSync(join(homeDir, openCodeJsonc))) throw new Error('OpenCode JSONC lsp config needs a manual merge; no config was changed.');
+    const targetRel = harness === 'antigravity'
+      ? (scope === 'project' ? '.agents/lsp_config.json' : '.gemini/config/lsp_config.json')
+      : harness === 'claude'
+        ? (scope === 'project' ? '.lsp.json' : '.claude/lsp.json')
+        : harness === 'opencode'
+          ? (scope === 'project' ? '.opencode/opencode.json' : '.config/opencode/opencode.json')
+          : harness === 'gemini'
+            ? '.gemini/lsp.json'
+            : harness === 'codex'
+              ? '.codex/lsp.json'
+              : harness === 'cursor'
+                ? '.cursor/lsp.json'
+                : harness === 'pi'
+                  ? (scope === 'project' ? '.pi/lsp.json' : '.pi/agent/lsp.json')
+                  : harness === 'goose'
+                    ? (scope === 'project' ? '.goose/lsp.json' : '.config/goose/lsp.json')
+                    : '.melvu/lsp.json';
+    const outputPath = join(homeDir, targetRel);
+    const merged = mergeNativeLspConfig(harness, readJsonObject(outputPath), packageConfig);
+    return [{ path: relative(homeDir, outputPath), content: Buffer.from(`${JSON.stringify(merged, null, 2)}\n`) }];
   }
   const configFile = capability.kind === 'hook' ? 'hooks.json' : 'mcp.json';
   if (capability.files.length !== 1 || capability.files[0]?.path !== configFile) throw new Error(`${capability.kind} package must contain only ${configFile}.`);

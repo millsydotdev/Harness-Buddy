@@ -85,3 +85,19 @@ skill-manager memory consent set --scope project --project . --opt-in --harnesse
 skill-manager memory disable <id> --json
 skill-manager memory prune --json
 ```
+
+## LSP, Guardrails, Goals, Checkpoints & Budget
+
+| Area | CLI | Runtime MCP (read-only) |
+|---|---|---|
+| Language servers | `lsp detect\|list\|register-preset\|register\|approve [--digest]\|remove\|query <file> --op symbols\|hover\|definition\|references\|diagnostics` | `lsp_status`, `lsp_query` |
+| `PreToolUse` guardrails + audit | `hook pre-tool --harness antigravity\|claude\|gemini`, `guard policy get\|set --profile strict\|balanced\|fast`, `guard audit` | `audit_recent` |
+| Drift watchdog | `companion doctor` | `companion_doctor` |
+| Goals / milestones / verification | `goal add\|list\|update\|milestone add\|update\|verify\|gate` | `goal_status` |
+| Cross-harness checkpoints | `checkpoint save\|latest\|list` | `checkpoint_latest` |
+| Prompt budget | `companion budget [--budget N]` | `prompt_budget` |
+
+- LSP servers are executed only after exact-digest approval; query files must resolve (after symlinks) inside the project root; one-shot with hard timeout and guaranteed child cleanup. Native `lsp` capabilities are wired per harness (Antigravity `lsp_config.json`, Claude `.lsp.json`/`lsp.json`, OpenCode `opencode.json#lsp`, others `lsp.json`) with rollback.
+- `PreToolUse` (Antigravity matcher `run_command|write_file|edit_file`) denies catastrophic commands, raw secrets and credential-file writes; `balanced` asks and `strict` denies risky git/SQL commands and out-of-workspace writes. Every non-allow decision is logged, secret-redacted, to `audit.sqlite`.
+- The `Stop` hook is unified: task gate + required milestones + SHA-bound verification (stale after a new commit). `continuationActive` always short-circuits to prevent loops.
+- Limits: hooks only guard harnesses that expose `PreToolUse`; Codex/OpenCode/Cursor/Pi/Goose/Melvu get LSP/config wiring but not the guard yet. Verification results are recorded by the agent/CLI; Skill-Manager does not run test commands itself.

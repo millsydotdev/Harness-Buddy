@@ -16,7 +16,7 @@ export type SkillRecord = {
   importedAt: string;
 };
 
-export type CapabilityKind = 'skill' | 'rule' | 'workflow' | 'tool' | 'mcp' | 'prompt-command' | 'shell-command' | 'agent' | 'subagent' | 'plugin' | 'hook';
+export type CapabilityKind = 'skill' | 'rule' | 'workflow' | 'tool' | 'mcp' | 'lsp' | 'prompt-command' | 'shell-command' | 'agent' | 'subagent' | 'plugin' | 'hook';
 export type CapabilityRecord = {
   id: string;
   kind: CapabilityKind;

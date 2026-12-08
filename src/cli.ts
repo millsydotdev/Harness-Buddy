@@ -15,10 +15,13 @@ import { runMcpServer } from './mcp.js';
 import { initializeProject } from './project.js';
 import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, discoverPlugins, importCapability, inspectCapability, loadTrustedCapability, nativeCapabilityTarget, nativeSkillLinked, knownNativeSkillPublications, pluginStatus, previewCapabilityWiring, resolveTrustedCapabilities, restoreWiring, searchCapabilities, setPluginEnabled, trustCapability, wireCapability, type NativeHarness, type WiringScope } from './capabilities.js';
 import { applyBundlePlan, listBundleStatus, previewBundlePlan, rollbackBundle } from './bundles.js';
-import { applyCompanionSync, companionStatus, getCompanionProfile, previewCompanionSync, rollbackCompanionSync, setCompanionProfile } from './companion.js';
+import { applyCompanionSync, companionStatus, getCompanionProfile, previewCompanionSync, promptBudgetReport, rollbackCompanionSync, setCompanionProfile } from './companion.js';
 import { approveInstalledPack, installOnlinePack, listInstalledPacks, previewOnlinePack } from './packs.js';
-import { addTask, checkTaskCompletionGate, deleteTask, formatStopGateHookOutput, listTasks, setTaskGatePolicy, syncNativeTodoToolEvent, updateTask, type TaskPriority, type TaskStatus } from './tasks.js';
+import { addTask, checkTaskCompletionGate, deleteTask, listTasks, setTaskGatePolicy, syncNativeTodoToolEvent, updateTask, type TaskPriority, type TaskStatus } from './tasks.js';
 import { addContext, buildCrossHarnessHandoff, deleteContext, listContext, searchContext, setContextEnabled, type ContextKind, type ContextScope } from './context.js';
+import { approveLspServer, detectProjectLsp, listLspServers, queryLspServer, registerLspPreset, registerLspServer, removeLspServer, type LspOperation } from './lsp.js';
+import { checkNativeDrift, formatPreToolHookOutput, getProjectSecurityPolicy, listAuditEvents, setProjectSecurityPolicy, type AuditCategory, type SecurityPolicyProfile } from './security_guard.js';
+import { addMilestone, checkGoalAndVerificationGate, createGoal, formatUnifiedStopGateHookOutput, getLatestCheckpoint, listCheckpoints, listGoals, listVerifications, recordVerificationResult, saveCheckpoint, updateGoal, updateMilestone, type GoalStatus, type MilestoneStatus } from './goals.js';
 import { approveMemory, deleteMemory, listMemories, listMemoryConsent, proposeMemory, pruneExpiredMemories, rejectMemory, searchMemories, setMemoryConsent, setMemoryEnabled, type MemoryScope } from './memory.js';
 import { evaluateResolverFile, evaluateSkillUseFiles } from './evaluation.js';
 import { applyApprovedUpdate, applySourceRelocation, approveSource, approvedSourceVersions, approvedSources, diffApprovedUpdateCandidate, discoverRequiredSkill, inspectApprovedUpdatePlan, installApprovedSkill, outdatedApprovedSource, outdatedApprovedSources, planApprovedUpdate, planSourceRelocation, refreshApprovedSource, revokeSource, searchApprovedSources } from './approved_sources.js';
@@ -455,6 +458,17 @@ async function main(): Promise<void> {
         output(companionStatus({ projectPath, home }));
         return;
       }
+      if (action === 'doctor') {
+        output(checkNativeDrift(home));
+        return;
+      }
+      if (action === 'budget') {
+        const projectPath = flagValue('--project', '') || process.cwd();
+        const budgetRaw = flagValue('--budget', '');
+        const budgetTokens = budgetRaw ? Number(budgetRaw) : undefined;
+        output(promptBudgetReport({ projectPath, ...(budgetTokens && Number.isFinite(budgetTokens) ? { budgetTokens } : {}), home }));
+        return;
+      }
       if (action === 'profile') {
         const scope = flagValue('--scope', 'global') as WiringScope;
         if (!['global', 'project'].includes(scope)) throw new Error('Scope must be global or project.');
@@ -490,7 +504,191 @@ async function main(): Promise<void> {
         output(rollbackCompanionSync(sub, { home }));
         return;
       }
-      throw new Error('Usage: skill-manager companion status | profile get|set ... | sync --scope global|project --dry-run|--apply --plan-id <id> | rollback <tx-id>');
+      throw new Error('Usage: skill-manager companion status | doctor | budget [--budget <tokens>] | profile get|set ... | sync --scope global|project --dry-run|--apply --plan-id <id> | rollback <tx-id>');
+    }
+    case 'lsp': {
+      const [action, first] = rest;
+      if (action === 'detect') {
+        output(detectProjectLsp(flagValue('--project', '') || process.cwd(), home));
+        return;
+      }
+      if (action === 'list') {
+        output(listLspServers(home));
+        return;
+      }
+      if (action === 'register-preset' && first) {
+        output(registerLspPreset(first, home));
+        return;
+      }
+      if (action === 'register' && first) {
+        const cmd = flagValue('--command', '');
+        const extRaw = flagValue('--extensions', '');
+        if (!cmd || !extRaw) throw new Error('Usage: skill-manager lsp register <name> --command <bin> --extensions .ts,.js [--args a,b]');
+        const argsRaw = flagValue('--args', '');
+        const serverArgs = argsRaw ? argsRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
+        const extensions = extRaw.split(',').map(s => s.trim()).filter(Boolean);
+        output(registerLspServer({ name: first, command: cmd, args: serverArgs, extensions, home }));
+        return;
+      }
+      if (action === 'approve' && first) {
+        const digest = flagValue('--digest', '');
+        output(approveLspServer(first, digest || undefined, home));
+        return;
+      }
+      if (action === 'remove' && first) {
+        output({ removed: removeLspServer(first, home) });
+        return;
+      }
+      if (action === 'query' && first) {
+        const op = flagValue('--op', 'symbols') as LspOperation;
+        if (!['symbols', 'hover', 'definition', 'references', 'diagnostics'].includes(op)) {
+          throw new Error('LSP --op must be symbols, hover, definition, references, or diagnostics.');
+        }
+        const serverName = flagValue('--server', '');
+        const projectPath = flagValue('--project', '') || process.cwd();
+        const lineRaw = flagValue('--line', '');
+        const charRaw = flagValue('--char', '');
+        output(await queryLspServer({
+          projectPath,
+          filePath: first,
+          operation: op,
+          ...(serverName ? { serverName } : {}),
+          ...(lineRaw !== '' ? { line: Number(lineRaw) } : {}),
+          ...(charRaw !== '' ? { character: Number(charRaw) } : {}),
+          home
+        }));
+        return;
+      }
+      throw new Error('Usage: skill-manager lsp detect | list | register-preset <preset> | register <name> --command <bin> --extensions <.ext> | approve <name> [--digest <sha>] | remove <name> | query <file> --op symbols|hover|definition|references|diagnostics');
+    }
+    case 'guard': {
+      const [action, sub] = rest;
+      const projectPath = flagValue('--project', '') || process.cwd();
+      if (action === 'policy') {
+        if (sub === 'get' || !sub) {
+          output(getProjectSecurityPolicy(projectPath, home));
+          return;
+        }
+        if (sub === 'set') {
+          const profile = flagValue('--profile', 'balanced') as SecurityPolicyProfile;
+          output(setProjectSecurityPolicy({ projectPath, profile, home }));
+          return;
+        }
+        throw new Error('Usage: skill-manager guard policy get|set [--profile strict|balanced|fast] [--project <dir>]');
+      }
+      if (action === 'audit') {
+        const category = flagValue('--category', '') as AuditCategory | '';
+        const limit = Number(sub && !sub.startsWith('--') ? sub : flagValue('--limit', '30'));
+        output(listAuditEvents({
+          ...(rest.includes('--project') ? { projectPath } : {}),
+          ...(category ? { category } : {}),
+          limit: Number.isFinite(limit) ? limit : 30,
+          home
+        }));
+        return;
+      }
+      throw new Error('Usage: skill-manager guard policy get|set --profile strict|balanced|fast | guard audit [limit] [--category pre-tool|stop-gate|drift|policy|lsp]');
+    }
+    case 'goal': {
+      const [action, first, second] = rest;
+      const projectPath = flagValue('--project', '') || process.cwd();
+      if (action === 'add' && first) {
+        const description = flagValue('--description', '');
+        const checksRaw = flagValue('--checks', '');
+        const skillsRaw = flagValue('--skills', '');
+        output(createGoal({
+          projectPath,
+          title: first,
+          ...(description ? { description } : {}),
+          ...(checksRaw ? { requiredChecks: checksRaw.split(',').map(s => s.trim()).filter(Boolean) } : {}),
+          ...(skillsRaw ? { requiredSkills: skillsRaw.split(',').map(s => s.trim()).filter(Boolean) } : {}),
+          enforceGate: !rest.includes('--no-gate'),
+          home
+        }));
+        return;
+      }
+      if (action === 'list') {
+        const status = flagValue('--status', '') as GoalStatus | '';
+        output(listGoals({ projectPath, ...(status ? { status } : {}), home }));
+        return;
+      }
+      if (action === 'update' && first) {
+        const status = flagValue('--status', '') as GoalStatus | '';
+        const title = flagValue('--title', '');
+        output(updateGoal(first, {
+          ...(status ? { status } : {}),
+          ...(title ? { title } : {}),
+          ...(rest.includes('--no-gate') ? { enforceGate: false } : rest.includes('--enforce-gate') ? { enforceGate: true } : {})
+        }, home));
+        return;
+      }
+      if (action === 'milestone') {
+        if (first === 'add' && second && rest[3]) {
+          const criteria = flagValue('--criteria', '');
+          output(addMilestone({
+            goalId: second,
+            title: rest[3],
+            required: !rest.includes('--optional'),
+            ...(criteria ? { acceptanceCriteria: criteria } : {}),
+            home
+          }));
+          return;
+        }
+        if (first === 'update' && second) {
+          const status = flagValue('--status', '') as MilestoneStatus | '';
+          const evidenceSha = flagValue('--sha', '');
+          output(updateMilestone(second, { ...(status ? { status } : {}), ...(evidenceSha ? { evidenceSha } : {}) }, home));
+          return;
+        }
+        throw new Error('Usage: skill-manager goal milestone add <goal-id> <title> [--optional] [--criteria <text>] | goal milestone update <ms-id> --status pending|in_progress|done|skipped [--sha <sha>]');
+      }
+      if (action === 'verify' && first) {
+        const cmd = flagValue('--command', '');
+        if (!cmd || (!rest.includes('--passed') && !rest.includes('--failed'))) {
+          throw new Error('Usage: skill-manager goal verify <check-name> --command <cmd> --passed|--failed [--summary <text>] [--project <dir>]');
+        }
+        const summary = flagValue('--summary', '');
+        output(recordVerificationResult({
+          projectPath,
+          checkName: first,
+          command: cmd,
+          passed: rest.includes('--passed'),
+          ...(summary ? { summary } : {}),
+          home
+        }));
+        return;
+      }
+      if (action === 'verifications') {
+        output(listVerifications({ projectPath, home }));
+        return;
+      }
+      if (action === 'gate') {
+        output(checkGoalAndVerificationGate(projectPath, home));
+        return;
+      }
+      throw new Error('Usage: skill-manager goal add <title> [--checks a,b] | list | update <id> --status ... | milestone add|update ... | verify <name> --command <cmd> --passed|--failed | verifications | gate');
+    }
+    case 'checkpoint': {
+      const [action, first] = rest;
+      const projectPath = flagValue('--project', '') || process.cwd();
+      if (action === 'save') {
+        const summary = flagValue('--summary', '');
+        const nextAction = flagValue('--next', '');
+        if (!summary || !nextAction) throw new Error('Usage: skill-manager checkpoint save --summary <text> --next <text> [--harness <name>] [--project <dir>]');
+        const sourceHarness = flagValue('--harness', 'cli');
+        output(saveCheckpoint({ projectPath, summary, nextAction, sourceHarness, home }));
+        return;
+      }
+      if (action === 'latest') {
+        output({ checkpoint: getLatestCheckpoint(projectPath, home) });
+        return;
+      }
+      if (action === 'list') {
+        const limit = Number(first && !first.startsWith('--') ? first : '10');
+        output(listCheckpoints({ projectPath, limit: Number.isFinite(limit) ? limit : 10, home }));
+        return;
+      }
+      throw new Error('Usage: skill-manager checkpoint save --summary <text> --next <text> [--harness <name>] | latest | list [limit]');
     }
     case 'bundle': {
       const [action, first] = rest;
@@ -792,7 +990,7 @@ async function main(): Promise<void> {
     }
     case 'hook': {
       if (process.env.SKILL_MANAGER_SKIP_PROMPT_HOOK === '1') return;
-      if (!['prompt', 'session-start', 'post-tool', 'stop'].includes(rest[0] ?? '')) throw new Error('Usage: skill-manager hook prompt|session-start|post-tool|stop [--harness codex|claude|gemini|antigravity]');
+      if (!['prompt', 'session-start', 'pre-tool', 'post-tool', 'stop'].includes(rest[0] ?? '')) throw new Error('Usage: skill-manager hook prompt|session-start|pre-tool|post-tool|stop [--harness codex|claude|gemini|antigravity]');
       try {
         const raw = await readStdin();
         const payload = (raw.trim() ? JSON.parse(raw) : {}) as Record<string, unknown>;
@@ -802,6 +1000,15 @@ async function main(): Promise<void> {
           if (harness === 'antigravity') console.log(JSON.stringify(formatAntigravitySessionStart(payload, home)));
           return;
         }
+        if (rest[0] === 'pre-tool') {
+          if (harness === 'antigravity' || harness === 'claude' || harness === 'gemini') {
+            const out = formatPreToolHookOutput(harness, payload, home);
+            console.log(JSON.stringify(out));
+          } else {
+            console.log('{}');
+          }
+          return;
+        }
         if (rest[0] === 'post-tool') {
           syncNativeTodoToolEvent(payload, harness, home);
           console.log('{}');
@@ -809,7 +1016,7 @@ async function main(): Promise<void> {
         }
         if (rest[0] === 'stop') {
           if (harness === 'antigravity' || harness === 'claude') {
-            const out = formatStopGateHookOutput(harness, payload, home);
+            const out = formatUnifiedStopGateHookOutput(harness, payload, home);
             if (Object.keys(out).length) console.log(JSON.stringify(out));
           }
           return;

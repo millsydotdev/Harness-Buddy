@@ -276,6 +276,8 @@ export function impliedPermissionsForKind(kind: CapabilityKind): string[] {
       return ['executable:lifecycle-hook-command'];
     case 'mcp':
       return ['executable:mcp-server-process-or-remote-endpoint'];
+    case 'lsp':
+      return ['executable:language-server-protocol-process'];
     case 'plugin':
       return ['bundle:native-plugin-assets-and-declared-hooks-or-mcp'];
     case 'agent':
@@ -317,6 +319,16 @@ export function verifyNativeConfigHealth(
             : (obj.mcpServers as Record<string, unknown> | undefined);
           const hasValidContainer = Boolean(container && typeof container === 'object' && !Array.isArray(container) && Object.keys(container).length > 0);
           checks.push({ check: `mcp-schema:${normalizedPath}`, passed: hasValidContainer, detail: hasValidContainer ? `Contains ${Object.keys(container!).length} MCP server entry(s).` : 'Missing valid MCP server container.' });
+        }
+        if (kind === 'lsp' && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const obj = parsed as Record<string, unknown>;
+          const container = harness === 'opencode'
+            ? (obj.lsp as Record<string, unknown> | undefined)
+            : harness === 'claude'
+              ? obj
+              : (obj.lspServers as Record<string, unknown> | undefined);
+          const hasValidContainer = Boolean(container && typeof container === 'object' && !Array.isArray(container) && Object.keys(container).length > 0);
+          checks.push({ check: `lsp-schema:${normalizedPath}`, passed: hasValidContainer, detail: hasValidContainer ? `Contains ${Object.keys(container!).length} LSP server entry(s).` : 'Missing valid LSP server container.' });
         }
         if (kind === 'hook' && harness === 'antigravity' && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
           try {

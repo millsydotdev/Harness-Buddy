@@ -1,0 +1,622 @@
+import { execFileSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { listContext } from './context.js';
+import { redactSecretsInText } from './native_config.js';
+import { getProjectSecurityPolicy, recordAuditEvent } from './security_guard.js';
+import { dataHome } from './store.js';
+import { checkTaskCompletionGate, listTasks } from './tasks.js';
+
+export type GoalStatus = 'active' | 'completed' | 'paused' | 'cancelled';
+export type MilestoneStatus = 'pending' | 'in_progress' | 'done' | 'skipped';
+
+export type TrackedGoal = {
+  id: string;
+  projectKey: string;
+  title: string;
+  description: string;
+  status: GoalStatus;
+  requiredChecks: string[];
+  requiredSkills: string[];
+  enforceGate: boolean;
+  createdAt: string;
+  updatedAt: string;
+  milestones: TrackedMilestone[];
+};
+
+export type TrackedMilestone = {
+  id: string;
+  goalId: string;
+  projectKey: string;
+  title: string;
+  status: MilestoneStatus;
+  required: boolean;
+  acceptanceCriteria: string | null;
+  evidenceSha: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type VerificationRecord = {
+  id: string;
+  projectKey: string;
+  checkName: string;
+  command: string;
+  passed: boolean;
+  gitSha: string | null;
+  harness: string;
+  summary: string | null;
+  recordedAt: string;
+};
+
+export type GoalVerificationGateResult = {
+  projectKey: string;
+  enforceGate: boolean;
+  allowed: boolean;
+  currentGitSha: string | null;
+  activeGoalCount: number;
+  openRequiredMilestones: { id: string; goalId: string; title: string; status: MilestoneStatus }[];
+  missingOrStaleChecks: string[];
+  reasons: string[];
+};
+
+export type SessionCheckpoint = {
+  id: string;
+  projectKey: string;
+  sourceHarness: string;
+  gitSha: string | null;
+  summary: string;
+  nextAction: string;
+  snapshot: {
+    activeGoals: { id: string; title: string; openMilestones: number }[];
+    openTasksCount: number;
+    openTaskTitles: string[];
+    latestVerifications: { checkName: string; passed: boolean; gitSha: string | null }[];
+    pinnedContextKeys: string[];
+  };
+  createdAt: string;
+};
+
+const goalsDbPath = (home: string): string => join(home, 'goals.sqlite');
+const secretPattern = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{24,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})\b/;
+
+export function goalProjectKey(projectPath = process.cwd()): string {
+  const normalized = resolve(projectPath);
+  const physical = existsSync(normalized) ? realpathSync(normalized) : normalized;
+  return `proj--${createHash('sha256').update(physical).digest('hex').slice(0, 16)}`;
+}
+
+export function currentGitSha(projectPath = process.cwd()): string | null {
+  try {
+    const out = execFileSync('git', ['rev-parse', '--short=12', 'HEAD'], {
+      cwd: resolve(projectPath),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000
+    }).trim();
+    return /^[0-9a-f]{7,40}$/i.test(out) ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+function dbFor(home: string): DatabaseSync {
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(goalsDbPath(home));
+  db.exec(`
+    PRAGMA busy_timeout = 5000;
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE IF NOT EXISTS goals (
+      id TEXT PRIMARY KEY,
+      project_key TEXT NOT NULL,
+      title TEXT NOT NULL,
+      description TEXT NOT NULL,
+      status TEXT NOT NULL,
+      required_checks_json TEXT NOT NULL,
+      required_skills_json TEXT NOT NULL,
+      enforce_gate INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_goals_project ON goals(project_key, status);
+    CREATE TABLE IF NOT EXISTS milestones (
+      id TEXT PRIMARY KEY,
+      goal_id TEXT NOT NULL,
+      project_key TEXT NOT NULL,
+      title TEXT NOT NULL,
+      status TEXT NOT NULL,
+      required INTEGER NOT NULL DEFAULT 1,
+      acceptance_criteria TEXT,
+      evidence_sha TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_milestones_goal ON milestones(goal_id);
+    CREATE TABLE IF NOT EXISTS verifications (
+      id TEXT PRIMARY KEY,
+      project_key TEXT NOT NULL,
+      check_name TEXT NOT NULL,
+      command TEXT NOT NULL,
+      passed INTEGER NOT NULL,
+      git_sha TEXT,
+      harness TEXT NOT NULL,
+      summary TEXT,
+      recorded_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_verifications_project ON verifications(project_key, recorded_at DESC);
+    CREATE TABLE IF NOT EXISTS checkpoints (
+      id TEXT PRIMARY KEY,
+      project_key TEXT NOT NULL,
+      source_harness TEXT NOT NULL,
+      git_sha TEXT,
+      summary TEXT NOT NULL,
+      next_action TEXT NOT NULL,
+      snapshot_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_checkpoints_project ON checkpoints(project_key, created_at DESC);
+  `);
+  return db;
+}
+
+function readDbFor(home: string): DatabaseSync | null {
+  if (!existsSync(goalsDbPath(home))) return null;
+  return dbFor(home);
+}
+
+function assertCleanText(value: string, label: string, maxLen: number): string {
+  const trimmed = value.trim();
+  if (!trimmed) throw new Error(`${label} cannot be empty.`);
+  if (secretPattern.test(trimmed)) throw new Error(`${label} cannot contain raw secrets or private keys.`);
+  return trimmed.slice(0, maxLen);
+}
+
+type GoalRow = {
+  id: string;
+  project_key: string;
+  title: string;
+  description: string;
+  status: GoalStatus;
+  required_checks_json: string;
+  required_skills_json: string;
+  enforce_gate: number;
+  created_at: string;
+  updated_at: string;
+};
+
+type MilestoneRow = {
+  id: string;
+  goal_id: string;
+  project_key: string;
+  title: string;
+  status: MilestoneStatus;
+  required: number;
+  acceptance_criteria: string | null;
+  evidence_sha: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+function rowToMilestone(r: MilestoneRow): TrackedMilestone {
+  return {
+    id: r.id,
+    goalId: r.goal_id,
+    projectKey: r.project_key,
+    title: r.title,
+    status: r.status,
+    required: r.required !== 0,
+    acceptanceCriteria: r.acceptance_criteria,
+    evidenceSha: r.evidence_sha,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at
+  };
+}
+
+function rowToGoal(r: GoalRow, milestones: TrackedMilestone[]): TrackedGoal {
+  return {
+    id: r.id,
+    projectKey: r.project_key,
+    title: r.title,
+    description: r.description,
+    status: r.status,
+    requiredChecks: JSON.parse(r.required_checks_json) as string[],
+    requiredSkills: JSON.parse(r.required_skills_json) as string[],
+    enforceGate: r.enforce_gate !== 0,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+    milestones
+  };
+}
+
+export function createGoal(options: {
+  projectPath?: string;
+  title: string;
+  description?: string;
+  requiredChecks?: string[];
+  requiredSkills?: string[];
+  enforceGate?: boolean;
+  home?: string;
+}): TrackedGoal {
+  const home = options.home ?? dataHome();
+  const projectKey = goalProjectKey(options.projectPath);
+  const title = assertCleanText(options.title, 'Goal title', 240);
+  const description = options.description ? assertCleanText(options.description, 'Goal description', 1500) : '';
+  const requiredChecks = [...new Set((options.requiredChecks ?? []).map(c => c.trim().toLowerCase()).filter(Boolean))];
+  const requiredSkills = [...new Set((options.requiredSkills ?? []).map(s => s.trim()).filter(Boolean))];
+  const enforceGate = options.enforceGate ?? true;
+  const id = `goal--${randomUUID().slice(0, 12)}`;
+  const now = new Date().toISOString();
+
+  const db = dbFor(home);
+  try {
+    db.prepare(`
+      INSERT INTO goals (id, project_key, title, description, status, required_checks_json, required_skills_json, enforce_gate, created_at, updated_at)
+      VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)
+    `).run(id, projectKey, title, description, JSON.stringify(requiredChecks), JSON.stringify(requiredSkills), enforceGate ? 1 : 0, now, now);
+    return {
+      id, projectKey, title, description, status: 'active',
+      requiredChecks, requiredSkills, enforceGate,
+      createdAt: now, updatedAt: now, milestones: []
+    };
+  } finally {
+    db.close();
+  }
+}
+
+export function updateGoal(
+  id: string,
+  patch: { status?: GoalStatus; title?: string; description?: string; requiredChecks?: string[]; enforceGate?: boolean },
+  home = dataHome()
+): TrackedGoal {
+  const db = dbFor(home);
+  try {
+    const existing = db.prepare('SELECT * FROM goals WHERE id = ?').get(id) as GoalRow | undefined;
+    if (!existing) throw new Error(`Unknown goal id: ${id}`);
+    const status = patch.status ?? existing.status;
+    if (!['active', 'completed', 'paused', 'cancelled'].includes(status)) throw new Error(`Invalid goal status: ${status}`);
+    const title = patch.title ? assertCleanText(patch.title, 'Goal title', 240) : existing.title;
+    const description = patch.description !== undefined ? (patch.description ? assertCleanText(patch.description, 'Goal description', 1500) : '') : existing.description;
+    const requiredChecks = patch.requiredChecks ? [...new Set(patch.requiredChecks.map(c => c.trim().toLowerCase()).filter(Boolean))] : JSON.parse(existing.required_checks_json) as string[];
+    const enforceGate = patch.enforceGate ?? (existing.enforce_gate !== 0);
+    const updatedAt = new Date().toISOString();
+    db.prepare(`
+      UPDATE goals SET title = ?, description = ?, status = ?, required_checks_json = ?, enforce_gate = ?, updated_at = ? WHERE id = ?
+    `).run(title, description, status, JSON.stringify(requiredChecks), enforceGate ? 1 : 0, updatedAt, id);
+    const row = db.prepare('SELECT * FROM goals WHERE id = ?').get(id) as GoalRow;
+    const mRows = db.prepare('SELECT * FROM milestones WHERE goal_id = ? ORDER BY created_at ASC').all(id) as MilestoneRow[];
+    return rowToGoal(row, mRows.map(rowToMilestone));
+  } finally {
+    db.close();
+  }
+}
+
+export function addMilestone(options: {
+  goalId: string;
+  title: string;
+  required?: boolean;
+  acceptanceCriteria?: string;
+  home?: string;
+}): TrackedMilestone {
+  const home = options.home ?? dataHome();
+  const title = assertCleanText(options.title, 'Milestone title', 240);
+  const acceptance = options.acceptanceCriteria ? assertCleanText(options.acceptanceCriteria, 'Acceptance criteria', 400) : null;
+  const db = dbFor(home);
+  try {
+    const goal = db.prepare('SELECT project_key FROM goals WHERE id = ?').get(options.goalId) as { project_key: string } | undefined;
+    if (!goal) throw new Error(`Unknown goal id: ${options.goalId}`);
+    const id = `ms--${randomUUID().slice(0, 12)}`;
+    const now = new Date().toISOString();
+    const required = options.required ?? true;
+    db.prepare(`
+      INSERT INTO milestones (id, goal_id, project_key, title, status, required, acceptance_criteria, evidence_sha, created_at, updated_at)
+      VALUES (?, ?, ?, ?, 'pending', ?, ?, NULL, ?, ?)
+    `).run(id, options.goalId, goal.project_key, title, required ? 1 : 0, acceptance, now, now);
+    return {
+      id, goalId: options.goalId, projectKey: goal.project_key, title,
+      status: 'pending', required, acceptanceCriteria: acceptance, evidenceSha: null,
+      createdAt: now, updatedAt: now
+    };
+  } finally {
+    db.close();
+  }
+}
+
+export function updateMilestone(
+  id: string,
+  patch: { status?: MilestoneStatus; evidenceSha?: string; title?: string; required?: boolean },
+  home = dataHome()
+): TrackedMilestone {
+  const db = dbFor(home);
+  try {
+    const existing = db.prepare('SELECT * FROM milestones WHERE id = ?').get(id) as MilestoneRow | undefined;
+    if (!existing) throw new Error(`Unknown milestone id: ${id}`);
+    const status = patch.status ?? existing.status;
+    if (!['pending', 'in_progress', 'done', 'skipped'].includes(status)) throw new Error(`Invalid milestone status: ${status}`);
+    const title = patch.title ? assertCleanText(patch.title, 'Milestone title', 240) : existing.title;
+    const required = patch.required ?? (existing.required !== 0);
+    const evidenceSha = patch.evidenceSha !== undefined ? patch.evidenceSha.trim().slice(0, 40) : existing.evidence_sha;
+    const updatedAt = new Date().toISOString();
+    db.prepare(`
+      UPDATE milestones SET title = ?, status = ?, required = ?, evidence_sha = ?, updated_at = ? WHERE id = ?
+    `).run(title, status, required ? 1 : 0, evidenceSha, updatedAt, id);
+    const row = db.prepare('SELECT * FROM milestones WHERE id = ?').get(id) as MilestoneRow;
+    return rowToMilestone(row);
+  } finally {
+    db.close();
+  }
+}
+
+export function listGoals(options: { projectPath?: string; status?: GoalStatus; home?: string } = {}): TrackedGoal[] {
+  const home = options.home ?? dataHome();
+  const db = readDbFor(home);
+  if (!db) return [];
+  try {
+    const pKey = goalProjectKey(options.projectPath);
+    const rows = options.status
+      ? db.prepare('SELECT * FROM goals WHERE project_key = ? AND status = ? ORDER BY updated_at DESC').all(pKey, options.status) as GoalRow[]
+      : db.prepare('SELECT * FROM goals WHERE project_key = ? ORDER BY updated_at DESC').all(pKey) as GoalRow[];
+    return rows.map(row => {
+      const mRows = db.prepare('SELECT * FROM milestones WHERE goal_id = ? ORDER BY created_at ASC').all(row.id) as MilestoneRow[];
+      return rowToGoal(row, mRows.map(rowToMilestone));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export function recordVerificationResult(options: {
+  projectPath?: string;
+  checkName: string;
+  command: string;
+  passed: boolean;
+  gitSha?: string | null;
+  harness?: string;
+  summary?: string;
+  home?: string;
+}): VerificationRecord {
+  const home = options.home ?? dataHome();
+  const projectKey = goalProjectKey(options.projectPath);
+  const checkName = assertCleanText(options.checkName, 'Check name', 64).toLowerCase();
+  const command = redactSecretsInText(assertCleanText(options.command, 'Command', 300));
+  const gitSha = options.gitSha !== undefined ? options.gitSha : currentGitSha(options.projectPath);
+  const harness = (options.harness ?? 'cli').trim().slice(0, 32);
+  const summary = options.summary ? redactSecretsInText(options.summary.trim()).slice(0, 400) : null;
+  const id = `ver--${randomUUID().slice(0, 12)}`;
+  const recordedAt = new Date().toISOString();
+
+  const db = dbFor(home);
+  try {
+    db.prepare(`
+      INSERT INTO verifications (id, project_key, check_name, command, passed, git_sha, harness, summary, recorded_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, projectKey, checkName, command, options.passed ? 1 : 0, gitSha, harness, summary, recordedAt);
+    return { id, projectKey, checkName, command, passed: options.passed, gitSha, harness, summary, recordedAt };
+  } finally {
+    db.close();
+  }
+}
+
+export function listVerifications(options: { projectPath?: string; limit?: number; home?: string } = {}): VerificationRecord[] {
+  const home = options.home ?? dataHome();
+  const db = readDbFor(home);
+  if (!db) return [];
+  try {
+    const pKey = goalProjectKey(options.projectPath);
+    const limit = Math.max(1, Math.min(100, options.limit ?? 20));
+    const rows = db.prepare('SELECT * FROM verifications WHERE project_key = ? ORDER BY recorded_at DESC LIMIT ?').all(pKey, limit) as {
+      id: string;
+      project_key: string;
+      check_name: string;
+      command: string;
+      passed: number;
+      git_sha: string | null;
+      harness: string;
+      summary: string | null;
+      recorded_at: string;
+    }[];
+    return rows.map(r => ({
+      id: r.id,
+      projectKey: r.project_key,
+      checkName: r.check_name,
+      command: r.command,
+      passed: r.passed !== 0,
+      gitSha: r.git_sha,
+      harness: r.harness,
+      summary: r.summary,
+      recordedAt: r.recorded_at
+    }));
+  } finally {
+    db.close();
+  }
+}
+
+export function checkGoalAndVerificationGate(projectPath = process.cwd(), home = dataHome()): GoalVerificationGateResult {
+  const projectKey = goalProjectKey(projectPath);
+  const policy = getProjectSecurityPolicy(projectPath, home);
+  const activeGoals = listGoals({ projectPath, status: 'active', home });
+  const enforcedGoals = activeGoals.filter(g => g.enforceGate);
+  const headSha = currentGitSha(projectPath);
+  const verifications = listVerifications({ projectPath, limit: 100, home });
+
+  const openRequiredMilestones: { id: string; goalId: string; title: string; status: MilestoneStatus }[] = [];
+  const requiredChecks = new Set<string>();
+
+  for (const goal of enforcedGoals) {
+    for (const ms of goal.milestones) {
+      if (ms.required && (ms.status === 'pending' || ms.status === 'in_progress')) {
+        openRequiredMilestones.push({ id: ms.id, goalId: goal.id, title: ms.title, status: ms.status });
+      }
+    }
+    for (const chk of goal.requiredChecks) requiredChecks.add(chk);
+  }
+
+  const missingOrStaleChecks: string[] = [];
+  const latestByCheck = new Map<string, VerificationRecord>();
+  for (const v of verifications) {
+    if (!latestByCheck.has(v.checkName)) latestByCheck.set(v.checkName, v);
+  }
+
+  for (const checkName of requiredChecks) {
+    const latest = latestByCheck.get(checkName);
+    if (!latest || !latest.passed || (headSha && latest.gitSha && latest.gitSha !== headSha)) {
+      missingOrStaleChecks.push(checkName);
+    }
+  }
+
+  if (policy.requireVerification && requiredChecks.size === 0) {
+    const anyFreshPass = verifications.some(v => v.passed && (!headSha || !v.gitSha || v.gitSha === headSha));
+    if (!anyFreshPass) missingOrStaleChecks.push('any-verification-at-head');
+  }
+
+  const enforceGate = enforcedGoals.length > 0 || policy.requireVerification;
+  const reasons: string[] = [];
+  if (openRequiredMilestones.length) {
+    reasons.push(`${openRequiredMilestones.length} required milestone(s) remain incomplete: ${openRequiredMilestones.slice(0, 5).map(m => `[${m.status}] ${m.title}`).join('; ')}`);
+  }
+  if (missingOrStaleChecks.length) {
+    reasons.push(`Required verification check(s) missing or stale for current HEAD${headSha ? ` (${headSha})` : ''}: ${missingOrStaleChecks.join(', ')}`);
+  }
+
+  return {
+    projectKey,
+    enforceGate,
+    allowed: !enforceGate || reasons.length === 0,
+    currentGitSha: headSha,
+    activeGoalCount: activeGoals.length,
+    openRequiredMilestones: openRequiredMilestones.slice(0, 10),
+    missingOrStaleChecks,
+    reasons
+  };
+}
+
+export function saveCheckpoint(options: {
+  projectPath?: string;
+  summary: string;
+  nextAction: string;
+  sourceHarness?: string;
+  home?: string;
+}): SessionCheckpoint {
+  const home = options.home ?? dataHome();
+  const projectPath = options.projectPath ?? process.cwd();
+  const projectKey = goalProjectKey(projectPath);
+  const summary = redactSecretsInText(assertCleanText(options.summary, 'Checkpoint summary', 1000));
+  const nextAction = redactSecretsInText(assertCleanText(options.nextAction, 'Next action', 500));
+  const sourceHarness = (options.sourceHarness ?? 'cli').trim().slice(0, 32);
+  const gitSha = currentGitSha(projectPath);
+
+  const activeGoals = listGoals({ projectPath, status: 'active', home });
+  const tasks = listTasks({ projectPath, home });
+  const openTasks = tasks.filter(t => t.status === 'pending' || t.status === 'in_progress');
+  const verifications = listVerifications({ projectPath, limit: 10, home });
+  const contextEntries = listContext({ projectPath, scope: 'project', home });
+  const pinnedContextKeys = contextEntries.filter(e => e.pinned).map(e => e.title).slice(0, 10);
+
+  const snapshot: SessionCheckpoint['snapshot'] = {
+    activeGoals: activeGoals.slice(0, 5).map(g => ({
+      id: g.id,
+      title: g.title,
+      openMilestones: g.milestones.filter(m => m.status === 'pending' || m.status === 'in_progress').length
+    })),
+    openTasksCount: openTasks.length,
+    openTaskTitles: openTasks.slice(0, 8).map(t => t.title),
+    latestVerifications: verifications.slice(0, 5).map(v => ({ checkName: v.checkName, passed: v.passed, gitSha: v.gitSha })),
+    pinnedContextKeys
+  };
+
+  const id = `chk--${randomUUID().slice(0, 12)}`;
+  const createdAt = new Date().toISOString();
+  const db = dbFor(home);
+  try {
+    db.prepare(`
+      INSERT INTO checkpoints (id, project_key, source_harness, git_sha, summary, next_action, snapshot_json, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(id, projectKey, sourceHarness, gitSha, summary, nextAction, JSON.stringify(snapshot), createdAt);
+    return { id, projectKey, sourceHarness, gitSha, summary, nextAction, snapshot, createdAt };
+  } finally {
+    db.close();
+  }
+}
+
+export function listCheckpoints(options: { projectPath?: string; limit?: number; home?: string } = {}): SessionCheckpoint[] {
+  const home = options.home ?? dataHome();
+  const db = readDbFor(home);
+  if (!db) return [];
+  try {
+    const pKey = goalProjectKey(options.projectPath);
+    const limit = Math.max(1, Math.min(50, options.limit ?? 10));
+    const rows = db.prepare('SELECT * FROM checkpoints WHERE project_key = ? ORDER BY created_at DESC LIMIT ?').all(pKey, limit) as {
+      id: string;
+      project_key: string;
+      source_harness: string;
+      git_sha: string | null;
+      summary: string;
+      next_action: string;
+      snapshot_json: string;
+      created_at: string;
+    }[];
+    return rows.map(r => ({
+      id: r.id,
+      projectKey: r.project_key,
+      sourceHarness: r.source_harness,
+      gitSha: r.git_sha,
+      summary: r.summary,
+      nextAction: r.next_action,
+      snapshot: JSON.parse(r.snapshot_json) as SessionCheckpoint['snapshot'],
+      createdAt: r.created_at
+    }));
+  } finally {
+    db.close();
+  }
+}
+
+export function getLatestCheckpoint(projectPath = process.cwd(), home = dataHome()): SessionCheckpoint | null {
+  return listCheckpoints({ projectPath, limit: 1, home })[0] ?? null;
+}
+
+/**
+ * Unified Stop-gate hook evaluator combining:
+ * 1. Tracked tasks completion gate (when task gate or strict project policy is enabled)
+ * 2. Active goals & required milestones gate
+ * 3. SHA-bound verification/test check gate
+ * Respects `continuationActive` / `stop_hook_active` and user/error termination to prevent infinite loops.
+ */
+export function formatUnifiedStopGateHookOutput(
+  harness: 'antigravity' | 'claude',
+  payload: { cwd?: unknown; continuationActive?: unknown; stop_hook_active?: unknown; terminationReason?: unknown },
+  home = dataHome()
+): Record<string, unknown> {
+  if (payload.continuationActive === true || payload.stop_hook_active === true) return {};
+  if (typeof payload.terminationReason === 'string' && ['USER_CANCELED', 'ERROR', 'MAX_INVOCATIONS', 'MAX_FORCED_INVOCATIONS', 'MAX_TOKEN_BUDGET_EXCEEDED'].includes(payload.terminationReason)) {
+    return {};
+  }
+  const cwd = typeof payload.cwd === 'string' && payload.cwd.trim() ? payload.cwd : process.cwd();
+  const policy = getProjectSecurityPolicy(cwd, home);
+  const taskGate = checkTaskCompletionGate(cwd, home);
+  const goalGate = checkGoalAndVerificationGate(cwd, home);
+
+  const reasons: string[] = [];
+  if ((taskGate.enforceGate || policy.enforceTaskGate) && taskGate.blockingTasks.length > 0) {
+    const summary = taskGate.blockingTasks.map(t => `[${t.status}] ${t.title} (${t.id})`).join('; ');
+    reasons.push(`Tracked tasks incomplete (${taskGate.blockingTasks.length}): ${summary}`);
+  }
+  if (!goalGate.allowed && goalGate.reasons.length > 0) {
+    reasons.push(...goalGate.reasons);
+  }
+  if (!reasons.length) return {};
+
+  const combinedReason = `Companion enforcement gate: ${reasons.join(' | ')}. Resolve blockers or record passing verification before finishing.`;
+  recordAuditEvent({
+    projectPath: cwd,
+    harness,
+    category: 'stop-gate',
+    action: 'stop-enforcement',
+    decision: 'block',
+    reason: combinedReason,
+    home
+  });
+  return harness === 'antigravity'
+    ? { decision: 'continue', reason: combinedReason }
+    : { decision: 'block', reason: combinedReason };
+}

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import {
   capabilitySupport,
@@ -394,5 +394,118 @@ export function companionStatus(options: { projectPath?: string; homeDir?: strin
     },
     activeSyncTransactions: transactions.filter(t => t.state === 'applied').length,
     sharedHarnesses: detectedHarnesses
+  };
+}
+
+function scanDirectoryTokenFootprint(dir: string, maxFiles = 200): { files: number; estimatedTokens: number } {
+  if (!existsSync(dir)) return { files: 0, estimatedTokens: 0 };
+  let files = 0;
+  let estimatedTokens = 0;
+  const visit = (current: string, depth: number): void => {
+    if (depth > 3 || files >= maxFiles) return;
+    let entries;
+    try {
+      if (lstatSync(current).isSymbolicLink() || !statSync(current).isDirectory()) return;
+      entries = readdirSync(current, { withFileTypes: true });
+    } catch { return; }
+    for (const entry of entries) {
+      if (files >= maxFiles || entry.isSymbolicLink()) continue;
+      const full = join(current, entry.name);
+      if (entry.isDirectory()) {
+        visit(full, depth + 1);
+      } else if (entry.isFile() && /\.(?:md|mdc|toml|json|yaml|yml)$/i.test(entry.name)) {
+        try {
+          const st = statSync(full);
+          if (st.size > 512 * 1024) continue;
+          const text = readFileSync(full, 'utf8');
+          files++;
+          estimatedTokens += estimateTokens(text);
+        } catch { /* ignore unreadable file */ }
+      }
+    }
+  };
+  visit(dir, 0);
+  return { files, estimatedTokens };
+}
+
+/**
+ * Prompt-Budget & Token-Cost Monitor (`companion budget`).
+ * Measures per-harness always-on native prompt weight vs central on-demand Companion savings.
+ */
+export function promptBudgetReport(options: {
+  homeDir?: string;
+  projectPath?: string;
+  budgetTokens?: number;
+  home?: string;
+} = {}): {
+  schemaVersion: 1;
+  budgetTokens: number;
+  centralLibrary: {
+    trustedSkills: number;
+    trustedCapabilities: number;
+    ifAllNativeEstimatedTokens: number;
+    onDemandSavedTokens: number;
+  };
+  harnesses: {
+    harness: NativeHarness;
+    nativeFiles: number;
+    estimatedPromptTokens: number;
+    overBudget: boolean;
+    recommendation: string;
+  }[];
+  anyOverBudget: boolean;
+} {
+  const home = options.home ?? dataHome();
+  const homeDir = resolve(options.homeDir ?? process.env.HOME ?? process.cwd());
+  const projectPath = resolve(options.projectPath ?? process.cwd());
+  const budgetTokens = Math.max(500, Math.min(200_000, options.budgetTokens ?? 6000));
+  const registry = readRegistry(home);
+
+  const trustedSkills = registry.skills.filter(s => runtimeEligibility(registry, s).eligible);
+  const trustedCaps = registry.capabilities.filter(c => c.runtimeTrust === 'trusted' && c.trustHash === c.sha256);
+  const globalProfile = getCompanionProfile({ scope: 'global', home });
+  const projectProfile = getCompanionProfile({ scope: 'project', projectPath, home });
+  const projectedIds = new Set([...globalProfile.nativeProjections, ...projectProfile.nativeProjections]);
+
+  const ifAllNativeEstimatedTokens = trustedSkills.reduce((sum, s) => sum + estimateTokens(`- ${s.name}: ${s.description}`), 0)
+    + trustedCaps.reduce((sum, c) => sum + estimateTokens(`- ${c.kind}/${c.name}: ${c.description}`), 0);
+  const onDemandSavedTokens = trustedSkills.filter(s => !projectedIds.has(s.id)).reduce((sum, s) => sum + estimateTokens(`- ${s.name}: ${s.description}`), 0)
+    + trustedCaps.filter(c => !projectedIds.has(c.id)).reduce((sum, c) => sum + estimateTokens(`- ${c.kind}/${c.name}: ${c.description}`), 0);
+
+  const scannedKinds: CapabilityKind[] = ['rule', 'skill', 'workflow', 'prompt-command'];
+  const harnesses = allNativeHarnesses.map(harness => {
+    const visitedDirs = new Set<string>();
+    let nativeFiles = 0;
+    let estimatedPromptTokens = 0;
+    for (const [scope, base] of [['global', homeDir], ['project', projectPath]] as const) {
+      for (const kind of scannedKinds) {
+        const dir = nativeCapabilityTarget(kind, harness, base, scope);
+        if (!dir || dir === base || visitedDirs.has(dir)) continue;
+        visitedDirs.add(dir);
+        const footprint = scanDirectoryTokenFootprint(dir);
+        nativeFiles += footprint.files;
+        estimatedPromptTokens += footprint.estimatedTokens;
+      }
+    }
+    const overBudget = estimatedPromptTokens > budgetTokens;
+    const recommendation = overBudget
+      ? `Native prompt footprint (${estimatedPromptTokens} est. tokens) exceeds ${budgetTokens}; keep bulk skills/rules in central Companion MCP and project only critical always-on items.`
+      : nativeFiles === 0
+        ? 'Lean native footprint (served on demand via Companion MCP).'
+        : `Within ${budgetTokens}-token prompt budget (${nativeFiles} native file(s)).`;
+    return { harness, nativeFiles, estimatedPromptTokens, overBudget, recommendation };
+  });
+
+  return {
+    schemaVersion: 1,
+    budgetTokens,
+    centralLibrary: {
+      trustedSkills: trustedSkills.length,
+      trustedCapabilities: trustedCaps.length,
+      ifAllNativeEstimatedTokens,
+      onDemandSavedTokens
+    },
+    harnesses,
+    anyOverBudget: harnesses.some(h => h.overBudget)
   };
 }

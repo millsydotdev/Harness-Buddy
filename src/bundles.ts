@@ -8,7 +8,7 @@ import { importSkills, scanSkills, trustSkill } from './skills.js';
 import { dataHome } from './store.js';
 import type { CapabilityKind } from './types.js';
 
-const allowedBundleKinds: CapabilityKind[] = ['skill', 'rule', 'workflow', 'prompt-command', 'shell-command', 'tool', 'hook', 'mcp', 'plugin', 'agent', 'subagent'];
+const allowedBundleKinds: CapabilityKind[] = ['skill', 'rule', 'workflow', 'prompt-command', 'shell-command', 'tool', 'hook', 'mcp', 'lsp', 'plugin', 'agent', 'subagent'];
 
 export type BundleComponentManifest = {
   id: string;

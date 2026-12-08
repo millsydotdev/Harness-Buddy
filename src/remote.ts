@@ -162,7 +162,7 @@ export function porcelainPaths(output: string): string[] {
 function validatePortablePackage(value: unknown): asserts value is PortablePackage {
   if (!value || typeof value !== 'object') throw new Error('Invalid portable skill entry.');
   const skill = value as Partial<PortablePackage>;
-  const validKind = skill.kind === undefined || ['tool', 'mcp', 'prompt-command', 'shell-command', 'agent', 'subagent', 'plugin', 'hook'].includes(skill.kind);
+  const validKind = skill.kind === undefined || ['tool', 'mcp', 'lsp', 'prompt-command', 'shell-command', 'agent', 'subagent', 'plugin', 'hook'].includes(skill.kind);
   const expectedId = typeof skill.sha256 === 'string' ? `${skill.kind ? `${skill.kind}--` : ''}${skill.name}--${skill.sha256.slice(0, 16)}` : '';
   if (!validKind || typeof skill.name !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(skill.name) || typeof skill.description !== 'string' || !skill.description.trim() || skill.description.length > 1024 || typeof skill.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(skill.sha256) || skill.id !== expectedId || !Array.isArray(skill.files)) throw new Error('Invalid portable capability entry.');
   const paths = new Set<string>();

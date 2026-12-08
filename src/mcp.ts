@@ -17,10 +17,13 @@ import { activeAssistantRule } from './guidance.js';
 import { harnessCapabilityMatrix, harnessStatus } from './harness.js';
 import { capabilityStatus, loadTrustedCapability, resolveTrustedCapabilities, searchCapabilities } from './capabilities.js';
 import { listBundleStatus } from './bundles.js';
-import { companionStatus } from './companion.js';
+import { companionStatus, promptBudgetReport } from './companion.js';
 import { listInstalledPacks } from './packs.js';
 import { buildCrossHarnessHandoff, listContext, searchContext, type ContextKind, type ContextScope } from './context.js';
 import { checkTaskCompletionGate, listTasks, type TaskStatus } from './tasks.js';
+import { detectProjectLsp, queryLspServer, type LspOperation } from './lsp.js';
+import { checkNativeDrift, getProjectSecurityPolicy, listAuditEvents, type AuditCategory } from './security_guard.js';
+import { checkGoalAndVerificationGate, getLatestCheckpoint, listGoals, listVerifications, type GoalStatus } from './goals.js';
 import type { CapabilityKind } from './types.js';
 import { initializeProject, projectStatus } from './project.js';
 import { SkillSessions } from './skill_sessions.js';
@@ -49,8 +52,15 @@ const tools = [
   { name: 'bundle_status', description: 'Read installed and rolled-back mixed native-component bundle transactions without returning private host paths.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
   { name: 'companion_status', description: 'Read central Harness Companion status across global and current-project profiles, library counts by kind, anti-overload on-demand savings, installed packs, and connected shared harnesses without private paths.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
   { name: 'pack_list', description: 'List downloaded/installed online or local packs and their registered component IDs and trust states.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
-  { name: 'capability_resolve', description: 'Search trusted central rules, workflows, prompt commands, hooks, MCP definitions, plugins, tools, or opt-in declarative agents on demand without overloading the harness prompt.', inputSchema: { type: 'object', properties: { query: { type: 'string', maxLength: 500 }, kind: { type: 'string', enum: ['rule', 'workflow', 'prompt-command', 'shell-command', 'hook', 'mcp', 'plugin', 'tool', 'agent', 'subagent'] }, allowDeclarativeAgents: { type: 'boolean' }, limit: { type: 'integer', minimum: 1, maximum: 20 } }, required: ['query'], additionalProperties: false }, annotations: { readOnlyHint: true } },
-  { name: 'capability_load', description: 'Load one integrity-verified, runtime-trusted rule, workflow, command, hook, MCP definition, plugin, tool, or opt-in declarative agent by exact ID on demand. Redacts secrets and never executes code.', inputSchema: { type: 'object', properties: { id: { type: 'string', minLength: 1, maxLength: 140 }, allowDeclarativeAgents: { type: 'boolean' } }, required: ['id'], additionalProperties: false }, annotations: { readOnlyHint: true } },
+  { name: 'capability_resolve', description: 'Search trusted central rules, workflows, prompt commands, hooks, MCP/LSP definitions, plugins, tools, or opt-in declarative agents on demand without overloading the harness prompt.', inputSchema: { type: 'object', properties: { query: { type: 'string', maxLength: 500 }, kind: { type: 'string', enum: ['rule', 'workflow', 'prompt-command', 'shell-command', 'hook', 'mcp', 'lsp', 'plugin', 'tool', 'agent', 'subagent'] }, allowDeclarativeAgents: { type: 'boolean' }, limit: { type: 'integer', minimum: 1, maximum: 20 } }, required: ['query'], additionalProperties: false }, annotations: { readOnlyHint: true } },
+  { name: 'capability_load', description: 'Load one integrity-verified, runtime-trusted rule, workflow, command, hook, MCP/LSP definition, plugin, tool, or opt-in declarative agent by exact ID on demand. Redacts secrets and never executes code.', inputSchema: { type: 'object', properties: { id: { type: 'string', minLength: 1, maxLength: 140 }, allowDeclarativeAgents: { type: 'boolean' } }, required: ['id'], additionalProperties: false }, annotations: { readOnlyHint: true } },
+  { name: 'lsp_status', description: 'Detect current project languages, check installed Language Server Protocol (LSP) binaries, and list registered/approved Companion LSP servers without leaking raw paths.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
+  { name: 'lsp_query', description: 'Run a bounded, read-only Language Server Protocol query (symbols, hover, definition, references, diagnostics) against an explicitly approved LSP server for a file inside the current workspace.', inputSchema: { type: 'object', properties: { filePath: { type: 'string', minLength: 1, maxLength: 300 }, operation: { type: 'string', enum: ['symbols', 'hover', 'definition', 'references', 'diagnostics'] }, serverName: { type: 'string', maxLength: 64 }, line: { type: 'integer', minimum: 0 }, character: { type: 'integer', minimum: 0 } }, required: ['filePath', 'operation'], additionalProperties: false }, annotations: { readOnlyHint: true } },
+  { name: 'goal_status', description: 'Inspect tracked project goals, milestones, recent verification checks, security policy profile, and unified goal/verification completion gate status.', inputSchema: { type: 'object', properties: { status: { type: 'string', enum: ['active', 'completed', 'paused', 'cancelled'] } }, additionalProperties: false }, annotations: { readOnlyHint: true } },
+  { name: 'checkpoint_latest', description: 'Retrieve the latest compact cross-harness session checkpoint (summary, next action, active goals, open tasks, verifications, pinned context) for the current project.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
+  { name: 'audit_recent', description: 'Read recent secret-redacted Companion security guardrail, stop-gate, drift, and policy audit events.', inputSchema: { type: 'object', properties: { category: { type: 'string', enum: ['pre-tool', 'stop-gate', 'drift', 'policy', 'lsp'] }, limit: { type: 'integer', minimum: 1, maximum: 50 } }, additionalProperties: false }, annotations: { readOnlyHint: true } },
+  { name: 'companion_doctor', description: 'Check managed native harness configuration files for unexpected drift or tampering against recorded SHA-256 wiring snapshots.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
+  { name: 'prompt_budget', description: 'Inspect per-harness always-on native prompt token footprint against budget and central on-demand Companion token savings.', inputSchema: { type: 'object', properties: { budgetTokens: { type: 'integer', minimum: 500, maximum: 200000 } }, additionalProperties: false }, annotations: { readOnlyHint: true } },
   { name: 'task_list', description: 'Read tracked project tasks and todos synced from native harness tools (update_steps, TodoWrite, write_todos, TaskCreate) and the Companion CLI.', inputSchema: { type: 'object', properties: { status: { type: 'string', enum: ['pending', 'in_progress', 'done', 'blocked', 'skipped'] }, limit: { type: 'integer', minimum: 1, maximum: 50 } }, additionalProperties: false }, annotations: { readOnlyHint: true } },
   { name: 'task_gate_status', description: 'Inspect whether tracked required or in-progress project tasks block completion under the Companion task gate.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
   { name: 'context_search', description: 'Search enabled global and current-project Companion context entries (architecture, conventions, goals, doc refs, constraints, handoffs).', inputSchema: { type: 'object', properties: { query: { type: 'string', maxLength: 500 }, scope: { type: 'string', enum: ['global', 'project'] }, kind: { type: 'string', enum: ['architecture', 'convention', 'goal', 'doc-ref', 'handoff', 'constraint'] } }, required: ['query'], additionalProperties: false }, annotations: { readOnlyHint: true } },
@@ -71,7 +81,7 @@ const runtimeInstructions = `Call skill_session_start before loading instruction
 const discoveryNote = 'When an exact required skill is missing and source discovery is appropriate, call skill_discover; it checks trusted local packages before searching registered sources and does not install or trust candidates. Import is a separate explicit source_install action.';
 const toolBudget = 6_000;
 const maxConcurrentToolCalls = 8;
-const runtimeTools = new Set(['skill_search', 'skill_resolve', 'skill_discover', 'dependency_resolve', 'skill_load', 'skill_load_v1', 'skill_read_resource', 'skill_session_start', 'skill_session_status', 'skill_session_close', 'memory_search', 'capability_status', 'capability_resolve', 'capability_load', 'task_list', 'task_gate_status', 'context_search', 'context_handoff', 'harness_status', 'harness_matrix', 'bundle_status', 'companion_status', 'pack_list', 'project_status', 'product_status']);
+const runtimeTools = new Set(['skill_search', 'skill_resolve', 'skill_discover', 'dependency_resolve', 'skill_load', 'skill_load_v1', 'skill_read_resource', 'skill_session_start', 'skill_session_status', 'skill_session_close', 'memory_search', 'capability_status', 'capability_resolve', 'capability_load', 'lsp_status', 'lsp_query', 'goal_status', 'checkpoint_latest', 'audit_recent', 'companion_doctor', 'prompt_budget', 'task_list', 'task_gate_status', 'context_search', 'context_handoff', 'harness_status', 'harness_matrix', 'bundle_status', 'companion_status', 'pack_list', 'project_status', 'product_status']);
 type Request = { jsonrpc?: string; id?: string | number | null; method?: string; params?: Record<string, unknown> };
 
 if (!isMainThread && workerData?.skillManagerMcpTool) {
@@ -325,6 +335,47 @@ async function callTool(params: Record<string, unknown>, home: string, runId: st
     }
     if (params.name === 'capability_load' && typeof args.id === 'string') {
       return bounded(JSON.stringify(loadTrustedCapability(args.id, home, args.allowDeclarativeAgents === true)));
+    }
+    if (params.name === 'lsp_status') {
+      return bounded(JSON.stringify(detectProjectLsp(process.cwd(), home)));
+    }
+    if (params.name === 'lsp_query' && typeof args.filePath === 'string' && typeof args.operation === 'string') {
+      const op = args.operation as LspOperation;
+      if (!['symbols', 'hover', 'definition', 'references', 'diagnostics'].includes(op)) throw new Error('Invalid LSP operation.');
+      const res = await queryLspServer({
+        projectPath: process.cwd(),
+        filePath: args.filePath,
+        operation: op,
+        ...(typeof args.serverName === 'string' && args.serverName ? { serverName: args.serverName } : {}),
+        ...(typeof args.line === 'number' ? { line: args.line } : {}),
+        ...(typeof args.character === 'number' ? { character: args.character } : {}),
+        home
+      });
+      return bounded(JSON.stringify(res));
+    }
+    if (params.name === 'goal_status') {
+      const status = typeof args.status === 'string' ? args.status as GoalStatus : undefined;
+      return bounded(JSON.stringify({
+        policy: getProjectSecurityPolicy(process.cwd(), home),
+        gate: checkGoalAndVerificationGate(process.cwd(), home),
+        goals: listGoals({ projectPath: process.cwd(), ...(status ? { status } : {}), home }),
+        recentVerifications: listVerifications({ projectPath: process.cwd(), limit: 10, home })
+      }));
+    }
+    if (params.name === 'checkpoint_latest') {
+      return bounded(JSON.stringify({ checkpoint: getLatestCheckpoint(process.cwd(), home) }));
+    }
+    if (params.name === 'audit_recent') {
+      const category = typeof args.category === 'string' ? args.category as AuditCategory : undefined;
+      const limit = typeof args.limit === 'number' ? args.limit : 20;
+      return bounded(JSON.stringify({ events: listAuditEvents({ projectPath: process.cwd(), ...(category ? { category } : {}), limit, home }) }));
+    }
+    if (params.name === 'companion_doctor') {
+      return bounded(JSON.stringify(checkNativeDrift(home)));
+    }
+    if (params.name === 'prompt_budget') {
+      const budgetTokens = typeof args.budgetTokens === 'number' ? args.budgetTokens : undefined;
+      return bounded(JSON.stringify(promptBudgetReport({ projectPath: process.cwd(), ...(budgetTokens ? { budgetTokens } : {}), home })));
     }
     if (params.name === 'task_list') {
       const status = typeof args.status === 'string' ? args.status as TaskStatus : undefined;
