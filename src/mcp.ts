@@ -72,7 +72,7 @@ function compactSkillResolution(value: SkillResolution): string {
     estimatedTokens: value.estimatedTokens,
     candidateTotal: value.candidates.length,
     candidatesTruncated: value.candidatesTruncated || value.candidates.length > candidateLimit,
-    candidates: value.candidates.slice(0, candidateLimit).map(item => ({ name: item.name, ...(item.namespace !== `unknown:${item.contentId}` ? { namespace: clip(item.namespace, 120) } : {}), logicalId: item.logicalId, contentId: item.contentId, contentHash: item.contentHash, version: item.version === null ? null : clip(item.version, 80), reasons: item.reasons.slice(0, 1).map(reason => clip(reason, 100)), selected: item.selected, pinned: item.pinned, archived: item.archived, runtimeEligible: item.runtimeEligible, ...(resolvedRoots.has(`${item.logicalId}\0${item.contentId}`) ? { resolvedRoot: true } : {}) })),
+    candidates: value.candidates.slice(0, candidateLimit).map(item => ({ name: item.name, ...(item.description ? { description: clip(item.description, 72) } : {}), ...(item.namespace !== `unknown:${item.contentId}` ? { namespace: clip(item.namespace, 120) } : {}), logicalId: item.logicalId, contentId: item.contentId, contentHash: item.contentHash, ...(item.version !== null ? { version: clip(item.version, 80) } : {}), reasons: item.reasons.slice(0, 1).map(reason => clip(reason, 80)), ...(item.selected ? { selected: true } : {}), ...(item.pinned ? { pinned: true } : {}), ...(item.archived ? { archived: true } : {}), runtimeEligible: item.runtimeEligible, ...(resolvedRoots.has(`${item.logicalId}\0${item.contentId}`) ? { resolvedRoot: true } : {}) })),
     ambiguityTotal: value.ambiguities.length,
     ambiguitiesTruncated: value.ambiguities.length > ambiguityLimit,
     ambiguities: value.ambiguities.slice(0, ambiguityLimit).map(item => ({ displayName: item.displayName, logicalIds: item.logicalIds.slice(0, logicalIdLimit), logicalIdsTruncated: item.logicalIds.length > logicalIdLimit })),
@@ -404,7 +404,7 @@ async function callTool(params: Record<string, unknown>, home: string, runId: st
       if (args.requiredSkills !== undefined) {
         return result(JSON.stringify(resolveSkills(args.query, { harness: harness === 'mcp' ? 'codex' : harness, budget: 6000, maxCandidates: 5, home, requiredSkills: args.requiredSkills as import('./resolver.js').RequiredSkillSelector[] })));
       }
-      return result(compactSkillResolution(retrieval.resolve(args.query, 6000, { maxCandidates: 5 })));
+      return result(compactSkillResolution(retrieval.resolve(args.query, 6000, { maxCandidates: 5, ...(harness && harness !== 'mcp' ? { harness } : {}) })));
     }
     if (params.name === 'skill_discover' && typeof args.requiredSkill === 'string') return result(JSON.stringify(await discoverRequiredSkill(args.requiredSkill, { home, ...(typeof args.query === 'string' ? { query: args.query } : {}), ...(typeof args.limit === 'number' ? { limit: args.limit } : {}) })));
     if (params.name === 'skill_load' && typeof args.id === 'string') {
