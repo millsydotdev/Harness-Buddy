@@ -93,6 +93,17 @@ To package authored instructions, use `skill-manager create <name> --description
 
 See [core and adapter boundaries](docs/CORE-AND-ADAPTERS.md), the [CLI contract](docs/CLI-CONTRACT.md), and [Phase 6D.1 evidence](docs/PHASE-6D.1.md).
 
+## Harness Companion (Phases 1–11)
+
+Skill-Manager includes an integrated local-first **Harness Companion** layer that works across Antigravity, Claude Code, Gemini CLI, Codex, OpenCode, Cursor, Goose, Pi, and Melvu without requiring a cloud account or external LLM:
+
+- **Guardrails, Policies & Auto-Verification:** `guard policy get|set`, `guard install|uninstall`, `guard reset-loop`, custom project `policyRules` & `loopBreakerThreshold` in `companion.json`, automatic `PostToolUse` verification recording (`tests`, `build`, `lint`, `typecheck`), and `companion ci-gate [--strict-lock] [install-hook]`.
+- **Warm LSP & Lazy MCP Proxy Gateway:** `lsp detect|register-preset|approve|query` (warm pooled sessions with push-diagnostic cache, `symbols`, `workspace_symbols`, `hover`, `definition`, `references`, `diagnostics`, `code_actions`, `prepare_rename`) and `proxy register|approve|discover|call` (warm stdio pool, downstream Streamable HTTP/SSE, per-tool rate caps & argument policies).
+- **Sandboxed CLI Tools & Visual UI QA:** `tool register|approve|run` (allowlisted args, scrubbed env, secret redaction) and `goal ui-check <url> [--update-baselines] [--max-diff-pct N]` (Playwright + `axe-core` WCAG 2.2 AA + pure-Node PNG visual diffing & crimson diff PNGs).
+- **Secrets, Signatures & Signed Pack Catalogs:** `secrets` (`secret://env`, `secret://keyring` on Linux/macOS/Windows, `secret://op`, `secret://vault`), `trust-key keygen|add|list|remove`, `pack sign|verify`, and `pack catalog add|list|remove` + `pack search <query>`.
+- **Onboarding, Replay, Hybrid Vectors, Workspaces & Benchmarks:** `companion onboard [--apply]`, `companion replay`, `companion vectors index|search|status` (auto-incremental `local-ngrams` + optional loopback Ollama RRF fusion), `companion workspace create|add|remove|list|handoff`, `companion digest [--apply]`, `companion benchmark init|record|list|report [--unblind]`, and `harness verify-live`.
+- **Interfaces & Encrypted Sync:** Loopback-only Streamable HTTP MCP (`mcp serve --http`, `POST`/`GET` SSE/`DELETE` with `Mcp-Session-Id`), Interactive Web Control Center (`skill-manager ui` with live SSE, approvals, diff viewer, replay, workspaces, policy controls, and UI diff previews), SSH-friendly ANSI TUI (`skill-manager tui [--snapshot]`), shell completions (`completion bash|zsh|fish`), staged in-place restore (`maintenance restore <id> --in-place --confirm-backup <id>`), and one-command AES-256-GCM state sync (`sync --push|--pull --include-state`).
+
 ## Development
 
 ```sh

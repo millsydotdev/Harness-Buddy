@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { assertNoRawSecrets, redactSecretsInText } from './native_config.js';
 import { dataHome } from './store.js';
 
-export type LspOperation = 'symbols' | 'hover' | 'definition' | 'references' | 'diagnostics' | 'workspace_symbols';
+export type LspOperation = 'symbols' | 'hover' | 'definition' | 'references' | 'diagnostics' | 'workspace_symbols' | 'code_actions' | 'prepare_rename';
 
 export type LspServerRecord = {
   name: string;
@@ -619,6 +619,28 @@ function summarizeLspResult(operation: LspOperation, raw: unknown, projectRoot: 
     });
   }
 
+  if (operation === 'code_actions' && Array.isArray(raw)) {
+    return raw.slice(0, 30).map(item => {
+      const row = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+      return {
+        title: typeof row.title === 'string' ? redactSecretsInText(row.title.slice(0, 160)) : 'action',
+        kind: typeof row.kind === 'string' ? row.kind.slice(0, 64) : undefined,
+        isPreferred: Boolean(row.isPreferred),
+        hasEdit: Boolean(row.edit),
+        hasCommand: Boolean(row.command)
+      };
+    });
+  }
+
+  if (operation === 'prepare_rename' && raw && typeof raw === 'object') {
+    const row = raw as Record<string, unknown>;
+    const range = (row.range ?? row) as { start?: { line?: number; character?: number }; end?: { line?: number; character?: number } };
+    return {
+      placeholder: typeof row.placeholder === 'string' ? row.placeholder.slice(0, 120) : undefined,
+      range: range.start ? { start: range.start, end: range.end } : null
+    };
+  }
+
   if (operation === 'diagnostics' && Array.isArray(raw)) {
     return raw.slice(0, 100).map(item => {
       const row = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
@@ -953,22 +975,34 @@ export async function queryLspServer(options: {
       rawResult = await session.sendRequest('textDocument/definition', { textDocument: { uri: fileUri }, position }, remaining());
     } else if (options.operation === 'references') {
       rawResult = await session.sendRequest('textDocument/references', { textDocument: { uri: fileUri }, position, context: { includeDeclaration: true } }, remaining());
+    } else if (options.operation === 'code_actions') {
+      const range = { start: position, end: position };
+      const cachedDiags = session.diagnosticsByUri.get(fileUri) ?? [];
+      rawResult = await session.sendRequest('textDocument/codeAction', { textDocument: { uri: fileUri }, range, context: { diagnostics: cachedDiags } }, remaining());
+    } else if (options.operation === 'prepare_rename') {
+      rawResult = await session.sendRequest('textDocument/prepareRename', { textDocument: { uri: fileUri }, position }, remaining());
     } else {
-      try {
-        const pull = await session.sendRequest('textDocument/diagnostic', { textDocument: { uri: fileUri } }, Math.min(2000, remaining())) as { items?: unknown[] } | null;
-        if (pull && Array.isArray(pull.items)) {
-          rawResult = pull.items;
-        } else {
+      // Instant return when warm session already received cached publishDiagnostics push notifications!
+      if (warmReused && session.diagnosticsByUri.has(fileUri)) {
+        rawResult = session.diagnosticsByUri.get(fileUri) ?? [];
+      } else {
+        try {
+          const pull = await session.sendRequest('textDocument/diagnostic', { textDocument: { uri: fileUri } }, Math.min(2000, remaining())) as { items?: unknown[] } | null;
+          if (pull && Array.isArray(pull.items)) {
+            session.diagnosticsByUri.set(fileUri, pull.items);
+            rawResult = pull.items;
+          } else {
+            rawResult = session.diagnosticsByUri.get(fileUri) ?? [];
+          }
+        } catch {
+          if (!session.diagnosticsByUri.has(fileUri)) {
+            await new Promise<void>(res => {
+              const t = setTimeout(() => { session!.diagnosticWaiters.delete(fileUri); res(); }, Math.min(800, remaining()));
+              session!.diagnosticWaiters.set(fileUri, () => { clearTimeout(t); res(); });
+            });
+          }
           rawResult = session.diagnosticsByUri.get(fileUri) ?? [];
         }
-      } catch {
-        if (!session.diagnosticsByUri.has(fileUri)) {
-          await new Promise<void>(res => {
-            const t = setTimeout(() => { session!.diagnosticWaiters.delete(fileUri); res(); }, Math.min(800, remaining()));
-            session!.diagnosticWaiters.set(fileUri, () => { clearTimeout(t); res(); });
-          });
-        }
-        rawResult = session.diagnosticsByUri.get(fileUri) ?? [];
       }
     }
 

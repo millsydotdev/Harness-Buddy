@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { promptBudgetReport } from './companion.js';
 import { listAuditEvents } from './security_guard.js';
@@ -36,7 +37,84 @@ export type TelemetrySummary = {
     estimatedCumulativeTokensSaved: number;
     anyHarnessOverBudget: boolean;
   };
+  harnessUsage: {
+    filesScanned: number;
+    totalInputTokens: number;
+    totalOutputTokens: number;
+    totalCacheReadTokens: number;
+    estimatedCostUsd: number;
+    byModel: Record<string, { inputTokens: number; outputTokens: number; cacheReadTokens: number; estimatedCostUsd: number }>;
+  };
 };
+
+// Conservative per-million-token reference pricing (input / output / cache-read USD) for local estimation only.
+function estimateModelCostUsd(model: string, input: number, output: number, cacheRead: number): number {
+  const m = model.toLowerCase();
+  let inRate = 3.0;
+  let outRate = 15.0;
+  let cacheRate = 0.3;
+  if (m.includes('opus')) { inRate = 15.0; outRate = 75.0; cacheRate = 1.5; }
+  else if (m.includes('haiku') || m.includes('mini') || m.includes('flash')) { inRate = 0.8; outRate = 4.0; cacheRate = 0.08; }
+  else if (m.includes('gpt-5') || m.includes('o3') || m.includes('codex')) { inRate = 2.5; outRate = 10.0; cacheRate = 0.25; }
+  else if (m.includes('gemini-2.5-pro') || m.includes('gemini-3')) { inRate = 1.25; outRate = 10.0; cacheRate = 0.125; }
+  return Number((((input * inRate) + (output * outRate) + (cacheRead * cacheRate)) / 1_000_000).toFixed(4));
+}
+
+function collectLocalHarnessUsage(userHome: string): TelemetrySummary['harnessUsage'] {
+  const byModel: TelemetrySummary['harnessUsage']['byModel'] = {};
+  let filesScanned = 0;
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let totalCacheReadTokens = 0;
+  const maxFiles = 60;
+
+  const scanDir = (root: string, depth = 0): void => {
+    if (depth > 3 || filesScanned >= maxFiles || !existsSync(root)) return;
+    let entries;
+    try { entries = readdirSync(root, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (filesScanned >= maxFiles) break;
+      if (entry.isSymbolicLink()) continue;
+      const full = join(root, entry.name);
+      if (entry.isDirectory()) { scanDir(full, depth + 1); continue; }
+      if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
+      try {
+        const st = lstatSync(full);
+        if (st.size > 4 * 1024 * 1024) continue;
+        filesScanned++;
+        const lines = readFileSync(full, 'utf8').split('\n');
+        for (const line of lines) {
+          if (!line.includes('input_tokens')) continue;
+          let obj: Record<string, unknown>;
+          try { obj = JSON.parse(line) as Record<string, unknown>; } catch { continue; }
+          const msg = (obj.message && typeof obj.message === 'object' ? obj.message : obj) as Record<string, unknown>;
+          const usage = (msg.usage && typeof msg.usage === 'object' ? msg.usage : undefined) as Record<string, unknown> | undefined;
+          if (!usage) continue;
+          const inp = typeof usage.input_tokens === 'number' && Number.isFinite(usage.input_tokens) ? usage.input_tokens : 0;
+          const out = typeof usage.output_tokens === 'number' && Number.isFinite(usage.output_tokens) ? usage.output_tokens : 0;
+          const cache = typeof usage.cache_read_input_tokens === 'number' && Number.isFinite(usage.cache_read_input_tokens) ? usage.cache_read_input_tokens : 0;
+          if (inp === 0 && out === 0 && cache === 0) continue;
+          const model = typeof msg.model === 'string' && msg.model.trim() ? msg.model.trim().slice(0, 64) : 'unknown';
+          totalInputTokens += inp;
+          totalOutputTokens += out;
+          totalCacheReadTokens += cache;
+          const bucket = byModel[model] ?? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, estimatedCostUsd: 0 };
+          bucket.inputTokens += inp;
+          bucket.outputTokens += out;
+          bucket.cacheReadTokens += cache;
+          bucket.estimatedCostUsd = estimateModelCostUsd(model, bucket.inputTokens, bucket.outputTokens, bucket.cacheReadTokens);
+          byModel[model] = bucket;
+        }
+      } catch { /* skip unreadable session log */ }
+    }
+  };
+
+  scanDir(join(userHome, '.claude/projects'));
+  scanDir(join(userHome, '.codex/sessions'));
+
+  const estimatedCostUsd = Number(Object.values(byModel).reduce((s, b) => s + b.estimatedCostUsd, 0).toFixed(4));
+  return { filesScanned, totalInputTokens, totalOutputTokens, totalCacheReadTokens, estimatedCostUsd, byModel };
+}
 
 function cachedProxySchemaTokens(home: string): number {
   const path = join(home, 'mcp-proxy-cache.json');
@@ -116,6 +194,8 @@ export function buildTelemetrySummary(options: {
   const perTurnSaved = budget.centralLibrary.onDemandSavedTokens;
   const estimatedCumulativeTokensSaved = (perTurnSaved + proxySchemaTokens) * turnsObserved;
 
+  const harnessUsage = collectLocalHarnessUsage(options.homeDir ?? process.env.HOME ?? homedir());
+
   return {
     schemaVersion: 1,
     generatedAt: new Date().toISOString(),
@@ -147,6 +227,7 @@ export function buildTelemetrySummary(options: {
       lazyMcpProxySchemaTokensCached: proxySchemaTokens,
       estimatedCumulativeTokensSaved,
       anyHarnessOverBudget: budget.anyOverBudget
-    }
+    },
+    harnessUsage
   };
 }

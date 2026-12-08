@@ -180,6 +180,53 @@ export function vectorIndexStatus(home = dataHome()): { present: boolean; count:
 }
 
 /**
+ * Incrementally updates or removes one skill's local-ngrams vector when `vectors.sqlite` already exists.
+ * Zero-cost no-op if the user has not enabled vector indexing.
+ */
+export function syncSkillVectorIncremental(
+  skill: { id: string; name: string; description: string; sha256: string; eligible: boolean },
+  home = dataHome()
+): boolean {
+  if (!existsSync(vectorsDbPath(home))) return false;
+  const db = openVectorsDb(home);
+  try {
+    if (!skill.eligible) {
+      db.prepare('DELETE FROM skill_vectors WHERE skill_id = ?').run(skill.id);
+      return true;
+    }
+    const vec = localNgramEmbed(`${skill.name} ${skill.description}`);
+    db.prepare(`
+      INSERT INTO skill_vectors (skill_id, sha256, provider, model, dims, vector_json, indexed_at)
+      VALUES (?, ?, 'local-ngrams', 'local-trigram-256', ?, ?, ?)
+      ON CONFLICT(skill_id) DO UPDATE SET
+        sha256 = excluded.sha256, dims = excluded.dims, vector_json = excluded.vector_json, indexed_at = excluded.indexed_at
+    `).run(skill.id, skill.sha256, vec.length, JSON.stringify(vec), new Date().toISOString());
+    return true;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Synchronous local-ngrams vector similarity lookup used by `resolveSkills` when `vectors.sqlite` exists.
+ */
+export function localVectorCandidateScores(query: string, home = dataHome(), limit = 15): { id: string; sha256: string; score: number }[] {
+  if (!existsSync(vectorsDbPath(home))) return [];
+  const qVec = localNgramEmbed(query);
+  const db = openVectorsDb(home);
+  try {
+    const rows = db.prepare("SELECT skill_id, sha256, vector_json FROM skill_vectors WHERE provider = 'local-ngrams'").all() as { skill_id: string; sha256: string; vector_json: string }[];
+    return rows
+      .map(r => ({ id: r.skill_id, sha256: r.sha256, score: cosineSimilarity(qVec, JSON.parse(r.vector_json) as number[]) }))
+      .filter(r => r.score >= 0.15)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, limit);
+  } finally {
+    db.close();
+  }
+}
+
+/**
  * Hybrid FTS5 + local vector search fused via Reciprocal Rank Fusion (RRF).
  * Always returns only currently runtime-eligible trusted skills.
  */

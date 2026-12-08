@@ -33,6 +33,11 @@ import { buildSessionReplay } from './flight_recorder.js';
 import { hybridSearchSkills, indexSkillVectors, vectorIndexStatus, type VectorProvider } from './vector_search.js';
 import { addRepoToWorkspace, buildWorkspaceHandoff, createWorkspaceGroup, deleteWorkspaceGroup, listWorkspaceGroups, removeRepoFromWorkspace } from './workspaces.js';
 import { generateAbBenchmarkReport, initAbBenchmarkSuite, listAbBenchmarkSuites, recordAbTrialResult, type BenchmarkArmLabel } from './benchmark_ab.js';
+import { installGitPreCommitHook, runCiGovernanceGate } from './ci_gate.js';
+import { verifyLiveHarnesses } from './live_verify.js';
+import { generatePendingMemoryProposals } from './memory_digest.js';
+import { listPackCatalogs, registerSignedPackCatalog, removePackCatalog, searchPackCatalogs } from './pack_catalog.js';
+import { runInteractiveTui, type TuiTab } from './tui.js';
 import { exportEncryptedStateBundle, importEncryptedStateBundle, inspectEncryptedStateBundle } from './state_sync.js';
 import { startControlCenterServer } from './web_ui.js';
 import { checkNativeDrift, clearLoopBreaker, formatPreToolHookOutput, getProjectSecurityPolicy, listAuditEvents, recordToolAttemptOutcome, setProjectSecurityPolicy, type AuditCategory, type SecurityPolicyProfile } from './security_guard.js';
@@ -771,6 +776,21 @@ async function main(): Promise<void> {
         output(verifyDirectorySignature(source, home));
         return;
       }
+      if (action === 'catalog') {
+        const subAction = rest[1];
+        const arg = rest[2];
+        if (subAction === 'list' || !subAction) { output({ catalogs: listPackCatalogs(home) }); return; }
+        if (subAction === 'add' && arg) { output(registerSignedPackCatalog(arg, home)); return; }
+        if (subAction === 'remove' && arg) { output({ catalogId: arg, removed: removePackCatalog(arg, home) }); return; }
+        throw new Error('Usage: skill-manager pack catalog list|add <signed-catalog.json>|remove <catalog-id>');
+      }
+      if (action === 'search') {
+        const query = rest.slice(1).filter((a, i, arr) => !a.startsWith('--') && arr[i - 1] !== '--tag' && arr[i - 1] !== '--kind').join(' ');
+        const tag = flagValue('--tag', '') || undefined;
+        const kind = flagValue('--kind', '') || undefined;
+        output({ results: searchPackCatalogs(query, { ...(tag ? { tag } : {}), ...(kind ? { kind } : {}), home }) });
+        return;
+      }
       if (action === 'install' && source) {
         const expectedDigest = flagValue('--expected-digest', '');
         output(await installOnlinePack(source, { home, ...(expectedDigest ? { expectedDigest } : {}), allowDeclarativeAgents: allowAgents }));
@@ -916,6 +936,32 @@ async function main(): Promise<void> {
         const rawHarnesses = flagValue('--harnesses', '');
         const harnesses = rawHarnesses ? rawHarnesses.split(',').map(h => h.trim()).filter(Boolean) as NativeHarness[] : undefined;
         output(previewCompanionSync({ scope, ...(projectPath ? { projectPath } : {}), ...(harnesses?.length ? { harnesses } : {}), ...(rest.includes('--allow-declarative-agents') ? { allowDeclarativeAgents: true } : {}), home }));
+        return;
+      }
+      if (action === 'ci-gate') {
+        const projectPath = flagValue('--project', '') || process.cwd();
+        if (sub === 'install-hook') {
+          output(installGitPreCommitHook(projectPath, { strictLock: rest.includes('--strict-lock'), dryRun: rest.includes('--dry-run') }));
+          return;
+        }
+        const lintDir = flagValue('--lint-dir', '') || undefined;
+        const report = runCiGovernanceGate({
+          projectPath,
+          strictLock: rest.includes('--strict-lock'),
+          requireSignature: rest.includes('--require-signature'),
+          checkDrift: rest.includes('--check-drift'),
+          checkGoals: rest.includes('--check-goals'),
+          ...(lintDir ? { lintDir } : {}),
+          home
+        });
+        output(report);
+        if (!report.passed) process.exitCode = 1;
+        return;
+      }
+      if (action === 'digest') {
+        const projectPath = flagValue('--project', '') || process.cwd();
+        const maxRaw = flagValue('--max', '');
+        output(generatePendingMemoryProposals({ projectPath, apply: rest.includes('--apply'), ...(maxRaw ? { maxProposals: Number(maxRaw) } : {}), home }));
         return;
       }
       if (action === 'rollback' && sub) {
@@ -1499,6 +1545,13 @@ async function main(): Promise<void> {
       });
       return;
     }
+    case 'tui': {
+      const projectPath = flagValue('--project', '') || process.cwd();
+      const tabNum = Number(flagValue('--tab', '1'));
+      const tab: TuiTab = tabNum >= 1 && tabNum <= 4 ? (tabNum as TuiTab) : 1;
+      await runInteractiveTui({ projectPath, snapshot: rest.includes('--snapshot'), tab, home });
+      return;
+    }
     case 'init':
     case 'setup': {
       if (command === 'setup' && rest.includes('--guided')) {
@@ -2056,6 +2109,11 @@ async function main(): Promise<void> {
       }
       if (action === 'matrix') {
         output(harnessCapabilityMatrix(undefined, process.cwd(), home));
+        return;
+      }
+      if (action === 'verify-live') {
+        const harnesses = flagValues('--harness');
+        output(verifyLiveHarnesses({ ...(harnesses.length ? { harnesses } : {}), home }));
         return;
       }
       if (action === 'build-plugin' && target === 'antigravity') {

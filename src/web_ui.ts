@@ -1,19 +1,25 @@
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { previewProjectBlueprint } from './blueprints.js';
 import { companionStatus, promptBudgetReport, reconcileNativeDrift } from './companion.js';
-import { checkGoalAndVerificationGate, createGoal, getLatestCheckpoint, listGoals, listVerifications, updateGoal, type GoalStatus } from './goals.js';
+import { checkGoalAndVerificationGate, createGoal, getLatestCheckpoint, goalProjectKey, listGoals, listVerifications, updateGoal, type GoalStatus } from './goals.js';
 import { diffPackageVersions } from './lifecycle.js';
 import { approveLspServer, listLspServers } from './lsp.js';
 import { approveProxyServer, listProxyServers } from './mcp_proxy.js';
 import { installOnlinePack, listInstalledPacks, previewOnlinePack } from './packs.js';
-import { checkNativeDrift, getProjectSecurityPolicy, listAuditEvents } from './security_guard.js';
+import { listSecretBackends } from './secrets.js';
+import { checkNativeDrift, clearLoopBreaker, getProjectSecurityPolicy, listAuditEvents, setProjectSecurityPolicy, type SecurityPolicyProfile } from './security_guard.js';
+import { listTrustedPublisherKeys } from './signatures.js';
 import { quarantineSkill, trustSkill } from './skills.js';
 import { dataHome, readRegistry } from './store.js';
 import { addTask, listTasks, updateTask, type TaskStatus } from './tasks.js';
 import { buildTelemetrySummary } from './telemetry.js';
 import { buildSessionReplay } from './flight_recorder.js';
 import { approveTool, listTools } from './tool_runner.js';
+import { listUiBaselines } from './ui_qa.js';
+import { buildWorkspaceHandoff, listWorkspaceGroups } from './workspaces.js';
 
 const allowedLoopbackHosts = new Set(['127.0.0.1', 'localhost', '::1']);
 
@@ -104,7 +110,8 @@ function renderControlCenterHtml(token: string): string {
     <button type="button" class="btn-primary" data-tab="overview">Overview</button>
     <button type="button" data-tab="library">Skills, Packs &amp; Diff</button>
     <button type="button" data-tab="approvals">LSP, Proxy &amp; Tools</button>
-    <button type="button" data-tab="work">Goals, Tasks &amp; Audit</button>
+    <button type="button" data-tab="work">Goals, Tasks &amp; Security</button>
+    <button type="button" data-tab="replay">Flight Recorder &amp; Workspaces</button>
     <button type="button" id="themeBtn">Light theme</button>
     <button type="button" id="refreshBtn">Refresh</button>
   </nav>
@@ -195,8 +202,53 @@ function renderControlCenterHtml(token: string): string {
     </div>
 
     <div class="card">
+      <h2>Security Policy &amp; Loop-Breaker</h2>
+      <div class="bar">
+        <label class="muted" for="policySelect">Profile</label>
+        <select id="policySelect" aria-label="Security policy profile">
+          <option value="strict">strict</option>
+          <option value="balanced">balanced</option>
+          <option value="fast">fast</option>
+        </select>
+        <button type="button" id="savePolicyBtn" class="btn-primary">Apply policy</button>
+        <button type="button" id="resetLoopBtn">Reset loop-breaker</button>
+      </div>
+      <h3>Secret Backends &amp; Trusted Publisher Keys</h3>
+      <div id="securityMetaBox" class="muted">Loading security metadata...</div>
+    </div>
+
+    <div class="card">
       <h2>Recent Security Audit Events</h2>
       <div class="table-wrap"><table id="auditTable"><thead><tr><th>Time</th><th>Harness</th><th>Category</th><th>Decision</th><th>Reason</th></tr></thead><tbody></tbody></table></div>
+    </div>
+  </section>
+
+  <section id="replay" class="panel" aria-label="Flight Recorder, Workspaces, and UI Visual Diffs">
+    <div class="card">
+      <h2>Session Flight Recorder Replay</h2>
+      <div class="bar" style="margin-bottom:10px">
+        <label class="muted" for="replayFilter">Filter source</label>
+        <select id="replayFilter">
+          <option value="">All sources</option>
+          <option value="hook">hook</option>
+          <option value="skill-tool">skill-tool</option>
+          <option value="receipt">receipt</option>
+          <option value="audit">audit</option>
+          <option value="verification">verification</option>
+          <option value="checkpoint">checkpoint</option>
+        </select>
+      </div>
+      <div class="table-wrap"><table id="replayTable"><thead><tr><th>Time</th><th>Source</th><th>Harness</th><th>Action</th><th>Outcome</th><th>Summary</th></tr></thead><tbody></tbody></table></div>
+    </div>
+
+    <div class="card">
+      <h2>Multi-Repo Workspaces</h2>
+      <div id="workspacesBox" class="muted">Loading workspaces...</div>
+    </div>
+
+    <div class="card">
+      <h2>UI QA Baselines &amp; Visual Diffs</h2>
+      <div id="uiBaselinesBox" class="muted">No UI baselines saved yet.</div>
     </div>
   </section>
 </main>
@@ -221,7 +273,59 @@ function el(tag, text, cls) {
 
 async function loadAll() {
   try {
-    const [ov, lib, gov] = await Promise.all([api('/api/overview'), api('/api/library'), api('/api/governance')]);
+    const [ov, lib, gov, rep, ws, secMeta] = await Promise.all([
+      api('/api/overview'), api('/api/library'), api('/api/governance'),
+      api('/api/replay?limit=60'), api('/api/workspaces'), api('/api/security/meta')
+    ]);
+    document.getElementById('policySelect').value = gov.policy.profile;
+    const secParts = [
+      'Secret backends: ' + secMeta.secretBackends.map(b => b.provider + '(' + (b.available ? 'ready' : 'absent') + ')').join(', '),
+      'Trusted publisher keys: ' + (secMeta.publisherKeys.length ? secMeta.publisherKeys.map(k => k.keyId + ':' + k.publisher).join(', ') : 'none')
+    ];
+    document.getElementById('securityMetaBox').textContent = secParts.join(' | ');
+
+    const filterSrc = document.getElementById('replayFilter').value;
+    const rt = document.querySelector('#replayTable tbody');
+    rt.replaceChildren();
+    const repRows = (rep.events || []).filter(e => !filterSrc || e.source === filterSrc);
+    if (!repRows.length) {
+      const tr = document.createElement('tr');
+      const td = el('td', 'No flight recorder events yet.', 'muted'); td.colSpan = 6; tr.append(td); rt.append(tr);
+    }
+    for (const ev of repRows) {
+      const tr = document.createElement('tr');
+      tr.append(el('td', ev.timestamp.slice(0, 19), 'mono'), el('td', ev.source), el('td', ev.harness), el('td', ev.action, 'mono'), el('td', ev.outcome), el('td', ev.summary));
+      rt.append(tr);
+    }
+
+    const wsBox = document.getElementById('workspacesBox');
+    wsBox.replaceChildren();
+    if (!ws.workspaces.length) {
+      wsBox.textContent = 'No multi-repo workspace groups configured.';
+    } else {
+      for (const g of ws.workspaces) {
+        wsBox.append(el('div', g.name + ': ' + g.repos.map(r => r.label).join(', ') + (g.description ? (' (' + g.description + ')') : '')));
+      }
+    }
+
+    const uiBox = document.getElementById('uiBaselinesBox');
+    uiBox.replaceChildren();
+    if (!secMeta.uiBaselines.length) {
+      uiBox.textContent = 'No UI QA baselines or visual diffs captured for this project yet.';
+    } else {
+      for (const img of secMeta.uiBaselines.slice(0, 8)) {
+        const wrap = el('div', undefined, 'card');
+        wrap.style.marginTop = '8px';
+        wrap.append(el('div', img.file + (img.isDiff ? ' (visual diff)' : ' (baseline)'), 'mono'));
+        const pic = document.createElement('img');
+        pic.src = '/api/ui-baselines/image?file=' + encodeURIComponent(img.file) + '&token=' + encodeURIComponent(TOKEN);
+        pic.alt = img.file;
+        pic.style.maxWidth = '100%';
+        pic.style.marginTop = '6px';
+        wrap.append(pic);
+        uiBox.append(wrap);
+      }
+    }
     const kpi = document.getElementById('kpiGrid');
     kpi.replaceChildren();
     const cards = [
@@ -419,6 +523,18 @@ document.getElementById('themeBtn').addEventListener('click', () => {
   document.getElementById('themeBtn').textContent = next === 'dark' ? 'Light theme' : 'Dark theme';
 });
 document.getElementById('refreshBtn').addEventListener('click', () => { void loadAll(); });
+document.getElementById('replayFilter').addEventListener('change', () => { void loadAll(); });
+document.getElementById('savePolicyBtn').addEventListener('click', async () => {
+  const profile = document.getElementById('policySelect').value;
+  await api('/api/policy', { method: 'POST', body: JSON.stringify({ profile }) });
+  notify('Project security policy set to ' + profile + '.');
+  await loadAll();
+});
+document.getElementById('resetLoopBtn').addEventListener('click', async () => {
+  const res = await api('/api/guard/reset-loop', { method: 'POST', body: '{}' });
+  notify('Cleared ' + (res.cleared || 0) + ' loop-breaker attempt record(s).');
+  await loadAll();
+});
 document.getElementById('fixDriftBtn').addEventListener('click', async () => { await api('/api/doctor/fix', { method: 'POST', body: '{}' }); notify('Drift reconciliation complete.'); await loadAll(); });
 
 // Live SSE stream for automatic UI refresh on mutations
@@ -557,6 +673,48 @@ export async function startControlCenterServer(options: {
           const sessionId = parsedUrl.searchParams.get('sessionId') ?? undefined;
           const limit = Number(parsedUrl.searchParams.get('limit') ?? '50');
           sendJson(res, 200, buildSessionReplay({ projectPath, ...(sessionId ? { sessionId } : {}), limit: Number.isFinite(limit) ? limit : 50, home }));
+          return;
+        }
+        if (req.method === 'GET' && pathname === '/api/workspaces') {
+          const groups = listWorkspaceGroups(home);
+          const handoffs = groups.map(g => {
+            try { return buildWorkspaceHandoff(g.name, home); } catch { return null; }
+          }).filter(Boolean);
+          sendJson(res, 200, { workspaces: groups, handoffs });
+          return;
+        }
+        if (req.method === 'GET' && pathname === '/api/security/meta') {
+          sendJson(res, 200, {
+            secretBackends: listSecretBackends(),
+            publisherKeys: listTrustedPublisherKeys(home).map(({ keyId, publisher, fingerprintSha256, addedAt }) => ({ keyId, publisher, fingerprintSha256, addedAt })),
+            uiBaselines: listUiBaselines(projectPath, home)
+          });
+          return;
+        }
+        if (req.method === 'GET' && pathname === '/api/ui-baselines/image') {
+          const file = parsedUrl.searchParams.get('file') ?? '';
+          if (!/^[a-z0-9._-]+\.png$/i.test(file)) { sendJson(res, 400, { error: 'Invalid PNG filename.' }); return; }
+          const full = join(home, 'ui-baselines', goalProjectKey(projectPath), file);
+          if (!existsSync(full) || lstatSync(full).isSymbolicLink()) { sendJson(res, 404, { error: 'Baseline image not found.' }); return; }
+          res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' });
+          res.end(readFileSync(full));
+          return;
+        }
+        if (req.method === 'POST' && pathname === '/api/policy') {
+          const body = await readJsonBody(req);
+          if (typeof body.profile !== 'string' || !['strict', 'balanced', 'fast'].includes(body.profile)) {
+            sendJson(res, 400, { error: 'profile must be strict, balanced, or fast.' });
+            return;
+          }
+          const updated = setProjectSecurityPolicy({ projectPath, profile: body.profile as SecurityPolicyProfile, home });
+          broadcastUpdate('policy-update');
+          sendJson(res, 200, updated);
+          return;
+        }
+        if (req.method === 'POST' && pathname === '/api/guard/reset-loop') {
+          const cleared = clearLoopBreaker(projectPath, home);
+          broadcastUpdate('loop-reset');
+          sendJson(res, 200, cleared);
           return;
         }
         if (req.method === 'GET' && pathname === '/api/diff') {

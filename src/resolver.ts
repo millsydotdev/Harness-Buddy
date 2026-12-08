@@ -1,5 +1,6 @@
 import { dataHome, estimateTokens, readRegistry, searchTrustedSkills } from './store.js';
 import { getSkill, skillRoutingMetadataFromContent, trustedIndexedSkill, trustedSkillResourcePaths } from './skills.js';
+import { localVectorCandidateScores } from './vector_search.js';
 import { performance } from 'node:perf_hooks';
 import semver from 'semver';
 import { createDependencyCatalog, resolveDependencyPlanFromCatalog, type DependencyPlanResult } from './dependency_service.js';
@@ -150,6 +151,28 @@ function resolveSkillsInternal(task: string, options: ResolveOptions = {}, candi
   const negatives = negativeTerms(task);
   const terms = taskTerms(task).filter(term => !negatives.has(term));
   const candidateHits = new Map((terms.length ? searchTrustedSkills(terms.join(' '), 100, home) : []).map(hit => [hit.skill.id, hit]));
+  // When opt-in vectors.sqlite exists, fuse semantic-neighbor candidates seamlessly without overriding FTS5 exact matches.
+  if (terms.length) {
+    try {
+      for (const vecHit of localVectorCandidateScores(task, home, 15)) {
+        if (candidateHits.has(vecHit.id)) continue;
+        const loaded = trustedIndexedSkill(vecHit.id, home);
+        if (loaded && loaded.skill.sha256 === vecHit.sha256) {
+          candidateHits.set(vecHit.id, {
+            id: loaded.skill.id,
+            name: loaded.skill.name,
+            description: loaded.skill.description,
+            sha256: loaded.skill.sha256,
+            score: Math.round(vecHit.score * 15),
+            preferred: false,
+            skill: loaded.skill,
+            textMatches: terms.slice(0, 2),
+            searchText: loaded.content
+          });
+        }
+      }
+    } catch { /* vector fusion is strictly optional */ }
+  }
   const provisionalIds = new Set(candidateIds);
   for (const id of provisionalIds) {
     const draft = getSkill(id, home);

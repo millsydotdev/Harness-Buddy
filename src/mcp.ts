@@ -459,7 +459,7 @@ async function callTool(params: Record<string, unknown>, home: string, runId: st
     }
     if (params.name === 'lsp_query' && typeof args.operation === 'string') {
       const op = args.operation as LspOperation;
-      if (!['symbols', 'workspace_symbols', 'hover', 'definition', 'references', 'diagnostics'].includes(op)) throw new Error('Invalid LSP operation.');
+      if (!['symbols', 'workspace_symbols', 'hover', 'definition', 'references', 'diagnostics', 'code_actions', 'prepare_rename'].includes(op)) throw new Error('Invalid LSP operation.');
       const res = await queryLspServer({
         projectPath: process.cwd(),
         ...(typeof args.filePath === 'string' && args.filePath ? { filePath: args.filePath } : {}),

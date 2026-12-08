@@ -10,6 +10,7 @@ import { unpackSkillArchive } from './archive.js';
 import { fetchNpmArchiveWithIntegrity, fetchPublicHttps, type HttpsTransport } from './sources.js';
 import { dataHome, readRegistry, indexedTrustedSkill, writeRegistry, rebuildIndex, readTrustPolicy, skillPermissions, isExecutableResource } from './store.js';
 import { recordAuditEvent } from './security_guard.js';
+import { syncSkillVectorIncremental } from './vector_search.js';
 import { runtimeEligibility } from './lifecycle-state.js';
 import { RetrievalError } from './retrieval_errors.js';
 import type { DiscoveredSkill, PackageProvenance, Registry, ScanResult, SkillFile, SkillRecord } from './types.js';
@@ -485,6 +486,7 @@ export function trustSkill(id: string, home = dataHome()): SkillRecord {
   registry.trustPolicy.skills[id] = { sha256: skill.sha256, permissions: { instructionLoading: true, supportingResources: false, executableResources: false, privateGithubBackup: false } };
   writeRegistry(registry, home);
   try { recordAuditEvent({ harness: 'admin', category: 'policy', action: 'skill-trust', decision: 'allow', reason: `Trusted skill ${record.id} (${record.sha256.slice(0, 12)}).`, home }); } catch { /* non-blocking */ }
+  try { syncSkillVectorIncremental({ id: record.id, name: record.name, description: record.description, sha256: record.sha256, eligible: true }, home); } catch { /* non-blocking */ }
   return record;
 }
 
@@ -500,6 +502,7 @@ export function quarantineSkill(id: string, home = dataHome()): SkillRecord {
   registry.trustPolicy.skills[id] = { sha256: skill.sha256, permissions: { instructionLoading: false, supportingResources: false, executableResources: false, privateGithubBackup: false } };
   writeRegistry(registry, home);
   try { recordAuditEvent({ harness: 'admin', category: 'policy', action: 'skill-quarantine', decision: 'deny', reason: `Quarantined skill ${skill.id} (${skill.sha256.slice(0, 12)}).`, home }); } catch { /* non-blocking */ }
+  try { syncSkillVectorIncremental({ id: skill.id, name: skill.name, description: skill.description, sha256: skill.sha256, eligible: false }, home); } catch { /* non-blocking */ }
   return skill;
 }
 

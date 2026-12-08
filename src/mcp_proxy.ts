@@ -8,6 +8,12 @@ import { resolveSecretMap } from './secrets.js';
 import { recordAuditEvent } from './security_guard.js';
 import { dataHome, estimateTokens } from './store.js';
 
+export type ProxyToolPolicy = {
+  mode?: 'read-only' | 'mutating';
+  maxCallsPerMinute?: number;
+  deniedArgPatterns?: string[];
+};
+
 export type ProxyMcpServerRecord = {
   name: string;
   transport: 'stdio' | 'http';
@@ -17,6 +23,7 @@ export type ProxyMcpServerRecord = {
   headers?: Record<string, string>;
   env?: Record<string, string>;
   allowedTools?: string[];
+  toolPolicies?: Record<string, ProxyToolPolicy>;
   description?: string;
   sha256: string;
   approved: boolean;
@@ -91,6 +98,7 @@ function canonicalProxyHash(spec: {
   headers?: Record<string, string>;
   env?: Record<string, string>;
   allowedTools?: string[];
+  toolPolicies?: Record<string, ProxyToolPolicy>;
 }): string {
   return createHash('sha256').update(JSON.stringify({
     name: spec.name,
@@ -100,7 +108,8 @@ function canonicalProxyHash(spec: {
     url: spec.url,
     headers: spec.headers ? Object.fromEntries(Object.entries(spec.headers).sort(([a], [b]) => a.localeCompare(b))) : undefined,
     env: spec.env ? Object.fromEntries(Object.entries(spec.env).sort(([a], [b]) => a.localeCompare(b))) : undefined,
-    allowedTools: spec.allowedTools ? [...spec.allowedTools].sort() : undefined
+    allowedTools: spec.allowedTools ? [...spec.allowedTools].sort() : undefined,
+    toolPolicies: spec.toolPolicies ? Object.fromEntries(Object.entries(spec.toolPolicies).sort(([a], [b]) => a.localeCompare(b))) : undefined
   })).digest('hex');
 }
 
@@ -112,6 +121,7 @@ export function registerProxyServer(options: {
   headers?: Record<string, string>;
   env?: Record<string, string>;
   allowedTools?: string[];
+  toolPolicies?: Record<string, ProxyToolPolicy>;
   description?: string;
   home?: string;
 }): ProxyMcpServerRecord {
@@ -151,7 +161,8 @@ export function registerProxyServer(options: {
     ...(url ? { url } : {}),
     ...(options.headers ? { headers: options.headers } : {}),
     ...(options.env ? { env: options.env } : {}),
-    ...(allowedTools ? { allowedTools } : {})
+    ...(allowedTools ? { allowedTools } : {}),
+    ...(options.toolPolicies ? { toolPolicies: options.toolPolicies } : {})
   });
 
   const registry = readProxyRegistry(home);
@@ -165,6 +176,7 @@ export function registerProxyServer(options: {
     ...(options.headers ? { headers: options.headers } : {}),
     ...(options.env ? { env: options.env } : {}),
     ...(allowedTools ? { allowedTools } : {}),
+    ...(options.toolPolicies ? { toolPolicies: options.toolPolicies } : {}),
     ...(options.description ? { description: options.description.trim().slice(0, 300) } : {}),
     sha256,
     approved: stillApproved,
@@ -490,6 +502,27 @@ async function rpcOverStdio(
   }
 }
 
+const httpSessionIds = new Map<string, string>();
+const proxyRateWindow = new Map<string, number[]>();
+
+function parseSseJsonRpcResponse(text: string): { result?: unknown; error?: { message?: string; code?: number } } {
+  const dataLines: string[] = [];
+  let lastJson: { result?: unknown; error?: { message?: string; code?: number } } | null = null;
+  for (const rawLine of text.split(/\r?\n/)) {
+    if (rawLine.startsWith('data:')) {
+      dataLines.push(rawLine.slice(5).trim());
+    } else if (!rawLine.trim() && dataLines.length) {
+      try { lastJson = JSON.parse(dataLines.join('\n')) as { result?: unknown; error?: { message?: string; code?: number } }; } catch { /* ignore non-JSON frame */ }
+      dataLines.length = 0;
+    }
+  }
+  if (dataLines.length) {
+    try { lastJson = JSON.parse(dataLines.join('\n')) as { result?: unknown; error?: { message?: string; code?: number } }; } catch { /* ignore */ }
+  }
+  if (!lastJson) throw new Error('Downstream Streamable HTTP SSE response contained no JSON-RPC payload.');
+  return lastJson;
+}
+
 async function rpcOverHttp(
   server: ProxyMcpServerRecord,
   method: string,
@@ -499,20 +532,38 @@ async function rpcOverHttp(
   if (!server.url) throw new Error(`HTTP proxy server "${server.name}" has no url.`);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const sessionKey = `${server.name}::${server.sha256}`;
   try {
-    const headers: Record<string, string> = {
+    const baseHeaders: Record<string, string> = {
       'content-type': 'application/json',
-      accept: 'application/json',
+      accept: 'application/json, text/event-stream',
       ...resolveEnvRefs(server.headers)
     };
-    const response = await fetch(server.url, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-      signal: controller.signal
-    });
-    if (!response.ok) throw new Error(`Downstream HTTP MCP "${server.name}" returned HTTP ${response.status}.`);
-    const body = await response.json() as { result?: unknown; error?: { message?: string; code?: number } };
+    const postRpc = async (reqId: number, reqMethod: string, reqParams: Record<string, unknown>): Promise<{ result?: unknown; error?: { message?: string; code?: number } }> => {
+      const sid = httpSessionIds.get(sessionKey);
+      const response = await fetch(server.url!, {
+        method: 'POST',
+        headers: { ...baseHeaders, ...(sid ? { 'mcp-session-id': sid } : {}) },
+        body: JSON.stringify({ jsonrpc: '2.0', id: reqId, method: reqMethod, params: reqParams }),
+        signal: controller.signal
+      });
+      const returnedSid = response.headers.get('mcp-session-id');
+      if (returnedSid) httpSessionIds.set(sessionKey, returnedSid);
+      if (!response.ok) throw new Error(`Downstream HTTP MCP "${server.name}" returned HTTP ${response.status}.`);
+      const ct = (response.headers.get('content-type') ?? '').toLowerCase();
+      if (ct.includes('text/event-stream')) {
+        return parseSseJsonRpcResponse(await response.text());
+      }
+      return await response.json() as { result?: unknown; error?: { message?: string; code?: number } };
+    };
+
+    // Perform Streamable HTTP initialize handshake once per server digest if no session exists yet.
+    if (!httpSessionIds.has(sessionKey) && method !== 'initialize') {
+      try {
+        await postRpc(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'skill-manager-proxy', version: '0.1.0' } });
+      } catch { /* stateless downstream HTTP servers that don't require initialize continue cleanly */ }
+    }
+    const body = await postRpc(2, method, params);
     if (body.error) throw new Error(`Downstream MCP error (${body.error.code ?? 'unknown'}): ${body.error.message ?? 'failed'}`);
     return body.result;
   } finally {
@@ -667,6 +718,43 @@ export async function callProxyTool(options: {
       home
     });
     throw new Error(`Tool "${toolName}" is not allowlisted for MCP proxy server "${server.name}".`);
+  }
+  const policy = server.toolPolicies?.[toolName] ?? server.toolPolicies?.['*'];
+  if (policy) {
+    if (policy.deniedArgPatterns?.length) {
+      const serializedArgs = JSON.stringify(options.arguments ?? {});
+      for (const pat of policy.deniedArgPatterns) {
+        if (pat && pat.length <= 200 && new RegExp(pat, 'i').test(serializedArgs)) {
+          recordAuditEvent({
+            harness: options.harness ?? 'mcp-proxy',
+            category: 'policy',
+            action: `mcp-proxy:${server.name}/${toolName}`,
+            decision: 'deny',
+            reason: `Arguments blocked by tool policy pattern "${pat}".`,
+            home
+          });
+          throw new Error(`Arguments for "${server.name}/${toolName}" violated tool policy.`);
+        }
+      }
+    }
+    if (typeof policy.maxCallsPerMinute === 'number' && policy.maxCallsPerMinute > 0) {
+      const rateKey = `${home}::${server.name}::${toolName}`;
+      const now = Date.now();
+      const recent = (proxyRateWindow.get(rateKey) ?? []).filter(ts => now - ts < 60_000);
+      if (recent.length >= policy.maxCallsPerMinute) {
+        recordAuditEvent({
+          harness: options.harness ?? 'mcp-proxy',
+          category: 'policy',
+          action: `mcp-proxy:${server.name}/${toolName}`,
+          decision: 'deny',
+          reason: `Rate limit exceeded (${policy.maxCallsPerMinute} calls/min) for ${server.name}/${toolName}.`,
+          home
+        });
+        throw new Error(`Rate limit exceeded (${policy.maxCallsPerMinute}/min) for MCP proxy tool "${server.name}/${toolName}".`);
+      }
+      recent.push(now);
+      proxyRateWindow.set(rateKey, recent);
+    }
   }
   const timeoutMs = Math.max(1000, Math.min(30_000, options.timeoutMs ?? 15_000));
   const raw = server.transport === 'stdio'

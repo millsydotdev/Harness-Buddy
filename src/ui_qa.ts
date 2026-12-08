@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
-import { inflateSync } from 'node:zlib';
+import { deflateSync, inflateSync } from 'node:zlib';
 import { goalProjectKey, recordVerificationResult, type VerificationRecord } from './goals.js';
 import { redactSecretsInText } from './native_config.js';
 import { dataHome } from './store.js';
@@ -18,6 +18,7 @@ export type UiQaViewportCheck = {
 export type UiQaVisualDiff = {
   viewport: string;
   baselinePath: string;
+  diffImagePath?: string;
   status: 'baseline-created' | 'baseline-updated' | 'matched' | 'regression';
   diffPct: number;
   changedPixels: number;
@@ -184,6 +185,90 @@ export function comparePngBuffers(
   }
   const diffPct = totalPixels > 0 ? Number(((changedPixels / totalPixels) * 100).toFixed(3)) : 0;
   return { diffPct, changedPixels, totalPixels, dimensionsMatched: true };
+}
+
+function pngCrc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i]!;
+    for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(type: string, data: Buffer): Buffer {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.byteLength, 0);
+  const typeBuf = Buffer.from(type, 'ascii');
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(pngCrc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([len, typeBuf, data, crcBuf]);
+}
+
+/**
+ * Pure-Node RGBA PNG encoder (zero native image dependencies).
+ */
+export function encodePngRgba(width: number, height: number, rgba: Uint8Array): Buffer {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  const stride = width * 4;
+  const raw = Buffer.alloc(height * (stride + 1));
+  for (let y = 0; y < height; y++) {
+    raw[y * (stride + 1)] = 0; // filter None
+    raw.set(rgba.subarray(y * stride, (y + 1) * stride), y * (stride + 1) + 1);
+  }
+  return Buffer.concat([PNG_SIG, makePngChunk('IHDR', ihdr), makePngChunk('IDAT', deflateSync(raw)), makePngChunk('IEND', Buffer.alloc(0))]);
+}
+
+/**
+ * Generates a red-highlighted visual diff PNG comparing `baseline` and `current` RGBA images.
+ */
+export function renderVisualDiffPng(baseline: Buffer, current: Buffer, channelTolerance = 4): Buffer | null {
+  const a = decodePngRgba(baseline);
+  const b = decodePngRgba(current);
+  if (!a || !b || a.width !== b.width || a.height !== b.height) return null;
+  const out = new Uint8Array(a.width * a.height * 4);
+  const total = a.width * a.height;
+  for (let i = 0; i < total; i++) {
+    const o = i * 4;
+    const changed = Math.abs(a.rgba[o]! - b.rgba[o]!) > channelTolerance
+      || Math.abs(a.rgba[o + 1]! - b.rgba[o + 1]!) > channelTolerance
+      || Math.abs(a.rgba[o + 2]! - b.rgba[o + 2]!) > channelTolerance
+      || Math.abs(a.rgba[o + 3]! - b.rgba[o + 3]!) > channelTolerance;
+    if (changed) {
+      out[o] = 220; out[o + 1] = 38; out[o + 2] = 38; out[o + 3] = 255;
+    } else {
+      const gray = Math.round((b.rgba[o]! * 0.3 + b.rgba[o + 1]! * 0.59 + b.rgba[o + 2]! * 0.11) * 0.45);
+      out[o] = gray; out[o + 1] = gray; out[o + 2] = gray; out[o + 3] = 255;
+    }
+  }
+  return encodePngRgba(a.width, a.height, out);
+}
+
+/**
+ * Lists saved UI QA baseline and visual diff PNG files for a project.
+ */
+export function listUiBaselines(projectPath = process.cwd(), home = dataHome()): {
+  file: string;
+  sizeBytes: number;
+  isDiff: boolean;
+  modifiedAt: string;
+}[] {
+  const dir = join(home, 'ui-baselines', goalProjectKey(projectPath));
+  if (!existsSync(dir)) return [];
+  return readdirSync(dir)
+    .filter(f => /^[a-z0-9._-]+\.png$/i.test(f))
+    .map(file => {
+      const full = join(dir, file);
+      if (lstatSync(full).isSymbolicLink()) return null;
+      const st = statSync(full);
+      return { file, sizeBytes: st.size, isDiff: file.endsWith('-diff.png'), modifiedAt: st.mtime.toISOString() };
+    })
+    .filter((item): item is NonNullable<typeof item> => Boolean(item))
+    .sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
 }
 
 async function runHttpStaticCheck(url: string, timeoutMs: number): Promise<UiQaRunnerResult> {
@@ -423,8 +508,15 @@ export async function runUiQaCheck(options: {
         const baselineBuf = readFileSync(baselineFile);
         const cmp = comparePngBuffers(baselineBuf, vp.screenshotPng);
         const regression = !cmp.dimensionsMatched || cmp.diffPct > maxDiffPct;
+        let diffImagePath: string | undefined;
         if (regression) {
           visualRegressionCount++;
+          const diffPng = renderVisualDiffPng(baselineBuf, vp.screenshotPng);
+          if (diffPng) {
+            const diffFileName = `${routeHash}-${safeVp}-diff.png`;
+            writeFileSync(join(baselineDir, diffFileName), diffPng, { mode: 0o600 });
+            diffImagePath = diffFileName;
+          }
           findings.push({
             severity: 'error',
             code: 'visual-regression',
@@ -434,6 +526,7 @@ export async function runUiQaCheck(options: {
         visualDiffs.push({
           viewport: vp.name,
           baselinePath: `${routeHash}-${safeVp}.png`,
+          ...(diffImagePath ? { diffImagePath } : {}),
           status: regression ? 'regression' : 'matched',
           diffPct: cmp.diffPct,
           changedPixels: cmp.changedPixels,
