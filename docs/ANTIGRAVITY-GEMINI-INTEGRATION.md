@@ -103,3 +103,20 @@ skill-manager memory prune --json
 - Guard hooks install with `guard install [--dry-run]` (also part of `harness connect --all` and `harness connect gemini`); `guard uninstall` removes only Skill-Manager entries. Claude gets `PreToolUse` (`Bash|Write|Edit|MultiEdit|NotebookEdit`), `PostToolUse` todo sync and the unified `Stop` gate in `settings.json`; Gemini gets `BeforeTool` (`run_shell_command|write_file|replace`) and `AfterTool` (`write_todos`). Gemini hooks only support allow/deny, so a would-be "ask" becomes a deny with an explanation.
 - `goal run <check> [--timeout s] -- <cmd...>` runs a command you give it (no shell, bounded time and output) and records the real exit status against git HEAD, so a gate such as `ui-visual` or `npm-test` can be satisfied by an actual run. It is CLI-only and not exposed through runtime MCP.
 - Limits: Codex, OpenCode, Cursor, Pi, Goose and Melvu get LSP/config wiring but no `PreToolUse` guard, because their hook contracts are not verified here. No UI-specific checker is built in; a UI gate is any command you register (for example a Playwright test) via `goal run`.
+
+## Companion Power-Ups (Phases 1–4)
+
+| Area | CLI | Runtime MCP |
+|---|---|---|
+| Lazy MCP tool gateway | `proxy list\|register\|approve\|remove\|discover\|call` | `mcp_proxy_discover`, `mcp_proxy_call` |
+| Warm LSP pool & workspace symbols | `lsp query --op workspace_symbols --query <text>` | `lsp_query` (warm-pooled inside MCP) |
+| Drift reconciler | `companion doctor --plan\|--fix` | `companion_doctor` |
+| Sandboxed vetted CLI runner | `tool list\|register\|approve\|remove\|run <name> -- [args]` | `tool_list`, `tool_run` |
+| Visual / UI QA gate | `goal ui-check <url> [--check ui-qa]` | `goal_status` |
+| Portable blueprints & lockfiles | `blueprint init\|lock\|preview\|apply` | `blueprint_status` |
+| Collections, tags & package lint | `collection list\|create\|add\|remove\|search`, `prefer project`, `lint <dir>` | `collection_search` |
+| Loopback HTTP MCP & completions | `mcp serve --http [--port 3847]`, `completion bash\|zsh\|fish` | Streamable HTTP (`127.0.0.1` + Bearer token) |
+| Local Web Control Center & telemetry | `ui [--port 3850]`, `telemetry` / `companion telemetry` | `companion_telemetry` |
+| E2E-encrypted state sync | `state export\|inspect\|import [--apply]` (AES-256-GCM + scrypt, zero trust inheritance) | CLI-only |
+| Safe isolated restore & orphan GC | `maintenance restore <backup-id> --to <empty-dir>`, `maintenance prune-stages [--apply]` | CLI-only |
+

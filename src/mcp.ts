@@ -26,6 +26,7 @@ import { callProxyTool, discoverProxyTools } from './mcp_proxy.js';
 import { listTools, runApprovedTool } from './tool_runner.js';
 import { previewProjectBlueprint } from './blueprints.js';
 import { listCollections, searchSkillsWithCollections } from './collections_lint.js';
+import { buildTelemetrySummary } from './telemetry.js';
 import { checkNativeDrift, getProjectSecurityPolicy, listAuditEvents, type AuditCategory } from './security_guard.js';
 import { checkGoalAndVerificationGate, getLatestCheckpoint, listGoals, listVerifications, type GoalStatus } from './goals.js';
 import type { CapabilityKind } from './types.js';
@@ -71,6 +72,7 @@ const tools = [
   { name: 'audit_recent', description: 'Read recent secret-redacted Companion security guardrail, stop-gate, drift, and policy audit events.', inputSchema: { type: 'object', properties: { category: { type: 'string', enum: ['pre-tool', 'stop-gate', 'drift', 'policy', 'lsp'] }, limit: { type: 'integer', minimum: 1, maximum: 50 } }, additionalProperties: false }, annotations: { readOnlyHint: true } },
   { name: 'companion_doctor', description: 'Check managed native harness configuration files for unexpected drift or tampering against recorded SHA-256 wiring snapshots.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
   { name: 'prompt_budget', description: 'Inspect per-harness always-on native prompt token footprint against budget and central on-demand Companion token savings.', inputSchema: { type: 'object', properties: { budgetTokens: { type: 'integer', minimum: 500, maximum: 200000 } }, additionalProperties: false }, annotations: { readOnlyHint: true } },
+  { name: 'companion_telemetry', description: 'Read aggregated local tool-call, hook-delivery, guardrail-block, and cumulative token-savings telemetry without prompts, secrets, or raw paths.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
   { name: 'task_list', description: 'Read tracked project tasks and todos synced from native harness tools (update_steps, TodoWrite, write_todos, TaskCreate) and the Companion CLI.', inputSchema: { type: 'object', properties: { status: { type: 'string', enum: ['pending', 'in_progress', 'done', 'blocked', 'skipped'] }, limit: { type: 'integer', minimum: 1, maximum: 50 } }, additionalProperties: false }, annotations: { readOnlyHint: true } },
   { name: 'task_gate_status', description: 'Inspect whether tracked required or in-progress project tasks block completion under the Companion task gate.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
   { name: 'context_search', description: 'Search enabled global and current-project Companion context entries (architecture, conventions, goals, doc refs, constraints, handoffs).', inputSchema: { type: 'object', properties: { query: { type: 'string', maxLength: 500 }, scope: { type: 'string', enum: ['global', 'project'] }, kind: { type: 'string', enum: ['architecture', 'convention', 'goal', 'doc-ref', 'handoff', 'constraint'] } }, required: ['query'], additionalProperties: false }, annotations: { readOnlyHint: true } },
@@ -91,7 +93,7 @@ const runtimeInstructions = `Call skill_session_start before loading instruction
 const discoveryNote = 'When an exact required skill is missing and source discovery is appropriate, call skill_discover; it checks trusted local packages before searching registered sources and does not install or trust candidates. Import is a separate explicit source_install action.';
 const toolBudget = 6_000;
 const maxConcurrentToolCalls = 8;
-const runtimeTools = new Set(['skill_search', 'skill_resolve', 'skill_discover', 'dependency_resolve', 'skill_load', 'skill_load_v1', 'skill_read_resource', 'skill_session_start', 'skill_session_status', 'skill_session_close', 'memory_search', 'capability_status', 'capability_resolve', 'capability_load', 'lsp_status', 'lsp_query', 'mcp_proxy_discover', 'mcp_proxy_call', 'tool_list', 'tool_run', 'blueprint_status', 'collection_search', 'goal_status', 'checkpoint_latest', 'audit_recent', 'companion_doctor', 'prompt_budget', 'task_list', 'task_gate_status', 'context_search', 'context_handoff', 'harness_status', 'harness_matrix', 'bundle_status', 'companion_status', 'pack_list', 'project_status', 'product_status']);
+const runtimeTools = new Set(['skill_search', 'skill_resolve', 'skill_discover', 'dependency_resolve', 'skill_load', 'skill_load_v1', 'skill_read_resource', 'skill_session_start', 'skill_session_status', 'skill_session_close', 'memory_search', 'capability_status', 'capability_resolve', 'capability_load', 'lsp_status', 'lsp_query', 'mcp_proxy_discover', 'mcp_proxy_call', 'tool_list', 'tool_run', 'blueprint_status', 'collection_search', 'goal_status', 'checkpoint_latest', 'audit_recent', 'companion_doctor', 'prompt_budget', 'companion_telemetry', 'task_list', 'task_gate_status', 'context_search', 'context_handoff', 'harness_status', 'harness_matrix', 'bundle_status', 'companion_status', 'pack_list', 'project_status', 'product_status']);
 type Request = { jsonrpc?: string; id?: string | number | null; method?: string; params?: Record<string, unknown> };
 
 if (!isMainThread && workerData?.skillManagerMcpTool) {
@@ -484,6 +486,9 @@ async function callTool(params: Record<string, unknown>, home: string, runId: st
     if (params.name === 'prompt_budget') {
       const budgetTokens = typeof args.budgetTokens === 'number' ? args.budgetTokens : undefined;
       return bounded(JSON.stringify(promptBudgetReport({ projectPath: process.cwd(), ...(budgetTokens ? { budgetTokens } : {}), home })));
+    }
+    if (params.name === 'companion_telemetry') {
+      return bounded(JSON.stringify(buildTelemetrySummary({ projectPath: process.cwd(), home })));
     }
     if (params.name === 'task_list') {
       const status = typeof args.status === 'string' ? args.status as TaskStatus : undefined;

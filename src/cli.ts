@@ -27,6 +27,9 @@ import { applyProjectBlueprint, generateBlueprintLock, initProjectBlueprint, pre
 import { getProjectPreferences, lintSkillDirectory, listCollections, removeFromCollection, searchSkillsWithCollections, setProjectPreferences, upsertCollection } from './collections_lint.js';
 import { generateShellCompletion, type ShellKind } from './completions.js';
 import { startMcpHttpServer } from './mcp_http.js';
+import { buildTelemetrySummary } from './telemetry.js';
+import { exportEncryptedStateBundle, importEncryptedStateBundle, inspectEncryptedStateBundle } from './state_sync.js';
+import { startControlCenterServer } from './web_ui.js';
 import { checkNativeDrift, formatPreToolHookOutput, getProjectSecurityPolicy, listAuditEvents, setProjectSecurityPolicy, type AuditCategory, type SecurityPolicyProfile } from './security_guard.js';
 import { addMilestone, checkGoalAndVerificationGate, createGoal, formatUnifiedStopGateHookOutput, getLatestCheckpoint, listCheckpoints, listGoals, listVerifications, recordVerificationResult, runVerificationCheck, saveCheckpoint, updateGoal, updateMilestone, type GoalStatus, type MilestoneStatus } from './goals.js';
 import { approveMemory, deleteMemory, listMemories, listMemoryConsent, proposeMemory, pruneExpiredMemories, rejectMemory, searchMemories, setMemoryConsent, setMemoryEnabled, type MemoryScope } from './memory.js';
@@ -479,6 +482,10 @@ async function main(): Promise<void> {
         const budgetRaw = flagValue('--budget', '');
         const budgetTokens = budgetRaw ? Number(budgetRaw) : undefined;
         output(promptBudgetReport({ projectPath, ...(budgetTokens && Number.isFinite(budgetTokens) ? { budgetTokens } : {}), home }));
+        return;
+      }
+      if (action === 'telemetry') {
+        output(buildTelemetrySummary({ projectPath: flagValue('--project', '') || process.cwd(), home }));
         return;
       }
       if (action === 'profile') {
@@ -1038,6 +1045,47 @@ async function main(): Promise<void> {
       const shell = (rest[0] ?? 'bash') as ShellKind;
       if (!['bash', 'zsh', 'fish'].includes(shell)) throw new Error('Usage: skill-manager completion bash|zsh|fish');
       console.log(generateShellCompletion(shell));
+      return;
+    }
+    case 'telemetry': {
+      output(buildTelemetrySummary({ projectPath: flagValue('--project', '') || process.cwd(), home }));
+      return;
+    }
+    case 'state': {
+      const [action] = rest;
+      const envName = flagValue('--passphrase-env', 'SKILL_MANAGER_STATE_PASSPHRASE');
+      const passphrase = process.env[envName] ?? '';
+      if (!passphrase) throw new Error(`Set passphrase in environment variable ${envName} (avoid passing passphrases as CLI arguments).`);
+      if (action === 'export') {
+        const out = flagValue('--out', '');
+        if (!out) throw new Error('Usage: skill-manager state export --out <file> [--passphrase-env ENV_VAR]');
+        output(exportEncryptedStateBundle({ passphrase, outputPath: out, projectPath: flagValue('--project', '') || process.cwd(), home }));
+        return;
+      }
+      if (action === 'inspect') {
+        const input = flagValue('--in', '');
+        if (!input) throw new Error('Usage: skill-manager state inspect --in <file> [--passphrase-env ENV_VAR]');
+        output(inspectEncryptedStateBundle({ passphrase, inputPath: input }));
+        return;
+      }
+      if (action === 'import') {
+        const input = flagValue('--in', '');
+        if (!input) throw new Error('Usage: skill-manager state import --in <file> [--passphrase-env ENV_VAR] [--apply]');
+        output(importEncryptedStateBundle({ passphrase, inputPath: input, apply: rest.includes('--apply'), home }));
+        return;
+      }
+      throw new Error('Usage: skill-manager state export --out <file> | inspect --in <file> | import --in <file> [--apply]');
+    }
+    case 'ui': {
+      const port = Number(flagValue('--port', '3850'));
+      const host = flagValue('--host', '127.0.0.1');
+      const projectPath = flagValue('--project', '') || process.cwd();
+      const started = await startControlCenterServer({ host, port, projectPath, home });
+      console.error(`Skill-Manager Companion Control Center: ${started.url}`);
+      await new Promise<void>(resolveShutdown => {
+        process.once('SIGINT', () => { void started.close().then(resolveShutdown); });
+        process.once('SIGTERM', () => { void started.close().then(resolveShutdown); });
+      });
       return;
     }
     case 'init':
