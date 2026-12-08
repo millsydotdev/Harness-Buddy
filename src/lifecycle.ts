@@ -203,6 +203,94 @@ export function applyPackageLifecycle(intent: LifecycleIntent, planId: string, h
   return { applied: true, operation: intent.operation, logicalId: intent.logicalId, ...(intent.contentId ? { contentId: intent.contentId } : {}) };
 }
 
+type UntrustedRemovalPlan = {
+  formatVersion: 1; planId: string; expectedRevision: string | null;
+  packages: { logicalId: string; contentId: string; name: string; sha256: string; integrity: 'verified' | 'invalid' }[];
+  blockers: string[];
+};
+
+function untrustedRemovalSnapshot(home: string): { plan: UntrustedRemovalPlan; registry: Registry } {
+  const expectedRevision = registryRevision(home);
+  const registry = readRegistry(home);
+  if (registryRevision(home) !== expectedRevision) throw new Error('Registry changed during removal planning; retry.');
+  const targets = registry.skills.filter(skill => skill.runtimeTrust === 'untrusted');
+  const targetIds = new Set(targets.map(skill => skill.id));
+  const targetVersions = registry.packageVersions.filter(version => targetIds.has(version.contentId));
+  const blockers: string[] = [];
+  if (targets.some(skill => !targetVersions.some(version => version.contentId === skill.id))) blockers.push('An untrusted package is missing immutable version metadata.');
+  const packages = targetVersions.map(version => {
+    const skill = targets.find(item => item.id === version.contentId)!;
+    let integrity: 'verified' | 'invalid' = 'verified';
+    try { getSkill(skill.id, home, registry); } catch { integrity = 'invalid'; }
+    return { logicalId: version.logicalId, contentId: skill.id, name: skill.name, sha256: skill.sha256, integrity };
+  });
+  const lifecycle = registry.packageLifecycle?.packages ?? {};
+  if (packages.some(item => lifecycle[item.logicalId]?.selectedContentId === item.contentId || lifecycle[item.logicalId]?.pinnedContentId === item.contentId)) blockers.push('A target package is selected or pinned.');
+  const preferred = [
+    ...(registry.trustPolicy?.preferredSkills ?? []),
+    ...Object.values(registry.trustPolicy?.preferredPacks ?? {}).flat()
+  ];
+  if (preferred.some(id => targetIds.has(id))) blockers.push('A target package is in a preferred skill list or pack.');
+  const remainingVersions = registry.packageVersions.filter(version => !targetIds.has(version.contentId));
+  const remainingLogicalIds = new Set(remainingVersions.map(version => version.logicalId));
+  const targetLogicalIds = new Set(targetVersions.map(version => version.logicalId));
+  const targetNames = new Set(targets.map(skill => skill.name));
+  for (const skill of registry.skills.filter(item => item.runtimeTrust === 'trusted' && !targetIds.has(item.id))) {
+    try {
+      for (const dependency of parseDependencyDeclarations(getSkill(skill.id, home, registry).content)) {
+        if ('contentId' in dependency && targetIds.has(dependency.contentId)
+          || 'logicalId' in dependency && targetLogicalIds.has(dependency.logicalId) && !remainingLogicalIds.has(dependency.logicalId)
+          || 'name' in dependency && targetNames.has(dependency.name)) {
+          blockers.push(`Trusted package ${skill.id} depends on an untrusted package selected for removal.`);
+          break;
+        }
+      }
+    } catch {
+      blockers.push(`Trusted package ${skill.id} failed integrity or dependency validation.`);
+    }
+  }
+  const planId = createHash('sha256').update(JSON.stringify({ expectedRevision, packages: packages.map(({ contentId, sha256 }) => ({ contentId, sha256 })).sort((a, b) => a.contentId.localeCompare(b.contentId)) })).digest('hex').slice(0, 32);
+  if (registryRevision(home) !== expectedRevision) throw new Error('Registry changed during removal planning; retry.');
+  return { plan: { formatVersion: 1, planId, expectedRevision, packages, blockers: [...new Set(blockers)] }, registry };
+}
+
+export function planUntrustedRemoval(home = dataHome()): UntrustedRemovalPlan {
+  return untrustedRemovalSnapshot(home).plan;
+}
+
+export function applyUntrustedRemoval(planId: string, home = dataHome()): { applied: true; removedVersions: number; removedPackages: number; transaction: string } {
+  if (!/^[a-f0-9]{32}$/.test(planId)) throw new Error('An exact plan ID from a dry run is required.');
+  const { plan, registry } = untrustedRemovalSnapshot(home);
+  if (plan.planId !== planId) throw new Error('Untrusted removal plan is stale; preview again.');
+  if (plan.blockers.length) throw new Error(plan.blockers.join(' '));
+  if (!plan.packages.length) return { applied: true, removedVersions: 0, removedPackages: 0, transaction: '' };
+  const targetIds = new Set(plan.packages.map(item => item.contentId));
+  const targetNames = new Map(plan.packages.map(item => [item.contentId, item.name]));
+  const transaction = `transaction-${randomUUID()}`;
+  const operations = [...targetIds].map(contentId => ({
+    kind: 'remove' as const,
+    target: `library/${contentId}/${targetNames.get(contentId)!}`,
+    rollback: `transactions/${transaction}/rollback/${contentId}/${targetNames.get(contentId)!}`,
+    allowUntrustedCorrupt: true as const
+  }));
+  const removedVersions = registry.packageVersions.filter(version => targetIds.has(version.contentId));
+  registry.skills = registry.skills.filter(skill => !targetIds.has(skill.id));
+  registry.packageVersions = registry.packageVersions.filter(version => !targetIds.has(version.contentId));
+  if (registry.trustPolicy) for (const id of targetIds) delete registry.trustPolicy.skills[id];
+  registry.packageLifecycle ??= { version: 1, packages: {}, history: [] };
+  const targetLogicalIds = new Set(removedVersions.map(version => version.logicalId));
+  for (const logicalId of targetLogicalIds) {
+    const entry = registry.packageLifecycle.packages[logicalId];
+    if (!entry) continue;
+    entry.archivedContentIds = entry.archivedContentIds.filter(id => !targetIds.has(id));
+    if (!entry.selectionManaged && !entry.archivedContentIds.length && !entry.pinnedContentId) delete registry.packageLifecycle.packages[logicalId];
+  }
+  for (const version of removedVersions) registry.packageLifecycle.history.push({ operation: 'uninstall', logicalId: version.logicalId, contentId: version.contentId, occurredAt: new Date().toISOString() });
+  registry.packageLifecycle.history = registry.packageLifecycle.history.slice(-1000);
+  writeRegistry(registry, home, plan.expectedRevision, { id: transaction, operations });
+  return { applied: true, removedVersions: removedVersions.length, removedPackages: targetIds.size, transaction };
+}
+
 const textual = new Set(['instructions', 'documentation', 'text-reference', 'template']);
 function boundedTextDiff(before: string, after: string): { before: string[]; after: string[]; truncated: boolean } | undefined {
   if (Buffer.byteLength(before) > 32_768 || Buffer.byteLength(after) > 32_768) return undefined;

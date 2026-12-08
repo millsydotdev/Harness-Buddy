@@ -10,7 +10,7 @@ const capabilityKinds: CapabilityKind[] = ['tool', 'mcp', 'prompt-command', 'she
 const registrySnapshots = new WeakMap<Registry, { home: string; revision: string | null }>();
 const transactionFile = (home: string): string => join(home, 'registry-transaction.json');
 const publishingHomes = new Set<string>();
-export type PackageOperation = { kind: 'add'; staged: string; target: string } | { kind: 'replace'; staged: string; target: string; rollback: string } | { kind: 'remove'; target: string; rollback: string };
+export type PackageOperation = { kind: 'add'; staged: string; target: string } | { kind: 'replace'; staged: string; target: string; rollback: string } | { kind: 'remove'; target: string; rollback: string; allowUntrustedCorrupt?: true };
 
 function transactionFault(point: string): void {
   if (process.env.SKILL_MANAGER_TESTING !== '1') return;
@@ -60,6 +60,7 @@ function validateOperations(home: string, id: string, operations: PackageOperati
   const treeBudget = { entries: 0 };
   for (const operation of operations) {
     if (!operation || !['add', 'replace', 'remove'].includes(operation.kind)) throw new Error('Invalid package transaction operation.');
+    if ('allowUntrustedCorrupt' in operation && (operation.kind !== 'remove' || operation.allowUntrustedCorrupt !== true)) throw new Error('Invalid untrusted package removal flag.');
     const target = operationPath(home, id, operation.target, 'library');
     if (targets.has(operation.target)) throw new Error('Package transaction contains duplicate targets.');
     targets.add(operation.target);
@@ -142,10 +143,11 @@ function validateOperationContents(home: string, id: string, operations: Package
       validatePackageTree(content, next);
     } else {
       if (!original || next) throw new Error(`Package removal does not match registry snapshots: ${operation.target}`);
+      if (operation.allowUntrustedCorrupt && original.runtimeTrust !== 'untrusted') throw new Error('Only untrusted package trees may be removed without content verification.');
       if (finalized && !existsSync(target)) continue;
       const content = target && existsSync(target) ? target : rollback;
       if (!content || !existsSync(content)) throw new Error(`Package removal has no verifiable original tree: ${operation.target}`);
-      validatePackageTree(content, original);
+      if (!operation.allowUntrustedCorrupt) validatePackageTree(content, original);
     }
   }
 }

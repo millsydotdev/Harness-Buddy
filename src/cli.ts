@@ -20,7 +20,7 @@ import { applyApprovedUpdate, applySourceRelocation, approveSource, approvedSour
 import { createLocalBackup, listLocalBackups, restoreLocalBackup, runMaintenance, verifyLocalBackup } from './maintenance.js';
 import { deleteSkillFeedback, recentSkillFeedback } from './feedback.js';
 import { normalizeRegistry } from './packages.js';
-import { applyPackageLifecycle, diffPackageVersions, packageLifecycleHistory, packageLifecycleStatus, planPackageLifecycle, type LifecycleIntent } from './lifecycle.js';
+import { applyPackageLifecycle, applyUntrustedRemoval, diffPackageVersions, packageLifecycleHistory, packageLifecycleStatus, planPackageLifecycle, planUntrustedRemoval, type LifecycleIntent } from './lifecycle.js';
 import { runtimeEligibility } from './lifecycle-state.js';
 import { resolveDependencyPlan } from './dependency_service.js';
 import type { DependencyRoot } from './dependencies.js';
@@ -156,7 +156,7 @@ function linkPersonalGateway(targets: NativeHarness[] = nativeHarnesses, dryRun 
 async function main(): Promise<void> {
   if (command === '--version' || command === '-V' || command === 'version') { output(json ? { schemaVersion: 1, product: 'skill-manager', version: PRODUCT_VERSION } : PRODUCT_VERSION); return; }
   if (!command || ['help', '--help', '-h'].includes(command)) {
-    output('skill-manager init [--project [path]] [--dry-run]|scan|import --all|dependencies resolve <logical-id|content-id> [roots...]|packages list|show|versions|status|history|outdated --source <source-id>|--all [--offset N --limit N]|update <logical-id> --source <source-id> --candidate <content-id>|--version <exact-version> --dry-run|--apply --plan-id <id>|update-plan <plan-id>|update-diff --plan-id <id>|provenance|diff <old-content-id> <new-content-id>|select|deselect|pin|unpin|archive|unarchive|uninstall|rollback <logical-id> [content-id] --dry-run|--apply --plan-id <id>|migrate --dry-run|--apply|sources list|add|show|versions|relocate|refresh|revoke|search|install ...|memory ...|feedback list|delete <id>|maintenance run|backup|backups|verify <id>|stages|restore <id> (disabled)|capability ...|plugin ...|create <name> --description <text> --instructions <file> [--identity <key>]|install <source> [--dry-run]|updates <source> (report only; --apply disabled)|eval <cases.json>|eval-use <cases.json> <traces.json>|activity [tools] [limit]|migrate ...|sync ...');
+    output('skill-manager init [--project [path]] [--dry-run]|scan|import --all|dependencies resolve <logical-id|content-id> [roots...]|packages list|show|versions|status|history|outdated --source <source-id>|--all [--offset N --limit N]|update <logical-id> --source <source-id> --candidate <content-id>|--version <exact-version> --dry-run|--apply --plan-id <id>|update-plan <plan-id>|update-diff --plan-id <id>|provenance|diff <old-content-id> <new-content-id>|select|deselect|pin|unpin|archive|unarchive|uninstall|rollback <logical-id> [content-id] --dry-run|--apply --plan-id <id>|purge-untrusted --dry-run|--apply --plan-id <id>|migrate --dry-run|--apply|sources list|add|show|versions|relocate|refresh|revoke|search|install ...|memory ...|feedback list|delete <id>|maintenance run|backup|backups|verify <id>|stages|restore <id> (disabled)|capability ...|plugin ...|create <name> --description <text> --instructions <file> [--identity <key>]|install <source> [--dry-run]|updates <source> (report only; --apply disabled)|eval <cases.json>|eval-use <cases.json> <traces.json>|activity [tools] [limit]|migrate ...|sync ...');
     return;
   }
   switch (command) {
@@ -173,6 +173,17 @@ async function main(): Promise<void> {
     case 'packages': {
       const [action, identity, contentArg] = rest;
       const contentId = ['deselect', 'unpin', 'status', 'history'].includes(action ?? '') ? undefined : contentArg;
+      if (action === 'purge-untrusted') {
+        if (rest.includes('--apply')) {
+          const planId = flagValue('--plan-id', '');
+          if (!planId) throw new Error('Applying untrusted package removal requires --plan-id from a dry run.');
+          output(applyUntrustedRemoval(planId, home));
+        } else {
+          if (!rest.includes('--dry-run')) throw new Error('Usage: skill-manager packages purge-untrusted --dry-run|--apply --plan-id <id>');
+          output({ ...planUntrustedRemoval(home), action: 'dry-run' });
+        }
+        return;
+      }
       if (action === 'update-plan' && identity) { output(inspectApprovedUpdatePlan(identity, home)); return; }
       if (action === 'update-diff') { output(await diffApprovedUpdateCandidate(flagValue('--plan-id', ''), { home, offset: Number(flagValue('--offset', '0')), limit: Number(flagValue('--limit', '20')) })); return; }
       if (action === 'migrate') {
