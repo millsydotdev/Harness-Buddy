@@ -7,8 +7,8 @@ Skill-Manager integrates natively with both **Antigravity** (`agy` / `antigravit
 | Capability | Antigravity (`agy`) Native Target | Gemini CLI (`gemini`) Native Target | Safety & Rollback |
 |---|---|---|---|
 | **Skills** | `~/.gemini/config/skills/<name>/SKILL.md` & `~/.gemini/config/skills.json` | `~/.agents/skills/<name>/SKILL.md` | Exact SHA-256 trust & integrity check; reversible backup snapshot |
-| **Rules** | `~/.gemini/config/rules/<name>.md` & `~/.gemini/GEMINI.md` managed block | `~/.gemini/rules/<name>.md` & `~/.gemini/GEMINI.md` managed block | Data-only Markdown; preserves unrelated rules & user text |
-| **Workflows** | `~/.gemini/config/workflows/<name>.md` | `~/.gemini/commands/<name>.toml` | Format validated per harness; reversible wiring transaction |
+| **Rules** | `~/.gemini/config/rules/<name>.md` | Preview-only: Gemini CLI guidance uses `GEMINI.md` and policy TOML; generic Markdown rules are not merged | Data-only Markdown; Antigravity target only |
+| **Workflows / commands** | Legacy native `~/.gemini/config/workflows/<name>.md` workflow (deprecated in favor of skills) | `~/.gemini/commands/<name>.md` | Markdown command format; reversible wiring transaction |
 | **Hooks** | `~/.gemini/config/hooks.json` (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`) | `~/.gemini/settings.json` (`BeforeAgent`) | Named-hook merge preserves unrelated hooks; rejects raw secrets |
 | **MCP Servers** | `~/.gemini/config/mcp_config.json` (`mcpServers`, Stdio or Streamable HTTP `url`) | `~/.gemini/settings.json` (`mcpServers`) | Preserves unrelated servers; requires `${ENV_VAR}` references; health-verified with rollback |
 | **Plugins** | `~/.gemini/config/plugins/<name>/` (`plugin.json`, `hooks.json`, `mcp_config.json`, `rules/`, `skills/`) & `~/.gemini/config/config.json` (`plugins.<name>.enabled`) | `~/.gemini/extensions/<name>/` (`gemini-extension.json`) | Manifest + schema verified; reversible enable/disable & uninstall |

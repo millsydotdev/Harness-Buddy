@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import semver from 'semver';
-import { approveCapabilityActivation, capabilitySupport, importCapability, nativeCapabilityTarget, previewCapabilityWiring, restoreWiring, trustCapability, wireCapability, type NativeHarness, type WiringScope } from './capabilities.js';
+import { approveCapabilityActivation, capabilitySupportInfo, importCapability, nativeCapabilityTarget, previewCapabilityWiring, restoreWiring, trustCapability, wireCapability, type CapabilitySupport, type NativeHarness, type WiringScope } from './capabilities.js';
 import { assertNoRawSecrets, impliedPermissionsForKind } from './native_config.js';
 import { importSkills, scanSkills, trustSkill } from './skills.js';
 import { dataHome } from './store.js';
@@ -42,7 +42,9 @@ export type BundleComponentPreview = {
   sha256: string;
   required: boolean;
   selected: boolean;
-  support: 'native' | 'partial' | 'unsupported' | 'disabled-by-policy';
+  support: CapabilitySupport | 'disabled-by-policy';
+  adapterEvidence: 'official-contract' | 'adapter-fixture';
+  supportReason: string;
   destination: string | null;
   permissions: string[];
   referencedCredentials: string[];
@@ -120,7 +122,7 @@ function writeBundleState(state: BundleStateFile, home: string): void {
   writeFileSync(bundleStatePath(home), `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
 }
 
-function hashDirectorySafe(rootDir: string, relPath: string): { fullPath: string; sha256: string; referencedCredentials: string[] } {
+function hashDirectorySafe(rootDir: string, relPath: string): { fullPath: string; sha256: string; referencedCredentials: string[]; files: string[] } {
   const base = realpathSync(resolve(rootDir));
   const candidate = resolve(base, relPath);
   if (candidate !== base && !candidate.startsWith(`${base}${sep}`)) {
@@ -155,7 +157,17 @@ function hashDirectorySafe(rootDir: string, relPath: string): { fullPath: string
   walk(physical);
   if (!files.length) throw new Error(`Bundle component directory is empty: ${relPath}`);
   const digest = createHash('sha256').update(files.map(f => `${f.rel}\0${f.sha256}\0${f.size}`).join('\n')).digest('hex');
-  return { fullPath: physical, sha256: digest, referencedCredentials: [...referenced].sort() };
+  return { fullPath: physical, sha256: digest, referencedCredentials: [...referenced].sort(), files: files.map(file => file.rel) };
+}
+
+function projectedDefinitionPath(kind: CapabilityKind, name: string, harness: NativeHarness, files: string[]): string | undefined {
+  if (kind === 'skill') return `${name}/`;
+  if (!['rule', 'workflow', 'prompt-command', 'shell-command', 'agent', 'subagent'].includes(kind) || files.length !== 1) return undefined;
+  const sourcePath = files[0]!;
+  const sourceExtension = sourcePath.slice(sourcePath.lastIndexOf('.')).toLowerCase();
+  if (kind === 'agent' || kind === 'subagent') return `${name}.${harness === 'codex' ? 'toml' : sourceExtension.slice(1)}`;
+  if (kind === 'rule') return `${name}${harness === 'cursor' && sourceExtension === '.mdc' ? '.mdc' : '.md'}`;
+  return `${name}${sourceExtension}`;
 }
 
 function loadBundleManifest(bundleDir: string): BundleManifest {
@@ -217,16 +229,19 @@ export function previewBundlePlan(
 
   const previews: BundleComponentPreview[] = manifest.components.map(component => {
     const required = component.required !== false;
+    const supportInfo = capabilitySupportInfo(component.kind, harness, scope, allowAgents);
     const rawSupport = (component.kind === 'agent' || component.kind === 'subagent') && !allowAgents
       ? 'disabled-by-policy' as const
-      : capabilitySupport(component.kind, harness, scope, allowAgents);
+      : supportInfo.support;
     const issues: string[] = [];
     let sha256 = '';
     let referencedCredentials: string[] = [];
+    let files: string[] = [];
     try {
       const hashed = hashDirectorySafe(bundleDir, component.path);
       sha256 = hashed.sha256;
       referencedCredentials = hashed.referencedCredentials;
+      files = hashed.files;
     } catch (error) {
       issues.push(error instanceof Error ? error.message : 'Component validation failed.');
     }
@@ -261,6 +276,8 @@ export function previewBundlePlan(
       required,
       selected,
       support: rawSupport,
+      adapterEvidence: supportInfo.evidence,
+      supportReason: supportInfo.reason,
       destination,
       permissions: impliedPermissionsForKind(component.kind),
       referencedCredentials,
@@ -269,6 +286,22 @@ export function previewBundlePlan(
       issues
     };
   });
+
+  const projected = new Map<string, BundleComponentPreview>();
+  for (const preview of previews) {
+    if (!preview.selected || preview.support !== 'native') continue;
+    const manifestComponent = componentMap.get(preview.id)!;
+    const hash = hashDirectorySafe(bundleDir, manifestComponent.path);
+    const relativePath = projectedDefinitionPath(preview.kind, preview.name, harness, hash.files);
+    if (!relativePath || !preview.destination) continue;
+    const key = `${preview.destination}/${relativePath}`;
+    const prior = projected.get(key);
+    if (prior) {
+      const issue = `Destination collision: component "${preview.id}" and "${prior.id}" both write ${key}.`;
+      preview.issues.push(issue);
+      prior.issues.push(issue);
+    } else projected.set(key, preview);
+  }
 
   const selectedIds = new Set(previews.filter(c => c.selected).map(c => c.id));
   for (const preview of previews) {

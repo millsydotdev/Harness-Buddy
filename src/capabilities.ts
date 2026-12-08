@@ -128,10 +128,10 @@ export function approveCapabilitySync(id: string, home = dataHome()): Capability
 export type NativeHarness = 'codex' | 'claude' | 'gemini' | 'opencode' | 'antigravity' | 'melvu' | 'pi' | 'cursor' | 'goose';
 export type WiringScope = 'global' | 'project';
 const nativeRoots: Record<NativeHarness, Partial<Record<CapabilityKind, string>>> = {
-  codex: { agent: '.codex/agents', subagent: '.codex/agents', 'prompt-command': '.codex/prompts', rule: '.codex/rules', workflow: '.codex/prompts', skill: '.agents/skills', plugin: '.codex/plugins', hook: '.', mcp: '.', lsp: '.' },
+  codex: { agent: '.codex/agents', subagent: '.codex/agents', 'prompt-command': '.codex/prompts', workflow: '.codex/prompts', skill: '.agents/skills', plugin: '.codex/plugins', hook: '.', mcp: '.', lsp: '.' },
   claude: { agent: '.claude/agents', subagent: '.claude/agents', 'prompt-command': '.claude/commands', rule: '.claude/rules', workflow: '.claude/commands', skill: '.claude/skills', plugin: '.claude/skills', hook: '.', mcp: '.', lsp: '.' },
-  gemini: { agent: '.gemini/agents', subagent: '.gemini/agents', 'prompt-command': '.gemini/commands', rule: '.gemini/rules', workflow: '.gemini/commands', skill: '.agents/skills', plugin: '.gemini/extensions', hook: '.', mcp: '.', lsp: '.' },
-  opencode: { agent: '.config/opencode/agents', subagent: '.config/opencode/agents', 'prompt-command': '.config/opencode/commands', 'shell-command': '.config/opencode/commands', rule: '.config/opencode/rules', workflow: '.config/opencode/commands', tool: '.config/opencode/tools', skill: '.config/opencode/skills', plugin: '.config/opencode/plugins', hook: '.', mcp: '.', lsp: '.' },
+  gemini: { agent: '.gemini/agents', subagent: '.gemini/agents', 'prompt-command': '.gemini/commands', workflow: '.gemini/commands', skill: '.agents/skills', plugin: '.gemini/extensions', hook: '.', mcp: '.', lsp: '.' },
+  opencode: { agent: '.config/opencode/agents', subagent: '.config/opencode/agents', 'prompt-command': '.config/opencode/commands', 'shell-command': '.config/opencode/commands', workflow: '.config/opencode/commands', tool: '.config/opencode/tools', skill: '.config/opencode/skills', plugin: '.config/opencode/plugins', hook: '.', mcp: '.', lsp: '.' },
   antigravity: { agent: '.gemini/config/agents', subagent: '.gemini/config/agents', skill: '.gemini/config/skills', rule: '.gemini/config/rules', workflow: '.gemini/config/workflows', 'prompt-command': '.gemini/config/workflows', plugin: '.gemini/config/plugins', hook: '.', mcp: '.', lsp: '.' },
   melvu: { agent: '.melvu/agents', subagent: '.melvu/agents', skill: '.melvu/skills', rule: '.melvu/rules', workflow: '.melvu/commands', 'prompt-command': '.melvu/commands', plugin: '.melvu/plugins', hook: '.', mcp: '.', lsp: '.' },
   pi: { agent: '.pi/agent/agents', subagent: '.pi/agent/agents', skill: '.pi/agent/skills', rule: '.pi/agent/rules', workflow: '.pi/agent/commands', 'prompt-command': '.pi/agent/commands', plugin: '.pi/agent/plugins', hook: '.', mcp: '.', lsp: '.' },
@@ -139,10 +139,10 @@ const nativeRoots: Record<NativeHarness, Partial<Record<CapabilityKind, string>>
   goose: { agent: '.config/goose/agents', subagent: '.config/goose/agents', skill: '.agents/skills', rule: '.config/goose/rules', workflow: '.config/goose/recipes', 'prompt-command': '.config/goose/recipes', plugin: '.config/goose/plugins', hook: '.', mcp: '.', lsp: '.' }
 };
 const projectNativeRoots: Record<NativeHarness, Partial<Record<CapabilityKind, string>>> = {
-  codex: { agent: '.codex/agents', subagent: '.codex/agents', 'prompt-command': '.codex/prompts', rule: '.codex/rules', workflow: '.codex/prompts', skill: '.agents/skills', plugin: '.codex/plugins', hook: '.', mcp: '.', lsp: '.' },
+  codex: { agent: '.codex/agents', subagent: '.codex/agents', skill: '.agents/skills', plugin: '.codex/plugins', hook: '.', mcp: '.', lsp: '.' },
   claude: { agent: '.claude/agents', subagent: '.claude/agents', 'prompt-command': '.claude/commands', rule: '.claude/rules', workflow: '.claude/commands', skill: '.claude/skills', plugin: '.claude/skills', hook: '.', mcp: '.', lsp: '.' },
-  gemini: { agent: '.gemini/agents', subagent: '.gemini/agents', 'prompt-command': '.gemini/commands', rule: '.gemini/rules', workflow: '.gemini/commands', skill: '.agents/skills', plugin: '.gemini/extensions', hook: '.', mcp: '.', lsp: '.' },
-  opencode: { agent: '.opencode/agents', subagent: '.opencode/agents', 'prompt-command': '.opencode/commands', 'shell-command': '.opencode/commands', rule: '.opencode/rules', workflow: '.opencode/commands', tool: '.opencode/tools', skill: '.opencode/skills', plugin: '.opencode/plugins', hook: '.', mcp: '.', lsp: '.' },
+  gemini: { agent: '.gemini/agents', subagent: '.gemini/agents', 'prompt-command': '.gemini/commands', workflow: '.gemini/commands', skill: '.agents/skills', plugin: '.gemini/extensions', hook: '.', mcp: '.', lsp: '.' },
+  opencode: { agent: '.opencode/agents', subagent: '.opencode/agents', 'prompt-command': '.opencode/commands', 'shell-command': '.opencode/commands', workflow: '.opencode/commands', tool: '.opencode/tools', skill: '.opencode/skills', plugin: '.opencode/plugins', hook: '.', mcp: '.', lsp: '.' },
   antigravity: { agent: '.agents/agents', subagent: '.agents/agents', skill: '.agents/skills', rule: '.agents/rules', workflow: '.agents/workflows', 'prompt-command': '.agents/workflows', plugin: '.agents/plugins', hook: '.', mcp: '.', lsp: '.' },
   melvu: { agent: '.melvu/agents', subagent: '.melvu/agents', skill: '.melvu/skills', rule: '.melvu/rules', workflow: '.melvu/commands', 'prompt-command': '.melvu/commands', plugin: '.melvu/plugins', hook: '.', mcp: '.', lsp: '.' },
   pi: { agent: '.pi/agents', subagent: '.pi/agents', skill: '.pi/skills', rule: '.pi/rules', workflow: '.pi/commands', 'prompt-command': '.pi/commands', plugin: '.pi/plugins', hook: '.', mcp: '.', lsp: '.' },
@@ -159,13 +159,82 @@ export function nativeCapabilityTarget(kind: CapabilityKind, harness: NativeHarn
   return root ? resolve(baseDir, root) : undefined;
 }
 
-export function capabilitySupport(kind: CapabilityKind, harness: NativeHarness, scope: WiringScope = 'global', allowDeclarativeAgents = false): 'native' | 'partial' | 'unsupported' {
-  if ((kind === 'agent' || kind === 'subagent') && !allowDeclarativeAgents) return 'unsupported';
-  if (kind === 'skill' || rootsForScope(scope)[harness][kind]) return 'native';
-  if (kind === 'hook' && harness === 'opencode') return 'partial';
-  if (kind === 'plugin' && harness !== 'opencode') return 'partial';
-  if (['tool', 'shell-command'].includes(kind)) return 'partial';
-  return 'unsupported';
+export type CapabilitySupport = 'native' | 'partial' | 'preview-only' | 'unsupported';
+export type CapabilitySupportInfo = { support: CapabilitySupport; evidence: 'official-contract' | 'adapter-fixture'; reason: string };
+
+export function capabilitySupportInfo(kind: CapabilityKind, harness: NativeHarness, scope: WiringScope = 'global', allowDeclarativeAgents = false): CapabilitySupportInfo {
+  if ((kind === 'agent' || kind === 'subagent') && !allowDeclarativeAgents) {
+    return { support: 'unsupported', evidence: 'official-contract', reason: 'Declarative agent wiring is disabled by Skill-Manager policy.' };
+  }
+  if (harness === 'codex' && kind === 'rule') {
+    return { support: 'preview-only', evidence: 'official-contract', reason: 'Codex instruction rules belong in AGENTS.md; Codex command-approval rules use .rules syntax. This Markdown rule adapter cannot emit either safely.' };
+  }
+  if (harness === 'codex' && scope === 'project' && (kind === 'workflow' || kind === 'prompt-command')) {
+    return { support: 'preview-only', evidence: 'official-contract', reason: 'Project workflows should use skills; legacy custom prompts are local-only and deprecated. No project prompt adapter is enabled.' };
+  }
+  if (harness === 'codex' && (kind === 'workflow' || kind === 'prompt-command')) {
+    return { support: 'partial', evidence: 'official-contract', reason: 'Uses Codex legacy custom prompts, which remain available globally but are deprecated.' };
+  }
+  if (harness === 'opencode' && kind === 'rule') {
+    return { support: 'unsupported', evidence: 'official-contract', reason: 'OpenCode project instructions use AGENTS.md or configured instructions; there is no standalone .opencode/rules discovery surface.' };
+  }
+  if (harness === 'gemini' && kind === 'rule') {
+    return { support: 'preview-only', evidence: 'official-contract', reason: 'Gemini CLI persistent guidance uses GEMINI.md and policy TOML; this adapter cannot merge a standalone Markdown rule safely.' };
+  }
+  if (harness === 'antigravity' && kind === 'workflow') {
+    return { support: 'native', evidence: 'official-contract', reason: 'Antigravity legacy Markdown workflows remain discoverable but are deprecated in favor of Agent Skills.' };
+  }
+  if (harness === 'goose' && ['rule', 'workflow', 'prompt-command', 'agent', 'subagent'].includes(kind)) {
+    return { support: 'unsupported', evidence: 'official-contract', reason: 'Goose uses AGENTS.md guidance, YAML recipes, and extensions; this Markdown capability adapter does not emit those formats.' };
+  }
+  if (kind === 'skill' && ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'goose', 'pi'].includes(harness)) {
+    return { support: 'native', evidence: 'official-contract', reason: 'Agent Skills package format and harness discovery path are documented.' };
+  }
+  if (kind === 'agent' || kind === 'subagent') {
+    return ['codex', 'claude', 'opencode', 'antigravity'].includes(harness)
+      ? { support: 'native', evidence: 'official-contract', reason: `${harness} documents this agent definition format and discovery path.` }
+      : { support: 'preview-only', evidence: 'adapter-fixture', reason: 'The destination has adapter fixture coverage, but native agent discovery and format are not established.' };
+  }
+  if (harness === 'codex' && ['mcp', 'hook'].includes(kind)) {
+    return { support: 'native', evidence: 'official-contract', reason: `Codex documents this ${kind} configuration surface.` };
+  }
+  if (harness === 'claude' && ['rule', 'workflow', 'prompt-command', 'mcp', 'hook', 'plugin'].includes(kind)) {
+    return { support: 'native', evidence: 'official-contract', reason: `Claude Code documents this ${kind} format and discovery surface.` };
+  }
+  if (harness === 'gemini' && ['workflow', 'prompt-command', 'mcp', 'hook', 'plugin'].includes(kind)) {
+    return { support: 'native', evidence: 'official-contract', reason: `Gemini CLI documents this ${kind} format and discovery surface.` };
+  }
+  if (harness === 'opencode' && ['workflow', 'prompt-command', 'mcp', 'plugin'].includes(kind)) {
+    return { support: 'native', evidence: 'official-contract', reason: `OpenCode documents this ${kind} format and discovery surface.` };
+  }
+  if (harness === 'antigravity' && ['rule', 'prompt-command', 'mcp', 'hook', 'plugin'].includes(kind)) {
+    return { support: 'native', evidence: 'official-contract', reason: `Antigravity documents this ${kind} format and discovery surface.` };
+  }
+  if (harness === 'goose' && kind === 'mcp') {
+    return { support: 'native', evidence: 'official-contract', reason: 'Goose documents its MCP extension configuration.' };
+  }
+  if (kind === 'lsp' && ['antigravity', 'claude', 'opencode', 'codex'].includes(harness)) {
+    return { support: 'native', evidence: 'official-contract', reason: `${harness} documents an LSP configuration surface implemented by this adapter.` };
+  }
+  if (kind === 'shell-command' && harness === 'opencode') {
+    return { support: 'native', evidence: 'official-contract', reason: 'OpenCode discovers Markdown commands with shell blocks; execution remains under OpenCode tool permissions.' };
+  }
+  if (kind === 'hook' && harness === 'opencode') return { support: 'partial', evidence: 'official-contract', reason: 'OpenCode hooks are configuration-based; this adapter does not safely wire hook definitions.' };
+  if (kind === 'plugin' && harness !== 'opencode') return { support: 'partial', evidence: 'adapter-fixture', reason: 'The adapter handles only a subset of native plugin package formats.' };
+  if (kind === 'tool') return harness === 'opencode'
+    ? { support: 'native', evidence: 'official-contract', reason: 'OpenCode discovers TypeScript and JavaScript tools from its native tools directory.' }
+    : { support: 'unsupported', evidence: 'official-contract', reason: 'This adapter does not implement a native tool module format for the selected harness.' };
+  if (kind === 'shell-command') return harness === 'opencode'
+    ? { support: 'partial', evidence: 'official-contract', reason: 'OpenCode shell blocks execute outside the agent tool permission flow and require explicit review.' }
+    : { support: 'unsupported', evidence: 'official-contract', reason: 'This adapter does not implement native shell command wiring for the selected harness.' };
+  if (rootsForScope(scope)[harness][kind]) {
+    return { support: 'preview-only', evidence: 'adapter-fixture', reason: 'Destination is covered by Skill-Manager fixtures only; host discovery and file format are not established.' };
+  }
+  return { support: 'unsupported', evidence: 'official-contract', reason: `No ${scope} adapter is defined for ${kind} on ${harness}.` };
+}
+
+export function capabilitySupport(kind: CapabilityKind, harness: NativeHarness, scope: WiringScope = 'global', allowDeclarativeAgents = false): CapabilitySupport {
+  return capabilitySupportInfo(kind, harness, scope, allowDeclarativeAgents).support;
 }
 
 type WiringSnapshot = { version: 1; id: string; kind: CapabilityKind; harness: NativeHarness; scope?: WiringScope; homeDir: string; target: string; createdAt: string; operation?: 'plugin-state'; files: { path: string; existed: boolean; content?: string; mode?: number; afterSha256: string }[] };
@@ -232,7 +301,7 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
       if (capability.kind === 'workflow') {
         if (capability.files.length !== 1 || !/\.(?:md|toml)$/i.test(file.path)) throw new Error('Workflow wiring requires one native Markdown or TOML workflow file.');
         const extension = file.path.slice(file.path.lastIndexOf('.')).toLowerCase();
-        if (harness === 'gemini' && extension !== '.toml') throw new Error('Gemini workflow commands require TOML.');
+        if (harness === 'gemini' && extension !== '.md') throw new Error('Gemini CLI workflow commands require Markdown.');
         if (harness !== 'gemini' && extension !== '.md') throw new Error(`${harness} workflow definitions require Markdown.`);
         return { path: `${capability.name}${extension}`, content: readFileSync(join(packageRoot, file.path)) };
       }
@@ -244,7 +313,7 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
       if (['agent', 'subagent', 'prompt-command', 'shell-command'].includes(capability.kind)) {
         if (capability.files.length !== 1 || !/\.(?:md|toml)$/i.test(file.path)) throw new Error(`${capability.kind} wiring requires one native definition file.`);
         const extension = file.path.slice(file.path.lastIndexOf('.')).toLowerCase();
-        if (harness === 'gemini' && capability.kind === 'prompt-command' && extension !== '.toml') throw new Error('gemini prompt-command definitions require TOML.');
+        if (harness === 'gemini' && capability.kind === 'prompt-command' && extension !== '.md') throw new Error('Gemini CLI prompt commands require Markdown.');
         const content = readFileSync(join(packageRoot, file.path));
         if (harness === 'codex' && ['agent', 'subagent'].includes(capability.kind)) {
           if (extension === '.toml') return { path: `${capability.name}.toml`, content };

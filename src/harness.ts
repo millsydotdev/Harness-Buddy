@@ -10,7 +10,7 @@ import { runtimeEligibility } from './lifecycle-state.js';
 import { getSkill, packageMatches, parseManifest, trustedSkill } from './skills.js';
 import { routeSkillTask } from './routing.js';
 import { activeAssistantRule } from './guidance.js';
-import { capabilitySupport, type NativeHarness } from './capabilities.js';
+import { capabilitySupportInfo, type NativeHarness } from './capabilities.js';
 import { searchMemories } from './memory.js';
 import { projectStatus } from './project.js';
 import type { CapabilityKind } from './types.js';
@@ -1198,10 +1198,10 @@ const matrixKinds: CapabilityKind[] = ['skill', 'rule', 'workflow', 'prompt-comm
 const nativeHarnessIds = new Set<NativeHarness>(['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose']);
 const harnessContractMeta: Record<string, { declaredSupport: 'supported' | 'mcp-only' | 'unsupported'; minimumVersion: string | null; hookEvent: string | null; nativeConfigPaths: string[] }> = {
   antigravity: { declaredSupport: 'supported', minimumVersion: '2.0.0', hookEvent: 'SessionStart + PreInvocation + PreToolUse + PostToolUse + Stop', nativeConfigPaths: ['~/.gemini/config/mcp_config.json', '~/.gemini/config/lsp_config.json', '~/.gemini/config/hooks.json', '~/.gemini/config/skills/', '~/.gemini/config/rules/', '~/.gemini/config/workflows/', '~/.gemini/config/plugins/', '~/.gemini/GEMINI.md'] },
-  gemini: { declaredSupport: 'supported', minimumVersion: '0.50.0', hookEvent: 'BeforeAgent + BeforeTool + AfterTool', nativeConfigPaths: ['~/.gemini/settings.json', '~/.gemini/lsp.json', '~/.gemini/commands/', '~/.gemini/rules/', '~/.gemini/extensions/', '~/.agents/skills/', '~/.gemini/GEMINI.md'] },
-  codex: { declaredSupport: 'supported', minimumVersion: '0.150.0', hookEvent: 'UserPromptSubmit', nativeConfigPaths: ['~/.codex/config.toml', '~/.codex/lsp.json', '~/.codex/hooks.json', '~/.codex/AGENTS.md', '~/.codex/prompts/', '~/.codex/rules/', '~/.codex/plugins/', '~/.codex/agents/', '~/.agents/skills/'] },
+  gemini: { declaredSupport: 'supported', minimumVersion: '0.50.0', hookEvent: 'BeforeAgent + BeforeTool + AfterTool', nativeConfigPaths: ['~/.gemini/settings.json', '~/.gemini/lsp.json', '~/.gemini/commands/', '~/.gemini/extensions/', '~/.agents/skills/', '~/.gemini/GEMINI.md'] },
+  codex: { declaredSupport: 'supported', minimumVersion: '0.150.0', hookEvent: 'UserPromptSubmit', nativeConfigPaths: ['~/.codex/config.toml', '~/.codex/lsp.json', '~/.codex/hooks.json', '~/.codex/AGENTS.md', '~/.codex/prompts/', '~/.codex/agents/', '~/.agents/skills/'] },
   claude: { declaredSupport: 'supported', minimumVersion: '1.0.0', hookEvent: 'UserPromptSubmit + PreToolUse + PostToolUse + Stop', nativeConfigPaths: ['~/.claude.json', '~/.claude/lsp.json', '~/.claude/settings.json', '~/.claude/CLAUDE.md', '~/.claude/skills/', '~/.claude/rules/', '~/.claude/commands/', '~/.claude/agents/'] },
-  opencode: { declaredSupport: 'supported', minimumVersion: '1.15.0', hookEvent: 'opencode.json hooks', nativeConfigPaths: ['~/.config/opencode/opencode.json', '~/.config/opencode/skills/', '~/.config/opencode/rules/', '~/.config/opencode/commands/', '~/.config/opencode/tools/', '~/.config/opencode/plugins/', '~/.config/opencode/agents/'] },
+  opencode: { declaredSupport: 'supported', minimumVersion: '1.15.0', hookEvent: 'opencode.json hooks', nativeConfigPaths: ['~/.config/opencode/opencode.json', '~/.config/opencode/skills/', '~/.config/opencode/commands/', '~/.config/opencode/tools/', '~/.config/opencode/plugins/', '~/.config/opencode/agents/'] },
   cursor: { declaredSupport: 'supported', minimumVersion: '0.45.0', hookEvent: 'hooks.json', nativeConfigPaths: ['~/.cursor/mcp.json', '~/.cursor/lsp.json', '~/.cursor/hooks.json', '~/.cursor/skills/', '~/.cursor/rules/', '~/.cursor/commands/', '~/.cursor/plugins/', '~/.cursor/agents/'] },
   pi: { declaredSupport: 'supported', minimumVersion: '1.0.0', hookEvent: 'hooks.json', nativeConfigPaths: ['~/.pi/agent/mcp.json', '~/.pi/agent/lsp.json', '~/.pi/agent/hooks.json', '~/.pi/agent/skills/', '~/.pi/agent/rules/', '~/.pi/agent/commands/', '~/.pi/agent/plugins/', '~/.pi/agent/agents/'] },
   goose: { declaredSupport: 'supported', minimumVersion: '1.50.0', hookEvent: 'hooks.json', nativeConfigPaths: ['~/.config/goose/config.yaml', '~/.config/goose/lsp.json', '~/.config/goose/hooks.json', '~/.config/goose/rules/', '~/.config/goose/recipes/', '~/.config/goose/plugins/', '~/.config/goose/agents/', '~/.agents/skills/'] },
@@ -1222,9 +1222,16 @@ export function harnessCapabilityMatrix(
     generatedAt: new Date().toISOString(),
     harnesses: statusRows.map(row => {
       const meta = harnessContractMeta[row.id] ?? { declaredSupport: 'unsupported', minimumVersion: null, hookEvent: null, nativeConfigPaths: [] };
+      const capabilityEvidence = Object.fromEntries(matrixKinds.map(kind => {
+        if (nativeHarnessIds.has(row.id as NativeHarness)) {
+          const info = capabilitySupportInfo(kind, row.id as NativeHarness);
+          return [kind, info.evidence];
+        }
+        return [kind, kind === 'mcp' && meta.declaredSupport === 'mcp-only' ? 'official-contract' : 'no-adapter'];
+      }));
       const capabilities = Object.fromEntries(matrixKinds.map(kind => {
         if (kind === 'agent' || kind === 'subagent') return [kind, 'disabled-by-policy'];
-        if (nativeHarnessIds.has(row.id as NativeHarness)) return [kind, capabilitySupport(kind, row.id as NativeHarness)];
+        if (nativeHarnessIds.has(row.id as NativeHarness)) return [kind, capabilitySupportInfo(kind, row.id as NativeHarness).support];
         return [kind, kind === 'mcp' && meta.declaredSupport === 'mcp-only' ? 'partial' : 'unsupported'];
       }));
       const verificationStatus = row.verified
@@ -1245,6 +1252,8 @@ export function harnessCapabilityMatrix(
         verificationStatus,
         ...(row.verification ? { verification: row.verification } : {}),
         capabilities,
+        capabilityEvidence,
+        componentHostVerification: Object.fromEntries(matrixKinds.map(kind => [kind, 'unobserved'])),
         hookEvent: meta.hookEvent,
         nativeConfigPaths: meta.nativeConfigPaths,
         tokenEfficiency: {

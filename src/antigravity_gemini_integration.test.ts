@@ -59,16 +59,27 @@ test('Rank 4: supported-harness capability matrix declares support, floors, veri
     assert.equal(agy.mcpConfigured, true);
     assert.equal(agy.verificationStatus, 'configured-unverified');
     const agyCaps = agy.capabilities as Record<string, string>;
-    for (const kind of ['skill', 'rule', 'workflow', 'prompt-command', 'hook', 'mcp', 'plugin']) {
+    for (const kind of ['skill', 'rule', 'prompt-command', 'hook', 'mcp', 'plugin']) {
       assert.equal(agyCaps[kind], 'native', `Expected antigravity ${kind} to be native`);
     }
+    assert.equal(agyCaps.workflow, 'native');
     assert.equal(agyCaps.agent, 'disabled-by-policy');
     assert.equal(agyCaps.subagent, 'disabled-by-policy');
 
     const gemini = matrix.harnesses.find(h => h.id === 'gemini') as Record<string, unknown>;
     assert.equal(gemini.declaredSupport, 'supported');
-    assert.equal((gemini.capabilities as Record<string, string>).rule, 'native');
+    assert.equal((gemini.capabilities as Record<string, string>).rule, 'preview-only');
     assert.equal((gemini.capabilities as Record<string, string>).workflow, 'native');
+    const geminiRuleEvidence = (gemini.capabilityEvidence as Record<string, string>).rule;
+    assert.equal(geminiRuleEvidence, 'official-contract');
+    assert.equal((gemini.componentHostVerification as Record<string, string>).rule, 'unobserved');
+
+    const codex = matrix.harnesses.find(h => h.id === 'codex') as Record<string, unknown>;
+    assert.equal((codex.capabilities as Record<string, string>).rule, 'preview-only');
+    assert.equal((codex.capabilities as Record<string, string>).workflow, 'partial');
+
+    const opencode = matrix.harnesses.find(h => h.id === 'opencode') as Record<string, unknown>;
+    assert.equal((opencode.capabilities as Record<string, string>).rule, 'unsupported');
 
     const custom = matrix.harnesses.find(h => h.id === 'custom') as Record<string, unknown>;
     assert.equal(custom.declaredSupport, 'unsupported');
@@ -218,7 +229,7 @@ test('Rank 4 & 6: Antigravity and Gemini native rules, workflows, hooks, MCPs, p
     writeFileSync(join(fakeHome, '.gemini/config/mcp_config.json'), JSON.stringify({ mcpServers: { keepme: { command: 'true' } } }, null, 2));
     writeFileSync(join(fakeHome, '.gemini/config/config.json'), JSON.stringify({ theme: 'dark', plugins: {} }, null, 2));
 
-    // Rule capability -> Antigravity native rules dir + Gemini native rules dir.
+    // A generic Markdown rule has a native Antigravity contract but not a matching Gemini CLI rule surface.
     const ruleSrc = join(base, 'rule-src');
     mkdirSync(ruleSrc, { recursive: true });
     writeFileSync(join(ruleSrc, 'no-slop.md'), '# No Slop\n\nKeep code concise.\n');
@@ -226,7 +237,7 @@ test('Rank 4 & 6: Antigravity and Gemini native rules, workflows, hooks, MCPs, p
     trustCapability(ruleCap.id, library);
     approveCapabilityActivation(ruleCap.id, library);
     assert.equal(capabilitySupport('rule', 'antigravity'), 'native');
-    assert.equal(capabilitySupport('rule', 'gemini'), 'native');
+    assert.equal(capabilitySupport('rule', 'gemini'), 'preview-only');
     const rulePreview = previewCapabilityWiring(ruleCap.id, 'antigravity', fakeHome, library);
     assert.equal(rulePreview.health.ok, true);
     const ruleTx = wireCapability(ruleCap.id, 'antigravity', fakeHome, library);
@@ -234,7 +245,7 @@ test('Rank 4 & 6: Antigravity and Gemini native rules, workflows, hooks, MCPs, p
     restoreWiring(ruleTx.transaction, library, fakeHome);
     assert.equal(existsSync(join(fakeHome, '.gemini/config/rules/no-slop.md')), false);
 
-    // Workflow capability -> Antigravity Markdown & Gemini TOML.
+    // Workflow capability -> Antigravity legacy Markdown workflow.
     const wfAgySrc = join(base, 'wf-agy');
     mkdirSync(wfAgySrc, { recursive: true });
     writeFileSync(join(wfAgySrc, 'release-check.md'), '# Release Check\n\n1. Run tests.\n');
@@ -245,6 +256,18 @@ test('Rank 4 & 6: Antigravity and Gemini native rules, workflows, hooks, MCPs, p
     assert.ok(existsSync(join(fakeHome, '.gemini/config/workflows/release-check.md')));
     restoreWiring(wfTx.transaction, library, fakeHome);
     assert.equal(existsSync(join(fakeHome, '.gemini/config/workflows/release-check.md')), false);
+
+    const commandSrc = join(base, 'gemini-command-src');
+    mkdirSync(commandSrc, { recursive: true });
+    writeFileSync(join(commandSrc, 'summarize.md'), '# Summarize\n\nSummarize the current changes.\n');
+    const command = importCapability('prompt-command', commandSrc, { home: library, name: 'summarize', description: 'Summarize changes.' });
+    trustCapability(command.id, library);
+    approveCapabilityActivation(command.id, library);
+    assert.equal(capabilitySupport('prompt-command', 'gemini'), 'native');
+    const commandTx = wireCapability(command.id, 'gemini', fakeHome, library);
+    assert.ok(existsSync(join(fakeHome, '.gemini/commands/summarize.md')));
+    restoreWiring(commandTx.transaction, library, fakeHome);
+    assert.equal(existsSync(join(fakeHome, '.gemini/commands/summarize.md')), false);
 
     // Safe MCP merge with credential reference (${DOCS_TOKEN}) preserves unrelated server and rolls back cleanly.
     const mcpSrc = join(base, 'mcp-safe');

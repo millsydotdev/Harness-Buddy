@@ -13,7 +13,7 @@ import { connectGuardHooksAll, disconnectGuardHooksAll, antigravityConsolidateAp
 import { syncDryRun, syncPull, syncPush } from './remote.js';
 import { runMcpServer } from './mcp.js';
 import { initializeProject } from './project.js';
-import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, discoverPlugins, importCapability, inspectCapability, loadTrustedCapability, nativeCapabilityTarget, nativeSkillLinked, knownNativeSkillPublications, pluginStatus, previewCapabilityWiring, resolveTrustedCapabilities, restoreWiring, searchCapabilities, setPluginEnabled, trustCapability, wireCapability, type NativeHarness, type WiringScope } from './capabilities.js';
+import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, capabilitySupport, discoverPlugins, importCapability, inspectCapability, loadTrustedCapability, nativeCapabilityTarget, nativeSkillLinked, knownNativeSkillPublications, pluginStatus, previewCapabilityWiring, resolveTrustedCapabilities, restoreWiring, searchCapabilities, setPluginEnabled, trustCapability, wireCapability, type NativeHarness, type WiringScope } from './capabilities.js';
 import { applyBundlePlan, listBundleStatus, previewBundlePlan, rollbackBundle } from './bundles.js';
 import { applyCompanionSync, companionStatus, getCompanionProfile, previewCompanionSync, promptBudgetReport, rollbackCompanionSync, setCompanionProfile } from './companion.js';
 import { approveInstalledPack, installOnlinePack, listInstalledPacks, previewOnlinePack } from './packs.js';
@@ -157,13 +157,14 @@ function validateLibrary(packageIds?: Set<string>): { valid: number; invalid: { 
 }
 
 const nativeHarnesses: NativeHarness[] = ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose'];
-function linkPersonalGateway(targets: NativeHarness[] = nativeHarnesses, dryRun = false): { id?: string; links: { harness: NativeHarness; state: 'already-linked' | 'would-link' | 'linked'; transaction?: string }[]; reason?: string } {
+function linkPersonalGateway(targets: NativeHarness[] = nativeHarnesses, dryRun = false): { id?: string; links: { harness: NativeHarness; state: 'already-linked' | 'would-link' | 'linked' | 'skipped-not-native'; transaction?: string }[]; reason?: string } {
   const registry = readRegistry(home);
   const skill = registry.skills
     .filter(item => item.name === 'skill-manager-personal' && runtimeEligibility(registry, item).eligible && skillPermissions(item, home, registry.trustPolicy ?? { version: 1, skills: {} }).instructionLoading)
     .sort((a, b) => b.importedAt.localeCompare(a.importedAt))[0];
   if (!skill) return { links: [], reason: 'No runtime-trusted skill-manager-personal package is available.' };
   const links = targets.map(harness => {
+    if (capabilitySupport('skill', harness) !== 'native') return { harness, state: 'skipped-not-native' as const };
     if (nativeSkillLinked(skill.id, harness, process.env.HOME ?? process.cwd(), home)) return { harness, state: 'already-linked' as const };
     if (dryRun) return { harness, state: 'would-link' as const };
     const result = wireCapability(skill.id, harness, process.env.HOME ?? process.cwd(), home);

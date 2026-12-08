@@ -26,7 +26,7 @@ export type DiscoveredPackComponent = {
   permissions: string[];
   referencedCredentials: string[];
   optInRequired?: boolean;
-  harnessSupport: Record<NativeHarness, 'native' | 'partial' | 'unsupported' | 'disabled-by-policy'>;
+  harnessSupport: Record<NativeHarness, 'native' | 'partial' | 'preview-only' | 'unsupported' | 'disabled-by-policy'>;
 };
 
 export type PackPreviewResult = {
@@ -225,11 +225,11 @@ function inspectFileOrDir(root: string, targetPath: string): { files: string[]; 
   return { files: rows.map(r => r.rel), sha256, referencedCredentials: [...refs].sort() };
 }
 
-function harnessSupportMap(kind: CapabilityKind, allowDeclarativeAgents = false): Record<NativeHarness, 'native' | 'partial' | 'unsupported' | 'disabled-by-policy'> {
+function harnessSupportMap(kind: CapabilityKind, allowDeclarativeAgents = false): Record<NativeHarness, 'native' | 'partial' | 'preview-only' | 'unsupported' | 'disabled-by-policy'> {
   return Object.fromEntries(supportedHarnesses.map(h => [
     h,
     (kind === 'agent' || kind === 'subagent') && !allowDeclarativeAgents ? 'disabled-by-policy' : capabilitySupport(kind, h, 'global', allowDeclarativeAgents)
-  ])) as Record<NativeHarness, 'native' | 'partial' | 'unsupported' | 'disabled-by-policy'>;
+  ])) as Record<NativeHarness, 'native' | 'partial' | 'preview-only' | 'unsupported' | 'disabled-by-policy'>;
 }
 
 type InternalPackComponent = DiscoveredPackComponent & { fullPath: string; isSingleFile: boolean };

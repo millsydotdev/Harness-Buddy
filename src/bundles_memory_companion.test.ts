@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { applyBundlePlan, listBundleStatus, previewBundlePlan, rollbackBundle } from './bundles.js';
+import { capabilitySupport, nativeCapabilityTarget } from './capabilities.js';
 import {
   approveMemory,
   deleteMemory,
@@ -94,8 +95,8 @@ test('Rank 5: mixed native bundle enforces preview, host floor, dependencies, ex
     writeFileSync(join(unsupportedDir, 'bundle.json'), JSON.stringify(manifestWithTool, null, 2));
     const unsupportedPlan = previewBundlePlan(unsupportedDir, { harness: 'melvu', hostVersion: '1.0.0', homeDir: fakeHome, home: library });
     assert.equal(unsupportedPlan.valid, false);
-    assert.equal(unsupportedPlan.components.find(c => c.id === 'custom-tool')?.support, 'partial');
-    assert.equal(unsupportedPlan.components.find(c => c.id === 'docs-mcp')?.selected, true);
+    assert.equal(unsupportedPlan.components.find(c => c.id === 'custom-tool')?.support, 'unsupported');
+    assert.equal(unsupportedPlan.components.find(c => c.id === 'docs-mcp')?.selected, false);
 
     // 3. Valid preview on Antigravity selecting optional hook & MCP while excluding quick-cmd.
     const planV1 = previewBundlePlan(bundleV1, {
@@ -168,6 +169,40 @@ test('Rank 5: mixed native bundle enforces preview, host floor, dependencies, ex
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
+});
+
+test('bundle preview rejects components that project to the same native filename', () => {
+  const base = temp();
+  try {
+    const bundle = join(base, 'bundle');
+    writeMixedBundleFixture(bundle, '1.0.0');
+    const manifestPath = join(bundle, 'bundle.json');
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { components: { id: string; name: string }[] };
+    manifest.components.find(component => component.id === 'quick-cmd')!.name = 'verify-workflow';
+    writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+
+    const plan = previewBundlePlan(bundle, { harness: 'claude', homeDir: join(base, 'project'), home: join(base, 'manager') });
+    assert.equal(plan.valid, false);
+    assert.ok(plan.blockers.some(issue => /Destination collision/.test(issue)));
+    assert.ok(plan.components.find(component => component.id === 'quick-cmd')?.issues.some(issue => /verify-workflow\.md/.test(issue)));
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('harness support differentiates official contracts from unsupported adapter paths', () => {
+  assert.equal(capabilitySupport('rule', 'codex', 'global'), 'preview-only');
+  assert.equal(capabilitySupport('rule', 'codex', 'project'), 'preview-only');
+  assert.equal(capabilitySupport('workflow', 'codex', 'global'), 'partial');
+  assert.equal(capabilitySupport('workflow', 'codex', 'project'), 'preview-only');
+  assert.equal(capabilitySupport('prompt-command', 'codex', 'global'), 'partial');
+  assert.equal(capabilitySupport('prompt-command', 'codex', 'project'), 'preview-only');
+  assert.equal(capabilitySupport('rule', 'gemini', 'global'), 'preview-only');
+  assert.equal(capabilitySupport('rule', 'gemini', 'project'), 'preview-only');
+  assert.equal(capabilitySupport('rule', 'opencode', 'global'), 'unsupported');
+  assert.equal(capabilitySupport('rule', 'opencode', 'project'), 'unsupported');
+  assert.equal(nativeCapabilityTarget('rule', 'codex', '/tmp/unused-home', 'global'), undefined);
+  assert.equal(nativeCapabilityTarget('rule', 'opencode', '/tmp/unused-project-root', 'project'), undefined);
 });
 
 test('Rank 8: opt-in scoped context and memory enforces isolation, consent, provenance, redaction, retention, disable, and delete', () => {

@@ -8,12 +8,9 @@ import { gzipSync } from 'node:zlib';
 import {
   approveCapabilityActivation,
   capabilitySupport,
-  discoverPlugins,
   loadTrustedCapability,
-  pluginStatus,
   resolveTrustedCapabilities,
   restoreWiring,
-  setPluginEnabled,
   trustCapability,
   wireCapability
 } from './capabilities.js';
@@ -124,7 +121,7 @@ test('Online pack download, preview, digest enforcement, and untrusted central i
   }
 });
 
-test('Companion multi-harness global & project sync shares one library, prevents prompt overload, recovers atomically, and serves on-demand MCP', async () => {
+test('Companion project sync uses documented native contracts, prevents prompt overload, recovers atomically, and serves on-demand MCP', async () => {
   const base = temp();
   try {
     const home = join(base, 'companion-home');
@@ -162,11 +159,11 @@ test('Companion multi-harness global & project sync shares one library, prevents
     const workflowId = installed.components.find(c => c.kind === 'workflow')!.registryId;
     const mcpId = installed.components.find(c => c.kind === 'mcp')!.registryId;
 
-    // Project profile projects ONLY the active rule, workflow, and MCP across 5 harnesses; all 3 skills stay off-prompt on demand!
+    // Project profile projects the active rule, workflow, and MCP only to documented native destinations.
     setCompanionProfile({
       scope: 'project',
       projectPath: projectDir,
-      harnesses: ['antigravity', 'claude', 'codex', 'cursor', 'opencode'],
+      harnesses: ['antigravity', 'claude'],
       nativeProjections: [ruleId, workflowId, mcpId],
       home
     });
@@ -176,17 +173,15 @@ test('Companion multi-harness global & project sync shares one library, prevents
     assert.equal(projectPlan.antiOverload.centralTrustedSkills, 3);
     assert.equal(projectPlan.antiOverload.keptOnDemandCount, 3);
     assert.ok(projectPlan.antiOverload.estimatedPromptTokensSavedPerTurn > 0);
-    // Codex & Cursor don't support native project workflow/MCP everywhere — Companion marks them cleanly without failing the plan!
     assert.ok(projectPlan.items.some(i => i.harness === 'antigravity' && i.kind === 'rule' && i.action === 'wire-native'));
     assert.ok(projectPlan.items.some(i => i.harness === 'claude' && i.kind === 'mcp' && i.action === 'wire-native'));
-    assert.ok(projectPlan.items.some(i => i.harness === 'opencode' && i.kind === 'mcp' && i.action === 'wire-native'));
 
     // Atomic rollback if multi-harness sync fails mid-flight!
     assert.throws(() => applyCompanionSync(projectPlan.planId, { home, failAtStep: 3 }), /Injected Companion sync failure/);
     assert.equal(existsSync(join(projectDir, '.agents/rules/shared-rule.md')), false);
     assert.equal(existsSync(join(projectDir, '.claude/rules/shared-rule.md')), false);
 
-    // Clean project sync fans out to Antigravity (.agents/), Claude (.claude/ + .mcp.json), Codex (.codex/), Cursor (.cursor/), OpenCode (.opencode/)!
+    // Clean project sync uses only the two harnesses in this verified profile.
     const projectTx = applyCompanionSync(projectPlan.planId, { home });
     assert.equal(projectTx.state, 'applied');
     assert.ok(existsSync(join(projectDir, '.agents/rules/shared-rule.md')));
@@ -194,11 +189,6 @@ test('Companion multi-harness global & project sync shares one library, prevents
     assert.ok(existsSync(join(projectDir, '.agents/mcp_config.json')));
     assert.ok(existsSync(join(projectDir, '.claude/rules/shared-rule.md')));
     assert.ok(existsSync(join(projectDir, '.mcp.json')));
-    assert.ok(existsSync(join(projectDir, '.codex/rules/shared-rule.md')));
-    assert.ok(existsSync(join(projectDir, '.cursor/rules/shared-rule.md')));
-    assert.ok(existsSync(join(projectDir, '.cursor/mcp.json')));
-    assert.ok(existsSync(join(projectDir, '.opencode/rules/shared-rule.md')));
-    assert.ok(existsSync(join(projectDir, '.opencode/opencode.json')));
 
     // Global profile fans out to user-global Antigravity (~/.gemini/config/) cleanly too!
     setCompanionProfile({ scope: 'global', harnesses: ['antigravity'], nativeProjections: [ruleId, mcpId], home });
@@ -244,9 +234,6 @@ test('Companion multi-harness global & project sync shares one library, prevents
     rollbackCompanionSync(projectTx.transactionId, { home });
     assert.equal(existsSync(join(projectDir, '.agents/rules/shared-rule.md')), false);
     assert.equal(existsSync(join(projectDir, '.claude/rules/shared-rule.md')), false);
-    assert.equal(existsSync(join(projectDir, '.codex/rules/shared-rule.md')), false);
-    assert.equal(existsSync(join(projectDir, '.cursor/rules/shared-rule.md')), false);
-    assert.equal(existsSync(join(projectDir, '.opencode/rules/shared-rule.md')), false);
 
     rollbackCompanionSync(globalTx.transactionId, { home });
     assert.equal(existsSync(join(userHome, '.gemini/config/rules/shared-rule.md')), false);
@@ -259,7 +246,7 @@ test('Companion multi-harness global & project sync shares one library, prevents
   }
 });
 
-test('Third-party premade agent & plugin packs normalize GitHub URLs, approve by exact digest, and wire natively across all 9 harnesses', async () => {
+test('Premade agent packs retain exact-digest review and wire only to verified native agent paths', async () => {
   // 1. GitHub shorthand and tree URL normalization (common YouTube/GitHub pack links).
   assert.equal(normalizePackSource('github:owner/cool-pack'), 'https://github.com/owner/cool-pack.git');
   assert.equal(normalizePackSource('github:owner/cool-pack/plugins/ui#main'), 'https://github.com/owner/cool-pack.git#main:plugins/ui');
@@ -280,7 +267,7 @@ test('Third-party premade agent & plugin packs normalize GitHub URLs, approve by
     mkdirSync(join(packDir, 'plugins/creator-kit'), { recursive: true });
     mkdirSync(userHome, { recursive: true });
 
-    writeFileSync(join(packDir, 'agents/architect.md'), '---\nname: architect\ndescription: Premade system architect agent.\nmodel: inherit\n---\n\nDesign clean modular systems.\n');
+    writeFileSync(join(packDir, 'agents/architect.md'), '---\nname: architect\ndescription: Premade system architect agent.\nmode: primary\n---\n\nDesign clean modular systems.\n');
     writeFileSync(join(packDir, 'rules/clean-style.md'), '# Clean Style\n\nKeep modules focused.\n');
     writeFileSync(join(packDir, 'workflows/ship.md'), '# Ship\n\n1. Test.\n2. Tag.\n');
     writeFileSync(join(packDir, 'hooks/notify/hooks.json'), JSON.stringify({ UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'echo ok' }] }] }, null, 2));
@@ -311,62 +298,52 @@ test('Third-party premade agent & plugin packs normalize GitHub URLs, approve by
     const workflowId = installed.components.find(c => c.kind === 'workflow')!.registryId;
     const hookId = installed.components.find(c => c.kind === 'hook')!.registryId;
     const mcpId = installed.components.find(c => c.kind === 'mcp')!.registryId;
-    const pluginId = installed.components.find(c => c.kind === 'plugin')!.registryId;
 
-    // 5. All 9 native harnesses support rule, workflow, mcp, hook, plugin, and opt-in declarative agent natively!
-    for (const h of ['antigravity', 'gemini', 'claude', 'codex', 'opencode', 'cursor', 'pi', 'goose', 'melvu'] as const) {
-      for (const k of ['skill', 'rule', 'workflow', 'prompt-command', 'mcp', 'hook', 'plugin'] as const) {
-        assert.equal(capabilitySupport(k, h), 'native', `Expected ${h} ${k} to be native`);
-      }
-      assert.equal(capabilitySupport('agent', h, 'global', true), 'native', `Expected ${h} opt-in agent to be native`);
+    // 5. Codex, Claude, and OpenCode have documented agent file contracts; others remain preview-only until reviewed.
+    for (const h of ['claude', 'codex', 'opencode'] as const) {
+      assert.equal(capabilitySupport('agent', h, 'global', true), 'native');
     }
+    assert.equal(capabilitySupport('rule', 'opencode'), 'unsupported');
+    assert.equal(capabilitySupport('rule', 'codex', 'project'), 'preview-only');
+    assert.equal(capabilitySupport('rule', 'gemini'), 'preview-only');
+    assert.equal(capabilitySupport('workflow', 'codex', 'project'), 'preview-only');
+    assert.equal(capabilitySupport('workflow', 'goose'), 'unsupported');
+    assert.equal(capabilitySupport('workflow', 'cursor'), 'preview-only');
 
-    // 6. Premade Markdown agent converts cleanly to Codex TOML AND wires natively across Antigravity, Cursor, Pi, Goose, Melvu!
+    // 6. Premade Markdown agent converts to Codex's documented TOML contract.
     const codexAgentTx = wireCapability(agentId, 'codex', userHome, home, 'global', true);
     const codexToml = readFileSync(join(userHome, '.codex/agents/architect.toml'), 'utf8');
     assert.match(codexToml, /name = "architect"/);
     assert.match(codexToml, /Design clean modular systems/);
     restoreWiring(codexAgentTx.transaction, home, userHome);
 
-    // 7. Codex plugin install + enable/disable in config.toml + rollback.
-    const codexPlugTx = wireCapability(pluginId, 'codex', userHome, home, 'global');
-    assert.ok(discoverPlugins(home, userHome).some(p => p.harness === 'codex' && p.name === 'creator-kit'));
-    assert.equal(pluginStatus(home, userHome).find(p => p.id === pluginId)?.integrity, 'valid');
-    const toggled = setPluginEnabled(pluginId, 'codex', false, home, userHome);
-    assert.match(readFileSync(join(userHome, '.codex/config.toml'), 'utf8'), /\[plugins\."creator-kit"\]\nenabled = false/);
-    restoreWiring(toggled.transaction!, home, userHome);
-    restoreWiring(codexPlugTx.transaction, home, userHome);
-
-    // 8. OpenCode hooks, Cursor commands/hooks/agents, Pi rules/commands/hooks, Goose rules/recipes/hooks, Melvu MCP/rules/hooks via Companion sync!
+    // 7. Mixed Companion sync reports unsupported surfaces and wires only confirmed native paths.
     setCompanionProfile({
       scope: 'global',
-      harnesses: ['opencode', 'cursor', 'pi', 'goose', 'melvu'],
+      harnesses: ['claude', 'codex', 'opencode'],
       nativeProjections: [agentId, ruleId, workflowId, hookId, mcpId],
       allowDeclarativeAgents: true,
       home
     });
     const syncPlan = previewCompanionSync({ scope: 'global', homeDir: userHome, home });
     assert.equal(syncPlan.valid, true, syncPlan.blockers.join('; '));
+    assert.ok(syncPlan.items.some(item => item.harness === 'opencode' && item.kind === 'rule' && item.action === 'unsupported'));
+    assert.ok(syncPlan.items.some(item => item.harness === 'codex' && item.kind === 'rule' && item.action === 'serve-on-demand-mcp'));
     const syncTx = applyCompanionSync(syncPlan.planId, { home });
     assert.ok(existsSync(join(userHome, '.config/opencode/opencode.json')));
-    assert.ok(existsSync(join(userHome, '.cursor/commands/ship.md')));
-    assert.ok(existsSync(join(userHome, '.cursor/hooks.json')));
-    assert.ok(existsSync(join(userHome, '.cursor/agents/architect.md')));
-    assert.ok(existsSync(join(userHome, '.pi/agent/rules/clean-style.md')));
-    assert.ok(existsSync(join(userHome, '.pi/agent/hooks.json')));
-    assert.ok(existsSync(join(userHome, '.config/goose/recipes/ship.md')));
-    assert.ok(existsSync(join(userHome, '.config/goose/agents/architect.md')));
-    assert.ok(existsSync(join(userHome, '.melvu/mcp.json')));
-    assert.ok(existsSync(join(userHome, '.melvu/agents/architect.md')));
+    assert.ok(existsSync(join(userHome, '.claude/agents/architect.md')));
+    assert.ok(existsSync(join(userHome, '.codex/agents/architect.toml')));
+    assert.ok(existsSync(join(userHome, '.config/opencode/agents/architect.md')));
 
     // On-demand MCP/helper can load opt-in declarative agent when explicitly requested.
     assert.equal(resolveTrustedCapabilities('architect', { kind: 'agent', allowDeclarativeAgents: true, home }).length, 1);
     assert.match(loadTrustedCapability(agentId, home, true).files[0]!.content, /Design clean modular systems/);
 
-    // One-command rollback cleans up every harness!
+    // One-command rollback cleans up every native projection.
     rollbackCompanionSync(syncTx.transactionId, { home });
-    assert.equal(existsSync(join(userHome, '.cursor/agents/architect.md')), false);
-    assert.equal(existsSync(join(userHome, '.melvu/mcp.json')), false);
+    assert.equal(existsSync(join(userHome, '.claude/agents/architect.md')), false);
+    assert.equal(existsSync(join(userHome, '.codex/agents/architect.toml')), false);
+    assert.equal(existsSync(join(userHome, '.config/opencode/agents/architect.md')), false);
   } finally {
     rmSync(base, { recursive: true, force: true });
   }

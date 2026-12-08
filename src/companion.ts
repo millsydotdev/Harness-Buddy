@@ -212,13 +212,14 @@ export function previewCompanionSync(options: {
       const support = capabilitySupport(kind, harness, options.scope, allowAgents);
       const target = nativeCapabilityTarget(kind, harness, targetRoot, options.scope);
       if (support !== 'native' || !target) {
+        const mcpCapable = support !== 'unsupported' && ['skill', 'rule', 'workflow'].includes(kind);
         items.push({
           id, kind, name, harness,
-          action: kind === 'skill' || kind === 'rule' || kind === 'workflow' ? 'serve-on-demand-mcp' : 'unsupported',
+          action: mcpCapable ? 'serve-on-demand-mcp' : 'unsupported',
           destination: null,
           permissions: [],
           referencedCredentials: [],
-          reason: `${kind} is ${support} natively on ${harness} (${options.scope}); available on demand via Companion MCP.`
+          reason: `${kind} is ${support} natively on ${harness} (${options.scope});${mcpCapable ? ' Companion MCP may serve it when that harness is configured for this server.' : ' no supported native projection is available.'}`
         });
         continue;
       }

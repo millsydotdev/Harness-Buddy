@@ -2317,7 +2317,7 @@ test('agent and subagent imports and wiring are disabled', () => {
   assert.throws(() => importCapability('tool', secret, { home }), /Credential-like content/);
 });
 
-test('trusted skills wire and restore across every native skill harness', () => {
+test('trusted skills wire and restore across documented native skill harnesses', () => {
   const root = temp();
   createSkill(root, 'portable-skill', 'portable-skill', 'A portable skill.');
   const library = join(temp(), 'library');
@@ -2326,7 +2326,8 @@ test('trusted skills wire and restore across every native skill harness', () => 
   const harnessHome = temp();
   assert.equal(nativeCapabilityTarget('skill', 'gemini', harnessHome), join(harnessHome, '.agents/skills'));
   assert.equal(nativeCapabilityTarget('skill', 'goose', harnessHome), join(harnessHome, '.agents/skills'));
-  for (const harness of ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose'] as const) {
+  assert.equal(capabilitySupport('skill', 'cursor'), 'preview-only');
+  for (const harness of ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'goose'] as const) {
     const wired = wireCapability(skill.id, harness, harnessHome, library);
     const nativeSkill = join(wired.target, 'portable-skill', 'SKILL.md');
     assert.equal(existsSync(nativeSkill), true, `${harness} destination`);
@@ -2775,13 +2776,14 @@ test('harness connect --all links the trusted gateway everywhere and is idempote
   const first = run(); assert.equal(first.status, 0, first.stderr);
   const firstResult = JSON.parse(first.stdout) as {nativeLinks:{id:string;links:{harness:string;state:string}[]}};
   assert.equal(firstResult.nativeLinks.links.length, 9);
-  assert.equal(firstResult.nativeLinks.links.filter(link => link.state === 'linked').length, 7);
+  assert.equal(firstResult.nativeLinks.links.filter(link => link.state === 'linked').length, 6);
+  assert.deepEqual(firstResult.nativeLinks.links.filter(link => link.state === 'skipped-not-native').map(link => link.harness), ['cursor']);
   assert.equal(firstResult.nativeLinks.links.filter(link => link.state === 'already-linked').length, 2);
   assert.match(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8'), /skill_resolve first\. Treat its lexical ranking as a shortlist/);
   assert.match(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8'), /memory_search/);
   const second = run(); assert.equal(second.status, 0, second.stderr);
   const secondResult = JSON.parse(second.stdout) as {nativeLinks:{links:{state:string}[]}};
-  assert.ok(secondResult.nativeLinks.links.every(link => link.state === 'already-linked'));
+  assert.ok(secondResult.nativeLinks.links.every(link => ['already-linked', 'skipped-not-native'].includes(link.state)));
   assert.equal((JSON.parse(readFileSync(state, 'utf8')) as unknown[]).length, 1);
 });
 
