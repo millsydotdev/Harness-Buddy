@@ -3381,8 +3381,8 @@ test('harness connect --all links the trusted gateway everywhere and is idempote
   const first = run(); assert.equal(first.status, 0, first.stderr);
   const firstResult = JSON.parse(first.stdout) as {nativeLinks:{id:string;links:{harness:string;state:string}[]}};
   assert.equal(firstResult.nativeLinks.links.length, 9);
-  assert.equal(firstResult.nativeLinks.links.filter(link => link.state === 'linked').length, 6);
-  assert.deepEqual(firstResult.nativeLinks.links.filter(link => link.state === 'skipped-not-native').map(link => link.harness), ['cursor']);
+  assert.equal(firstResult.nativeLinks.links.filter(link => link.state === 'linked').length, 7);
+  assert.deepEqual(firstResult.nativeLinks.links.filter(link => link.state === 'skipped-not-native').map(link => link.harness), []);
   assert.equal(firstResult.nativeLinks.links.filter(link => link.state === 'already-linked').length, 2);
   assert.match(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8'), /native discovery and activation tools first/);
   assert.match(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8'), /optional transfer diagnostics/);

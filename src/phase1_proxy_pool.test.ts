@@ -244,7 +244,9 @@ test('Phase 1: Drift reconciler previews and repairs tampered native configs; JS
     approveCapabilityActivation(mcpCap.id, home);
 
     const ocWired = wireCapability(mcpCap.id, 'opencode', project, home, 'project');
-    const mergedOc = JSON.parse(readFileSync(ocJsonc, 'utf8')) as { theme: string; mcp: { servers: Record<string, { url: string }> } };
+    const mergedOcText = readFileSync(ocJsonc, 'utf8');
+    assert.match(mergedOcText, /user comment/);
+    const mergedOc = parseJsoncObject(mergedOcText) as { theme: string; mcp: { servers: Record<string, { url: string }> } };
     assert.equal(mergedOc.theme, 'dark');
     assert.equal(mergedOc.mcp.servers.docs?.url, 'https://docs.example.test/mcp');
     restoreWiring(ocWired.transaction, home, project);

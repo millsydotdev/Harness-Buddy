@@ -481,11 +481,11 @@ test('Guard hooks install into Claude and Gemini idempotently, preserve user hoo
     writeFileSync(join(user, '.claude/settings.json'), JSON.stringify({ model: 'x', hooks: { PreToolUse: [userHook, lookalikeHook] } }));
     writeFileSync(join(user, '.gemini/settings.json'), JSON.stringify({ theme: 'dark' }));
 
-    const dry = connectGuardHooksAll(user, true, '/opt/sm/skill-manager');
+    const dry = connectGuardHooksAll(user, true, '/opt/sm/skill-manager').filter(r => r.harness === 'claude' || r.harness === 'gemini');
     assert.deepEqual(dry.map(r => r.action), ['would-add', 'would-add']);
     assert.equal(JSON.parse(readFileSync(join(user, '.gemini/settings.json'), 'utf8')).hooks, undefined);
 
-    const first = connectGuardHooksAll(user, false, '/opt/sm/skill-manager');
+    const first = connectGuardHooksAll(user, false, '/opt/sm/skill-manager').filter(r => r.harness === 'claude' || r.harness === 'gemini');
     assert.deepEqual(first.map(r => r.action), ['added', 'added']);
     const claude = JSON.parse(readFileSync(join(user, '.claude/settings.json'), 'utf8')) as { model: string; hooks: Record<string, { matcher?: string; hooks: { command: string }[] }[]> };
     assert.equal(claude.model, 'x');
@@ -498,7 +498,7 @@ test('Guard hooks install into Claude and Gemini idempotently, preserve user hoo
     assert.equal(gemini.theme, 'dark');
     assert.ok(gemini.hooks.BeforeTool && gemini.hooks.AfterTool);
 
-    assert.deepEqual(connectGuardHooksAll(user, false, '/opt/sm/skill-manager').map(r => r.action), ['already-configured', 'already-configured']);
+    assert.deepEqual(connectGuardHooksAll(user, false, '/opt/sm/skill-manager').filter(r => r.harness === 'claude' || r.harness === 'gemini').map(r => r.action), ['already-configured', 'already-configured']);
     assert.equal(existsSync(join(user, 'settings.json')), false);
 
     // Real CLI enforcement with each harness payload shape
@@ -517,7 +517,7 @@ test('Guard hooks install into Claude and Gemini idempotently, preserve user hoo
     assert.equal(stop.decision, 'block');
     assert.match(stop.reason, /Write docs/);
 
-    const removed = disconnectGuardHooksAll(user);
+    const removed = disconnectGuardHooksAll(user).filter(r => r.harness === 'claude' || r.harness === 'gemini');
     assert.ok(removed.every(r => r.removed > 0));
     const after = JSON.parse(readFileSync(join(user, '.claude/settings.json'), 'utf8')) as { hooks: Record<string, unknown[]> };
     assert.equal(after.hooks.PreToolUse?.length, 2);
