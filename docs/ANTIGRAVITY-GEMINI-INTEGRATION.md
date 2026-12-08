@@ -1,0 +1,67 @@
+# Antigravity (`agy`) & Gemini CLI (`gemini`) Native Integration
+
+Skill-Manager integrates natively with both **Antigravity** (`agy` / `antigravity`, `~/.gemini/config/`) and **Gemini CLI** (`gemini`, `~/.gemini/`) while keeping model inference, reasoning, tool execution, and permission enforcement inside the consuming harness.
+
+## Native Capability Map
+
+| Capability | Antigravity (`agy`) Native Target | Gemini CLI (`gemini`) Native Target | Safety & Rollback |
+|---|---|---|---|
+| **Skills** | `~/.gemini/config/skills/<name>/SKILL.md` & `~/.gemini/config/skills.json` | `~/.agents/skills/<name>/SKILL.md` | Exact SHA-256 trust & integrity check; reversible backup snapshot |
+| **Rules** | `~/.gemini/config/rules/<name>.md` & `~/.gemini/GEMINI.md` managed block | `~/.gemini/rules/<name>.md` & `~/.gemini/GEMINI.md` managed block | Data-only Markdown; preserves unrelated rules & user text |
+| **Workflows** | `~/.gemini/config/workflows/<name>.md` | `~/.gemini/commands/<name>.toml` | Format validated per harness; reversible wiring transaction |
+| **Hooks** | `~/.gemini/config/hooks.json` (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`) | `~/.gemini/settings.json` (`BeforeAgent`) | Named-hook merge preserves unrelated hooks; rejects raw secrets |
+| **MCP Servers** | `~/.gemini/config/mcp_config.json` (`mcpServers`, Stdio or Streamable HTTP `url`) | `~/.gemini/settings.json` (`mcpServers`) | Preserves unrelated servers; requires `${ENV_VAR}` references; health-verified with rollback |
+| **Plugins** | `~/.gemini/config/plugins/<name>/` (`plugin.json`, `hooks.json`, `mcp_config.json`, `rules/`, `skills/`) & `~/.gemini/config/config.json` (`plugins.<name>.enabled`) | `~/.gemini/extensions/<name>/` (`gemini-extension.json`) | Manifest + schema verified; reversible enable/disable & uninstall |
+| **Context & Memory** | Runtime MCP `memory_search` + CLI/Admin `memory` (user / project / profile scopes) | Runtime MCP `memory_search` + CLI/Admin `memory` | Opt-in consent, provenance, secret/transcript rejection, retention expiry, disable & delete |
+| **Mixed Bundles** | `skill-manager bundle preview\|apply\|status\|rollback --harness antigravity` | `skill-manager bundle preview\|apply\|status\|rollback --harness gemini` | Per-component exact-hash approval, host floor check, atomic rollback on failure |
+| **Agents / Subagents** | `disabled-by-policy` (harness owns subagent dispatch) | `disabled-by-policy` (harness owns subagent dispatch) | Explicit policy refusal; never delegates or auto-executes |
+
+## Runtime MCP Tools (Default `skill-manager mcp serve`)
+
+Runtime mode exposes bounded, read-only discovery, integrity-checked loading, receipts, capability inspection, and opt-in approved memory lookup:
+
+- `project_status`, `product_status`
+- `skill_session_start`, `skill_session_status`, `skill_session_close`
+- `skill_resolve` (with exact `requiredSkills` support), `skill_search`, `skill_discover`, `dependency_resolve`
+- `skill_load_v1`, `skill_load`, `skill_read_resource`
+- `memory_search` (approved, enabled, non-expired, opt-in scoped memories only)
+- `harness_status`, `harness_matrix`, `capability_status`, `bundle_status`
+
+Write/administrative MCP tools (`memory_propose`, `source_install`, `skill_create`, `skill_review`, `package_diff`, `project_register`, etc.) remain gated behind `skill-manager mcp serve --admin` or explicit local CLI commands.
+
+## Token Cost Controls
+
+1. **Progressive Disclosure**: `skill_resolve`, `skill_search`, and `skill_discover` return compact metadata cards and relative `resourcePaths`; full instructions and resources load only on demand and are bounded by the 6,000-token per-call MCP budget with sequential checksum-verified paging.
+2. **Single-Invocation Turn Guard (`PreInvocation`)**: `skill-manager hook prompt --harness antigravity` inspects Antigravity's `invocationNum` field and returns `{}` (0 injected tokens) when `invocationNum > 1`, preventing repeated prompt injection during multi-tool turns.
+3. **Hard Hook Budget**: Combined skill + approved scoped memory injection in `PreInvocation` is capped at `HOOK_CONTEXT_BUDGET` (2,000 tokens); `SessionStart` stays under ~100 tokens.
+4. **Non-Destructive Native Skill Consolidation**: `skill-manager harness consolidate antigravity --dry-run|--apply` identifies duplicate native skills in `~/.gemini/config/skills/` that exactly match runtime-trusted Skill-Manager packages and adds exact `exclude` patterns in `~/.gemini/config/skills.json` (with a reversible backup snapshot via `harness restore antigravity`) so Antigravity stops burning system-prompt tokens on duplicate skill cards without deleting any files.
+
+## Key CLI Commands
+
+```bash
+# Preview and connect Antigravity or Gemini CLI natively
+skill-manager harness connect antigravity --dry-run --json
+skill-manager harness connect antigravity --json
+skill-manager harness connect gemini --dry-run --json
+
+# Inspect full declared capability matrix across all harnesses
+skill-manager harness matrix --json
+
+# Build a strict-valid native Antigravity plugin bundle (verifiable with `agy plugin validate --strict`)
+skill-manager harness build-plugin antigravity --output ./skill-manager-agy-plugin --json
+
+# Preview & apply non-destructive skill consolidation to save system-prompt tokens
+skill-manager harness consolidate antigravity --dry-run --json
+skill-manager harness consolidate antigravity --apply --json
+skill-manager harness restore antigravity --json
+
+# Preview, explicitly approve, apply, and roll back mixed native bundles
+skill-manager bundle preview ./my-bundle --harness antigravity --host-version 2.0.0 --json
+skill-manager bundle apply --plan-id <plan-id> --approve <comp>=<sha256> --json
+skill-manager bundle rollback <transaction-id> --json
+
+# Manage opt-in scoped context and memory
+skill-manager memory consent set --scope project --project . --opt-in --harnesses antigravity,gemini --json
+skill-manager memory disable <id> --json
+skill-manager memory prune --json
+```
