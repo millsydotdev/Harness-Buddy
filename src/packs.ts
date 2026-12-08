@@ -8,6 +8,7 @@ import { approveCapabilityActivation, capabilitySupport, importCapability, trust
 import { assertNoRawSecrets, impliedPermissionsForKind } from './native_config.js';
 import { importSkills, parseGitSource, parseManifest, scanSkills, trustSkill } from './skills.js';
 import { fetchNpmArchiveWithIntegrity, fetchPublicHttps, type HttpsTransport } from './sources.js';
+import { verifyDirectorySignature, type SignatureVerificationResult } from './signatures.js';
 import { dataHome } from './store.js';
 import type { CapabilityKind } from './types.js';
 
@@ -35,6 +36,7 @@ export type PackPreviewResult = {
   sourceType: PackSourceType;
   packName: string;
   packDigest: string;
+  signature?: SignatureVerificationResult;
   integrity?: string;
   sourceRevision?: string;
   componentCount: number;
@@ -49,6 +51,7 @@ export type InstalledPackRecord = {
   packName: string;
   sourceType: PackSourceType;
   packDigest: string;
+  signature?: SignatureVerificationResult;
   integrity?: string;
   sourceRevision?: string;
   installedAt: string;
@@ -406,19 +409,21 @@ function packDigestFor(components: DiscoveredPackComponent[]): string {
 
 export async function previewOnlinePack(
   source: string,
-  options: { transport?: HttpsTransport; allowDeclarativeAgents?: boolean } = {}
+  options: { transport?: HttpsTransport; allowDeclarativeAgents?: boolean; home?: string } = {}
 ): Promise<PackPreviewResult> {
   return withStagedPack(source, ({ root, sourceType, packName, integrity, sourceRevision }) => {
     const internal = discoverPackComponents(root, options.allowDeclarativeAgents === true);
     const components: DiscoveredPackComponent[] = internal.map(({ fullPath: _f, isSingleFile: _s, ...pub }) => pub);
     const byKind: Partial<Record<CapabilityKind, number>> = {};
     for (const c of components) byKind[c.kind] = (byKind[c.kind] ?? 0) + 1;
+    const signature = verifyDirectorySignature(root, options.home ?? dataHome());
     return {
       schemaVersion: 1,
       source: sourceType === 'local-directory' || sourceType === 'local-archive' ? basename(source) : source,
       sourceType,
       packName,
       packDigest: packDigestFor(components),
+      signature,
       ...(integrity ? { integrity } : {}),
       ...(sourceRevision ? { sourceRevision } : {}),
       componentCount: components.length,

@@ -35,7 +35,9 @@ import { addMilestone, autoRecordVerificationFromPostTool, checkGoalAndVerificat
 import { approveMemory, deleteMemory, listMemories, listMemoryConsent, proposeMemory, pruneExpiredMemories, rejectMemory, searchMemories, setMemoryConsent, setMemoryEnabled, type MemoryScope } from './memory.js';
 import { evaluateResolverFile, evaluateSkillUseFiles } from './evaluation.js';
 import { applyApprovedUpdate, applySourceRelocation, approveSource, approvedSourceVersions, approvedSources, diffApprovedUpdateCandidate, discoverRequiredSkill, inspectApprovedUpdatePlan, installApprovedSkill, outdatedApprovedSource, outdatedApprovedSources, planApprovedUpdate, planSourceRelocation, refreshApprovedSource, revokeSource, searchApprovedSources } from './approved_sources.js';
-import { createLocalBackup, listLocalBackups, pruneOrphanStages, restoreLocalBackup, restoreLocalBackupToDirectory, runMaintenance, verifyLocalBackup } from './maintenance.js';
+import { createLocalBackup, listLocalBackups, pruneOrphanStages, restoreLocalBackup, restoreLocalBackupInPlace, restoreLocalBackupToDirectory, runMaintenance, verifyLocalBackup } from './maintenance.js';
+import { listSecretBackends } from './secrets.js';
+import { addTrustedPublisherKey, generatePublisherKeyPair, listTrustedPublisherKeys, removeTrustedPublisherKey, signDirectory, verifyDirectorySignature } from './signatures.js';
 import { deleteSkillFeedback, recentSkillFeedback } from './feedback.js';
 import { normalizeRegistry } from './packages.js';
 import { applyPackageLifecycle, applyUntrustedRemoval, diffPackageVersions, packageLifecycleHistory, packageLifecycleStatus, planPackageLifecycle, planUntrustedRemoval, type LifecycleIntent } from './lifecycle.js';
@@ -751,7 +753,19 @@ async function main(): Promise<void> {
       const [action, source] = rest;
       const allowAgents = rest.includes('--allow-declarative-agents');
       if (action === 'list') { output(listInstalledPacks(home)); return; }
-      if (action === 'preview' && source) { output(await previewOnlinePack(source, { allowDeclarativeAgents: allowAgents })); return; }
+      if (action === 'preview' && source) { output(await previewOnlinePack(source, { allowDeclarativeAgents: allowAgents, home })); return; }
+      if (action === 'sign' && source) {
+        const keyFile = flagValue('--key', '');
+        const keyId = flagValue('--key-id', '');
+        const publisher = flagValue('--publisher', '') || undefined;
+        if (!keyFile || !keyId) throw new Error('Usage: skill-manager pack sign <dir> --key <private.pem> --key-id <id> [--publisher <name>]');
+        output(signDirectory({ directory: source, privateKeyPem: readFileSync(resolve(keyFile), 'utf8'), keyId, ...(publisher ? { publisher } : {}) }));
+        return;
+      }
+      if (action === 'verify' && source) {
+        output(verifyDirectorySignature(source, home));
+        return;
+      }
       if (action === 'install' && source) {
         const expectedDigest = flagValue('--expected-digest', '');
         output(await installOnlinePack(source, { home, ...(expectedDigest ? { expectedDigest } : {}), allowDeclarativeAgents: allowAgents }));
@@ -1867,10 +1881,33 @@ async function main(): Promise<void> {
       if (action === 'restore' && id) {
         const toDir = flagValue('--to', '');
         if (toDir) { output(restoreLocalBackupToDirectory(id, toDir, home)); return; }
+        if (rest.includes('--in-place')) {
+          const confirmId = flagValue('--confirm-backup', '');
+          output(restoreLocalBackupInPlace(id, { confirmBackupId: confirmId, home }));
+          return;
+        }
         output(restoreLocalBackup(id, home));
         return;
       }
-      throw new Error('Usage: skill-manager maintenance run|backup|backups|verify <backup-id>|stages|prune-stages [--apply]|restore <backup-id> [--to <empty-dir>]');
+      throw new Error('Usage: skill-manager maintenance run|backup|backups|verify <backup-id>|stages|prune-stages [--apply]|restore <backup-id> [--to <empty-dir>|--in-place --confirm-backup <backup-id>]');
+    }
+    case 'trust-key': {
+      const [action, arg] = rest;
+      if (action === 'list' || !action) { output(listTrustedPublisherKeys(home)); return; }
+      if (action === 'keygen') { output(generatePublisherKeyPair()); return; }
+      if (action === 'add' && arg) {
+        const pubFile = flagValue('--public-key', '');
+        const publisher = flagValue('--publisher', '') || arg;
+        if (!pubFile) throw new Error('Usage: skill-manager trust-key add <key-id> --public-key <pub.pem> [--publisher <name>]');
+        output(addTrustedPublisherKey({ keyId: arg, publisher, publicKeyPem: readFileSync(resolve(pubFile), 'utf8'), home }));
+        return;
+      }
+      if (action === 'remove' && arg) { output({ keyId: arg, removed: removeTrustedPublisherKey(arg, home) }); return; }
+      throw new Error('Usage: skill-manager trust-key list|keygen|add <key-id> --public-key <pub.pem> [--publisher <name>]|remove <key-id>');
+    }
+    case 'secrets': {
+      output({ backends: listSecretBackends() });
+      return;
     }
     case 'restore': {
       output(syncPull());

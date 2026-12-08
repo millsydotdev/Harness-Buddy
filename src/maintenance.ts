@@ -167,6 +167,101 @@ export function restoreLocalBackup(id: string, home = dataHome()): never {
 }
 
 /**
+ * Staged, journaled in-place backup restore with automatic pre-restore safety snapshot and rollback.
+ * Requires explicit `--confirm-backup <id>` matching the verified backup ID and refuses if a registry
+ * transaction journal is currently active.
+ */
+export function restoreLocalBackupInPlace(
+  id: string,
+  options: { confirmBackupId: string; home?: string }
+): {
+  id: string;
+  safetyBackupId: string;
+  filesRestored: number;
+  skills: number;
+  capabilities: number;
+  indexRebuilt: boolean;
+} {
+  const home = resolve(options.home ?? dataHome());
+  if (options.confirmBackupId.trim() !== id.trim()) {
+    throw new Error(`Confirmation backup ID mismatch: pass --confirm-backup ${id} to confirm in-place restore.`);
+  }
+  if (existsSync(join(home, 'registry-transaction.json'))) {
+    throw new Error('Cannot run in-place restore while an active registry transaction journal exists.');
+  }
+  const verified = readManifest(home, id);
+  const safetyBackup = createLocalBackup(home);
+  const journalPath = join(home, 'restore-transaction.json');
+  const stageDir = join(home, 'transactions', `restore-stage-${Date.now()}`);
+  mkdirSync(stageDir, { recursive: true, mode: 0o700 });
+
+  const restoreEntries = readdirSync(verified.payload);
+  try {
+    // 1. Stage all backup payload entries first and verify every hash before touching live state.
+    for (const entry of restoreEntries) {
+      copyTree(join(verified.payload, entry), join(stageDir, entry));
+    }
+    for (const file of verified.manifest.files) {
+      const stagedPath = join(stageDir, ...file.path.split('/'));
+      const bytes = readFileSync(stagedPath);
+      if (bytes.byteLength !== file.size || sha256(bytes) !== file.sha256) {
+        throw new Error(`Staged restore file failed SHA-256 verification: ${file.path}`);
+      }
+    }
+
+    // 2. Write crash-recovery restore journal referencing the safety backup.
+    writeFileSync(journalPath, `${JSON.stringify({
+      version: 1,
+      backupId: verified.manifest.id,
+      safetyBackupId: safetyBackup.id,
+      startedAt: new Date().toISOString(),
+      entries: restoreEntries
+    }, null, 2)}\n`, { mode: 0o600 });
+
+    // 3. Replace live data files/directories from verified stage.
+    for (const entry of restoreEntries) {
+      const liveDest = join(home, entry);
+      if (existsSync(liveDest)) rmSync(liveDest, { recursive: true, force: true });
+      copyTree(join(stageDir, entry), liveDest);
+    }
+
+    // 4. Verify live restored files match manifest and rebuild SQLite FTS index.
+    for (const file of verified.manifest.files) {
+      const livePath = join(home, ...file.path.split('/'));
+      const bytes = readFileSync(livePath);
+      if (bytes.byteLength !== file.size || sha256(bytes) !== file.sha256) {
+        throw new Error(`Post-restore verification failed: ${file.path}`);
+      }
+    }
+    rebuildIndex(home);
+    rmSync(journalPath, { force: true });
+    return {
+      id: verified.manifest.id,
+      safetyBackupId: safetyBackup.id,
+      filesRestored: verified.manifest.files.length,
+      skills: verified.manifest.skills,
+      capabilities: verified.manifest.capabilities,
+      indexRebuilt: true
+    };
+  } catch (err) {
+    // Automatic rollback from safety backup if anything failed during live swap.
+    try {
+      const safety = readManifest(home, safetyBackup.id);
+      for (const entry of readdirSync(safety.payload)) {
+        const liveDest = join(home, entry);
+        if (existsSync(liveDest)) rmSync(liveDest, { recursive: true, force: true });
+        copyTree(join(safety.payload, entry), liveDest);
+      }
+      rebuildIndex(home);
+      rmSync(journalPath, { force: true });
+    } catch { /* leave restore-transaction.json in place for manual recovery */ }
+    throw err;
+  } finally {
+    rmSync(stageDir, { recursive: true, force: true });
+  }
+}
+
+/**
  * Safely restores a verified backup snapshot into a brand-new or empty isolated directory without
  * mutating the live data home. Rebuilds the SQLite FTS index inside the restored isolated home.
  */

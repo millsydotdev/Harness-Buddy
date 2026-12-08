@@ -5,7 +5,7 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { dataHome, isExecutableResource, readRegistry, skillPermissions, writeRegistry } from './store.js';
 import { classifySkillFile, getSkill, trustedSkillResourcePaths } from './skills.js';
 import { runtimeEligibility } from './lifecycle-state.js';
-import { assertNoRawSecrets, impliedPermissionsForKind, mergeAntigravityHooks, mergeCodexTomlMcp, mergeGooseYamlMcp, parseJsoncObject, parseMcpConfigText, redactSecretsInText, renderMarkdownAgentToCodexToml, toggleCodexTomlPlugin, verifyNativeConfigHealth, type NativeConfigHealthReport } from './native_config.js';
+import { assertNoRawSecrets, impliedPermissionsForKind, mergeAntigravityHooks, mergeCodexTomlMcp, mergeGooseYamlMcp, mergeManagedRuleBlock, parseJsoncObject, parseMcpConfigText, patchJsoncTopLevelKey, redactSecretsInText, renderCursorMdcRule, renderGooseYamlRecipe, renderMarkdownAgentToCodexToml, toggleCodexTomlPlugin, verifyNativeConfigHealth, type NativeConfigHealthReport } from './native_config.js';
 import { mergeNativeLspConfig } from './lsp.js';
 import { recordAuditEvent } from './security_guard.js';
 import type { CapabilityKind, CapabilityRecord, Registry, SkillFile } from './types.js';
@@ -132,9 +132,9 @@ export function approveCapabilitySync(id: string, home = dataHome()): Capability
 export type NativeHarness = 'codex' | 'claude' | 'gemini' | 'opencode' | 'antigravity' | 'melvu' | 'pi' | 'cursor' | 'goose';
 export type WiringScope = 'global' | 'project';
 const nativeRoots: Record<NativeHarness, Partial<Record<CapabilityKind, string>>> = {
-  codex: { agent: '.codex/agents', subagent: '.codex/agents', 'prompt-command': '.codex/prompts', workflow: '.codex/prompts', skill: '.agents/skills', plugin: '.codex/plugins', hook: '.', mcp: '.', lsp: '.' },
+  codex: { agent: '.codex/agents', subagent: '.codex/agents', rule: '.', 'prompt-command': '.codex/prompts', workflow: '.codex/prompts', skill: '.agents/skills', plugin: '.codex/plugins', hook: '.', mcp: '.', lsp: '.' },
   claude: { agent: '.claude/agents', subagent: '.claude/agents', 'prompt-command': '.claude/commands', rule: '.claude/rules', workflow: '.claude/commands', skill: '.claude/skills', plugin: '.claude/skills', hook: '.', mcp: '.', lsp: '.' },
-  gemini: { agent: '.gemini/agents', subagent: '.gemini/agents', 'prompt-command': '.gemini/commands', workflow: '.gemini/commands', skill: '.agents/skills', plugin: '.gemini/extensions', hook: '.', mcp: '.', lsp: '.' },
+  gemini: { agent: '.gemini/agents', subagent: '.gemini/agents', rule: '.', 'prompt-command': '.gemini/commands', workflow: '.gemini/commands', skill: '.agents/skills', plugin: '.gemini/extensions', hook: '.', mcp: '.', lsp: '.' },
   opencode: { agent: '.config/opencode/agents', subagent: '.config/opencode/agents', 'prompt-command': '.config/opencode/commands', 'shell-command': '.config/opencode/commands', workflow: '.config/opencode/commands', tool: '.config/opencode/tools', skill: '.config/opencode/skills', plugin: '.config/opencode/plugins', hook: '.', mcp: '.', lsp: '.' },
   antigravity: { agent: '.gemini/config/agents', subagent: '.gemini/config/agents', skill: '.gemini/config/skills', rule: '.gemini/config/rules', workflow: '.gemini/config/workflows', 'prompt-command': '.gemini/config/workflows', plugin: '.gemini/config/plugins', hook: '.', mcp: '.', lsp: '.' },
   melvu: { agent: '.melvu/agents', subagent: '.melvu/agents', skill: '.melvu/skills', rule: '.melvu/rules', workflow: '.melvu/commands', 'prompt-command': '.melvu/commands', plugin: '.melvu/plugins', hook: '.', mcp: '.', lsp: '.' },
@@ -143,9 +143,9 @@ const nativeRoots: Record<NativeHarness, Partial<Record<CapabilityKind, string>>
   goose: { agent: '.config/goose/agents', subagent: '.config/goose/agents', skill: '.agents/skills', rule: '.config/goose/rules', workflow: '.config/goose/recipes', 'prompt-command': '.config/goose/recipes', plugin: '.config/goose/plugins', hook: '.', mcp: '.', lsp: '.' }
 };
 const projectNativeRoots: Record<NativeHarness, Partial<Record<CapabilityKind, string>>> = {
-  codex: { agent: '.codex/agents', subagent: '.codex/agents', skill: '.agents/skills', plugin: '.codex/plugins', hook: '.', mcp: '.', lsp: '.' },
+  codex: { agent: '.codex/agents', subagent: '.codex/agents', rule: '.', skill: '.agents/skills', plugin: '.codex/plugins', hook: '.', mcp: '.', lsp: '.' },
   claude: { agent: '.claude/agents', subagent: '.claude/agents', 'prompt-command': '.claude/commands', rule: '.claude/rules', workflow: '.claude/commands', skill: '.claude/skills', plugin: '.claude/skills', hook: '.', mcp: '.', lsp: '.' },
-  gemini: { agent: '.gemini/agents', subagent: '.gemini/agents', 'prompt-command': '.gemini/commands', workflow: '.gemini/commands', skill: '.agents/skills', plugin: '.gemini/extensions', hook: '.', mcp: '.', lsp: '.' },
+  gemini: { agent: '.gemini/agents', subagent: '.gemini/agents', rule: '.', 'prompt-command': '.gemini/commands', workflow: '.gemini/commands', skill: '.agents/skills', plugin: '.gemini/extensions', hook: '.', mcp: '.', lsp: '.' },
   opencode: { agent: '.opencode/agents', subagent: '.opencode/agents', 'prompt-command': '.opencode/commands', 'shell-command': '.opencode/commands', workflow: '.opencode/commands', tool: '.opencode/tools', skill: '.opencode/skills', plugin: '.opencode/plugins', hook: '.', mcp: '.', lsp: '.' },
   antigravity: { agent: '.agents/agents', subagent: '.agents/agents', skill: '.agents/skills', rule: '.agents/rules', workflow: '.agents/workflows', 'prompt-command': '.agents/workflows', plugin: '.agents/plugins', hook: '.', mcp: '.', lsp: '.' },
   melvu: { agent: '.melvu/agents', subagent: '.melvu/agents', skill: '.melvu/skills', rule: '.melvu/rules', workflow: '.melvu/commands', 'prompt-command': '.melvu/commands', plugin: '.melvu/plugins', hook: '.', mcp: '.', lsp: '.' },
@@ -171,7 +171,7 @@ export function capabilitySupportInfo(kind: CapabilityKind, harness: NativeHarne
     return { support: 'unsupported', evidence: 'official-contract', reason: 'Declarative agent wiring is disabled by Skill-Manager policy.' };
   }
   if (harness === 'codex' && kind === 'rule') {
-    return { support: 'preview-only', evidence: 'official-contract', reason: 'Codex instruction rules belong in AGENTS.md; Codex command-approval rules use .rules syntax. This Markdown rule adapter cannot emit either safely.' };
+    return { support: 'native', evidence: 'official-contract', reason: 'Managed-block Markdown rule renderer merges idempotently into AGENTS.md without altering user prose.' };
   }
   if (harness === 'codex' && scope === 'project' && (kind === 'workflow' || kind === 'prompt-command')) {
     return { support: 'preview-only', evidence: 'official-contract', reason: 'Project workflows should use skills; legacy custom prompts are local-only and deprecated. No project prompt adapter is enabled.' };
@@ -183,15 +183,21 @@ export function capabilitySupportInfo(kind: CapabilityKind, harness: NativeHarne
     return { support: 'unsupported', evidence: 'official-contract', reason: 'OpenCode project instructions use AGENTS.md or configured instructions; there is no standalone .opencode/rules discovery surface.' };
   }
   if (harness === 'gemini' && kind === 'rule') {
-    return { support: 'preview-only', evidence: 'official-contract', reason: 'Gemini CLI persistent guidance uses GEMINI.md and policy TOML; this adapter cannot merge a standalone Markdown rule safely.' };
+    return { support: 'native', evidence: 'official-contract', reason: 'Managed-block Markdown rule renderer merges idempotently into GEMINI.md without altering user prose.' };
+  }
+  if (harness === 'cursor' && kind === 'rule') {
+    return { support: 'native', evidence: 'official-contract', reason: 'Cursor .mdc rule renderer emits frontmatter-formatted rules into .cursor/rules/.' };
   }
   if (harness === 'antigravity' && kind === 'workflow') {
     return { support: 'native', evidence: 'official-contract', reason: 'Antigravity legacy Markdown workflows remain discoverable but are deprecated in favor of Agent Skills.' };
   }
-  if (harness === 'goose' && ['rule', 'workflow', 'prompt-command', 'agent', 'subagent'].includes(kind)) {
-    return { support: 'unsupported', evidence: 'official-contract', reason: 'Goose uses AGENTS.md guidance, YAML recipes, and extensions; this Markdown capability adapter does not emit those formats.' };
+  if (harness === 'goose' && (kind === 'workflow' || kind === 'prompt-command')) {
+    return { support: 'native', evidence: 'official-contract', reason: 'Goose YAML recipe renderer emits native version 1.0.0 recipes into the Goose recipes directory.' };
   }
-  if (kind === 'skill' && ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'goose', 'pi'].includes(harness)) {
+  if (harness === 'goose' && ['rule', 'agent', 'subagent'].includes(kind)) {
+    return { support: 'unsupported', evidence: 'official-contract', reason: 'Goose uses AGENTS.md guidance and YAML recipes; this capability kind has no standalone Goose file adapter.' };
+  }
+  if (kind === 'skill' && ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'goose', 'pi', 'cursor'].includes(harness)) {
     return { support: 'native', evidence: 'official-contract', reason: 'Agent Skills package format and harness discovery path are documented.' };
   }
   if (kind === 'agent' || kind === 'subagent') {
@@ -332,15 +338,37 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
       if (capability.kind === 'skill') return { path: join(capability.name, file.path), content: readFileSync(join(packageRoot, file.path)), ...(file.mode === undefined ? {} : { mode: file.mode }) };
       if (capability.kind === 'rule') {
         if (capability.files.length !== 1 || !/\.(?:md|mdc)$/i.test(file.path)) throw new Error('Rule wiring requires one Markdown rule file.');
-        const extension = harness === 'cursor' && file.path.toLowerCase().endsWith('.mdc') ? '.mdc' : '.md';
-        return { path: `${capability.name}${extension}`, content: readFileSync(join(packageRoot, file.path)) };
+        const rawText = readFileSync(join(packageRoot, file.path), 'utf8');
+        if (harness === 'codex' || harness === 'gemini') {
+          const relFile = harness === 'codex'
+            ? (scope === 'project' ? 'AGENTS.md' : '.codex/AGENTS.md')
+            : (scope === 'project' ? 'GEMINI.md' : '.gemini/GEMINI.md');
+          const destPath = join(homeDir, relFile);
+          let existingText = '';
+          if (existsSync(destPath)) {
+            if (lstatSync(destPath).isSymbolicLink()) throw new Error(`Refusing symlinked harness rule file: ${destPath}`);
+            existingText = readFileSync(destPath, 'utf8');
+          }
+          const merged = mergeManagedRuleBlock(existingText, capability.name, rawText);
+          return { path: relFile, content: Buffer.from(merged, 'utf8') };
+        }
+        if (harness === 'cursor') {
+          const rendered = renderCursorMdcRule(rawText, capability.name);
+          return { path: `${capability.name}.mdc`, content: Buffer.from(rendered, 'utf8') };
+        }
+        return { path: `${capability.name}.md`, content: Buffer.from(rawText, 'utf8') };
       }
       if (capability.kind === 'workflow') {
-        if (capability.files.length !== 1 || !/\.(?:md|toml)$/i.test(file.path)) throw new Error('Workflow wiring requires one native Markdown or TOML workflow file.');
+        if (capability.files.length !== 1 || !/\.(?:md|toml|yaml|yml)$/i.test(file.path)) throw new Error('Workflow wiring requires one native Markdown, TOML, or YAML workflow file.');
         const extension = file.path.slice(file.path.lastIndexOf('.')).toLowerCase();
+        const rawBytes = readFileSync(join(packageRoot, file.path));
+        if (harness === 'goose') {
+          if (extension === '.yaml' || extension === '.yml') return { path: `${capability.name}.yaml`, content: rawBytes };
+          return { path: `${capability.name}.yaml`, content: Buffer.from(renderGooseYamlRecipe(rawBytes.toString('utf8'), capability.name), 'utf8') };
+        }
         if (harness === 'gemini' && extension !== '.md') throw new Error('Gemini CLI workflow commands require Markdown.');
         if (harness !== 'gemini' && extension !== '.md') throw new Error(`${harness} workflow definitions require Markdown.`);
-        return { path: `${capability.name}${extension}`, content: readFileSync(join(packageRoot, file.path)) };
+        return { path: `${capability.name}${extension}`, content: rawBytes };
       }
       if (capability.kind === 'tool') {
         if (harness !== 'opencode' || capability.files.length !== 1 || !/\.(?:ts|js)$/i.test(file.path)) throw new Error('OpenCode tool wiring requires one TypeScript or JavaScript tool module.');
@@ -356,6 +384,9 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
           if (extension === '.toml') return { path: `${capability.name}.toml`, content };
           // Deterministically convert standard premade Markdown agent definitions to Codex TOML.
           return { path: `${capability.name}.toml`, content: Buffer.from(renderMarkdownAgentToCodexToml(content.toString('utf8'), capability.name), 'utf8') };
+        }
+        if (harness === 'goose' && capability.kind === 'prompt-command') {
+          return { path: `${capability.name}.yaml`, content: Buffer.from(renderGooseYamlRecipe(content.toString('utf8'), capability.name), 'utf8') };
         }
         if (capability.kind === 'shell-command' && (harness !== 'opencode' || extension !== '.md' || !/!\s*`[^`\n]+`/.test(content.toString('utf8')))) throw new Error('OpenCode shell commands require one Markdown command containing an explicit !`...` shell block.');
         if (capability.kind !== 'shell-command' && !(harness === 'gemini' && capability.kind === 'prompt-command') && extension !== '.md') throw new Error(`${harness} ${capability.kind} definitions require Markdown.`);
@@ -527,6 +558,12 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
       }
       current.mcpServers = servers;
     }
+  }
+  if (resolvedFile.endsWith('.jsonc') && existsSync(outputPath)) {
+    const rawExisting = readFileSync(outputPath, 'utf8');
+    const topKey = capability.kind === 'hook' ? 'hooks' : (harness === 'opencode' ? 'mcp' : 'mcpServers');
+    const patched = patchJsoncTopLevelKey(rawExisting, topKey, current[topKey]);
+    return [{ path: relative(homeDir, outputPath), content: Buffer.from(patched.endsWith('\n') ? patched : `${patched}\n`, 'utf8') }];
   }
   return [{ path: relative(homeDir, outputPath), content: Buffer.from(`${JSON.stringify(current, null, 2)}\n`) }];
 }

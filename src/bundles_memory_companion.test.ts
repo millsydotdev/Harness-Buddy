@@ -191,17 +191,17 @@ test('bundle preview rejects components that project to the same native filename
 });
 
 test('harness support differentiates official contracts from unsupported adapter paths', () => {
-  assert.equal(capabilitySupport('rule', 'codex', 'global'), 'preview-only');
-  assert.equal(capabilitySupport('rule', 'codex', 'project'), 'preview-only');
+  assert.equal(capabilitySupport('rule', 'codex', 'global'), 'native');
+  assert.equal(capabilitySupport('rule', 'codex', 'project'), 'native');
   assert.equal(capabilitySupport('workflow', 'codex', 'global'), 'partial');
   assert.equal(capabilitySupport('workflow', 'codex', 'project'), 'preview-only');
   assert.equal(capabilitySupport('prompt-command', 'codex', 'global'), 'partial');
   assert.equal(capabilitySupport('prompt-command', 'codex', 'project'), 'preview-only');
-  assert.equal(capabilitySupport('rule', 'gemini', 'global'), 'preview-only');
-  assert.equal(capabilitySupport('rule', 'gemini', 'project'), 'preview-only');
+  assert.equal(capabilitySupport('rule', 'gemini', 'global'), 'native');
+  assert.equal(capabilitySupport('rule', 'gemini', 'project'), 'native');
   assert.equal(capabilitySupport('rule', 'opencode', 'global'), 'unsupported');
   assert.equal(capabilitySupport('rule', 'opencode', 'project'), 'unsupported');
-  assert.equal(nativeCapabilityTarget('rule', 'codex', '/tmp/unused-home', 'global'), undefined);
+  assert.equal(nativeCapabilityTarget('rule', 'codex', '/tmp/unused-home', 'global'), '/tmp/unused-home');
   assert.equal(nativeCapabilityTarget('rule', 'opencode', '/tmp/unused-project-root', 'project'), undefined);
 });
 

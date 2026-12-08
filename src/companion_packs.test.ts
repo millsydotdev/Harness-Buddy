@@ -304,10 +304,10 @@ test('Premade agent packs retain exact-digest review and wire only to verified n
       assert.equal(capabilitySupport('agent', h, 'global', true), 'native');
     }
     assert.equal(capabilitySupport('rule', 'opencode'), 'unsupported');
-    assert.equal(capabilitySupport('rule', 'codex', 'project'), 'preview-only');
-    assert.equal(capabilitySupport('rule', 'gemini'), 'preview-only');
+    assert.equal(capabilitySupport('rule', 'codex', 'project'), 'native');
+    assert.equal(capabilitySupport('rule', 'gemini'), 'native');
     assert.equal(capabilitySupport('workflow', 'codex', 'project'), 'preview-only');
-    assert.equal(capabilitySupport('workflow', 'goose'), 'unsupported');
+    assert.equal(capabilitySupport('workflow', 'goose'), 'native');
     assert.equal(capabilitySupport('workflow', 'cursor'), 'preview-only');
 
     // 6. Premade Markdown agent converts to Codex's documented TOML contract.
@@ -328,7 +328,7 @@ test('Premade agent packs retain exact-digest review and wire only to verified n
     const syncPlan = previewCompanionSync({ scope: 'global', homeDir: userHome, home });
     assert.equal(syncPlan.valid, true, syncPlan.blockers.join('; '));
     assert.ok(syncPlan.items.some(item => item.harness === 'opencode' && item.kind === 'rule' && item.action === 'unsupported'));
-    assert.ok(syncPlan.items.some(item => item.harness === 'codex' && item.kind === 'rule' && item.action === 'serve-on-demand-mcp'));
+    assert.ok(syncPlan.items.some(item => item.harness === 'codex' && item.kind === 'rule' && item.action === 'wire-native'));
     const syncTx = applyCompanionSync(syncPlan.planId, { home });
     assert.ok(existsSync(join(userHome, '.config/opencode/opencode.json')));
     assert.ok(existsSync(join(userHome, '.claude/agents/architect.md')));

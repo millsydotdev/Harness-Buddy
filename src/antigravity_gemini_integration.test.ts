@@ -68,14 +68,14 @@ test('Rank 4: supported-harness capability matrix declares support, floors, veri
 
     const gemini = matrix.harnesses.find(h => h.id === 'gemini') as Record<string, unknown>;
     assert.equal(gemini.declaredSupport, 'supported');
-    assert.equal((gemini.capabilities as Record<string, string>).rule, 'preview-only');
+    assert.equal((gemini.capabilities as Record<string, string>).rule, 'native');
     assert.equal((gemini.capabilities as Record<string, string>).workflow, 'native');
     const geminiRuleEvidence = (gemini.capabilityEvidence as Record<string, string>).rule;
     assert.equal(geminiRuleEvidence, 'official-contract');
     assert.equal((gemini.componentHostVerification as Record<string, string>).rule, 'unobserved');
 
     const codex = matrix.harnesses.find(h => h.id === 'codex') as Record<string, unknown>;
-    assert.equal((codex.capabilities as Record<string, string>).rule, 'preview-only');
+    assert.equal((codex.capabilities as Record<string, string>).rule, 'native');
     assert.equal((codex.capabilities as Record<string, string>).workflow, 'partial');
 
     const opencode = matrix.harnesses.find(h => h.id === 'opencode') as Record<string, unknown>;
@@ -237,7 +237,7 @@ test('Rank 4 & 6: Antigravity and Gemini native rules, workflows, hooks, MCPs, p
     trustCapability(ruleCap.id, library);
     approveCapabilityActivation(ruleCap.id, library);
     assert.equal(capabilitySupport('rule', 'antigravity'), 'native');
-    assert.equal(capabilitySupport('rule', 'gemini'), 'preview-only');
+    assert.equal(capabilitySupport('rule', 'gemini'), 'native');
     const rulePreview = previewCapabilityWiring(ruleCap.id, 'antigravity', fakeHome, library);
     assert.equal(rulePreview.health.ok, true);
     const ruleTx = wireCapability(ruleCap.id, 'antigravity', fakeHome, library);

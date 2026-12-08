@@ -4,6 +4,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'n
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { assertNoRawSecrets, redactSecretsInText } from './native_config.js';
+import { resolveSecretMap } from './secrets.js';
 import { recordAuditEvent } from './security_guard.js';
 import { dataHome, estimateTokens } from './store.js';
 
@@ -70,17 +71,7 @@ function writeProxyCache(data: ProxyCacheFile, home: string): void {
 }
 
 function resolveEnvRefs(map?: Record<string, string>): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!map) return out;
-  for (const [k, raw] of Object.entries(map)) {
-    const match = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(raw) ?? /^\{env:([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(raw);
-    if (match?.[1]) {
-      if (process.env[match[1]] !== undefined) out[k] = process.env[match[1]]!;
-    } else {
-      out[k] = raw;
-    }
-  }
-  return out;
+  return resolveSecretMap(map);
 }
 
 function safeChildEnv(declared?: Record<string, string>): NodeJS.ProcessEnv {

@@ -1,11 +1,11 @@
-import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { parse as parseYaml, parseDocument } from 'yaml';
+import { parse as parseYaml, parseDocument, stringify as stringifyYaml } from 'yaml';
 import { readRegistry, dataHome, estimateTokens, lastHookActivityForSession, recordHookActivity, recordSkillToolTrace, skillPermissions, type HookActivity } from './store.js';
 import { runtimeEligibility } from './lifecycle-state.js';
 import { getSkill, packageMatches, parseManifest, trustedSkill, trustedSkillResourcePaths } from './skills.js';
@@ -277,7 +277,7 @@ export function connectPromptHooksAll(home = process.env.HOME ?? homedir(), dryR
   });
 }
 
-const guardHookPattern = /^\s*(?:"([^"]+)"|'([^']+)'|(\S+))\s+hook (?:pre-tool|post-tool|stop) --harness (?:claude|gemini)\s*$/;
+const guardHookPattern = /^\s*(?:"([^"]+)"|'([^']+)'|(\S+))\s+hook (?:pre-tool|post-tool|stop) --harness (?:claude|gemini|codex|opencode|cursor|pi|goose|melvu)\s*$/;
 
 function isGuardHookCommand(command: string): boolean {
   const match = guardHookPattern.exec(command);
@@ -287,33 +287,106 @@ function isGuardHookCommand(command: string): boolean {
 
 const claudeSettingsPath = (home: string): string => join(process.env.CLAUDE_CONFIG_DIR ?? join(home, '.claude'), 'settings.json');
 
-function guardHookSpec(harness: 'claude' | 'gemini', home: string, cli?: string): { path: string; events: { event: string; matcher?: string; command: string; timeout: number }[] } {
+type JsonGuardHarness = 'claude' | 'gemini' | 'codex' | 'cursor' | 'pi' | 'melvu';
+
+function guardHookSpec(harness: JsonGuardHarness, home: string, cli?: string): { path: string; events: { event: string; matcher?: string; command: string; timeout: number }[] } {
   const bin = cli ?? executable('skill-manager') ?? 'skill-manager';
   if (harness === 'claude') {
     return {
       path: claudeSettingsPath(home),
       events: [
         { event: 'PreToolUse', matcher: 'Bash|Write|Edit|MultiEdit|NotebookEdit', command: preToolHookCommand('claude', bin), timeout: 10 },
-        { event: 'PostToolUse', matcher: 'TodoWrite|TaskCreate|TaskUpdate', command: postToolHookCommand('claude', bin), timeout: 10 },
+        { event: 'PostToolUse', matcher: 'Bash|TodoWrite|TaskCreate|TaskUpdate', command: postToolHookCommand('claude', bin), timeout: 10 },
         { event: 'Stop', command: stopHookCommand('claude', bin), timeout: 10 }
       ]
     };
   }
+  if (harness === 'gemini') {
+    return {
+      path: join(home, '.gemini/settings.json'),
+      events: [
+        { event: 'BeforeTool', matcher: 'run_shell_command|write_file|replace', command: preToolHookCommand('gemini', bin), timeout: 10_000 },
+        { event: 'AfterTool', matcher: 'run_shell_command|write_todos', command: postToolHookCommand('gemini', bin), timeout: 10_000 }
+      ]
+    };
+  }
+  if (harness === 'codex') {
+    return {
+      path: join(home, '.codex/hooks.json'),
+      events: [
+        { event: 'PreToolUse', matcher: 'shell|exec_command|apply_patch|write_file', command: preToolHookCommand('codex', bin), timeout: 10 },
+        { event: 'PostToolUse', matcher: 'shell|exec_command', command: postToolHookCommand('codex', bin), timeout: 10 },
+        { event: 'Stop', command: stopHookCommand('codex', bin), timeout: 10 }
+      ]
+    };
+  }
+  if (harness === 'cursor') {
+    return {
+      path: join(home, '.cursor/hooks.json'),
+      events: [
+        { event: 'beforeShellExecution', command: preToolHookCommand('cursor', bin), timeout: 10 },
+        { event: 'afterToolUse', command: postToolHookCommand('cursor', bin), timeout: 10 },
+        { event: 'stop', command: stopHookCommand('cursor', bin), timeout: 10 }
+      ]
+    };
+  }
+  if (harness === 'pi') {
+    const piAgent = process.env.PI_CODING_AGENT_DIR ?? join(home, '.pi/agent');
+    return {
+      path: join(piAgent, 'hooks.json'),
+      events: [
+        { event: 'PreToolUse', command: preToolHookCommand('pi', bin), timeout: 10 },
+        { event: 'PostToolUse', command: postToolHookCommand('pi', bin), timeout: 10 },
+        { event: 'Stop', command: stopHookCommand('pi', bin), timeout: 10 }
+      ]
+    };
+  }
   return {
-    path: join(home, '.gemini/settings.json'),
+    path: join(home, '.melvu/hooks.json'),
     events: [
-      { event: 'BeforeTool', matcher: 'run_shell_command|write_file|replace', command: preToolHookCommand('gemini', bin), timeout: 10_000 },
-      { event: 'AfterTool', matcher: 'write_todos', command: postToolHookCommand('gemini', bin), timeout: 10_000 }
+      { event: 'PreToolUse', command: preToolHookCommand('melvu', bin), timeout: 10 },
+      { event: 'PostToolUse', command: postToolHookCommand('melvu', bin), timeout: 10 },
+      { event: 'Stop', command: stopHookCommand('melvu', bin), timeout: 10 }
     ]
   };
 }
 
+function renderOpenCodeGuardPlugin(bin: string): string {
+  const safeBin = JSON.stringify(bin);
+  return `// Managed by Skill-Manager Companion guard installer.
+import { spawnSync } from 'node:child_process';
+const BIN = ${safeBin};
+function runGuard(event, payload) {
+  const res = spawnSync(BIN, ['hook', event, '--harness', 'opencode'], {
+    input: JSON.stringify(payload ?? {}),
+    encoding: 'utf8',
+    timeout: 10000,
+    shell: false
+  });
+  try { return res.stdout?.trim() ? JSON.parse(res.stdout.trim()) : {}; } catch { return {}; }
+}
+export const SkillManagerGuardPlugin = async () => ({
+  'tool.execute.before': async (input) => {
+    const out = runGuard('pre-tool', { tool_name: input?.tool, tool_input: input?.args, cwd: process.cwd() });
+    if (out?.decision === 'deny') throw new Error(out.reason || 'Blocked by Companion security guardrail.');
+  },
+  'tool.execute.after': async (input, output) => {
+    runGuard('post-tool', { tool_name: input?.tool, tool_input: input?.args, tool_response: output, cwd: process.cwd() });
+  }
+});
+export default SkillManagerGuardPlugin;
+`;
+}
+
 /**
- * Installs the Companion guard hooks (PreToolUse guardrails, todo sync, unified Stop gate) into Claude and
- * Gemini CLI settings. Idempotent: replaces only previous Skill-Manager guard entries and keeps everything else.
+ * Installs Companion guard hooks (PreToolUse guardrails, auto-verification/todo PostToolUse, unified Stop gate)
+ * across detected harnesses (Claude, Gemini, Codex, Cursor, Pi, Melvu, OpenCode, and Goose).
+ * Idempotent: replaces only previous Skill-Manager guard entries and preserves all unrelated user config.
  */
 export function connectGuardHooksAll(home = process.env.HOME ?? homedir(), dryRun = false, cliOverride?: string): { harness: string; path: string; action: 'added' | 'updated' | 'would-add' | 'already-configured' | 'skipped' | 'error'; events: string[]; reason?: string }[] {
-  return (['claude', 'gemini'] as const).map(harness => {
+  const bin = cliOverride ?? executable('skill-manager') ?? 'skill-manager';
+  const jsonHarnesses: JsonGuardHarness[] = ['claude', 'gemini', 'codex', 'cursor', 'pi', 'melvu'];
+  const jsonResults: { harness: string; path: string; action: 'added' | 'updated' | 'would-add' | 'already-configured' | 'skipped' | 'error'; events: string[]; reason?: string }[] = jsonHarnesses.map(harness => {
     const spec = guardHookSpec(harness, home, cliOverride);
     const path = spec.path;
     const events = spec.events.map(item => item.event);
@@ -355,10 +428,74 @@ export function connectGuardHooksAll(home = process.env.HOME ?? homedir(), dryRu
       return { harness, path, action: 'error' as const, events, reason: error instanceof Error ? error.message : 'Could not update harness settings.' };
     }
   });
+
+  // OpenCode guard plugin module (.config/opencode/plugins/skill-manager-guard.mjs)
+  const openCodeDir = join(home, '.config/opencode');
+  const openCodePluginPath = join(openCodeDir, 'plugins/skill-manager-guard.mjs');
+  const openCodeEvents = ['tool.execute.before', 'tool.execute.after'];
+  if (!existsSync(openCodeDir)) {
+    jsonResults.push({ harness: 'opencode', path: openCodePluginPath, action: 'skipped', events: openCodeEvents, reason: 'Harness directory not present.' });
+  } else {
+    const desired = renderOpenCodeGuardPlugin(bin);
+    const existing = existsSync(openCodePluginPath) && !lstatSync(openCodePluginPath).isSymbolicLink() ? readFileSync(openCodePluginPath, 'utf8') : undefined;
+    if (existing === desired) {
+      jsonResults.push({ harness: 'opencode', path: openCodePluginPath, action: 'already-configured', events: openCodeEvents });
+    } else {
+      if (!dryRun) {
+        mkdirSync(dirname(openCodePluginPath), { recursive: true, mode: 0o700 });
+        atomicWriteFile(openCodePluginPath, desired, 0o600);
+      }
+      jsonResults.push({ harness: 'opencode', path: openCodePluginPath, action: dryRun ? 'would-add' : existing !== undefined ? 'updated' : 'added', events: openCodeEvents });
+    }
+  }
+
+  // Goose YAML hooks (.config/goose/hooks.yaml)
+  const gooseDir = join(home, '.config/goose');
+  const gooseHooksPath = join(gooseDir, 'hooks.yaml');
+  const gooseEvents = ['pre_tool_use', 'post_tool_use', 'stop'];
+  if (!existsSync(gooseDir)) {
+    jsonResults.push({ harness: 'goose', path: gooseHooksPath, action: 'skipped', events: gooseEvents, reason: 'Harness directory not present.' });
+  } else {
+    try {
+      const parsed = existsSync(gooseHooksPath) ? (parseYaml(readFileSync(gooseHooksPath, 'utf8')) ?? {}) : {};
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Goose hooks.yaml must contain a YAML mapping.');
+      const doc = parsed as Record<string, unknown>;
+      const hooks = (doc.hooks && typeof doc.hooks === 'object' && !Array.isArray(doc.hooks)) ? { ...(doc.hooks as Record<string, unknown>) } : {};
+      const desiredMap: Record<string, string> = {
+        pre_tool_use: preToolHookCommand('goose', bin),
+        post_tool_use: postToolHookCommand('goose', bin),
+        stop: stopHookCommand('goose', bin)
+      };
+      let changed = false;
+      let hadPrev = false;
+      for (const [ev, cmd] of Object.entries(desiredMap)) {
+        const cur = Array.isArray(hooks[ev]) ? hooks[ev] as unknown[] : [];
+        const kept = cur.filter(item => {
+          const c = typeof item === 'string' ? item : (item && typeof item === 'object' ? (item as { command?: unknown }).command : undefined);
+          if (typeof c === 'string' && isGuardHookCommand(c)) { hadPrev = true; return false; }
+          return true;
+        });
+        const next = [...kept, { type: 'command', command: cmd, timeout: 10 }];
+        if (JSON.stringify(next) !== JSON.stringify(cur)) changed = true;
+        hooks[ev] = next;
+      }
+      if (!changed) {
+        jsonResults.push({ harness: 'goose', path: gooseHooksPath, action: 'already-configured', events: gooseEvents });
+      } else {
+        if (!dryRun) atomicWriteFile(gooseHooksPath, stringifyYaml({ ...doc, hooks }), 0o600);
+        jsonResults.push({ harness: 'goose', path: gooseHooksPath, action: dryRun ? 'would-add' : hadPrev ? 'updated' : 'added', events: gooseEvents });
+      }
+    } catch (error) {
+      jsonResults.push({ harness: 'goose', path: gooseHooksPath, action: 'error', events: gooseEvents, reason: error instanceof Error ? error.message : 'Could not update Goose hooks.yaml.' });
+    }
+  }
+
+  return jsonResults;
 }
 
 export function disconnectGuardHooksAll(home = process.env.HOME ?? homedir()): { harness: string; path: string; removed: number }[] {
-  return (['claude', 'gemini'] as const).map(harness => {
+  const jsonHarnesses: JsonGuardHarness[] = ['claude', 'gemini', 'codex', 'cursor', 'pi', 'melvu'];
+  const results: { harness: string; path: string; removed: number }[] = jsonHarnesses.map(harness => {
     const path = guardHookSpec(harness, home).path;
     if (!existsSync(path)) return { harness, path, removed: 0 };
     const stat = lstatSync(path);
@@ -384,6 +521,41 @@ export function disconnectGuardHooksAll(home = process.env.HOME ?? homedir()): {
     if (removed) atomicWriteFile(path, `${JSON.stringify({ ...value, hooks: nextEvents }, null, 2)}\n`, Number(stat.mode) & 0o777);
     return { harness, path, removed };
   });
+
+  // OpenCode guard plugin removal
+  const openCodePluginPath = join(home, '.config/opencode/plugins/skill-manager-guard.mjs');
+  if (existsSync(openCodePluginPath) && !lstatSync(openCodePluginPath).isSymbolicLink()) {
+    rmSync(openCodePluginPath, { force: true });
+    results.push({ harness: 'opencode', path: openCodePluginPath, removed: 1 });
+  } else {
+    results.push({ harness: 'opencode', path: openCodePluginPath, removed: 0 });
+  }
+
+  // Goose YAML hooks removal
+  const gooseHooksPath = join(home, '.config/goose/hooks.yaml');
+  if (existsSync(gooseHooksPath) && !lstatSync(gooseHooksPath).isSymbolicLink()) {
+    const parsed = parseYaml(readFileSync(gooseHooksPath, 'utf8')) as Record<string, unknown> | null;
+    const hooks = parsed?.hooks;
+    let removed = 0;
+    if (hooks && typeof hooks === 'object' && !Array.isArray(hooks)) {
+      const nextHooks: Record<string, unknown> = {};
+      for (const [ev, list] of Object.entries(hooks as Record<string, unknown>)) {
+        if (!Array.isArray(list)) { nextHooks[ev] = list; continue; }
+        const kept = list.filter(item => {
+          const c = typeof item === 'string' ? item : (item && typeof item === 'object' ? (item as { command?: unknown }).command : undefined);
+          if (typeof c === 'string' && isGuardHookCommand(c)) { removed++; return false; }
+          return true;
+        });
+        if (kept.length) nextHooks[ev] = kept;
+      }
+      if (removed) atomicWriteFile(gooseHooksPath, stringifyYaml({ ...parsed, hooks: nextHooks }), 0o600);
+    }
+    results.push({ harness: 'goose', path: gooseHooksPath, removed });
+  } else {
+    results.push({ harness: 'goose', path: gooseHooksPath, removed: 0 });
+  }
+
+  return results;
 }
 
 function connectJsonMcpServer(

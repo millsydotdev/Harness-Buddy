@@ -2678,7 +2678,7 @@ test('trusted skills wire and restore across documented native skill harnesses',
   const harnessHome = temp();
   assert.equal(nativeCapabilityTarget('skill', 'gemini', harnessHome), join(harnessHome, '.agents/skills'));
   assert.equal(nativeCapabilityTarget('skill', 'goose', harnessHome), join(harnessHome, '.agents/skills'));
-  assert.equal(capabilitySupport('skill', 'cursor'), 'preview-only');
+  assert.equal(capabilitySupport('skill', 'cursor'), 'native');
   for (const harness of ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'goose'] as const) {
     const wired = wireCapability(skill.id, harness, harnessHome, library);
     const nativeSkill = join(wired.target, 'portable-skill', 'SKILL.md');

@@ -48,6 +48,125 @@ export function parseJsoncObject(source: string, label = 'JSONC'): Record<string
 }
 
 /**
+ * Patches or inserts one top-level key in a JSONC object string while preserving
+ * `//` line comments and `/* *\/` block comments everywhere outside the patched key.
+ */
+export function patchJsoncTopLevelKey(source: string, key: string, value: unknown): string {
+  // Validate input JSONC first.
+  parseJsoncObject(source, 'JSONC');
+  const formattedValue = JSON.stringify(value, null, 2)
+    .split('\n')
+    .map((line, idx) => (idx === 0 ? line : `  ${line}`))
+    .join('\n');
+
+  const n = source.length;
+  let i = 0;
+  const skipWsAndComments = (): void => {
+    while (i < n) {
+      const ch = source[i]!;
+      const next = source[i + 1];
+      if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') { i++; continue; }
+      if (ch === '/' && next === '/') {
+        i += 2;
+        while (i < n && source[i] !== '\n') i++;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        i += 2;
+        while (i < n && !(source[i] === '*' && source[i + 1] === '/')) i++;
+        i += 2;
+        continue;
+      }
+      break;
+    }
+  };
+  const readStringEnd = (start: number): number => {
+    let idx = start + 1;
+    while (idx < n) {
+      if (source[idx] === '\\') { idx += 2; continue; }
+      if (source[idx] === '"') return idx + 1;
+      idx++;
+    }
+    throw new Error('Unclosed string literal in JSONC.');
+  };
+  const skipValue = (): { start: number; end: number } => {
+    skipWsAndComments();
+    const start = i;
+    const ch = source[i]!;
+    if (ch === '"') {
+      i = readStringEnd(i);
+      return { start, end: i };
+    }
+    if (ch === '{' || ch === '[') {
+      let depth = 0;
+      while (i < n) {
+        const c = source[i]!;
+        const nx = source[i + 1];
+        if (c === '"') { i = readStringEnd(i); continue; }
+        if (c === '/' && nx === '/') { i += 2; while (i < n && source[i] !== '\n') i++; continue; }
+        if (c === '/' && nx === '*') { i += 2; while (i < n && !(source[i] === '*' && source[i + 1] === '/')) i++; i += 2; continue; }
+        if (c === '{' || c === '[') depth++;
+        else if (c === '}' || c === ']') {
+          depth--;
+          i++;
+          if (depth === 0) return { start, end: i };
+          continue;
+        }
+        i++;
+      }
+      throw new Error('Unclosed container in JSONC.');
+    }
+    while (i < n && !/[\s,}\]/]/.test(source[i]!)) i++;
+    return { start, end: i };
+  };
+
+  skipWsAndComments();
+  if (source[i] !== '{') throw new Error('JSONC root must be an object.');
+  i++; // skip '{'
+
+  let hasAnyProperty = false;
+  let lastPropEnd = i;
+  let closingBraceIdx = -1;
+
+  while (i < n) {
+    skipWsAndComments();
+    if (source[i] === '}') { closingBraceIdx = i; break; }
+    if (source[i] === ',') { i++; continue; }
+    if (source[i] !== '"') throw new Error('Expected property name in JSONC object.');
+    const keyStart = i;
+    const keyEnd = readStringEnd(keyStart);
+    const propName = JSON.parse(source.slice(keyStart, keyEnd)) as string;
+    i = keyEnd;
+    skipWsAndComments();
+    if (source[i] !== ':') throw new Error('Expected ":" after JSONC property name.');
+    i++;
+    const valSpan = skipValue();
+    hasAnyProperty = true;
+    lastPropEnd = valSpan.end;
+
+    if (propName === key) {
+      const patched = `${source.slice(0, valSpan.start)}${formattedValue}${source.slice(valSpan.end)}`;
+      parseJsoncObject(patched, 'JSONC');
+      return patched;
+    }
+  }
+
+  if (closingBraceIdx < 0) throw new Error('Unclosed root JSONC object.');
+  const insertedProp = `  ${JSON.stringify(key)}: ${formattedValue}\n`;
+  let patched: string;
+  if (!hasAnyProperty) {
+    patched = `${source.slice(0, closingBraceIdx)}\n${insertedProp}${source.slice(closingBraceIdx)}`;
+  } else {
+    const between = source.slice(lastPropEnd, closingBraceIdx);
+    const hasTrailingComma = /(?:^|[^/]),\s*(?:\/\/[^\n]*\n|\/\*[\s\S]*?\*\/|\s)*$/.test(between);
+    const commaPrefix = hasTrailingComma ? '' : ',';
+    patched = `${source.slice(0, lastPropEnd)}${commaPrefix}${between}${between.endsWith('\n') ? '' : '\n'}${insertedProp}${source.slice(closingBraceIdx)}`;
+  }
+  parseJsoncObject(patched, 'JSONC');
+  return patched;
+}
+
+/**
  * Parses MCP server definitions from JSON, YAML (`mcp.yaml`/`mcp.yml`), or Codex-style TOML (`mcp.toml`).
  */
 export function parseMcpConfigText(fileName: string, content: string): Record<string, unknown> {
@@ -113,7 +232,7 @@ export function parseMcpConfigText(fileName: string, content: string): Record<st
 
 const rawSecretLiteral = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{24,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})\b/;
 const sensitiveKeyName = /(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|client[_-]?secret|secret|token|authorization|x-api-key|bearer|credential)/i;
-const credentialReferencePattern = /^(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{env:[A-Za-z_][A-Za-z0-9_]*\}|secret:\/\/[A-Za-z0-9._/-]+)$/;
+const credentialReferencePattern = /^(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{env:[A-Za-z_][A-Za-z0-9_]*\}|secret:\/\/[A-Za-z0-9._:/#-]+)$/;
 const envVarExtraction = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\{env:([A-Za-z_][A-Za-z0-9_]*)\}/g;
 
 const antigravityHookEvents = new Set(['SessionStart', 'PreInvocation', 'PostInvocation', 'PreToolUse', 'PostToolUse', 'Stop']);
