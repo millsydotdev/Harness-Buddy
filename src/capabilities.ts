@@ -5,7 +5,7 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { dataHome, isExecutableResource, readRegistry, skillPermissions, writeRegistry } from './store.js';
 import { classifySkillFile, getSkill } from './skills.js';
 import { runtimeEligibility } from './lifecycle-state.js';
-import { assertNoRawSecrets, impliedPermissionsForKind, mergeAntigravityHooks, mergeCodexTomlMcp, mergeGooseYamlMcp, redactSecretsInText, renderMarkdownAgentToCodexToml, toggleCodexTomlPlugin, verifyNativeConfigHealth, type NativeConfigHealthReport } from './native_config.js';
+import { assertNoRawSecrets, impliedPermissionsForKind, mergeAntigravityHooks, mergeCodexTomlMcp, mergeGooseYamlMcp, parseJsoncObject, parseMcpConfigText, redactSecretsInText, renderMarkdownAgentToCodexToml, toggleCodexTomlPlugin, verifyNativeConfigHealth, type NativeConfigHealthReport } from './native_config.js';
 import { mergeNativeLspConfig } from './lsp.js';
 import type { CapabilityKind, CapabilityRecord, Registry, SkillFile } from './types.js';
 
@@ -255,7 +255,10 @@ function record(value: unknown, label: string): Record<string, unknown> {
 function readJsonObject(path: string): Record<string, unknown> {
   if (!existsSync(path)) return {};
   if (lstatSync(path).isSymbolicLink()) throw new Error(`Refusing to modify symlinked harness configuration: ${path}`);
-  return record(JSON.parse(readFileSync(path, 'utf8')) as unknown, 'harness');
+  const raw = readFileSync(path, 'utf8');
+  return path.toLowerCase().endsWith('.jsonc')
+    ? parseJsoncObject(raw, basename(path))
+    : record(JSON.parse(raw) as unknown, 'harness');
 }
 
 function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness, homeDir: string, packageRoot: string, scope: WiringScope = 'global'): { path: string; content: Buffer; mode?: number }[] {
@@ -345,13 +348,14 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
     if (!lspFile) throw new Error('lsp package must contain only lsp.json, lsp_config.json, or .lsp.json.');
     const packageConfig = record(JSON.parse(readFileSync(join(packageRoot, lspFile), 'utf8')) as unknown, lspFile);
     const openCodeJsonc = scope === 'project' ? '.opencode/opencode.jsonc' : '.config/opencode/opencode.jsonc';
-    if (harness === 'opencode' && existsSync(join(homeDir, openCodeJsonc))) throw new Error('OpenCode JSONC lsp config needs a manual merge; no config was changed.');
+    const openCodeJson = scope === 'project' ? '.opencode/opencode.json' : '.config/opencode/opencode.json';
+    const openCodeRel = existsSync(join(homeDir, openCodeJsonc)) && !existsSync(join(homeDir, openCodeJson)) ? openCodeJsonc : openCodeJson;
     const targetRel = harness === 'antigravity'
       ? (scope === 'project' ? '.agents/lsp_config.json' : '.gemini/config/lsp_config.json')
       : harness === 'claude'
         ? (scope === 'project' ? '.lsp.json' : '.claude/lsp.json')
         : harness === 'opencode'
-          ? (scope === 'project' ? '.opencode/opencode.json' : '.config/opencode/opencode.json')
+          ? openCodeRel
           : harness === 'gemini'
             ? '.gemini/lsp.json'
             : harness === 'codex'
@@ -367,9 +371,19 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
     const merged = mergeNativeLspConfig(harness, readJsonObject(outputPath), packageConfig);
     return [{ path: relative(homeDir, outputPath), content: Buffer.from(`${JSON.stringify(merged, null, 2)}\n`) }];
   }
-  const configFile = capability.kind === 'hook' ? 'hooks.json' : 'mcp.json';
-  if (capability.files.length !== 1 || capability.files[0]?.path !== configFile) throw new Error(`${capability.kind} package must contain only ${configFile}.`);
-  const packageConfig = record(JSON.parse(readFileSync(join(packageRoot, configFile), 'utf8')) as unknown, configFile);
+  const allowedMcpFiles = ['mcp.json', 'mcp_config.json', 'mcp.yaml', 'mcp.yml', 'mcp.toml'];
+  const configFile = capability.kind === 'hook'
+    ? (capability.files.length === 1 && capability.files[0]?.path === 'hooks.json' ? 'hooks.json' : undefined)
+    : (capability.files.length === 1 && allowedMcpFiles.includes(capability.files[0]?.path ?? '') ? capability.files[0]!.path : undefined);
+  if (!configFile) {
+    throw new Error(capability.kind === 'hook'
+      ? 'hook package must contain only hooks.json.'
+      : `mcp package must contain only one of: ${allowedMcpFiles.join(', ')}.`);
+  }
+  const rawConfigText = readFileSync(join(packageRoot, configFile), 'utf8');
+  const packageConfig = capability.kind === 'hook'
+    ? record(JSON.parse(rawConfigText) as unknown, configFile)
+    : record(parseMcpConfigText(configFile, rawConfigText), configFile);
   assertNoRawSecrets(packageConfig, configFile);
   if (capability.kind === 'mcp' && (harness === 'codex' || harness === 'goose')) {
     const incoming = record(packageConfig.mcpServers ?? packageConfig.servers, 'MCP server');
@@ -419,8 +433,11 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
                 ? '.melvu/mcp.json'
                 : (scope === 'project' ? '.opencode/opencode.json' : '.config/opencode/opencode.json');
   const openCodeJsonc = scope === 'project' ? '.opencode/opencode.jsonc' : '.config/opencode/opencode.jsonc';
-  if (harness === 'opencode' && (capability.kind === 'mcp' || capability.kind === 'hook') && existsSync(join(homeDir, openCodeJsonc))) throw new Error(`OpenCode JSONC ${capability.kind} config needs a manual merge; no config was changed.`);
-  const outputPath = join(homeDir, file);
+  const openCodeJson = scope === 'project' ? '.opencode/opencode.json' : '.config/opencode/opencode.json';
+  const resolvedFile = harness === 'opencode' && (capability.kind === 'mcp' || capability.kind === 'hook') && existsSync(join(homeDir, openCodeJsonc)) && !existsSync(join(homeDir, openCodeJson))
+    ? openCodeJsonc
+    : file;
+  const outputPath = join(homeDir, resolvedFile);
   let current = readJsonObject(outputPath);
   if (capability.kind === 'hook') {
     if (harness === 'antigravity') {

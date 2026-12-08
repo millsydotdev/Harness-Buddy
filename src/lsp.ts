@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { extname, join, relative, resolve, sep } from 'node:path';
@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { assertNoRawSecrets, redactSecretsInText } from './native_config.js';
 import { dataHome } from './store.js';
 
-export type LspOperation = 'symbols' | 'hover' | 'definition' | 'references' | 'diagnostics';
+export type LspOperation = 'symbols' | 'hover' | 'definition' | 'references' | 'diagnostics' | 'workspace_symbols';
 
 export type LspServerRecord = {
   name: string;
@@ -634,90 +634,140 @@ function summarizeLspResult(operation: LspOperation, raw: unknown, projectRoot: 
     });
   }
 
+  if (operation === 'workspace_symbols' && Array.isArray(raw)) {
+    return raw.slice(0, 100).map(item => {
+      const row = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+      const loc = (row.location && typeof row.location === 'object' ? row.location : {}) as Record<string, unknown>;
+      const range = loc.range as { start?: { line?: number; character?: number } } | undefined;
+      return {
+        name: typeof row.name === 'string' ? redactSecretsInText(row.name.slice(0, 120)) : 'unknown',
+        kind: typeof row.kind === 'number' ? row.kind : undefined,
+        containerName: typeof row.containerName === 'string' ? redactSecretsInText(row.containerName.slice(0, 80)) : undefined,
+        file: scrubUri(loc.uri) ?? 'unknown',
+        line: range?.start?.line ?? null,
+        character: range?.start?.character ?? null
+      };
+    });
+  }
+
   return raw ?? null;
 }
 
-/**
- * Runs a bounded, one-shot Content-Length framed JSON-RPC 2.0 LSP query against an explicitly
- * registered and approved language server. Enforces workspace containment, timeout, and guaranteed cleanup.
- */
-export async function queryLspServer(options: {
-  serverName?: string;
-  projectPath: string;
-  filePath: string;
-  operation: LspOperation;
-  line?: number;
-  character?: number;
-  timeoutMs?: number;
-  home?: string;
-}): Promise<{
-  ok: boolean;
-  server: string;
-  operation: LspOperation;
-  file: string;
-  result: unknown;
-  diagnosticsCount?: number;
-}> {
-  const home = options.home ?? dataHome();
-  const physicalProject = realpathSync(resolve(options.projectPath));
-  const candidateFile = resolve(physicalProject, options.filePath);
-  if (!existsSync(candidateFile)) throw new Error(`Target file does not exist: ${options.filePath}`);
-  const physicalFile = realpathSync(candidateFile);
-  if (physicalFile !== physicalProject && !physicalFile.startsWith(`${physicalProject}${sep}`)) {
-    throw new Error('LSP query refused: target file escapes the project root.');
-  }
-  const stat = statSync(physicalFile);
-  if (!stat.isFile() || stat.size > 2 * 1024 * 1024) {
-    throw new Error('LSP query requires a regular file under 2 MiB.');
-  }
+type WarmLspSession = {
+  key: string;
+  serverName: string;
+  sha256: string;
+  projectRoot: string;
+  child: ChildProcessWithoutNullStreams;
+  nextId: number;
+  closed: boolean;
+  openVersions: Map<string, number>;
+  diagnosticsByUri: Map<string, unknown[]>;
+  diagnosticWaiters: Map<string, () => void>;
+  sendNotification: (method: string, params: Record<string, unknown>) => void;
+  sendRequest: (method: string, params: Record<string, unknown>, reqTimeoutMs: number) => Promise<unknown>;
+  close: () => Promise<void>;
+  lastUsedAt: number;
+  idleTimer?: ReturnType<typeof setTimeout>;
+  reusedCount: number;
+};
 
-  const ext = extname(physicalFile).toLowerCase();
-  const servers = readLspRegistry(home).servers;
-  const server = options.serverName
-    ? servers.find(s => s.name === options.serverName!.trim().toLowerCase())
-    : servers.find(s => s.approved && s.approvedSha256 === s.sha256 && s.extensions.includes(ext));
+const warmLspPool = new Map<string, WarmLspSession>();
 
-  if (!server) {
-    throw new Error(options.serverName
-      ? `LSP server "${options.serverName}" is not registered.`
-      : `No approved LSP server is registered for extension "${ext || '(none)'}".`);
-  }
-  if (!server.approved || server.approvedSha256 !== server.sha256) {
-    throw new Error(`LSP server "${server.name}" requires explicit approval before execution (digest ${server.sha256}).`);
-  }
-  if (!findBinaryOnPath(server.command)) {
-    throw new Error(`LSP server executable "${server.command}" was not found on PATH.`);
-  }
+export function lspPoolStats(): { activeSessions: number; sessions: { server: string; reusedCount: number; lastUsedAt: string }[] } {
+  return {
+    activeSessions: warmLspPool.size,
+    sessions: [...warmLspPool.values()].map(s => ({
+      server: s.serverName,
+      reusedCount: s.reusedCount,
+      lastUsedAt: new Date(s.lastUsedAt).toISOString()
+    }))
+  };
+}
 
-  const languageId = server.languageIds[ext] ?? (ext ? ext.slice(1) : 'plaintext');
-  const fileText = readFileSync(physicalFile, 'utf8');
+export async function closeLspPool(): Promise<number> {
+  const sessions = [...warmLspPool.values()];
+  warmLspPool.clear();
+  await Promise.allSettled(sessions.map(s => s.close()));
+  return sessions.length;
+}
+
+async function createLspSession(
+  server: LspServerRecord,
+  physicalProject: string,
+  timeoutMs: number
+): Promise<WarmLspSession> {
   const rootUri = pathToFileURL(physicalProject).href;
-  const fileUri = pathToFileURL(physicalFile).href;
-  const relFile = relative(physicalProject, physicalFile).split(sep).join('/');
-  const timeoutMs = Math.max(500, Math.min(20_000, options.timeoutMs ?? 8000));
-
   const child = spawn(server.command, server.args, {
     cwd: physicalProject,
     env: resolveSafeLspEnv(server.env),
     stdio: ['pipe', 'pipe', 'pipe'],
     shell: false
   });
-
   let buffer = Buffer.alloc(0);
-  let nextId = 1;
   const pending = new Map<number, { resolve: (val: unknown) => void; reject: (err: Error) => void }>();
-  const publishedDiagnostics: unknown[] = [];
-  let diagnosticWaiter: (() => void) | null = null;
-  let closed = false;
+  const diagnosticsByUri = new Map<string, unknown[]>();
+  const diagnosticWaiters = new Map<string, () => void>();
+  const openVersions = new Map<string, number>();
+
+  const session: WarmLspSession = {
+    key: `${server.name}:${server.sha256}:${physicalProject}`,
+    serverName: server.name,
+    sha256: server.sha256,
+    projectRoot: physicalProject,
+    child,
+    nextId: 1,
+    closed: false,
+    openVersions,
+    diagnosticsByUri,
+    diagnosticWaiters,
+    lastUsedAt: Date.now(),
+    reusedCount: 0,
+    sendNotification: (method, params) => {
+      if (session.closed || !child.stdin.writable) return;
+      child.stdin.write(encodeLspMessage({ jsonrpc: '2.0', method, params }));
+    },
+    sendRequest: (method, params, reqTimeoutMs) => {
+      if (session.closed || !child.stdin.writable) return Promise.reject(new Error(`LSP server "${server.name}" is not running.`));
+      const id = session.nextId++;
+      return new Promise((res, rej) => {
+        const timer = setTimeout(() => {
+          if (pending.delete(id)) rej(new Error(`LSP request "${method}" timed out after ${reqTimeoutMs}ms.`));
+        }, reqTimeoutMs);
+        pending.set(id, {
+          resolve: val => { clearTimeout(timer); res(val); },
+          reject: err => { clearTimeout(timer); rej(err); }
+        });
+        child.stdin.write(encodeLspMessage({ jsonrpc: '2.0', id, method, params }));
+      });
+    },
+    close: async () => {
+      if (session.idleTimer) clearTimeout(session.idleTimer);
+      warmLspPool.delete(session.key);
+      if (!session.closed) {
+        try { await session.sendRequest('shutdown', {}, 400); } catch { /* ignore */ }
+        session.sendNotification('exit', {});
+      }
+      session.closed = true;
+      try { child.stdin.end(); } catch { /* ignore */ }
+      if (!child.killed) {
+        try { child.kill('SIGTERM'); } catch { /* ignore */ }
+        setTimeout(() => {
+          if (!child.killed) { try { child.kill('SIGKILL'); } catch { /* ignore */ } }
+        }, 250).unref();
+      }
+    }
+  };
 
   const failAll = (error: Error): void => {
     for (const entry of pending.values()) entry.reject(error);
     pending.clear();
   };
 
-  child.on('error', err => { closed = true; failAll(err); });
+  child.on('error', err => { session.closed = true; warmLspPool.delete(session.key); failAll(err); });
   child.on('exit', code => {
-    closed = true;
+    session.closed = true;
+    warmLspPool.delete(session.key);
     if (pending.size > 0) failAll(new Error(`LSP server "${server.name}" exited early (code ${code ?? 'null'}).`));
   });
 
@@ -728,15 +778,9 @@ export async function queryLspServer(options: {
       if (headerEnd === -1) break;
       const headerStr = buffer.subarray(0, headerEnd).toString('ascii');
       const lenMatch = /Content-Length:\s*(\d+)/i.exec(headerStr);
-      if (!lenMatch) {
-        buffer = buffer.subarray(headerEnd + 4);
-        continue;
-      }
+      if (!lenMatch) { buffer = buffer.subarray(headerEnd + 4); continue; }
       const contentLen = Number.parseInt(lenMatch[1]!, 10);
-      if (contentLen > 4 * 1024 * 1024) {
-        failAll(new Error('LSP message exceeded 4 MiB safety ceiling.'));
-        return;
-      }
+      if (contentLen > 4 * 1024 * 1024) { failAll(new Error('LSP message exceeded 4 MiB safety ceiling.')); return; }
       const total = headerEnd + 4 + contentLen;
       if (buffer.byteLength < total) break;
       const jsonText = buffer.subarray(headerEnd + 4, total).toString('utf8');
@@ -754,42 +798,21 @@ export async function queryLspServer(options: {
         }
       } else if (msg.method === 'textDocument/publishDiagnostics' && msg.params && typeof msg.params === 'object') {
         const params = msg.params as { uri?: string; diagnostics?: unknown[] };
-        if (Array.isArray(params.diagnostics) && (!params.uri || params.uri === fileUri)) {
-          publishedDiagnostics.splice(0, publishedDiagnostics.length, ...params.diagnostics);
-          if (diagnosticWaiter) { diagnosticWaiter(); diagnosticWaiter = null; }
+        if (Array.isArray(params.diagnostics) && typeof params.uri === 'string') {
+          diagnosticsByUri.set(params.uri, [...params.diagnostics]);
+          const w = diagnosticWaiters.get(params.uri);
+          if (w) { diagnosticWaiters.delete(params.uri); w(); }
         }
       }
     }
   });
 
-  const sendNotification = (method: string, params: Record<string, unknown>): void => {
-    if (closed || !child.stdin.writable) return;
-    child.stdin.write(encodeLspMessage({ jsonrpc: '2.0', method, params }));
-  };
-
-  const sendRequest = (method: string, params: Record<string, unknown>, reqTimeoutMs: number): Promise<unknown> => {
-    if (closed || !child.stdin.writable) return Promise.reject(new Error(`LSP server "${server.name}" is not running.`));
-    const id = nextId++;
-    return new Promise((res, rej) => {
-      const timer = setTimeout(() => {
-        if (pending.delete(id)) rej(new Error(`LSP request "${method}" timed out after ${reqTimeoutMs}ms.`));
-      }, reqTimeoutMs);
-      pending.set(id, {
-        resolve: val => { clearTimeout(timer); res(val); },
-        reject: err => { clearTimeout(timer); rej(err); }
-      });
-      child.stdin.write(encodeLspMessage({ jsonrpc: '2.0', id, method, params }));
-    });
-  };
-
-  const deadline = Date.now() + timeoutMs;
-  const remaining = (): number => Math.max(200, deadline - Date.now());
-
   try {
-    await sendRequest('initialize', {
+    await session.sendRequest('initialize', {
       processId: process.pid,
       rootUri,
       capabilities: {
+        workspace: { symbol: {} },
         textDocument: {
           documentSymbol: { hierarchicalDocumentSymbolSupport: true },
           hover: { contentFormat: ['markdown', 'plaintext'] },
@@ -799,46 +822,163 @@ export async function queryLspServer(options: {
         }
       },
       ...(server.initializationOptions ? { initializationOptions: server.initializationOptions } : {})
-    }, remaining());
+    }, timeoutMs);
+    session.sendNotification('initialized', {});
+  } catch (err) {
+    await session.close();
+    throw err;
+  }
+  return session;
+}
 
-    sendNotification('initialized', {});
-    sendNotification('textDocument/didOpen', {
-      textDocument: { uri: fileUri, languageId, version: 1, text: fileText }
-    });
+/**
+ * Runs a bounded Content-Length framed JSON-RPC 2.0 LSP query against an explicitly registered and
+ * approved language server. Supports one-shot isolation (default) or warm idle-reaped pooling (`persistent: true`).
+ */
+export async function queryLspServer(options: {
+  serverName?: string;
+  projectPath: string;
+  filePath?: string;
+  operation: LspOperation;
+  query?: string;
+  line?: number;
+  character?: number;
+  timeoutMs?: number;
+  persistent?: boolean;
+  idleTimeoutMs?: number;
+  home?: string;
+}): Promise<{
+  ok: boolean;
+  server: string;
+  operation: LspOperation;
+  file: string | null;
+  warmReused: boolean;
+  result: unknown;
+  diagnosticsCount?: number;
+}> {
+  const home = options.home ?? dataHome();
+  const physicalProject = realpathSync(resolve(options.projectPath));
+  let physicalFile: string | undefined;
+  let ext = '';
+  let relFile: string | null = null;
+  let fileUri = '';
+
+  if (options.operation !== 'workspace_symbols') {
+    if (!options.filePath) throw new Error(`LSP operation "${options.operation}" requires filePath.`);
+    const candidateFile = resolve(physicalProject, options.filePath);
+    if (!existsSync(candidateFile)) throw new Error(`Target file does not exist: ${options.filePath}`);
+    physicalFile = realpathSync(candidateFile);
+    if (physicalFile !== physicalProject && !physicalFile.startsWith(`${physicalProject}${sep}`)) {
+      throw new Error('LSP query refused: target file escapes the project root.');
+    }
+    const stat = statSync(physicalFile);
+    if (!stat.isFile() || stat.size > 2 * 1024 * 1024) {
+      throw new Error('LSP query requires a regular file under 2 MiB.');
+    }
+    ext = extname(physicalFile).toLowerCase();
+    relFile = relative(physicalProject, physicalFile).split(sep).join('/');
+    fileUri = pathToFileURL(physicalFile).href;
+  }
+
+  const servers = readLspRegistry(home).servers;
+  const server = options.serverName
+    ? servers.find(s => s.name === options.serverName!.trim().toLowerCase())
+    : ext
+      ? servers.find(s => s.approved && s.approvedSha256 === s.sha256 && s.extensions.includes(ext))
+      : servers.find(s => s.approved && s.approvedSha256 === s.sha256);
+
+  if (!server) {
+    throw new Error(options.serverName
+      ? `LSP server "${options.serverName}" is not registered.`
+      : `No approved LSP server is registered for extension "${ext || '(workspace)'}".`);
+  }
+  if (!server.approved || server.approvedSha256 !== server.sha256) {
+    throw new Error(`LSP server "${server.name}" requires explicit approval before execution (digest ${server.sha256}).`);
+  }
+  if (!findBinaryOnPath(server.command)) {
+    throw new Error(`LSP server executable "${server.command}" was not found on PATH.`);
+  }
+
+  const timeoutMs = Math.max(500, Math.min(20_000, options.timeoutMs ?? 8000));
+  const deadline = Date.now() + timeoutMs;
+  const remaining = (): number => Math.max(200, deadline - Date.now());
+  const poolKey = `${server.name}:${server.sha256}:${physicalProject}`;
+  let session: WarmLspSession | undefined;
+  let warmReused = false;
+
+  if (options.persistent) {
+    const existing = warmLspPool.get(poolKey);
+    if (existing && !existing.closed) {
+      session = existing;
+      session.reusedCount++;
+      warmReused = true;
+    } else {
+      session = await createLspSession(server, physicalProject, remaining());
+      warmLspPool.set(poolKey, session);
+    }
+  } else {
+    session = await createLspSession(server, physicalProject, remaining());
+  }
+
+  try {
+    if (physicalFile) {
+      const languageId = server.languageIds[ext] ?? (ext ? ext.slice(1) : 'plaintext');
+      const fileText = readFileSync(physicalFile, 'utf8');
+      const prevVersion = session.openVersions.get(fileUri) ?? 0;
+      if (prevVersion === 0) {
+        session.openVersions.set(fileUri, 1);
+        session.sendNotification('textDocument/didOpen', {
+          textDocument: { uri: fileUri, languageId, version: 1, text: fileText }
+        });
+      } else {
+        const nextVer = prevVersion + 1;
+        session.openVersions.set(fileUri, nextVer);
+        session.sendNotification('textDocument/didChange', {
+          textDocument: { uri: fileUri, version: nextVer },
+          contentChanges: [{ text: fileText }]
+        });
+      }
+    }
 
     const position = { line: Math.max(0, options.line ?? 0), character: Math.max(0, options.character ?? 0) };
     let rawResult: unknown;
 
-    if (options.operation === 'symbols') {
-      rawResult = await sendRequest('textDocument/documentSymbol', { textDocument: { uri: fileUri } }, remaining());
+    if (options.operation === 'workspace_symbols') {
+      rawResult = await session.sendRequest('workspace/symbol', { query: (options.query ?? '').slice(0, 120) }, remaining());
+    } else if (options.operation === 'symbols') {
+      rawResult = await session.sendRequest('textDocument/documentSymbol', { textDocument: { uri: fileUri } }, remaining());
     } else if (options.operation === 'hover') {
-      rawResult = await sendRequest('textDocument/hover', { textDocument: { uri: fileUri }, position }, remaining());
+      rawResult = await session.sendRequest('textDocument/hover', { textDocument: { uri: fileUri }, position }, remaining());
     } else if (options.operation === 'definition') {
-      rawResult = await sendRequest('textDocument/definition', { textDocument: { uri: fileUri }, position }, remaining());
+      rawResult = await session.sendRequest('textDocument/definition', { textDocument: { uri: fileUri }, position }, remaining());
     } else if (options.operation === 'references') {
-      rawResult = await sendRequest('textDocument/references', { textDocument: { uri: fileUri }, position, context: { includeDeclaration: true } }, remaining());
+      rawResult = await session.sendRequest('textDocument/references', { textDocument: { uri: fileUri }, position, context: { includeDeclaration: true } }, remaining());
     } else {
-      // Pull diagnostics if supported; otherwise wait briefly for publishDiagnostics notification.
       try {
-        const pull = await sendRequest('textDocument/diagnostic', { textDocument: { uri: fileUri } }, Math.min(2000, remaining())) as { items?: unknown[] } | null;
+        const pull = await session.sendRequest('textDocument/diagnostic', { textDocument: { uri: fileUri } }, Math.min(2000, remaining())) as { items?: unknown[] } | null;
         if (pull && Array.isArray(pull.items)) {
           rawResult = pull.items;
         } else {
-          rawResult = publishedDiagnostics;
+          rawResult = session.diagnosticsByUri.get(fileUri) ?? [];
         }
       } catch {
-        if (!publishedDiagnostics.length) {
+        if (!session.diagnosticsByUri.has(fileUri)) {
           await new Promise<void>(res => {
-            const t = setTimeout(() => { diagnosticWaiter = null; res(); }, Math.min(800, remaining()));
-            diagnosticWaiter = () => { clearTimeout(t); res(); };
+            const t = setTimeout(() => { session!.diagnosticWaiters.delete(fileUri); res(); }, Math.min(800, remaining()));
+            session!.diagnosticWaiters.set(fileUri, () => { clearTimeout(t); res(); });
           });
         }
-        rawResult = publishedDiagnostics;
+        rawResult = session.diagnosticsByUri.get(fileUri) ?? [];
       }
     }
 
-    try { await sendRequest('shutdown', {}, 500); } catch { /* ignore shutdown error */ }
-    sendNotification('exit', {});
+    session.lastUsedAt = Date.now();
+    if (options.persistent) {
+      if (session.idleTimer) clearTimeout(session.idleTimer);
+      const idleMs = Math.max(1000, Math.min(600_000, options.idleTimeoutMs ?? 120_000));
+      session.idleTimer = setTimeout(() => { void session!.close(); }, idleMs);
+      session.idleTimer.unref();
+    }
 
     const summarized = summarizeLspResult(options.operation, rawResult, physicalProject);
     return {
@@ -846,18 +986,14 @@ export async function queryLspServer(options: {
       server: server.name,
       operation: options.operation,
       file: relFile,
+      warmReused,
       result: summarized,
       ...(options.operation === 'diagnostics' && Array.isArray(summarized) ? { diagnosticsCount: summarized.length } : {})
     };
+  } catch (err) {
+    if (options.persistent) await session.close();
+    throw err;
   } finally {
-    try { child.stdin.end(); } catch { /* ignore */ }
-    if (!child.killed) {
-      try { child.kill('SIGTERM'); } catch { /* ignore */ }
-      setTimeout(() => {
-        if (!child.killed) {
-          try { child.kill('SIGKILL'); } catch { /* ignore */ }
-        }
-      }, 250).unref();
-    }
+    if (!options.persistent) await session.close();
   }
 }

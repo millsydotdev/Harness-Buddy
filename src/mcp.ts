@@ -21,7 +21,8 @@ import { companionStatus, promptBudgetReport } from './companion.js';
 import { listInstalledPacks } from './packs.js';
 import { buildCrossHarnessHandoff, listContext, searchContext, type ContextKind, type ContextScope } from './context.js';
 import { checkTaskCompletionGate, listTasks, type TaskStatus } from './tasks.js';
-import { detectProjectLsp, queryLspServer, type LspOperation } from './lsp.js';
+import { closeLspPool, detectProjectLsp, lspPoolStats, queryLspServer, type LspOperation } from './lsp.js';
+import { callProxyTool, discoverProxyTools } from './mcp_proxy.js';
 import { checkNativeDrift, getProjectSecurityPolicy, listAuditEvents, type AuditCategory } from './security_guard.js';
 import { checkGoalAndVerificationGate, getLatestCheckpoint, listGoals, listVerifications, type GoalStatus } from './goals.js';
 import type { CapabilityKind } from './types.js';
@@ -54,8 +55,10 @@ const tools = [
   { name: 'pack_list', description: 'List downloaded/installed online or local packs and their registered component IDs and trust states.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
   { name: 'capability_resolve', description: 'Search trusted central rules, workflows, prompt commands, hooks, MCP/LSP definitions, plugins, tools, or opt-in declarative agents on demand without overloading the harness prompt.', inputSchema: { type: 'object', properties: { query: { type: 'string', maxLength: 500 }, kind: { type: 'string', enum: ['rule', 'workflow', 'prompt-command', 'shell-command', 'hook', 'mcp', 'lsp', 'plugin', 'tool', 'agent', 'subagent'] }, allowDeclarativeAgents: { type: 'boolean' }, limit: { type: 'integer', minimum: 1, maximum: 20 } }, required: ['query'], additionalProperties: false }, annotations: { readOnlyHint: true } },
   { name: 'capability_load', description: 'Load one integrity-verified, runtime-trusted rule, workflow, command, hook, MCP/LSP definition, plugin, tool, or opt-in declarative agent by exact ID on demand. Redacts secrets and never executes code.', inputSchema: { type: 'object', properties: { id: { type: 'string', minLength: 1, maxLength: 140 }, allowDeclarativeAgents: { type: 'boolean' } }, required: ['id'], additionalProperties: false }, annotations: { readOnlyHint: true } },
-  { name: 'lsp_status', description: 'Detect current project languages, check installed Language Server Protocol (LSP) binaries, and list registered/approved Companion LSP servers without leaking raw paths.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
-  { name: 'lsp_query', description: 'Run a bounded, read-only Language Server Protocol query (symbols, hover, definition, references, diagnostics) against an explicitly approved LSP server for a file inside the current workspace.', inputSchema: { type: 'object', properties: { filePath: { type: 'string', minLength: 1, maxLength: 300 }, operation: { type: 'string', enum: ['symbols', 'hover', 'definition', 'references', 'diagnostics'] }, serverName: { type: 'string', maxLength: 64 }, line: { type: 'integer', minimum: 0 }, character: { type: 'integer', minimum: 0 } }, required: ['filePath', 'operation'], additionalProperties: false }, annotations: { readOnlyHint: true } },
+  { name: 'lsp_status', description: 'Detect current project languages, check installed Language Server Protocol (LSP) binaries, warm pool stats, and list registered/approved Companion LSP servers without leaking raw paths.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
+  { name: 'lsp_query', description: 'Run a bounded, read-only Language Server Protocol query (symbols, workspace_symbols, hover, definition, references, diagnostics) against an explicitly approved LSP server (warm-pooled inside MCP) for the current workspace.', inputSchema: { type: 'object', properties: { filePath: { type: 'string', minLength: 1, maxLength: 300 }, query: { type: 'string', maxLength: 120 }, operation: { type: 'string', enum: ['symbols', 'workspace_symbols', 'hover', 'definition', 'references', 'diagnostics'] }, serverName: { type: 'string', maxLength: 64 }, line: { type: 'integer', minimum: 0 }, character: { type: 'integer', minimum: 0 } }, required: ['operation'], additionalProperties: false }, annotations: { readOnlyHint: true } },
+  { name: 'mcp_proxy_discover', description: 'Lazily discover tool schemas across approved downstream MCP servers on demand (instead of loading every downstream server schema into the harness prompt). Reports estimated schema tokens saved.', inputSchema: { type: 'object', properties: { query: { type: 'string', maxLength: 300 }, serverName: { type: 'string', maxLength: 64 }, refresh: { type: 'boolean' } }, additionalProperties: false }, annotations: { readOnlyHint: true } },
+  { name: 'mcp_proxy_call', description: 'Invoke one allowlisted tool on an explicitly digest-approved downstream MCP server through the lazy MCP gateway. Output is bounded and secret-redacted.', inputSchema: { type: 'object', properties: { serverName: { type: 'string', minLength: 1, maxLength: 64 }, toolName: { type: 'string', minLength: 1, maxLength: 128 }, arguments: { type: 'object' } }, required: ['serverName', 'toolName'], additionalProperties: false }, annotations: { readOnlyHint: false } },
   { name: 'goal_status', description: 'Inspect tracked project goals, milestones, recent verification checks, security policy profile, and unified goal/verification completion gate status.', inputSchema: { type: 'object', properties: { status: { type: 'string', enum: ['active', 'completed', 'paused', 'cancelled'] } }, additionalProperties: false }, annotations: { readOnlyHint: true } },
   { name: 'checkpoint_latest', description: 'Retrieve the latest compact cross-harness session checkpoint (summary, next action, active goals, open tasks, verifications, pinned context) for the current project.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
   { name: 'audit_recent', description: 'Read recent secret-redacted Companion security guardrail, stop-gate, drift, and policy audit events.', inputSchema: { type: 'object', properties: { category: { type: 'string', enum: ['pre-tool', 'stop-gate', 'drift', 'policy', 'lsp'] }, limit: { type: 'integer', minimum: 1, maximum: 50 } }, additionalProperties: false }, annotations: { readOnlyHint: true } },
@@ -81,7 +84,7 @@ const runtimeInstructions = `Call skill_session_start before loading instruction
 const discoveryNote = 'When an exact required skill is missing and source discovery is appropriate, call skill_discover; it checks trusted local packages before searching registered sources and does not install or trust candidates. Import is a separate explicit source_install action.';
 const toolBudget = 6_000;
 const maxConcurrentToolCalls = 8;
-const runtimeTools = new Set(['skill_search', 'skill_resolve', 'skill_discover', 'dependency_resolve', 'skill_load', 'skill_load_v1', 'skill_read_resource', 'skill_session_start', 'skill_session_status', 'skill_session_close', 'memory_search', 'capability_status', 'capability_resolve', 'capability_load', 'lsp_status', 'lsp_query', 'goal_status', 'checkpoint_latest', 'audit_recent', 'companion_doctor', 'prompt_budget', 'task_list', 'task_gate_status', 'context_search', 'context_handoff', 'harness_status', 'harness_matrix', 'bundle_status', 'companion_status', 'pack_list', 'project_status', 'product_status']);
+const runtimeTools = new Set(['skill_search', 'skill_resolve', 'skill_discover', 'dependency_resolve', 'skill_load', 'skill_load_v1', 'skill_read_resource', 'skill_session_start', 'skill_session_status', 'skill_session_close', 'memory_search', 'capability_status', 'capability_resolve', 'capability_load', 'lsp_status', 'lsp_query', 'mcp_proxy_discover', 'mcp_proxy_call', 'goal_status', 'checkpoint_latest', 'audit_recent', 'companion_doctor', 'prompt_budget', 'task_list', 'task_gate_status', 'context_search', 'context_handoff', 'harness_status', 'harness_matrix', 'bundle_status', 'companion_status', 'pack_list', 'project_status', 'product_status']);
 type Request = { jsonrpc?: string; id?: string | number | null; method?: string; params?: Record<string, unknown> };
 
 if (!isMainThread && workerData?.skillManagerMcpTool) {
@@ -106,6 +109,7 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
     void task.finally(() => tasks.delete(task));
   }
   await Promise.allSettled(tasks);
+  await closeLspPool();
 
   function recordToolCall(params: Record<string, unknown>, output = '', success = false): void {
     const name = typeof params.name === 'string' ? params.name : '';
@@ -337,18 +341,42 @@ async function callTool(params: Record<string, unknown>, home: string, runId: st
       return bounded(JSON.stringify(loadTrustedCapability(args.id, home, args.allowDeclarativeAgents === true)));
     }
     if (params.name === 'lsp_status') {
-      return bounded(JSON.stringify(detectProjectLsp(process.cwd(), home)));
+      return bounded(JSON.stringify({ ...detectProjectLsp(process.cwd(), home), warmPool: lspPoolStats() }));
     }
-    if (params.name === 'lsp_query' && typeof args.filePath === 'string' && typeof args.operation === 'string') {
+    if (params.name === 'lsp_query' && typeof args.operation === 'string') {
       const op = args.operation as LspOperation;
-      if (!['symbols', 'hover', 'definition', 'references', 'diagnostics'].includes(op)) throw new Error('Invalid LSP operation.');
+      if (!['symbols', 'workspace_symbols', 'hover', 'definition', 'references', 'diagnostics'].includes(op)) throw new Error('Invalid LSP operation.');
       const res = await queryLspServer({
         projectPath: process.cwd(),
-        filePath: args.filePath,
+        ...(typeof args.filePath === 'string' && args.filePath ? { filePath: args.filePath } : {}),
+        ...(typeof args.query === 'string' ? { query: args.query } : {}),
         operation: op,
         ...(typeof args.serverName === 'string' && args.serverName ? { serverName: args.serverName } : {}),
         ...(typeof args.line === 'number' ? { line: args.line } : {}),
         ...(typeof args.character === 'number' ? { character: args.character } : {}),
+        persistent: true,
+        home
+      });
+      return bounded(JSON.stringify(res));
+    }
+    if (params.name === 'mcp_proxy_discover') {
+      const res = await discoverProxyTools({
+        ...(typeof args.query === 'string' && args.query ? { query: args.query } : {}),
+        ...(typeof args.serverName === 'string' && args.serverName ? { serverName: args.serverName } : {}),
+        ...(args.refresh === true ? { refresh: true } : {}),
+        home
+      });
+      return bounded(JSON.stringify(res));
+    }
+    if (params.name === 'mcp_proxy_call' && typeof args.serverName === 'string' && typeof args.toolName === 'string') {
+      const toolArgs = args.arguments && typeof args.arguments === 'object' && !Array.isArray(args.arguments)
+        ? args.arguments as Record<string, unknown>
+        : {};
+      const res = await callProxyTool({
+        serverName: args.serverName,
+        toolName: args.toolName,
+        arguments: toolArgs,
+        harness,
         home
       });
       return bounded(JSON.stringify(res));

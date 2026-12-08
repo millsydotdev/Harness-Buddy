@@ -14,6 +14,7 @@ import { harnessStatus } from './harness.js';
 import { runtimeEligibility } from './lifecycle-state.js';
 import { listMemories } from './memory.js';
 import { listInstalledPacks } from './packs.js';
+import { checkNativeDrift, recordAuditEvent, type DriftItem } from './security_guard.js';
 import { dataHome, estimateTokens, readRegistry } from './store.js';
 import type { CapabilityKind } from './types.js';
 
@@ -508,5 +509,92 @@ export function promptBudgetReport(options: {
     },
     harnesses,
     anyOverBudget: harnesses.some(h => h.overBudget)
+  };
+}
+
+/**
+ * Drift Reconciler (`companion doctor --plan` / `--fix`).
+ * Previews or restores drifted/missing managed native harness files from their exact-hash trusted central capabilities.
+ */
+export function reconcileNativeDrift(options: { apply?: boolean; home?: string } = {}): {
+  schemaVersion: 1;
+  applied: boolean;
+  checkedFiles: number;
+  driftedOrMissing: number;
+  reconciled: { capabilityId: string; harness: string; scope: string; relativePath: string; status: string; action: 'would-reconcile' | 'reconciled' | 'skipped'; detail: string; transaction?: string }[];
+} {
+  const home = options.home ?? dataHome();
+  const report = checkNativeDrift(home);
+  const broken = report.items.filter(item => item.status !== 'clean');
+  const seen = new Set<string>();
+  const reconciled: { capabilityId: string; harness: string; scope: string; relativePath: string; status: string; action: 'would-reconcile' | 'reconciled' | 'skipped'; detail: string; transaction?: string }[] = [];
+  const backupDir = join(home, 'backups');
+
+  for (const item of broken as DriftItem[]) {
+    const key = `${item.transaction}:${item.capabilityId}:${item.harness}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const snapPath = join(backupDir, `capability-wire-${item.transaction}.json`);
+    if (!existsSync(snapPath)) {
+      reconciled.push({ capabilityId: item.capabilityId, harness: item.harness, scope: item.scope, relativePath: item.relativePath, status: item.status, action: 'skipped', detail: 'Original snapshot metadata not found.' });
+      continue;
+    }
+    const snap = JSON.parse(readFileSync(snapPath, 'utf8')) as { homeDir?: string; scope?: WiringScope; harness: NativeHarness; id: string };
+    const baseDir = snap.homeDir ?? process.env.HOME ?? process.cwd();
+    const scope: WiringScope = snap.scope === 'project' ? 'project' : 'global';
+    if (!options.apply) {
+      reconciled.push({
+        capabilityId: item.capabilityId,
+        harness: item.harness,
+        scope,
+        relativePath: item.relativePath,
+        status: item.status,
+        action: 'would-reconcile',
+        detail: `Would re-wire exact trusted capability ${item.capabilityId} to restore ${item.relativePath}.`
+      });
+      continue;
+    }
+    try {
+      const wired = wireCapability(item.capabilityId, item.harness as NativeHarness, baseDir, home, scope, true);
+      reconciled.push({
+        capabilityId: item.capabilityId,
+        harness: item.harness,
+        scope,
+        relativePath: item.relativePath,
+        status: item.status,
+        action: 'reconciled',
+        detail: `Re-wired trusted capability ${item.capabilityId} and verified SHA-256 health.`,
+        transaction: wired.transaction
+      });
+    } catch (err) {
+      reconciled.push({
+        capabilityId: item.capabilityId,
+        harness: item.harness,
+        scope,
+        relativePath: item.relativePath,
+        status: item.status,
+        action: 'skipped',
+        detail: err instanceof Error ? err.message : 'Reconciliation failed.'
+      });
+    }
+  }
+
+  if (options.apply && reconciled.some(r => r.action === 'reconciled')) {
+    recordAuditEvent({
+      harness: 'companion',
+      category: 'drift',
+      action: 'companion-doctor-fix',
+      decision: 'allow',
+      reason: `Reconciled ${reconciled.filter(r => r.action === 'reconciled').length} drifted/missing native config(s).`,
+      home
+    });
+  }
+
+  return {
+    schemaVersion: 1,
+    applied: Boolean(options.apply),
+    checkedFiles: report.checkedFiles,
+    driftedOrMissing: broken.length,
+    reconciled
   };
 }

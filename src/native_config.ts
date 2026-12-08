@@ -1,5 +1,115 @@
-import { parseDocument } from 'yaml';
+import { parse as parseYaml, parseDocument } from 'yaml';
 import type { CapabilityKind } from './types.js';
+
+/**
+ * Safely parses JSONC (JSON with `//` line comments, `/* *\/` block comments, and trailing commas)
+ * while respecting string literals and rejecting unclosed strings/comments.
+ */
+export function parseJsoncObject(source: string, label = 'JSONC'): Record<string, unknown> {
+  let out = '';
+  let inString = false;
+  let escape = false;
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i]!;
+    const next = source[i + 1];
+    if (inString) {
+      out += ch;
+      if (escape) escape = false;
+      else if (ch === '\\') escape = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') { inString = true; out += ch; continue; }
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < source.length && source[i] !== '\n') i++;
+      if (i < source.length) out += '\n';
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      let closed = false;
+      while (i < source.length) {
+        if (source[i] === '*' && source[i + 1] === '/') { i++; closed = true; break; }
+        i++;
+      }
+      if (!closed) throw new Error(`Unclosed block comment in ${label}.`);
+      continue;
+    }
+    out += ch;
+  }
+  if (inString) throw new Error(`Unclosed string literal in ${label}.`);
+  const withoutTrailingCommas = out.replace(/,\s*([}\]])/g, '$1');
+  const parsed = JSON.parse(withoutTrailingCommas) as unknown;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`${label} root must be a JSON object.`);
+  }
+  return parsed as Record<string, unknown>;
+}
+
+/**
+ * Parses MCP server definitions from JSON, YAML (`mcp.yaml`/`mcp.yml`), or Codex-style TOML (`mcp.toml`).
+ */
+export function parseMcpConfigText(fileName: string, content: string): Record<string, unknown> {
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith('.json') || lower.endsWith('.jsonc')) {
+    return parseJsoncObject(content, fileName);
+  }
+  if (lower.endsWith('.yaml') || lower.endsWith('.yml')) {
+    const parsed = parseYaml(content) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`${fileName} must contain a YAML object.`);
+    }
+    const obj = parsed as Record<string, unknown>;
+    if (obj.extensions && typeof obj.extensions === 'object' && !Array.isArray(obj.extensions) && !obj.mcpServers && !obj.servers) {
+      const mapped: Record<string, unknown> = {};
+      for (const [name, raw] of Object.entries(obj.extensions as Record<string, unknown>)) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+        const ext = raw as Record<string, unknown>;
+        mapped[name] = typeof ext.uri === 'string'
+          ? { url: ext.uri, ...(ext.type ? { type: ext.type } : {}), ...(ext.headers ? { headers: ext.headers } : {}) }
+          : { command: ext.cmd ?? ext.command, ...(Array.isArray(ext.args) ? { args: ext.args } : {}), ...(ext.envs ? { env: ext.envs } : ext.env ? { env: ext.env } : {}) };
+      }
+      return { mcpServers: mapped };
+    }
+    return obj;
+  }
+  if (lower.endsWith('.toml')) {
+    const servers: Record<string, Record<string, unknown>> = {};
+    let currentServer: string | null = null;
+    let currentSub: 'env' | 'http_headers' | null = null;
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.replace(/^\s+|\s+$/g, '');
+      if (!line || line.startsWith('#')) continue;
+      const headerMatch = /^\[mcp_servers\.(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9._-]+))(?:\.(env|http_headers))?\]$/.exec(line);
+      if (headerMatch) {
+        currentServer = headerMatch[1] ?? headerMatch[2] ?? headerMatch[3] ?? null;
+        currentSub = (headerMatch[4] as 'env' | 'http_headers' | undefined) ?? null;
+        if (currentServer) servers[currentServer] ??= {};
+        continue;
+      }
+      if (line.startsWith('[')) { currentServer = null; currentSub = null; continue; }
+      if (!currentServer) continue;
+      const eq = line.indexOf('=');
+      if (eq < 1) continue;
+      const rawKey = line.slice(0, eq).trim().replace(/^["']|["']$/g, '');
+      const rawVal = line.slice(eq + 1).trim();
+      let value: unknown;
+      try { value = JSON.parse(rawVal); } catch { value = rawVal.replace(/^['"]|['"]$/g, ''); }
+      const target = servers[currentServer]!;
+      if (currentSub === 'env') {
+        target.env = { ...(target.env as Record<string, unknown> | undefined), [rawKey]: String(value) };
+      } else if (currentSub === 'http_headers') {
+        target.headers = { ...(target.headers as Record<string, unknown> | undefined), [rawKey]: String(value) };
+      } else {
+        target[rawKey] = value;
+      }
+    }
+    if (!Object.keys(servers).length) throw new Error(`${fileName} contains no [mcp_servers.<name>] tables.`);
+    return { mcpServers: servers };
+  }
+  throw new Error(`Unsupported MCP config format: ${fileName}`);
+}
 
 const rawSecretLiteral = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{24,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})\b/;
 const sensitiveKeyName = /(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|client[_-]?secret|secret|token|authorization|x-api-key|bearer|credential)/i;
@@ -163,6 +273,15 @@ export function mergeCodexTomlMcp(existingToml: string, incomingServers: Record<
     const lines = [`[mcp_servers.${tomlString(name)}]`];
     if (endpoint) {
       lines.push(`url = ${tomlString(endpoint)}`);
+      if (server.headers !== undefined) {
+        if (!server.headers || typeof server.headers !== 'object' || Array.isArray(server.headers)) throw new Error(`Invalid MCP headers for ${name}`);
+        const headerEntries = Object.entries(server.headers as Record<string, unknown>);
+        if (headerEntries.some(([, v]) => typeof v !== 'string')) throw new Error(`MCP header values must be strings: ${name}`);
+        if (headerEntries.length) {
+          lines.push(`[mcp_servers.${tomlString(name)}.http_headers]`);
+          for (const [k, v] of headerEntries) lines.push(`${tomlString(k)} = ${tomlString(v as string)}`);
+        }
+      }
     } else {
       lines.push(`command = ${tomlString(server.command as string)}`);
       if (server.args !== undefined) {
@@ -209,8 +328,10 @@ export function mergeGooseYamlMcp(existingYaml: string, incomingServers: Record<
     if (endpoint && !['http:', 'https:'].includes(new URL(endpoint).protocol)) throw new Error(`MCP server URL must use HTTP or HTTPS: ${name}`);
     if (server.args !== undefined && (!Array.isArray(server.args) || server.args.some(a => typeof a !== 'string'))) throw new Error(`MCP server arguments must be strings: ${name}`);
     const env = server.env && typeof server.env === 'object' && !Array.isArray(server.env) ? server.env as Record<string, string> : {};
+    const headers = server.headers && typeof server.headers === 'object' && !Array.isArray(server.headers) ? server.headers as Record<string, string> : undefined;
+    const remoteType = server.type === 'sse' ? 'sse' : 'streamable_http';
     const entry = endpoint
-      ? { type: 'streamable_http', name, enabled: true, uri: endpoint, timeout: 300 }
+      ? { type: remoteType, name, enabled: true, uri: endpoint, ...(headers && Object.keys(headers).length ? { headers } : {}), timeout: 300 }
       : { type: 'stdio', name, enabled: true, cmd: server.command, args: Array.isArray(server.args) ? server.args : [], envs: env, timeout: 300 };
     document.setIn(['extensions', name], entry);
   }
@@ -301,10 +422,12 @@ export function verifyNativeConfigHealth(
 
   for (const payload of payloads) {
     const normalizedPath = payload.path.replaceAll('\\', '/');
-    const isJson = normalizedPath.endsWith('.json');
+    const isJson = normalizedPath.endsWith('.json') || normalizedPath.endsWith('.jsonc');
     if (isJson) {
       try {
-        const parsed = JSON.parse(payload.content.toString('utf8')) as unknown;
+        const parsed = normalizedPath.endsWith('.jsonc')
+          ? parseJsoncObject(payload.content.toString('utf8'), normalizedPath)
+          : JSON.parse(payload.content.toString('utf8')) as unknown;
         checks.push({ check: `json-valid:${normalizedPath}`, passed: true, detail: 'Valid JSON document.' });
         try {
           for (const ref of assertNoRawSecrets(parsed, normalizedPath)) referencedCredentials.add(ref);

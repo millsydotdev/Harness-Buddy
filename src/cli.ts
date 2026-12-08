@@ -15,11 +15,12 @@ import { runMcpServer } from './mcp.js';
 import { initializeProject } from './project.js';
 import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, capabilitySupport, discoverPlugins, importCapability, inspectCapability, loadTrustedCapability, nativeCapabilityTarget, nativeSkillLinked, knownNativeSkillPublications, pluginStatus, previewCapabilityWiring, resolveTrustedCapabilities, restoreWiring, searchCapabilities, setPluginEnabled, trustCapability, wireCapability, type NativeHarness, type WiringScope } from './capabilities.js';
 import { applyBundlePlan, listBundleStatus, previewBundlePlan, rollbackBundle } from './bundles.js';
-import { applyCompanionSync, companionStatus, getCompanionProfile, previewCompanionSync, promptBudgetReport, rollbackCompanionSync, setCompanionProfile } from './companion.js';
+import { applyCompanionSync, companionStatus, getCompanionProfile, previewCompanionSync, promptBudgetReport, reconcileNativeDrift, rollbackCompanionSync, setCompanionProfile } from './companion.js';
 import { approveInstalledPack, installOnlinePack, listInstalledPacks, previewOnlinePack } from './packs.js';
 import { addTask, checkTaskCompletionGate, deleteTask, listTasks, setTaskGatePolicy, syncNativeTodoToolEvent, updateTask, type TaskPriority, type TaskStatus } from './tasks.js';
 import { addContext, buildCrossHarnessHandoff, deleteContext, listContext, searchContext, setContextEnabled, type ContextKind, type ContextScope } from './context.js';
 import { approveLspServer, detectProjectLsp, listLspServers, queryLspServer, registerLspPreset, registerLspServer, removeLspServer, type LspOperation } from './lsp.js';
+import { approveProxyServer, callProxyTool, discoverProxyTools, listProxyServers, registerProxyServer, removeProxyServer } from './mcp_proxy.js';
 import { checkNativeDrift, formatPreToolHookOutput, getProjectSecurityPolicy, listAuditEvents, setProjectSecurityPolicy, type AuditCategory, type SecurityPolicyProfile } from './security_guard.js';
 import { addMilestone, checkGoalAndVerificationGate, createGoal, formatUnifiedStopGateHookOutput, getLatestCheckpoint, listCheckpoints, listGoals, listVerifications, recordVerificationResult, runVerificationCheck, saveCheckpoint, updateGoal, updateMilestone, type GoalStatus, type MilestoneStatus } from './goals.js';
 import { approveMemory, deleteMemory, listMemories, listMemoryConsent, proposeMemory, pruneExpiredMemories, rejectMemory, searchMemories, setMemoryConsent, setMemoryEnabled, type MemoryScope } from './memory.js';
@@ -460,6 +461,10 @@ async function main(): Promise<void> {
         return;
       }
       if (action === 'doctor') {
+        if (rest.includes('--plan') || rest.includes('--fix')) {
+          output(reconcileNativeDrift({ apply: rest.includes('--fix'), home }));
+          return;
+        }
         output(checkNativeDrift(home));
         return;
       }
@@ -540,18 +545,22 @@ async function main(): Promise<void> {
         output({ removed: removeLspServer(first, home) });
         return;
       }
-      if (action === 'query' && first) {
+      if (action === 'query') {
         const op = flagValue('--op', 'symbols') as LspOperation;
-        if (!['symbols', 'hover', 'definition', 'references', 'diagnostics'].includes(op)) {
-          throw new Error('LSP --op must be symbols, hover, definition, references, or diagnostics.');
+        if (!['symbols', 'workspace_symbols', 'hover', 'definition', 'references', 'diagnostics'].includes(op)) {
+          throw new Error('LSP --op must be symbols, workspace_symbols, hover, definition, references, or diagnostics.');
         }
+        const fileArg = first && !first.startsWith('--') ? first : '';
+        if (op !== 'workspace_symbols' && !fileArg) throw new Error('LSP query requires a target <file> unless --op workspace_symbols.');
         const serverName = flagValue('--server', '');
         const projectPath = flagValue('--project', '') || process.cwd();
+        const queryStr = flagValue('--query', '');
         const lineRaw = flagValue('--line', '');
         const charRaw = flagValue('--char', '');
         output(await queryLspServer({
           projectPath,
-          filePath: first,
+          ...(fileArg ? { filePath: fileArg } : {}),
+          ...(queryStr ? { query: queryStr } : {}),
           operation: op,
           ...(serverName ? { serverName } : {}),
           ...(lineRaw !== '' ? { line: Number(lineRaw) } : {}),
@@ -560,7 +569,53 @@ async function main(): Promise<void> {
         }));
         return;
       }
-      throw new Error('Usage: skill-manager lsp detect | list | register-preset <preset> | register <name> --command <bin> --extensions <.ext> | approve <name> [--digest <sha>] | remove <name> | query <file> --op symbols|hover|definition|references|diagnostics');
+      throw new Error('Usage: skill-manager lsp detect | list | register-preset <preset> | register <name> --command <bin> --extensions <.ext> | approve <name> [--digest <sha>] | remove <name> | query [file] --op symbols|workspace_symbols|hover|definition|references|diagnostics');
+    }
+    case 'proxy': {
+      const [action, first, second] = rest;
+      if (action === 'list') { output(listProxyServers(home)); return; }
+      if (action === 'register' && first) {
+        const cmd = flagValue('--command', '');
+        const url = flagValue('--url', '');
+        const argsRaw = flagValue('--args', '');
+        const allowRaw = flagValue('--allow-tools', '');
+        const description = flagValue('--description', '');
+        output(registerProxyServer({
+          name: first,
+          ...(cmd ? { command: cmd, args: argsRaw ? argsRaw.split(',').map(s => s.trim()).filter(Boolean) : [] } : {}),
+          ...(url ? { url } : {}),
+          ...(allowRaw ? { allowedTools: allowRaw.split(',').map(s => s.trim()).filter(Boolean) } : {}),
+          ...(description ? { description } : {}),
+          home
+        }));
+        return;
+      }
+      if (action === 'approve' && first) {
+        output(approveProxyServer(first, flagValue('--digest', '') || undefined, home));
+        return;
+      }
+      if (action === 'remove' && first) {
+        output({ removed: removeProxyServer(first, home) });
+        return;
+      }
+      if (action === 'discover') {
+        const query = first && !first.startsWith('--') ? first : flagValue('--query', '');
+        const serverName = flagValue('--server', '');
+        output(await discoverProxyTools({
+          ...(query ? { query } : {}),
+          ...(serverName ? { serverName } : {}),
+          ...(rest.includes('--refresh') ? { refresh: true } : {}),
+          home
+        }));
+        return;
+      }
+      if (action === 'call' && first && second) {
+        const argsJson = flagValue('--args-json', '{}');
+        const parsed = JSON.parse(argsJson) as Record<string, unknown>;
+        output(await callProxyTool({ serverName: first, toolName: second, arguments: parsed, harness: 'cli', home }));
+        return;
+      }
+      throw new Error('Usage: skill-manager proxy list | register <name> (--command <bin> [--args a,b] | --url <http>) [--allow-tools t1,t2] | approve <name> [--digest <sha>] | remove <name> | discover [query] [--server <name>] | call <server> <tool> [--args-json <json>]');
     }
     case 'guard': {
       const [action, sub] = rest;

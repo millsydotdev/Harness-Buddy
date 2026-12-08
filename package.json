@@ -39,6 +39,7 @@
     "dist/lsp.js",
     "dist/maintenance.js",
     "dist/mcp.js",
+    "dist/mcp_proxy.js",
     "dist/memory.js",
     "dist/native_config.js",
     "dist/packages.js",

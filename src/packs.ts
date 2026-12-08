@@ -327,8 +327,8 @@ function discoverPackComponents(root: string, allowDeclarativeAgents = false): I
     }
   }
 
-  // 6. mcp.json / mcp_config.json or mcps/<name>/mcp.json
-  for (const fileName of ['mcp.json', 'mcp_config.json']) {
+  // 6. mcp.json / mcp_config.json / mcp.yaml / mcp.yml / mcp.toml or mcps/<name>/mcp.*
+  for (const fileName of ['mcp.json', 'mcp_config.json', 'mcp.yaml', 'mcp.yml', 'mcp.toml']) {
     const path = join(root, fileName);
     if (existsSync(path) && lstatSync(path).isFile()) {
       add('mcp', sanitizeName(basename(root)), `MCP server definitions from ${fileName}.`, path);
@@ -339,8 +339,13 @@ function discoverPackComponents(root: string, allowDeclarativeAgents = false): I
   if (existsSync(mcpsDir) && lstatSync(mcpsDir).isDirectory()) {
     for (const entry of readdirSync(mcpsDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
       if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
-      const mcpPath = join(mcpsDir, entry.name, 'mcp.json');
-      if (existsSync(mcpPath) && lstatSync(mcpPath).isFile()) add('mcp', entry.name, `MCP capability ${entry.name}.`, join(mcpsDir, entry.name));
+      for (const fileName of ['mcp.json', 'mcp_config.json', 'mcp.yaml', 'mcp.yml', 'mcp.toml']) {
+        const mcpPath = join(mcpsDir, entry.name, fileName);
+        if (existsSync(mcpPath) && lstatSync(mcpPath).isFile()) {
+          add('mcp', entry.name, `MCP capability ${entry.name}.`, join(mcpsDir, entry.name));
+          break;
+        }
+      }
     }
   }
 
