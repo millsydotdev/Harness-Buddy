@@ -31,6 +31,7 @@
     "dist/cli.js",
     "dist/cli_companion.js",
     "dist/cli_governance.js",
+    "dist/cli_main.js",
     "dist/codex.js",
     "dist/collections_lint.js",
     "dist/companion.js",

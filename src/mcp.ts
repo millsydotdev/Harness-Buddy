@@ -570,7 +570,15 @@ async function callTool(params: Record<string, unknown>, home: string, runId: st
     }
     if (params.name === 'workspace_handoff') {
       const target = typeof args.workspace === 'string' && args.workspace.trim() ? args.workspace.trim() : process.cwd();
-      return bounded(JSON.stringify(buildWorkspaceHandoff(target, home)));
+      try {
+        return bounded(JSON.stringify(buildWorkspaceHandoff(target, home)));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'No workspace group configured.';
+        if (/No workspace group found/i.test(msg)) {
+          return bounded(JSON.stringify({ schemaVersion: 1, workspace: null, repos: [], note: msg }));
+        }
+        throw err;
+      }
     }
     if (params.name === 'hybrid_skill_search' && typeof args.query === 'string') {
       const limit = typeof args.limit === 'number' ? args.limit : 10;

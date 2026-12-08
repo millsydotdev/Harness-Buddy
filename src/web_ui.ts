@@ -594,7 +594,15 @@ export async function startControlCenterServer(options: {
 
   const server = createServer((req, res) => {
     void (async () => {
-      const parsedUrl = new URL(req.url ?? '/', `http://${host}`);
+      let parsedUrl: URL;
+      try {
+        const rawUrl = (req.url ?? '/').replace(/^\/+/, '/');
+        parsedUrl = new URL(rawUrl, `http://${host}`);
+      } catch {
+        res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('Bad Request\n');
+        return;
+      }
       const pathname = parsedUrl.pathname;
       const providedToken = (req.headers['x-companion-token'] as string | undefined) ?? parsedUrl.searchParams.get('token') ?? undefined;
 
