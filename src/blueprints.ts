@@ -10,6 +10,16 @@ import { getProjectSecurityPolicy, setProjectSecurityPolicy, type SecurityPolicy
 import { dataHome, readRegistry } from './store.js';
 import type { CapabilityKind } from './types.js';
 
+export type BlueprintPolicyRule = {
+  id: string;
+  action: 'deny' | 'ask';
+  toolMatch?: string;
+  pathPattern?: string;
+  commandPattern?: string;
+  contentPattern?: string;
+  message: string;
+};
+
 export type ProjectBlueprint = {
   schemaVersion: 1;
   name: string;
@@ -20,6 +30,8 @@ export type ProjectBlueprint = {
   skills: string[];
   capabilities: { kind: CapabilityKind; name: string }[];
   collections?: string[];
+  policyRules?: BlueprintPolicyRule[];
+  loopBreakerThreshold?: number;
 };
 
 export type ProjectLockfile = {
@@ -41,6 +53,26 @@ export function readProjectBlueprint(projectPath = process.cwd()): ProjectBluepr
   const parsed = JSON.parse(readFileSync(path, 'utf8')) as ProjectBlueprint;
   if (!parsed || parsed.schemaVersion !== 1 || typeof parsed.name !== 'string') {
     throw new Error('Invalid companion.json blueprint.');
+  }
+  if (parsed.policyRules !== undefined) {
+    if (!Array.isArray(parsed.policyRules) || parsed.policyRules.length > 50) {
+      throw new Error('Invalid companion.json policyRules (must be an array of at most 50 rules).');
+    }
+    for (const rule of parsed.policyRules) {
+      if (!rule || typeof rule !== 'object' || typeof rule.id !== 'string' || !rule.id.trim() || !['deny', 'ask'].includes(rule.action) || typeof rule.message !== 'string' || !rule.message.trim()) {
+        throw new Error('Invalid companion.json policy rule entry.');
+      }
+      for (const field of ['toolMatch', 'pathPattern', 'commandPattern', 'contentPattern'] as const) {
+        const pattern = rule[field];
+        if (pattern !== undefined) {
+          if (typeof pattern !== 'string' || pattern.length > 200) throw new Error(`Invalid policy rule ${field} in ${rule.id}.`);
+          try { new RegExp(pattern, 'i'); } catch { throw new Error(`Invalid regex in policy rule ${rule.id}.${field}.`); }
+        }
+      }
+    }
+  }
+  if (parsed.loopBreakerThreshold !== undefined && (!Number.isSafeInteger(parsed.loopBreakerThreshold) || parsed.loopBreakerThreshold < 2 || parsed.loopBreakerThreshold > 20)) {
+    throw new Error('Invalid companion.json loopBreakerThreshold (must be an integer between 2 and 20).');
   }
   assertNoRawSecrets(parsed, 'companion.json');
   return parsed;

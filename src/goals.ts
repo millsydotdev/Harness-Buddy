@@ -400,6 +400,84 @@ export function recordVerificationResult(options: {
   }
 }
 
+const verificationCommandMatchers: { checkName: string; pattern: RegExp }[] = [
+  { checkName: 'typecheck', pattern: /\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?typecheck\b|\btsc\b[^\n]*--noEmit\b|\b(?:mypy|pyright)\b/i },
+  { checkName: 'lint', pattern: /\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?lint\b|\b(?:eslint|biome\s+check|ruff\s+check|flake8|cargo\s+clippy|golangci-lint)\b/i },
+  { checkName: 'tests', pattern: /\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b|\b(?:vitest|jest|pytest|cargo\s+test|go\s+test|dotnet\s+test|rspec|phpunit|ctest|mvn\s+test|gradle\s+test)\b|\bnode\b[^\n]*--test\b/i },
+  { checkName: 'build', pattern: /\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build\b|\b(?:tsc|cargo\s+build|go\s+build|vite\s+build|next\s+build|esbuild|webpack)\b/i }
+];
+
+const shellPostTools = new Set(['run_command', 'bash', 'shell', 'exec_command', 'terminal', 'execute_command', 'run_shell_command']);
+
+/**
+ * Automatically detects test/build/lint/typecheck shell invocations from PostToolUse payloads
+ * and records SHA-bound verification results into goals.sqlite with zero manual bookkeeping.
+ */
+export function autoRecordVerificationFromPostTool(
+  payload: Record<string, unknown>,
+  harness: string,
+  home = dataHome()
+): { recorded: boolean; record?: VerificationRecord } {
+  const toolCall = payload.toolCall && typeof payload.toolCall === 'object' ? payload.toolCall as Record<string, unknown> : undefined;
+  const rawName = typeof toolCall?.name === 'string'
+    ? toolCall.name
+    : typeof payload.tool_name === 'string'
+      ? payload.tool_name
+      : typeof payload.toolName === 'string'
+        ? payload.toolName
+        : '';
+  const normalizedName = rawName.toLowerCase().replace(/[^a-z_]/g, '');
+  if (!shellPostTools.has(normalizedName)) return { recorded: false };
+
+  const args = (toolCall?.args && typeof toolCall.args === 'object'
+    ? toolCall.args
+    : payload.tool_input && typeof payload.tool_input === 'object'
+      ? payload.tool_input
+      : payload.args && typeof payload.args === 'object'
+        ? payload.args
+        : {}) as Record<string, unknown>;
+  let command = '';
+  for (const key of ['CommandLine', 'command', 'cmd', 'script']) {
+    if (typeof args[key] === 'string' && (args[key] as string).trim()) { command = (args[key] as string).trim(); break; }
+  }
+  if (!command) return { recorded: false };
+
+  const matched = verificationCommandMatchers.find(m => m.pattern.test(command));
+  if (!matched) return { recorded: false };
+
+  const resp = (payload.tool_response && typeof payload.tool_response === 'object' ? payload.tool_response
+    : payload.toolResponse && typeof payload.toolResponse === 'object' ? payload.toolResponse
+      : payload.result && typeof payload.result === 'object' ? payload.result
+        : undefined) as Record<string, unknown> | undefined;
+
+  let passed: boolean | undefined;
+  for (const candidate of [payload.exitCode, payload.exit_code, resp?.exitCode, resp?.exit_code, resp?.code]) {
+    if (typeof candidate === 'number' && Number.isFinite(candidate)) {
+      passed = candidate === 0;
+      break;
+    }
+  }
+  if (passed === undefined) {
+    if (payload.isError === true || payload.is_error === true || resp?.isError === true || resp?.is_error === true) passed = false;
+    else if (payload.isError === false || resp?.isError === false || payload.status === 'success' || resp?.status === 'success') passed = true;
+    else return { recorded: false };
+  }
+
+  const cwd = typeof payload.cwd === 'string' && payload.cwd.trim() ? payload.cwd : process.cwd();
+  const rawOutput = typeof resp?.stdout === 'string' ? resp.stdout : typeof resp?.output === 'string' ? resp.output : typeof payload.output === 'string' ? payload.output : '';
+  const summary = `auto-post-tool (${passed ? 'pass' : 'fail'})${rawOutput ? `: ${rawOutput.trim().slice(-200)}` : ''}`;
+  const record = recordVerificationResult({
+    projectPath: cwd,
+    checkName: matched.checkName,
+    command,
+    passed,
+    harness,
+    summary,
+    home
+  });
+  return { recorded: true, record };
+}
+
 /**
  * Runs one explicit, user-supplied verification command (no shell, bounded time and output) in the project
  * and records the real exit status against the current git HEAD. CLI-only; never exposed through runtime MCP.

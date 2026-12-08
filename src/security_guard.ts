@@ -95,6 +95,17 @@ function dbFor(home: string): DatabaseSync {
       enforce_task_gate INTEGER NOT NULL,
       updated_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS tool_attempts (
+      id TEXT PRIMARY KEY,
+      timestamp TEXT NOT NULL,
+      project_key TEXT NOT NULL,
+      harness TEXT NOT NULL,
+      fingerprint TEXT NOT NULL,
+      tool_name TEXT NOT NULL,
+      failed INTEGER NOT NULL,
+      summary TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_attempts_proj_fp ON tool_attempts(project_key, fingerprint, timestamp DESC);
   `);
   return db;
 }
@@ -327,6 +338,153 @@ function extractWrittenContent(args: Record<string, unknown>): string {
   return chunks.join('\n');
 }
 
+type LocalBlueprintPolicyRule = {
+  id: string;
+  action: 'deny' | 'ask';
+  toolMatch?: string;
+  pathPattern?: string;
+  commandPattern?: string;
+  contentPattern?: string;
+  message: string;
+};
+
+function loadProjectBlueprintPolicy(cwd: string): { rules: LocalBlueprintPolicyRule[]; loopBreakerThreshold: number } {
+  const path = join(resolve(cwd), 'companion.json');
+  if (!existsSync(path)) return { rules: [], loopBreakerThreshold: 3 };
+  try {
+    if (lstatSync(path).isSymbolicLink()) return { rules: [], loopBreakerThreshold: 3 };
+    const parsed = JSON.parse(readFileSync(path, 'utf8')) as {
+      policyRules?: unknown;
+      loopBreakerThreshold?: unknown;
+    };
+    const rules: LocalBlueprintPolicyRule[] = [];
+    if (Array.isArray(parsed?.policyRules)) {
+      for (const item of parsed.policyRules.slice(0, 50)) {
+        if (item && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string' && ['deny', 'ask'].includes((item as { action?: string }).action ?? '') && typeof (item as { message?: unknown }).message === 'string') {
+          rules.push(item as LocalBlueprintPolicyRule);
+        }
+      }
+    }
+    const threshold = typeof parsed?.loopBreakerThreshold === 'number' && Number.isSafeInteger(parsed.loopBreakerThreshold) && parsed.loopBreakerThreshold >= 2 && parsed.loopBreakerThreshold <= 20
+      ? parsed.loopBreakerThreshold
+      : 3;
+    return { rules, loopBreakerThreshold: threshold };
+  } catch {
+    return { rules: [], loopBreakerThreshold: 3 };
+  }
+}
+
+function safeRegexMatch(pattern: string | undefined, value: string): boolean {
+  if (!pattern || pattern.length > 200) return false;
+  try {
+    return new RegExp(pattern, 'i').test(value);
+  } catch {
+    return false;
+  }
+}
+
+function computeToolFingerprint(normalizedName: string, args: Record<string, unknown>): string {
+  const cmd = extractCommandString(args).trim().replace(/\s+/g, ' ').slice(0, 240);
+  const path = extractTargetPath(args).replaceAll('\\', '/').trim().slice(0, 240);
+  const key = cmd ? `${normalizedName}:cmd:${cmd}` : path ? `${normalizedName}:path:${path}` : `${normalizedName}:args:${JSON.stringify(args).slice(0, 200)}`;
+  return createHash('sha256').update(key).digest('hex').slice(0, 24);
+}
+
+function detectFailureFromPostTool(payload: Record<string, unknown>): { failed: boolean; summary: string } {
+  const resp = (payload.tool_response && typeof payload.tool_response === 'object' ? payload.tool_response
+    : payload.toolResponse && typeof payload.toolResponse === 'object' ? payload.toolResponse
+      : payload.result && typeof payload.result === 'object' ? payload.result
+        : undefined) as Record<string, unknown> | undefined;
+  const exitCandidates = [payload.exitCode, payload.exit_code, resp?.exitCode, resp?.exit_code, resp?.code];
+  for (const code of exitCandidates) {
+    if (typeof code === 'number' && Number.isFinite(code)) {
+      return { failed: code !== 0, summary: `exit=${code}` };
+    }
+  }
+  if (payload.isError === true || payload.is_error === true || resp?.isError === true || resp?.is_error === true || payload.status === 'failed' || resp?.status === 'failed') {
+    const errText = typeof payload.error === 'string' ? payload.error : typeof resp?.error === 'string' ? resp.error : 'tool-error';
+    return { failed: true, summary: errText.slice(0, 120) };
+  }
+  return { failed: false, summary: 'ok' };
+}
+
+function countConsecutiveFailures(projectKey: string, fingerprint: string, home: string, windowMinutes = 15): number {
+  const db = readDbFor(home);
+  if (!db) return 0;
+  try {
+    const since = new Date(Date.now() - windowMinutes * 60_000).toISOString();
+    const rows = db.prepare(
+      'SELECT failed FROM tool_attempts WHERE project_key = ? AND fingerprint = ? AND timestamp >= ? ORDER BY timestamp DESC LIMIT 20'
+    ).all(projectKey, fingerprint, since) as { failed: number }[];
+    let streak = 0;
+    for (const row of rows) {
+      if (row.failed !== 0) streak++;
+      else break;
+    }
+    return streak;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Records a PostToolUse tool execution outcome for the Loop-Breaker circuit breaker.
+ */
+export function recordToolAttemptOutcome(
+  harness: string,
+  payload: Record<string, unknown>,
+  home = dataHome()
+): { recorded: boolean; fingerprint: string; failed: boolean; consecutiveFailures: number } {
+  const toolCall = payload.toolCall && typeof payload.toolCall === 'object' ? payload.toolCall as Record<string, unknown> : undefined;
+  const rawName = typeof toolCall?.name === 'string'
+    ? toolCall.name
+    : typeof payload.tool_name === 'string'
+      ? payload.tool_name
+      : typeof payload.toolName === 'string'
+        ? payload.toolName
+        : '';
+  const normalizedName = rawName.toLowerCase().replace(/[^a-z_]/g, '');
+  if (!normalizedName) return { recorded: false, fingerprint: '', failed: false, consecutiveFailures: 0 };
+  const args = (toolCall?.args && typeof toolCall.args === 'object'
+    ? toolCall.args
+    : payload.tool_input && typeof payload.tool_input === 'object'
+      ? payload.tool_input
+      : payload.args && typeof payload.args === 'object'
+        ? payload.args
+        : {}) as Record<string, unknown>;
+  const cwd = typeof payload.cwd === 'string' && payload.cwd.trim() ? payload.cwd : process.cwd();
+  const projectKey = securityProjectKey(cwd);
+  const fingerprint = computeToolFingerprint(normalizedName, args);
+  const { failed, summary } = detectFailureFromPostTool(payload);
+
+  const db = dbFor(home);
+  try {
+    const now = new Date().toISOString();
+    const cutoff = new Date(Date.now() - 30 * 60_000).toISOString();
+    db.prepare('DELETE FROM tool_attempts WHERE timestamp < ?').run(cutoff);
+    db.prepare(`
+      INSERT INTO tool_attempts (id, timestamp, project_key, harness, fingerprint, tool_name, failed, summary)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(`att--${randomUUID().slice(0, 12)}`, now, projectKey, harness.slice(0, 32), fingerprint, rawName.slice(0, 80), failed ? 1 : 0, redactSecretsInText(summary).slice(0, 200));
+  } finally {
+    db.close();
+  }
+  const consecutiveFailures = countConsecutiveFailures(projectKey, fingerprint, home);
+  return { recorded: true, fingerprint, failed, consecutiveFailures };
+}
+
+export function clearLoopBreaker(projectPath = process.cwd(), home = dataHome()): { cleared: number } {
+  const db = readDbFor(home);
+  if (!db) return { cleared: 0 };
+  try {
+    const projectKey = securityProjectKey(projectPath);
+    const info = db.prepare('DELETE FROM tool_attempts WHERE project_key = ?').run(projectKey);
+    return { cleared: Number(info.changes ?? 0) };
+  } finally {
+    db.close();
+  }
+}
+
 /**
  * Deterministic PreToolUse guardrail evaluator supporting Antigravity, Claude Code, and Gemini CLI.
  * Evaluates shell commands and file writes against the project's policy profile and logs blocks/prompts.
@@ -355,6 +513,7 @@ export function evaluatePreToolUse(
       : {}) as Record<string, unknown>;
   const cwd = typeof payload.cwd === 'string' && payload.cwd.trim() ? payload.cwd : process.cwd();
   const policy = getProjectSecurityPolicy(cwd, home);
+  const projectBlueprint = loadProjectBlueprintPolicy(cwd);
 
   const finalize = (decision: GuardDecision, ruleId?: string, reason?: string, detail?: string): PreToolEvaluation => {
     if (decision !== 'allow') {
@@ -377,6 +536,36 @@ export function evaluatePreToolUse(
       ...(reason ? { reason } : {})
     };
   };
+
+  // 1. Evaluate custom project-scoped rules from companion.json first.
+  const cmdStr = extractCommandString(args);
+  const targetPathStr = extractTargetPath(args).replaceAll('\\', '/');
+  const writtenStr = extractWrittenContent(args);
+  for (const rule of projectBlueprint.rules) {
+    if (rule.toolMatch && !safeRegexMatch(rule.toolMatch, rawName) && !safeRegexMatch(rule.toolMatch, normalizedName)) continue;
+    let matched = Boolean(rule.toolMatch && !rule.pathPattern && !rule.commandPattern && !rule.contentPattern);
+    if (rule.pathPattern && targetPathStr && safeRegexMatch(rule.pathPattern, targetPathStr)) matched = true;
+    if (rule.commandPattern && cmdStr && safeRegexMatch(rule.commandPattern, cmdStr)) matched = true;
+    if (rule.contentPattern && writtenStr && safeRegexMatch(rule.contentPattern, writtenStr)) matched = true;
+    if (matched) {
+      return finalize(rule.action, `project:${rule.id}`, rule.message, (cmdStr || targetPathStr || rawName).slice(0, 200));
+    }
+  }
+
+  // 2. Loop-breaker circuit breaker: detect repeated identical failing tool calls.
+  if (normalizedName && (cmdStr || targetPathStr)) {
+    const fp = computeToolFingerprint(normalizedName, args);
+    const streak = countConsecutiveFailures(policy.projectKey, fp, home);
+    if (streak >= projectBlueprint.loopBreakerThreshold) {
+      const decision: GuardDecision = policy.profile === 'strict' ? 'deny' : 'ask';
+      return finalize(
+        decision,
+        'loop-breaker',
+        `Same tool call failed ${streak}x in a row; pause and re-diagnose instead of retrying blindly.`,
+        (cmdStr || targetPathStr).slice(0, 200)
+      );
+    }
+  }
 
   if (shellToolNames.has(normalizedName)) {
     const cmd = extractCommandString(args);
@@ -434,7 +623,7 @@ export function evaluatePreToolUse(
 }
 
 export function formatPreToolHookOutput(
-  harness: 'antigravity' | 'claude' | 'gemini',
+  harness: 'antigravity' | 'claude' | 'gemini' | 'codex' | 'opencode' | 'cursor' | 'pi' | 'goose' | 'melvu',
   payload: {
     toolCall?: { name?: unknown; args?: unknown };
     tool_name?: unknown;

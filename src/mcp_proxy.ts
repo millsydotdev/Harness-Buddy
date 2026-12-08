@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -182,6 +182,9 @@ export function registerProxyServer(options: {
     registeredAt: new Date().toISOString()
   };
 
+  if (existing && existing.sha256 !== sha256) {
+    void evictPooledProxyServer(home, name);
+  }
   const next = registry.servers.filter(s => s.name !== name);
   next.push(record);
   next.sort((a, b) => a.name.localeCompare(b.name));
@@ -217,6 +220,7 @@ export function removeProxyServer(name: string, home = dataHome()): boolean {
   const next = registry.servers.filter(s => s.name !== key);
   if (next.length === registry.servers.length) return false;
   writeProxyRegistry({ version: 1, servers: next }, home);
+  void evictPooledProxyServer(home, key);
   const cache = readProxyCache(home);
   if (cache.servers[key]) {
     delete cache.servers[key];
@@ -229,12 +233,209 @@ export function listProxyServers(home = dataHome()): ProxyMcpServerRecord[] {
   return readProxyRegistry(home).servers;
 }
 
-async function rpcOverStdio(
-  server: ProxyMcpServerRecord,
+type PooledProxyEntry = {
+  key: string;
+  serverName: string;
+  sha256: string;
+  child: ChildProcessWithoutNullStreams;
+  rl: ReturnType<typeof createInterface>;
+  pending: Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>;
+  nextId: number;
+  initialized: Promise<void>;
+  lastUsedMs: number;
+  calls: number;
+  idleTimer?: ReturnType<typeof setTimeout>;
+  closed: boolean;
+};
+
+const MAX_POOLED_PROXY_SERVERS = 6;
+const DEFAULT_PROXY_IDLE_MS = 120_000;
+const proxyPool = new Map<string, PooledProxyEntry>();
+
+function shutdownPooledEntry(entry: PooledProxyEntry): void {
+  if (entry.closed) return;
+  entry.closed = true;
+  if (entry.idleTimer) clearTimeout(entry.idleTimer);
+  proxyPool.delete(entry.key);
+  for (const waiter of entry.pending.values()) {
+    waiter.reject(new Error(`Pooled downstream MCP server "${entry.serverName}" was closed.`));
+  }
+  entry.pending.clear();
+  try { entry.rl.close(); } catch { /* ignore */ }
+  try { entry.child.stdin.end(); } catch { /* ignore */ }
+  if (!entry.child.killed) {
+    try { entry.child.kill('SIGTERM'); } catch { /* ignore */ }
+    setTimeout(() => { if (!entry.child.killed) { try { entry.child.kill('SIGKILL'); } catch { /* ignore */ } } }, 250).unref();
+  }
+}
+
+async function evictPooledProxyServer(home: string, serverName: string): Promise<void> {
+  const prefix = `${home}::${serverName}::`;
+  for (const [k, entry] of proxyPool.entries()) {
+    if (k.startsWith(prefix)) shutdownPooledEntry(entry);
+  }
+}
+
+export function mcpProxyPoolStats(): {
+  activeSessions: number;
+  sessions: { serverName: string; sha256: string; calls: number; idleMs: number }[];
+} {
+  const now = Date.now();
+  return {
+    activeSessions: proxyPool.size,
+    sessions: [...proxyPool.values()].map(e => ({
+      serverName: e.serverName,
+      sha256: e.sha256.slice(0, 12),
+      calls: e.calls,
+      idleMs: Math.max(0, now - e.lastUsedMs)
+    }))
+  };
+}
+
+export async function closeMcpProxyPool(): Promise<void> {
+  for (const entry of [...proxyPool.values()]) {
+    shutdownPooledEntry(entry);
+  }
+}
+
+function sendPooledRequest(
+  entry: PooledProxyEntry,
   method: string,
   params: Record<string, unknown>,
   timeoutMs: number
 ): Promise<unknown> {
+  if (entry.closed) return Promise.reject(new Error(`Downstream MCP "${entry.serverName}" session is closed.`));
+  const id = entry.nextId++;
+  return new Promise((res, rej) => {
+    const timer = setTimeout(() => {
+      if (entry.pending.delete(id)) rej(new Error(`Downstream MCP "${entry.serverName}" timed out on ${method}.`));
+    }, timeoutMs);
+    entry.pending.set(id, {
+      resolve: v => { clearTimeout(timer); res(v); },
+      reject: e => { clearTimeout(timer); rej(e); }
+    });
+    try {
+      entry.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    } catch (err) {
+      clearTimeout(timer);
+      entry.pending.delete(id);
+      rej(err instanceof Error ? err : new Error('Failed writing to downstream MCP stdin.'));
+    }
+  });
+}
+
+function touchPoolIdleTimer(entry: PooledProxyEntry, idleTimeoutMs: number): void {
+  entry.lastUsedMs = Date.now();
+  if (entry.idleTimer) clearTimeout(entry.idleTimer);
+  entry.idleTimer = setTimeout(() => shutdownPooledEntry(entry), idleTimeoutMs);
+  entry.idleTimer.unref();
+}
+
+async function getOrSpawnPooledEntry(
+  home: string,
+  server: ProxyMcpServerRecord,
+  timeoutMs: number,
+  idleTimeoutMs = DEFAULT_PROXY_IDLE_MS
+): Promise<PooledProxyEntry> {
+  const key = `${home}::${server.name}::${server.sha256}`;
+  const existing = proxyPool.get(key);
+  if (existing && !existing.closed && !existing.child.killed && existing.child.exitCode === null) {
+    touchPoolIdleTimer(existing, idleTimeoutMs);
+    await existing.initialized;
+    return existing;
+  }
+  if (!server.command) throw new Error(`Stdio proxy server "${server.name}" has no command.`);
+
+  // Evict least-recently-used entry if pool is full.
+  if (proxyPool.size >= MAX_POOLED_PROXY_SERVERS) {
+    const oldest = [...proxyPool.values()].sort((a, b) => a.lastUsedMs - b.lastUsedMs)[0];
+    if (oldest) shutdownPooledEntry(oldest);
+  }
+
+  const child = spawn(server.command, server.args ?? [], {
+    env: safeChildEnv(server.env),
+    stdio: ['pipe', 'pipe', 'pipe'],
+    shell: false
+  });
+  const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+
+  const entry: PooledProxyEntry = {
+    key,
+    serverName: server.name,
+    sha256: server.sha256,
+    child,
+    rl,
+    pending,
+    nextId: 1,
+    initialized: Promise.resolve(),
+    lastUsedMs: Date.now(),
+    calls: 0,
+    closed: false
+  };
+
+  child.on('error', err => {
+    for (const w of entry.pending.values()) w.reject(err);
+    entry.pending.clear();
+    shutdownPooledEntry(entry);
+  });
+  child.on('exit', code => {
+    if (entry.pending.size > 0) {
+      const err = new Error(`Downstream MCP server "${server.name}" exited early (code ${code ?? 'null'}).`);
+      for (const w of entry.pending.values()) w.reject(err);
+      entry.pending.clear();
+    }
+    entry.closed = true;
+    if (entry.idleTimer) clearTimeout(entry.idleTimer);
+    proxyPool.delete(key);
+  });
+  rl.on('line', line => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let msg: Record<string, unknown>;
+    try { msg = JSON.parse(trimmed) as Record<string, unknown>; } catch { return; }
+    if (typeof msg.id === 'number' && entry.pending.has(msg.id)) {
+      const waiter = entry.pending.get(msg.id)!;
+      entry.pending.delete(msg.id);
+      if (msg.error) {
+        const err = msg.error as { message?: string; code?: number };
+        waiter.reject(new Error(`Downstream MCP error (${err.code ?? 'unknown'}): ${err.message ?? 'failed'}`));
+      } else {
+        waiter.resolve(msg.result);
+      }
+    }
+  });
+
+  proxyPool.set(key, entry);
+  touchPoolIdleTimer(entry, idleTimeoutMs);
+
+  entry.initialized = (async () => {
+    try {
+      await sendPooledRequest(entry, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'skill-manager-proxy', version: '0.1.0' } }, timeoutMs);
+      entry.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })}\n`);
+    } catch (err) {
+      shutdownPooledEntry(entry);
+      throw err;
+    }
+  })();
+
+  await entry.initialized;
+  return entry;
+}
+
+async function rpcOverStdio(
+  server: ProxyMcpServerRecord,
+  method: string,
+  params: Record<string, unknown>,
+  timeoutMs: number,
+  options?: { persistent?: boolean; home?: string; idleTimeoutMs?: number }
+): Promise<unknown> {
+  if (options?.persistent && options.home) {
+    const entry = await getOrSpawnPooledEntry(options.home, server, timeoutMs, options.idleTimeoutMs ?? DEFAULT_PROXY_IDLE_MS);
+    entry.calls++;
+    touchPoolIdleTimer(entry, options.idleTimeoutMs ?? DEFAULT_PROXY_IDLE_MS);
+    return await sendPooledRequest(entry, method, params, timeoutMs);
+  }
   if (!server.command) throw new Error(`Stdio proxy server "${server.name}" has no command.`);
   const child = spawn(server.command, server.args ?? [], {
     env: safeChildEnv(server.env),
@@ -346,6 +547,8 @@ export async function discoverProxyTools(options: {
   query?: string;
   refresh?: boolean;
   timeoutMs?: number;
+  persistent?: boolean;
+  idleTimeoutMs?: number;
   home?: string;
 } = {}): Promise<{
   schemaVersion: 1;
@@ -377,7 +580,7 @@ export async function discoverProxyTools(options: {
     } else {
       try {
         const res = server.transport === 'stdio'
-          ? await rpcOverStdio(server, 'tools/list', {}, timeoutMs)
+          ? await rpcOverStdio(server, 'tools/list', {}, timeoutMs, { persistent: options.persistent === true, home, ...(options.idleTimeoutMs !== undefined ? { idleTimeoutMs: options.idleTimeoutMs } : {}) })
           : await rpcOverHttp(server, 'tools/list', {}, timeoutMs);
         const list = (res && typeof res === 'object' && Array.isArray((res as { tools?: unknown }).tools))
           ? (res as { tools: Record<string, unknown>[] }).tools
@@ -449,6 +652,8 @@ export async function callProxyTool(options: {
   toolName: string;
   arguments?: Record<string, unknown>;
   timeoutMs?: number;
+  persistent?: boolean;
+  idleTimeoutMs?: number;
   harness?: string;
   home?: string;
 }): Promise<{
@@ -474,7 +679,7 @@ export async function callProxyTool(options: {
   }
   const timeoutMs = Math.max(1000, Math.min(30_000, options.timeoutMs ?? 15_000));
   const raw = server.transport === 'stdio'
-    ? await rpcOverStdio(server, 'tools/call', { name: toolName, arguments: options.arguments ?? {} }, timeoutMs)
+    ? await rpcOverStdio(server, 'tools/call', { name: toolName, arguments: options.arguments ?? {} }, timeoutMs, { persistent: options.persistent === true, home, ...(options.idleTimeoutMs !== undefined ? { idleTimeoutMs: options.idleTimeoutMs } : {}) })
     : await rpcOverHttp(server, 'tools/call', { name: toolName, arguments: options.arguments ?? {} }, timeoutMs);
   const scrubbedText = redactSecretsInText(JSON.stringify(raw ?? null)).slice(0, 16_000);
   recordAuditEvent({

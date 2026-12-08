@@ -20,7 +20,7 @@ import { listInstalledPacks } from './packs.js';
 import { buildCrossHarnessHandoff, listContext, searchContext, type ContextKind, type ContextScope } from './context.js';
 import { checkTaskCompletionGate, listTasks, type TaskStatus } from './tasks.js';
 import { closeLspPool, detectProjectLsp, lspPoolStats, queryLspServer, type LspOperation } from './lsp.js';
-import { callProxyTool, discoverProxyTools } from './mcp_proxy.js';
+import { callProxyTool, closeMcpProxyPool, discoverProxyTools, mcpProxyPoolStats } from './mcp_proxy.js';
 import { listTools, runApprovedTool } from './tool_runner.js';
 import { previewProjectBlueprint } from './blueprints.js';
 import { listCollections, searchSkillsWithCollections } from './collections_lint.js';
@@ -200,6 +200,7 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
   });
   await Promise.allSettled(tasks);
   await closeLspPool();
+  await closeMcpProxyPool();
 
   function enqueue(line: string): void {
     if (!line.trim()) return;
@@ -474,9 +475,10 @@ async function callTool(params: Record<string, unknown>, home: string, runId: st
         ...(typeof args.query === 'string' && args.query ? { query: args.query } : {}),
         ...(typeof args.serverName === 'string' && args.serverName ? { serverName: args.serverName } : {}),
         ...(args.refresh === true ? { refresh: true } : {}),
+        persistent: true,
         home
       });
-      return bounded(JSON.stringify(res));
+      return bounded(JSON.stringify({ ...res, warmPool: mcpProxyPoolStats() }));
     }
     if (params.name === 'mcp_proxy_call' && typeof args.serverName === 'string' && typeof args.toolName === 'string') {
       const toolArgs = args.arguments && typeof args.arguments === 'object' && !Array.isArray(args.arguments)
@@ -486,6 +488,7 @@ async function callTool(params: Record<string, unknown>, home: string, runId: st
         serverName: args.serverName,
         toolName: args.toolName,
         arguments: toolArgs,
+        persistent: true,
         harness,
         home
       });

@@ -30,8 +30,8 @@ import { startMcpHttpServer } from './mcp_http.js';
 import { buildTelemetrySummary } from './telemetry.js';
 import { exportEncryptedStateBundle, importEncryptedStateBundle, inspectEncryptedStateBundle } from './state_sync.js';
 import { startControlCenterServer } from './web_ui.js';
-import { checkNativeDrift, formatPreToolHookOutput, getProjectSecurityPolicy, listAuditEvents, setProjectSecurityPolicy, type AuditCategory, type SecurityPolicyProfile } from './security_guard.js';
-import { addMilestone, checkGoalAndVerificationGate, createGoal, formatUnifiedStopGateHookOutput, getLatestCheckpoint, listCheckpoints, listGoals, listVerifications, recordVerificationResult, runVerificationCheck, saveCheckpoint, updateGoal, updateMilestone, type GoalStatus, type MilestoneStatus } from './goals.js';
+import { checkNativeDrift, clearLoopBreaker, formatPreToolHookOutput, getProjectSecurityPolicy, listAuditEvents, recordToolAttemptOutcome, setProjectSecurityPolicy, type AuditCategory, type SecurityPolicyProfile } from './security_guard.js';
+import { addMilestone, autoRecordVerificationFromPostTool, checkGoalAndVerificationGate, createGoal, formatUnifiedStopGateHookOutput, getLatestCheckpoint, listCheckpoints, listGoals, listVerifications, recordVerificationResult, runVerificationCheck, saveCheckpoint, updateGoal, updateMilestone, type GoalStatus, type MilestoneStatus } from './goals.js';
 import { approveMemory, deleteMemory, listMemories, listMemoryConsent, proposeMemory, pruneExpiredMemories, rejectMemory, searchMemories, setMemoryConsent, setMemoryEnabled, type MemoryScope } from './memory.js';
 import { evaluateResolverFile, evaluateSkillUseFiles } from './evaluation.js';
 import { applyApprovedUpdate, applySourceRelocation, approveSource, approvedSourceVersions, approvedSources, diffApprovedUpdateCandidate, discoverRequiredSkill, inspectApprovedUpdatePlan, installApprovedSkill, outdatedApprovedSource, outdatedApprovedSources, planApprovedUpdate, planSourceRelocation, refreshApprovedSource, revokeSource, searchApprovedSources } from './approved_sources.js';
@@ -990,6 +990,10 @@ async function main(): Promise<void> {
         }
         throw new Error('Usage: skill-manager guard policy get|set [--profile strict|balanced|fast] [--project <dir>]');
       }
+      if (action === 'reset-loop') {
+        output(clearLoopBreaker(projectPath, home));
+        return;
+      }
       if (action === 'install') {
         output(connectGuardHooksAll(undefined, rest.includes('--dry-run')));
         return;
@@ -1680,22 +1684,20 @@ async function main(): Promise<void> {
         const raw = await readStdin();
         const payload = (raw.trim() ? JSON.parse(raw) : {}) as Record<string, unknown>;
         const harness = flagValue('--harness', 'codex');
-        if (!['codex', 'claude', 'gemini', 'antigravity'].includes(harness)) throw new Error('Unsupported prompt hook harness.');
+        if (!['codex', 'claude', 'gemini', 'antigravity', 'opencode', 'cursor', 'pi', 'goose', 'melvu'].includes(harness)) throw new Error('Unsupported prompt hook harness.');
         if (rest[0] === 'session-start') {
           if (harness === 'antigravity') console.log(JSON.stringify(formatAntigravitySessionStart(payload, home)));
           return;
         }
         if (rest[0] === 'pre-tool') {
-          if (harness === 'antigravity' || harness === 'claude' || harness === 'gemini') {
-            const out = formatPreToolHookOutput(harness, payload, home);
-            console.log(JSON.stringify(out));
-          } else {
-            console.log('{}');
-          }
+          const out = formatPreToolHookOutput(harness as 'antigravity' | 'claude' | 'gemini' | 'codex' | 'opencode' | 'cursor' | 'pi' | 'goose' | 'melvu', payload, home);
+          console.log(JSON.stringify(out));
           return;
         }
         if (rest[0] === 'post-tool') {
           syncNativeTodoToolEvent(payload, harness, home);
+          recordToolAttemptOutcome(harness, payload, home);
+          autoRecordVerificationFromPostTool(payload, harness, home);
           console.log('{}');
           return;
         }
