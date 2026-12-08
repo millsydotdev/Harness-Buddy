@@ -166,6 +166,72 @@ export function restoreLocalBackup(id: string, home = dataHome()): never {
   throw new Error('In-place backup restore is disabled because registry, package, memory, and sidecar recovery is not crash-atomic. The backup was verified and left unchanged.');
 }
 
+/**
+ * Safely restores a verified backup snapshot into a brand-new or empty isolated directory without
+ * mutating the live data home. Rebuilds the SQLite FTS index inside the restored isolated home.
+ */
+export function restoreLocalBackupToDirectory(
+  id: string,
+  targetDir: string,
+  home = dataHome()
+): { id: string; target: string; filesRestored: number; skills: number; capabilities: number; indexRebuilt: boolean } {
+  const verified = readManifest(home, id);
+  const destination = resolve(targetDir);
+  if (destination === resolve(home) || destination.startsWith(`${resolve(home)}${sep}`)) {
+    throw new Error('Isolated backup restore target cannot be inside the live data home.');
+  }
+  if (existsSync(destination)) {
+    const stat = lstatSync(destination);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error('Restore target must be a real directory.');
+    if (readdirSync(destination).length > 0) throw new Error('Restore target directory must be empty.');
+  } else {
+    mkdirSync(destination, { recursive: true, mode: 0o700 });
+  }
+  for (const entry of readdirSync(verified.payload)) {
+    copyTree(join(verified.payload, entry), join(destination, entry));
+  }
+  rebuildIndex(destination);
+  return {
+    id: verified.manifest.id,
+    target: destination,
+    filesRestored: verified.manifest.files.length,
+    skills: verified.manifest.skills,
+    capabilities: verified.manifest.capabilities,
+    indexRebuilt: true
+  };
+}
+
+/**
+ * Safe orphan-stage garbage collection for leftover pre-journal directories under `<home>/transactions/`.
+ * Refuses cleanup if an active registry transaction journal exists.
+ */
+export function pruneOrphanStages(options: { apply?: boolean; home?: string } = {}): {
+  applied: boolean;
+  journalActive: boolean;
+  orphanDirectories: string[];
+  removedCount: number;
+} {
+  const home = resolve(options.home ?? dataHome());
+  const journalActive = existsSync(join(home, 'registry-transaction.json'));
+  const txDir = join(home, 'transactions');
+  if (!existsSync(txDir)) return { applied: Boolean(options.apply), journalActive, orphanDirectories: [], removedCount: 0 };
+  if (journalActive) {
+    return { applied: false, journalActive: true, orphanDirectories: [], removedCount: 0 };
+  }
+  const orphans = readdirSync(txDir, { withFileTypes: true })
+    .filter(e => !e.isSymbolicLink() && e.isDirectory())
+    .map(e => e.name)
+    .sort();
+  let removedCount = 0;
+  if (options.apply) {
+    for (const name of orphans) {
+      rmSync(join(txDir, name), { recursive: true, force: true });
+      removedCount++;
+    }
+  }
+  return { applied: Boolean(options.apply), journalActive: false, orphanDirectories: orphans, removedCount };
+}
+
 export function runMaintenance(home = dataHome()): { backup: ReturnType<typeof createLocalBackup> | null; validation: { valid: number; invalid: { id: string; reason: string }[] }; index: { rebuilt: boolean; skills: number } } {
   const registry = readRegistry(home);
   const invalid: { id: string; reason: string }[] = [];

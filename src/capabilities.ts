@@ -7,6 +7,7 @@ import { classifySkillFile, getSkill } from './skills.js';
 import { runtimeEligibility } from './lifecycle-state.js';
 import { assertNoRawSecrets, impliedPermissionsForKind, mergeAntigravityHooks, mergeCodexTomlMcp, mergeGooseYamlMcp, parseJsoncObject, parseMcpConfigText, redactSecretsInText, renderMarkdownAgentToCodexToml, toggleCodexTomlPlugin, verifyNativeConfigHealth, type NativeConfigHealthReport } from './native_config.js';
 import { mergeNativeLspConfig } from './lsp.js';
+import { recordAuditEvent } from './security_guard.js';
 import type { CapabilityKind, CapabilityRecord, Registry, SkillFile } from './types.js';
 
 const kinds: CapabilityKind[] = ['skill', 'rule', 'workflow', 'tool', 'mcp', 'lsp', 'prompt-command', 'shell-command', 'agent', 'subagent', 'plugin', 'hook'];
@@ -101,6 +102,7 @@ export function trustCapability(id: string, home = dataHome()): CapabilityRecord
   record.reviewRequired = false;
   record.reviewReasons = [];
   writeRegistry(registry, home);
+  try { recordAuditEvent({ harness: 'admin', category: 'policy', action: 'capability-trust', decision: 'allow', reason: `Trusted capability ${record.id} (${record.sha256.slice(0, 12)}).`, home }); } catch { /* non-blocking audit */ }
   return record;
 }
 
@@ -111,6 +113,7 @@ export function approveCapabilityActivation(id: string, home = dataHome()): Capa
   const record = registry.capabilities.find(item => item.id === id)!;
   record.activationHash = record.sha256;
   writeRegistry(registry, home);
+  try { recordAuditEvent({ harness: 'admin', category: 'policy', action: 'capability-activate-approve', decision: 'allow', reason: `Approved capability activation ${record.id} (${record.sha256.slice(0, 12)}).`, home }); } catch { /* non-blocking audit */ }
   return record;
 }
 
@@ -122,6 +125,7 @@ export function approveCapabilitySync(id: string, home = dataHome()): Capability
   record.reviewRequired = false;
   record.reviewReasons = [];
   writeRegistry(registry, home);
+  try { recordAuditEvent({ harness: 'admin', category: 'policy', action: 'capability-sync-approve', decision: 'allow', reason: `Approved capability sync ${record.id} (${record.sha256.slice(0, 12)}).`, home }); } catch { /* non-blocking audit */ }
   return record;
 }
 

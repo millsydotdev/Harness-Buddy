@@ -1,4 +1,64 @@
 import { createHash, randomUUID, type Hash } from 'node:crypto';
+import { existsSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { dataHome } from './store.js';
+
+export type PersistedReceiptRecord = {
+  sessionId: string;
+  projectId: string | null;
+  skillId: string;
+  skillName: string;
+  kind: string;
+  sha256: string;
+  completedAt: string;
+};
+
+const receiptsDbPath = (home: string): string => join(home, 'receipts.sqlite');
+
+function openReceiptsDb(home: string): DatabaseSync {
+  mkdirSync(home, { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(receiptsDbPath(home));
+  db.exec(`
+    PRAGMA busy_timeout = 5000;
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE IF NOT EXISTS completed_receipts (
+      id TEXT PRIMARY KEY,
+      session_id TEXT NOT NULL,
+      project_id TEXT,
+      skill_id TEXT NOT NULL,
+      skill_name TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      sha256 TEXT NOT NULL,
+      completed_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_receipts_completed ON completed_receipts(completed_at DESC);
+  `);
+  return db;
+}
+
+export function listCompletedSkillReceipts(options: { home?: string; sinceIso?: string; limit?: number } = {}): PersistedReceiptRecord[] {
+  const home = options.home ?? dataHome();
+  if (!existsSync(receiptsDbPath(home))) return [];
+  const db = openReceiptsDb(home);
+  try {
+    const limit = Math.max(1, Math.min(200, options.limit ?? 100));
+    const rows = options.sinceIso
+      ? db.prepare('SELECT session_id, project_id, skill_id, skill_name, kind, sha256, completed_at FROM completed_receipts WHERE completed_at >= ? ORDER BY completed_at DESC LIMIT ?').all(options.sinceIso, limit)
+      : db.prepare('SELECT session_id, project_id, skill_id, skill_name, kind, sha256, completed_at FROM completed_receipts ORDER BY completed_at DESC LIMIT ?').all(limit);
+    return (rows as { session_id: string; project_id: string | null; skill_id: string; skill_name: string; kind: string; sha256: string; completed_at: string }[]).map(r => ({
+      sessionId: r.session_id,
+      projectId: r.project_id,
+      skillId: r.skill_id,
+      skillName: r.skill_name,
+      kind: r.kind,
+      sha256: r.sha256,
+      completedAt: r.completed_at
+    }));
+  } finally {
+    db.close();
+  }
+}
 
 type Read = { kind: 'instructions' | 'package' | 'resource'; skillId: string; logicalId?: string; path?: string; sha256: string; totalCharacters: number; ranges: [number, number][]; calls: number; receivedCharacters: number; verified: boolean; hasher?: Hash };
 type Session = { projectId?: string; startedAt: string; startedMs: number; reads: Map<string, Read>; calls: number; closed?: boolean };
@@ -11,7 +71,7 @@ export class SkillSessions {
   private readonly expired = new Set<string>();
   private readonly closed = new Set<string>();
 
-  constructor(private readonly now: () => number = Date.now) {}
+  constructor(private readonly now: () => number = Date.now, private readonly persistHome?: string) {}
 
   start(projectId?: string, requestedId?: string): { sessionId: string; projectId?: string } {
     const sessionId = requestedId ?? randomUUID();
@@ -85,6 +145,16 @@ export class SkillSessions {
     if (read.receivedCharacters === totalCharacters) {
       if (read.hasher.copy().digest('hex') !== sha256) throw new Error('Skill page checksum does not match the complete package or resource.');
       read.verified = true;
+      if (this.persistHome && (kind === 'package' || kind === 'instructions')) {
+        try {
+          const skillName = args.id.includes('--') ? args.id.slice(0, args.id.lastIndexOf('--')) : args.id;
+          const db = openReceiptsDb(this.persistHome);
+          try {
+            db.prepare('INSERT OR REPLACE INTO completed_receipts (id, session_id, project_id, skill_id, skill_name, kind, sha256, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+              .run(`${sessionId}:${args.id}:${kind}`, sessionId, session.projectId ?? null, args.id, skillName, kind, sha256, new Date(this.now()).toISOString());
+          } finally { db.close(); }
+        } catch { /* Never fail an active receipt read if optional persistence fails. */ }
+      }
     }
     let from = offset, to = offset + length;
     const merged: [number, number][] = [];

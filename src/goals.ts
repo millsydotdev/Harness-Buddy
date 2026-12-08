@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { listContext } from './context.js';
 import { redactSecretsInText } from './native_config.js';
 import { getProjectSecurityPolicy, recordAuditEvent } from './security_guard.js';
+import { listCompletedSkillReceipts } from './skill_sessions.js';
 import { dataHome } from './store.js';
 import { checkTaskCompletionGate, listTasks } from './tasks.js';
 
@@ -59,6 +60,7 @@ export type GoalVerificationGateResult = {
   activeGoalCount: number;
   openRequiredMilestones: { id: string; goalId: string; title: string; status: MilestoneStatus }[];
   missingOrStaleChecks: string[];
+  missingRequiredSkills: string[];
   reasons: string[];
 };
 
@@ -476,6 +478,7 @@ export function checkGoalAndVerificationGate(projectPath = process.cwd(), home =
 
   const openRequiredMilestones: { id: string; goalId: string; title: string; status: MilestoneStatus }[] = [];
   const requiredChecks = new Set<string>();
+  const requiredSkills = new Set<string>();
 
   for (const goal of enforcedGoals) {
     for (const ms of goal.milestones) {
@@ -484,6 +487,7 @@ export function checkGoalAndVerificationGate(projectPath = process.cwd(), home =
       }
     }
     for (const chk of goal.requiredChecks) requiredChecks.add(chk);
+    for (const sk of goal.requiredSkills) requiredSkills.add(sk);
   }
 
   const missingOrStaleChecks: string[] = [];
@@ -504,6 +508,16 @@ export function checkGoalAndVerificationGate(projectPath = process.cwd(), home =
     if (!anyFreshPass) missingOrStaleChecks.push('any-verification-at-head');
   }
 
+  const missingRequiredSkills: string[] = [];
+  if (requiredSkills.size > 0) {
+    const receipts = listCompletedSkillReceipts({ home, limit: 200 });
+    for (const reqSkill of requiredSkills) {
+      const target = reqSkill.toLowerCase();
+      const satisfied = receipts.some(r => r.skillId.toLowerCase() === target || r.skillName.toLowerCase() === target);
+      if (!satisfied) missingRequiredSkills.push(reqSkill);
+    }
+  }
+
   const enforceGate = enforcedGoals.length > 0 || policy.requireVerification;
   const reasons: string[] = [];
   if (openRequiredMilestones.length) {
@@ -511,6 +525,9 @@ export function checkGoalAndVerificationGate(projectPath = process.cwd(), home =
   }
   if (missingOrStaleChecks.length) {
     reasons.push(`Required verification check(s) missing or stale for current HEAD${headSha ? ` (${headSha})` : ''}: ${missingOrStaleChecks.join(', ')}`);
+  }
+  if (missingRequiredSkills.length) {
+    reasons.push(`Required skill receipt(s) not completed: ${missingRequiredSkills.join(', ')}`);
   }
 
   return {
@@ -521,6 +538,7 @@ export function checkGoalAndVerificationGate(projectPath = process.cwd(), home =
     activeGoalCount: activeGoals.length,
     openRequiredMilestones: openRequiredMilestones.slice(0, 10),
     missingOrStaleChecks,
+    missingRequiredSkills,
     reasons
   };
 }

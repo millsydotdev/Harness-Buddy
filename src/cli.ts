@@ -21,12 +21,14 @@ import { addTask, checkTaskCompletionGate, deleteTask, listTasks, setTaskGatePol
 import { addContext, buildCrossHarnessHandoff, deleteContext, listContext, searchContext, setContextEnabled, type ContextKind, type ContextScope } from './context.js';
 import { approveLspServer, detectProjectLsp, listLspServers, queryLspServer, registerLspPreset, registerLspServer, removeLspServer, type LspOperation } from './lsp.js';
 import { approveProxyServer, callProxyTool, discoverProxyTools, listProxyServers, registerProxyServer, removeProxyServer } from './mcp_proxy.js';
+import { approveTool, listTools, registerTool, removeTool, runApprovedTool } from './tool_runner.js';
+import { runUiQaCheck } from './ui_qa.js';
 import { checkNativeDrift, formatPreToolHookOutput, getProjectSecurityPolicy, listAuditEvents, setProjectSecurityPolicy, type AuditCategory, type SecurityPolicyProfile } from './security_guard.js';
 import { addMilestone, checkGoalAndVerificationGate, createGoal, formatUnifiedStopGateHookOutput, getLatestCheckpoint, listCheckpoints, listGoals, listVerifications, recordVerificationResult, runVerificationCheck, saveCheckpoint, updateGoal, updateMilestone, type GoalStatus, type MilestoneStatus } from './goals.js';
 import { approveMemory, deleteMemory, listMemories, listMemoryConsent, proposeMemory, pruneExpiredMemories, rejectMemory, searchMemories, setMemoryConsent, setMemoryEnabled, type MemoryScope } from './memory.js';
 import { evaluateResolverFile, evaluateSkillUseFiles } from './evaluation.js';
 import { applyApprovedUpdate, applySourceRelocation, approveSource, approvedSourceVersions, approvedSources, diffApprovedUpdateCandidate, discoverRequiredSkill, inspectApprovedUpdatePlan, installApprovedSkill, outdatedApprovedSource, outdatedApprovedSources, planApprovedUpdate, planSourceRelocation, refreshApprovedSource, revokeSource, searchApprovedSources } from './approved_sources.js';
-import { createLocalBackup, listLocalBackups, restoreLocalBackup, runMaintenance, verifyLocalBackup } from './maintenance.js';
+import { createLocalBackup, listLocalBackups, pruneOrphanStages, restoreLocalBackup, restoreLocalBackupToDirectory, runMaintenance, verifyLocalBackup } from './maintenance.js';
 import { deleteSkillFeedback, recentSkillFeedback } from './feedback.js';
 import { normalizeRegistry } from './packages.js';
 import { applyPackageLifecycle, applyUntrustedRemoval, diffPackageVersions, packageLifecycleHistory, packageLifecycleStatus, planPackageLifecycle, planUntrustedRemoval, type LifecycleIntent } from './lifecycle.js';
@@ -617,6 +619,48 @@ async function main(): Promise<void> {
       }
       throw new Error('Usage: skill-manager proxy list | register <name> (--command <bin> [--args a,b] | --url <http>) [--allow-tools t1,t2] | approve <name> [--digest <sha>] | remove <name> | discover [query] [--server <name>] | call <server> <tool> [--args-json <json>]');
     }
+    case 'tool': {
+      const [action, first] = rest;
+      if (action === 'list') { output(listTools(home)); return; }
+      if (action === 'register' && first) {
+        const cmd = flagValue('--command', '');
+        if (!cmd) throw new Error('Usage: skill-manager tool register <name> --command <bin> [--base-args a,b] [--allow-arg <regex>] [--allow-files] [--max-args N] [--description <text>]');
+        const baseRaw = flagValue('--base-args', '');
+        const baseArgs = baseRaw ? baseRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
+        const allowedArgPatterns = flagValues('--allow-arg');
+        const maxRaw = flagValue('--max-args', '');
+        const description = flagValue('--description', '');
+        output(registerTool({
+          name: first,
+          command: cmd,
+          baseArgs,
+          allowedArgPatterns,
+          ...(maxRaw !== '' ? { maxExtraArgs: Number(maxRaw) } : {}),
+          allowFileArgs: rest.includes('--allow-files'),
+          ...(description ? { description } : {}),
+          home
+        }));
+        return;
+      }
+      if (action === 'approve' && first) {
+        output(approveTool(first, flagValue('--digest', '') || undefined, home));
+        return;
+      }
+      if (action === 'remove' && first) {
+        output({ removed: removeTool(first, home) });
+        return;
+      }
+      if (action === 'run' && first) {
+        const sepIdx = rest.indexOf('--');
+        const extraArgs = sepIdx >= 0 ? rest.slice(sepIdx + 1) : [];
+        const projectPath = flagValue('--project', '') || process.cwd();
+        const res = runApprovedTool({ name: first, args: extraArgs, projectPath, harness: 'cli', home });
+        output(res);
+        if (!res.ok) process.exitCode = 1;
+        return;
+      }
+      throw new Error('Usage: skill-manager tool list | register <name> --command <bin> [--base-args a,b] [--allow-arg <regex>] [--allow-files] | approve <name> [--digest <sha>] | remove <name> | run <name> [--project <dir>] [-- extra args...]');
+    }
     case 'guard': {
       const [action, sub] = rest;
       const projectPath = flagValue('--project', '') || process.cwd();
@@ -730,6 +774,13 @@ async function main(): Promise<void> {
         const result = runVerificationCheck({ projectPath, checkName: first, argv, ...(timeoutRaw ? { timeoutMs: Number(timeoutRaw) * 1000 } : {}), home });
         output(result);
         if (!result.passed) process.exitCode = 1;
+        return;
+      }
+      if (action === 'ui-check' && first) {
+        const checkName = flagValue('--check', 'ui-qa');
+        const report = await runUiQaCheck({ url: first, projectPath, checkName, home });
+        output(report);
+        if (!report.passed) process.exitCode = 1;
         return;
       }
       if (action === 'verifications') {
@@ -1231,8 +1282,14 @@ async function main(): Promise<void> {
       if (action === 'backups') { output(listLocalBackups(home)); return; }
       if (action === 'verify' && id) { output(verifyLocalBackup(id, home)); return; }
       if (action === 'stages') { output(transactionDiagnostics(home)); return; }
-      if (action === 'restore' && id) { output(restoreLocalBackup(id, home)); return; }
-      throw new Error('Usage: skill-manager maintenance run|backup|backups|verify <backup-id>|stages|restore <backup-id> (disabled for in-place restore)');
+      if (action === 'prune-stages') { output(pruneOrphanStages({ apply: rest.includes('--apply'), home })); return; }
+      if (action === 'restore' && id) {
+        const toDir = flagValue('--to', '');
+        if (toDir) { output(restoreLocalBackupToDirectory(id, toDir, home)); return; }
+        output(restoreLocalBackup(id, home));
+        return;
+      }
+      throw new Error('Usage: skill-manager maintenance run|backup|backups|verify <backup-id>|stages|prune-stages [--apply]|restore <backup-id> [--to <empty-dir>]');
     }
     case 'restore': {
       output(syncPull());

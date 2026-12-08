@@ -9,6 +9,7 @@ import { extname } from 'node:path';
 import { unpackSkillArchive } from './archive.js';
 import { fetchNpmArchiveWithIntegrity, fetchPublicHttps, type HttpsTransport } from './sources.js';
 import { dataHome, readRegistry, indexedTrustedSkill, writeRegistry, rebuildIndex, readTrustPolicy, skillPermissions, isExecutableResource } from './store.js';
+import { recordAuditEvent } from './security_guard.js';
 import { runtimeEligibility } from './lifecycle-state.js';
 import type { DiscoveredSkill, PackageProvenance, Registry, ScanResult, SkillFile, SkillRecord } from './types.js';
 import { mergePackageVersion, packageVersionFor } from './packages.js';
@@ -479,6 +480,7 @@ export function trustSkill(id: string, home = dataHome()): SkillRecord {
   registry.trustPolicy ??= { version: 1, skills: {} };
   registry.trustPolicy.skills[id] = { sha256: skill.sha256, permissions: { instructionLoading: true, supportingResources: false, executableResources: false, privateGithubBackup: false } };
   writeRegistry(registry, home);
+  try { recordAuditEvent({ harness: 'admin', category: 'policy', action: 'skill-trust', decision: 'allow', reason: `Trusted skill ${record.id} (${record.sha256.slice(0, 12)}).`, home }); } catch { /* non-blocking */ }
   return record;
 }
 
@@ -493,6 +495,7 @@ export function quarantineSkill(id: string, home = dataHome()): SkillRecord {
   registry.trustPolicy ??= { version: 1, skills: {} };
   registry.trustPolicy.skills[id] = { sha256: skill.sha256, permissions: { instructionLoading: false, supportingResources: false, executableResources: false, privateGithubBackup: false } };
   writeRegistry(registry, home);
+  try { recordAuditEvent({ harness: 'admin', category: 'policy', action: 'skill-quarantine', decision: 'deny', reason: `Quarantined skill ${skill.id} (${skill.sha256.slice(0, 12)}).`, home }); } catch { /* non-blocking */ }
   return skill;
 }
 
@@ -555,6 +558,7 @@ export function approveSkill(id: string, home = dataHome()): SkillRecord {
   registry.trustPolicy ??= { version: 1, skills: {} };
   registry.trustPolicy.skills[id] = { sha256: skill.sha256, permissions: { ...skillPermissions(skill, home, readTrustPolicy(home)), privateGithubBackup: true } };
   writeRegistry(registry, home);
+  try { recordAuditEvent({ harness: 'admin', category: 'policy', action: 'skill-sync-approve', decision: 'allow', reason: `Approved skill ${skill.id} for private sync (${skill.sha256.slice(0, 12)}).`, home }); } catch { /* non-blocking */ }
   return skill;
 }
 
