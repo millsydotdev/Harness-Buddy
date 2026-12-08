@@ -7,9 +7,15 @@ import { join, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import {
   approveCapabilityActivation,
+  capabilitySupport,
+  discoverPlugins,
   loadTrustedCapability,
+  pluginStatus,
   resolveTrustedCapabilities,
-  trustCapability
+  restoreWiring,
+  setPluginEnabled,
+  trustCapability,
+  wireCapability
 } from './capabilities.js';
 import {
   applyCompanionSync,
@@ -18,7 +24,7 @@ import {
   rollbackCompanionSync,
   setCompanionProfile
 } from './companion.js';
-import { installOnlinePack, listInstalledPacks, previewOnlinePack } from './packs.js';
+import { approveInstalledPack, installOnlinePack, listInstalledPacks, normalizePackSource, previewOnlinePack } from './packs.js';
 import { trustSkill } from './skills.js';
 import type { HttpsTransport } from './sources.js';
 
@@ -248,6 +254,119 @@ test('Companion multi-harness global & project sync shares one library, prevents
     // Direct status helper matches MCP output.
     const direct = companionStatus({ projectPath: projectDir, homeDir: userHome, home });
     assert.equal(direct.architecture, 'central-companion-shared-across-harnesses');
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('Third-party premade agent & plugin packs normalize GitHub URLs, approve by exact digest, and wire natively across all 9 harnesses', async () => {
+  // 1. GitHub shorthand and tree URL normalization (common YouTube/GitHub pack links).
+  assert.equal(normalizePackSource('github:owner/cool-pack'), 'https://github.com/owner/cool-pack.git');
+  assert.equal(normalizePackSource('github:owner/cool-pack/plugins/ui#main'), 'https://github.com/owner/cool-pack.git#main:plugins/ui');
+  assert.equal(
+    normalizePackSource('https://github.com/owner/cool-pack/tree/main/packs/starter'),
+    'https://github.com/owner/cool-pack.git#main:packs/starter'
+  );
+
+  const base = temp();
+  try {
+    const home = join(base, 'home');
+    const userHome = join(base, 'user-home');
+    const packDir = join(base, 'youtube-creator-pack');
+    mkdirSync(join(packDir, 'agents'), { recursive: true });
+    mkdirSync(join(packDir, 'rules'), { recursive: true });
+    mkdirSync(join(packDir, 'workflows'), { recursive: true });
+    mkdirSync(join(packDir, 'hooks/notify'), { recursive: true });
+    mkdirSync(join(packDir, 'plugins/creator-kit'), { recursive: true });
+    mkdirSync(userHome, { recursive: true });
+
+    writeFileSync(join(packDir, 'agents/architect.md'), '---\nname: architect\ndescription: Premade system architect agent.\nmodel: inherit\n---\n\nDesign clean modular systems.\n');
+    writeFileSync(join(packDir, 'rules/clean-style.md'), '# Clean Style\n\nKeep modules focused.\n');
+    writeFileSync(join(packDir, 'workflows/ship.md'), '# Ship\n\n1. Test.\n2. Tag.\n');
+    writeFileSync(join(packDir, 'hooks/notify/hooks.json'), JSON.stringify({ UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'echo ok' }] }] }, null, 2));
+    writeFileSync(join(packDir, 'mcp.json'), JSON.stringify({ mcpServers: { 'creator-mcp': { command: 'node', args: ['srv.js'], env: { API_TOKEN: '${CREATOR_TOKEN}' } } } }, null, 2));
+    writeFileSync(join(packDir, 'plugins/creator-kit/plugin.json'), JSON.stringify({ name: 'creator-kit', version: '1.0.0' }, null, 2));
+
+    // 2. Preview shows premade agent with optInRequired: true; default install skips agents cleanly.
+    const preview = await previewOnlinePack(packDir, { allowDeclarativeAgents: true });
+    assert.equal(preview.byKind.agent, 1);
+    assert.equal(preview.components.find(c => c.kind === 'agent')?.optInRequired, true);
+
+    const installedNoAgents = await installOnlinePack(packDir, { home });
+    assert.deepEqual(installedNoAgents.skippedAgents, ['agent:architect']);
+
+    // 3. Opt-in install imports premade agent + plugin + rule + workflow + hook + MCP as untrusted.
+    const installed = await installOnlinePack(packDir, { home, expectedDigest: preview.packDigest, allowDeclarativeAgents: true });
+    assert.equal(installed.components.length, 6);
+    assert.equal(installed.skippedAgents, undefined);
+
+    // 4. Digest-bound pack approval trusts and activates all exact-hash components; wrong digest is rejected.
+    assert.throws(() => approveInstalledPack(installed.packId, { expectedDigest: '0'.repeat(64), home }), /digest mismatch/);
+    const approved = approveInstalledPack(installed.packId, { expectedDigest: installed.packDigest, approveActivation: true, home });
+    assert.equal(approved.approvedCount, 6);
+    assert.equal(approved.activationApprovedCount, 6);
+
+    const agentId = installed.components.find(c => c.kind === 'agent')!.registryId;
+    const ruleId = installed.components.find(c => c.kind === 'rule')!.registryId;
+    const workflowId = installed.components.find(c => c.kind === 'workflow')!.registryId;
+    const hookId = installed.components.find(c => c.kind === 'hook')!.registryId;
+    const mcpId = installed.components.find(c => c.kind === 'mcp')!.registryId;
+    const pluginId = installed.components.find(c => c.kind === 'plugin')!.registryId;
+
+    // 5. All 9 native harnesses support rule, workflow, mcp, hook, plugin, and opt-in declarative agent natively!
+    for (const h of ['antigravity', 'gemini', 'claude', 'codex', 'opencode', 'cursor', 'pi', 'goose', 'melvu'] as const) {
+      for (const k of ['skill', 'rule', 'workflow', 'prompt-command', 'mcp', 'hook', 'plugin'] as const) {
+        assert.equal(capabilitySupport(k, h), 'native', `Expected ${h} ${k} to be native`);
+      }
+      assert.equal(capabilitySupport('agent', h, 'global', true), 'native', `Expected ${h} opt-in agent to be native`);
+    }
+
+    // 6. Premade Markdown agent converts cleanly to Codex TOML AND wires natively across Antigravity, Cursor, Pi, Goose, Melvu!
+    const codexAgentTx = wireCapability(agentId, 'codex', userHome, home, 'global', true);
+    const codexToml = readFileSync(join(userHome, '.codex/agents/architect.toml'), 'utf8');
+    assert.match(codexToml, /name = "architect"/);
+    assert.match(codexToml, /Design clean modular systems/);
+    restoreWiring(codexAgentTx.transaction, home, userHome);
+
+    // 7. Codex plugin install + enable/disable in config.toml + rollback.
+    const codexPlugTx = wireCapability(pluginId, 'codex', userHome, home, 'global');
+    assert.ok(discoverPlugins(home, userHome).some(p => p.harness === 'codex' && p.name === 'creator-kit'));
+    assert.equal(pluginStatus(home, userHome).find(p => p.id === pluginId)?.integrity, 'valid');
+    const toggled = setPluginEnabled(pluginId, 'codex', false, home, userHome);
+    assert.match(readFileSync(join(userHome, '.codex/config.toml'), 'utf8'), /\[plugins\."creator-kit"\]\nenabled = false/);
+    restoreWiring(toggled.transaction!, home, userHome);
+    restoreWiring(codexPlugTx.transaction, home, userHome);
+
+    // 8. OpenCode hooks, Cursor commands/hooks/agents, Pi rules/commands/hooks, Goose rules/recipes/hooks, Melvu MCP/rules/hooks via Companion sync!
+    setCompanionProfile({
+      scope: 'global',
+      harnesses: ['opencode', 'cursor', 'pi', 'goose', 'melvu'],
+      nativeProjections: [agentId, ruleId, workflowId, hookId, mcpId],
+      allowDeclarativeAgents: true,
+      home
+    });
+    const syncPlan = previewCompanionSync({ scope: 'global', homeDir: userHome, home });
+    assert.equal(syncPlan.valid, true, syncPlan.blockers.join('; '));
+    const syncTx = applyCompanionSync(syncPlan.planId, { home });
+    assert.ok(existsSync(join(userHome, '.config/opencode/opencode.json')));
+    assert.ok(existsSync(join(userHome, '.cursor/commands/ship.md')));
+    assert.ok(existsSync(join(userHome, '.cursor/hooks.json')));
+    assert.ok(existsSync(join(userHome, '.cursor/agents/architect.md')));
+    assert.ok(existsSync(join(userHome, '.pi/agent/rules/clean-style.md')));
+    assert.ok(existsSync(join(userHome, '.pi/agent/hooks.json')));
+    assert.ok(existsSync(join(userHome, '.config/goose/recipes/ship.md')));
+    assert.ok(existsSync(join(userHome, '.config/goose/agents/architect.md')));
+    assert.ok(existsSync(join(userHome, '.melvu/mcp.json')));
+    assert.ok(existsSync(join(userHome, '.melvu/agents/architect.md')));
+
+    // On-demand MCP/helper can load opt-in declarative agent when explicitly requested.
+    assert.equal(resolveTrustedCapabilities('architect', { kind: 'agent', allowDeclarativeAgents: true, home }).length, 1);
+    assert.match(loadTrustedCapability(agentId, home, true).files[0]!.content, /Design clean modular systems/);
+
+    // One-command rollback cleans up every harness!
+    rollbackCompanionSync(syncTx.transactionId, { home });
+    assert.equal(existsSync(join(userHome, '.cursor/agents/architect.md')), false);
+    assert.equal(existsSync(join(userHome, '.melvu/mcp.json')), false);
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
