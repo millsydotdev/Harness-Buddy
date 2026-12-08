@@ -28,6 +28,11 @@ import { getProjectPreferences, lintSkillDirectory, listCollections, removeFromC
 import { generateShellCompletion, type ShellKind } from './completions.js';
 import { startMcpHttpServer } from './mcp_http.js';
 import { buildTelemetrySummary } from './telemetry.js';
+import { onboardProject } from './onboard.js';
+import { buildSessionReplay } from './flight_recorder.js';
+import { hybridSearchSkills, indexSkillVectors, vectorIndexStatus, type VectorProvider } from './vector_search.js';
+import { addRepoToWorkspace, buildWorkspaceHandoff, createWorkspaceGroup, deleteWorkspaceGroup, listWorkspaceGroups, removeRepoFromWorkspace } from './workspaces.js';
+import { generateAbBenchmarkReport, initAbBenchmarkSuite, listAbBenchmarkSuites, recordAbTrialResult, type BenchmarkArmLabel } from './benchmark_ab.js';
 import { exportEncryptedStateBundle, importEncryptedStateBundle, inspectEncryptedStateBundle } from './state_sync.js';
 import { startControlCenterServer } from './web_ui.js';
 import { checkNativeDrift, clearLoopBreaker, formatPreToolHookOutput, getProjectSecurityPolicy, listAuditEvents, recordToolAttemptOutcome, setProjectSecurityPolicy, type AuditCategory, type SecurityPolicyProfile } from './security_guard.js';
@@ -804,6 +809,83 @@ async function main(): Promise<void> {
       if (action === 'telemetry') {
         output(buildTelemetrySummary({ projectPath: flagValue('--project', '') || process.cwd(), home }));
         return;
+      }
+      if (action === 'onboard') {
+        const projectPath = flagValue('--project', '') || process.cwd();
+        const profile = flagValue('--profile', '') as SecurityPolicyProfile | '';
+        output(onboardProject({ projectPath, apply: rest.includes('--apply'), ...(profile ? { securityProfile: profile } : {}), home }));
+        return;
+      }
+      if (action === 'replay') {
+        const projectPath = flagValue('--project', '') || process.cwd();
+        const sessionId = flagValue('--session', '') || undefined;
+        const limitRaw = flagValue('--limit', '');
+        output(buildSessionReplay({ projectPath, ...(sessionId ? { sessionId } : {}), ...(limitRaw ? { limit: Number(limitRaw) } : {}), home }));
+        return;
+      }
+      if (action === 'vectors') {
+        const provider = (flagValue('--provider', 'local-ngrams') as VectorProvider);
+        const endpoint = flagValue('--endpoint', '') || undefined;
+        const model = flagValue('--model', '') || undefined;
+        if (sub === 'status' || !sub) { output(vectorIndexStatus(home)); return; }
+        if (sub === 'index') { output(await indexSkillVectors({ provider, ...(endpoint ? { endpoint } : {}), ...(model ? { model } : {}), home })); return; }
+        if (sub === 'search') {
+          const query = rest.slice(2).filter(a => !a.startsWith('--')).join(' ');
+          if (!query) throw new Error('Usage: skill-manager companion vectors search <query> [--provider local-ngrams|ollama]');
+          output(await hybridSearchSkills(query, { provider, ...(endpoint ? { endpoint } : {}), ...(model ? { model } : {}), home }));
+          return;
+        }
+        throw new Error('Usage: skill-manager companion vectors status|index|search <query> [--provider local-ngrams|ollama]');
+      }
+      if (action === 'workspace') {
+        const wsName = rest[2] ?? '';
+        const wsArg = rest[3] ?? '';
+        if (sub === 'list' || !sub) { output({ workspaces: listWorkspaceGroups(home) }); return; }
+        if (sub === 'create' && wsName) {
+          const desc = flagValue('--description', '');
+          const repos = flagValues('--repo').map(p => ({ path: p }));
+          output(createWorkspaceGroup({ name: wsName, ...(desc ? { description: desc } : {}), repos, home }));
+          return;
+        }
+        if (sub === 'add' && wsName && wsArg) { output(addRepoToWorkspace(wsName, wsArg, flagValue('--label', '') || undefined, home)); return; }
+        if (sub === 'remove' && wsName && wsArg) { output(removeRepoFromWorkspace(wsName, wsArg, home)); return; }
+        if (sub === 'delete' && wsName) { output({ name: wsName, deleted: deleteWorkspaceGroup(wsName, home) }); return; }
+        if (sub === 'handoff') { output(buildWorkspaceHandoff(wsName || process.cwd(), home)); return; }
+        throw new Error('Usage: skill-manager companion workspace list|create <name> [--repo <dir>]|add <name> <dir>|remove <name> <dir|label>|delete <name>|handoff [name|dir]');
+      }
+      if (action === 'benchmark') {
+        if (sub === 'list' || !sub) { output({ suites: listAbBenchmarkSuites(home) }); return; }
+        if (sub === 'init') {
+          const name = flagValue('--name', '');
+          const model = flagValue('--model', '');
+          const tasks = flagValues('--task');
+          if (!name || !model || !tasks.length) throw new Error('Usage: skill-manager companion benchmark init --name <name> --model <model> --task "<title>" [--task ...]');
+          output(initAbBenchmarkSuite({ name, model, tasks, home }));
+          return;
+        }
+        if (sub === 'record') {
+          const suiteId = flagValue('--suite', '');
+          const trialId = flagValue('--trial', '');
+          const arm = flagValue('--arm', '') as BenchmarkArmLabel;
+          if (!suiteId || !trialId || !arm) throw new Error('Usage: skill-manager companion benchmark record --suite <id> --trial <id> --arm A|B --duration-ms <n> --input-tokens <n> --output-tokens <n> --passed|--failed [--score <n>]');
+          const scoreRaw = flagValue('--score', '');
+          output(recordAbTrialResult({
+            suiteId, trialId, arm,
+            durationMs: Number(flagValue('--duration-ms', '0')),
+            inputTokens: Number(flagValue('--input-tokens', '0')),
+            outputTokens: Number(flagValue('--output-tokens', '0')),
+            testsPassed: !rest.includes('--failed'),
+            guardrailBlocks: Number(flagValue('--guardrail-blocks', '0')),
+            ...(scoreRaw ? { reviewerScore: Number(scoreRaw) } : {}),
+            home
+          }));
+          return;
+        }
+        if (sub === 'report' && rest[2]) {
+          output(generateAbBenchmarkReport(rest[2], { unblind: rest.includes('--unblind'), home }));
+          return;
+        }
+        throw new Error('Usage: skill-manager companion benchmark list|init|record|report <suite-id> [--unblind]');
       }
       if (action === 'profile') {
         const scope = flagValue('--scope', 'global') as WiringScope;

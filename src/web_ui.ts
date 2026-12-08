@@ -12,6 +12,7 @@ import { quarantineSkill, trustSkill } from './skills.js';
 import { dataHome, readRegistry } from './store.js';
 import { addTask, listTasks, updateTask, type TaskStatus } from './tasks.js';
 import { buildTelemetrySummary } from './telemetry.js';
+import { buildSessionReplay } from './flight_recorder.js';
 import { approveTool, listTools } from './tool_runner.js';
 
 const allowedLoopbackHosts = new Set(['127.0.0.1', 'localhost', '::1']);
@@ -550,6 +551,12 @@ export async function startControlCenterServer(options: {
             proxyServers: listProxyServers(home),
             tools: listTools(home)
           });
+          return;
+        }
+        if (req.method === 'GET' && pathname === '/api/replay') {
+          const sessionId = parsedUrl.searchParams.get('sessionId') ?? undefined;
+          const limit = Number(parsedUrl.searchParams.get('limit') ?? '50');
+          sendJson(res, 200, buildSessionReplay({ projectPath, ...(sessionId ? { sessionId } : {}), limit: Number.isFinite(limit) ? limit : 50, home }));
           return;
         }
         if (req.method === 'GET' && pathname === '/api/diff') {

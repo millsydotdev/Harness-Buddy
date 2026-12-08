@@ -25,6 +25,9 @@ import { listTools, runApprovedTool } from './tool_runner.js';
 import { previewProjectBlueprint } from './blueprints.js';
 import { listCollections, searchSkillsWithCollections } from './collections_lint.js';
 import { buildTelemetrySummary } from './telemetry.js';
+import { buildSessionReplay } from './flight_recorder.js';
+import { hybridSearchSkills } from './vector_search.js';
+import { buildWorkspaceHandoff } from './workspaces.js';
 import { checkNativeDrift, getProjectSecurityPolicy, listAuditEvents, type AuditCategory } from './security_guard.js';
 import { checkGoalAndVerificationGate, getLatestCheckpoint, listGoals, listVerifications, type GoalStatus } from './goals.js';
 import type { CapabilityKind } from './types.js';
@@ -559,6 +562,19 @@ async function callTool(params: Record<string, unknown>, home: string, runId: st
     }
     if (params.name === 'context_handoff') {
       return bounded(JSON.stringify(buildCrossHarnessHandoff(process.cwd(), home)));
+    }
+    if (params.name === 'session_replay') {
+      const sessionId = typeof args.sessionId === 'string' && args.sessionId ? args.sessionId : undefined;
+      const limit = typeof args.limit === 'number' ? args.limit : 50;
+      return bounded(JSON.stringify(buildSessionReplay({ projectPath: process.cwd(), ...(sessionId ? { sessionId } : {}), limit, home })));
+    }
+    if (params.name === 'workspace_handoff') {
+      const target = typeof args.workspace === 'string' && args.workspace.trim() ? args.workspace.trim() : process.cwd();
+      return bounded(JSON.stringify(buildWorkspaceHandoff(target, home)));
+    }
+    if (params.name === 'hybrid_skill_search' && typeof args.query === 'string') {
+      const limit = typeof args.limit === 'number' ? args.limit : 10;
+      return bounded(JSON.stringify({ results: await hybridSearchSkills(args.query, { limit, home }) }));
     }
     if (params.name === 'project_status') return bounded(JSON.stringify(projectStatus(process.cwd())));
     if (params.name === 'product_status') {
