@@ -1,4 +1,4 @@
-import { parse as parseYaml, parseDocument } from 'yaml';
+import { parse as parseYaml, parseDocument, stringify as stringifyYaml } from 'yaml';
 import type { CapabilityKind } from './types.js';
 
 /**
@@ -378,6 +378,62 @@ export function toggleCodexTomlPlugin(existingToml: string, pluginName: string, 
   }
   const base = existingToml.trimEnd();
   return `${base ? `${base}\n\n` : ''}[plugins.${JSON.stringify(pluginName)}]\nenabled = ${enabled}\n`;
+}
+
+/**
+ * Safely merges a named Markdown rule into an existing AGENTS.md / GEMINI.md file using
+ * deterministic HTML comment boundaries without altering unrelated user content.
+ */
+export function mergeManagedRuleBlock(existingText: string, ruleName: string, ruleMarkdown: string): string {
+  if (!/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(ruleName)) throw new Error(`Invalid rule name: ${ruleName}`);
+  assertNoRawSecrets(ruleMarkdown, `rule.${ruleName}`);
+  const begin = `<!-- skill-manager-rule:${ruleName}:begin -->`;
+  const end = `<!-- skill-manager-rule:${ruleName}:end -->`;
+  const block = `${begin}\n${ruleMarkdown.trim()}\n${end}`;
+  const startIdx = existingText.indexOf(begin);
+  const endIdx = existingText.indexOf(end);
+  if ((startIdx < 0) !== (endIdx < 0) || (startIdx >= 0 && endIdx < startIdx)) {
+    throw new Error(`Malformed managed rule block for "${ruleName}"; file left unchanged.`);
+  }
+  if (startIdx >= 0) {
+    return `${existingText.slice(0, startIdx)}${block}${existingText.slice(endIdx + end.length)}`;
+  }
+  const sep = !existingText ? '' : existingText.endsWith('\n\n') ? '' : existingText.endsWith('\n') ? '\n' : '\n\n';
+  return `${existingText}${sep}${block}\n`;
+}
+
+/**
+ * Renders a standard Markdown rule into Cursor `.mdc` format (adding YAML frontmatter if absent).
+ */
+export function renderCursorMdcRule(markdown: string, ruleName: string, globs?: string[]): string {
+  assertNoRawSecrets(markdown, `cursor.rule.${ruleName}`);
+  if (/^---\s*\n[\s\S]*?\n---\s*\n/.test(markdown)) return markdown;
+  const frontmatterLines = [
+    '---',
+    `description: ${JSON.stringify(`Managed rule: ${ruleName}`)}`,
+    ...(globs?.length ? [`globs: ${JSON.stringify(globs.join(', '))}`, 'alwaysApply: false'] : ['alwaysApply: true']),
+    '---',
+    ''
+  ];
+  return `${frontmatterLines.join('\n')}${markdown.trim()}\n`;
+}
+
+/**
+ * Renders a Markdown workflow/command into a Goose YAML recipe (`version: 1.0.0`).
+ */
+export function renderGooseYamlRecipe(markdown: string, recipeName: string): string {
+  assertNoRawSecrets(markdown, `goose.recipe.${recipeName}`);
+  const match = /^---\s*\n([\s\S]*?)\n---\s*\n?([\s\S]*)$/.exec(markdown);
+  const frontmatter = match?.[1] ?? '';
+  const body = (match?.[2] ?? markdown).trim();
+  const descMatch = /^description:\s*["']?([^"'\n]+?)["']?\s*$/m.exec(frontmatter);
+  const description = (descMatch?.[1]?.trim() || `Goose recipe ${recipeName}`).slice(0, 300);
+  return stringifyYaml({
+    version: '1.0.0',
+    title: recipeName,
+    description,
+    instructions: body
+  });
 }
 
 export function impliedPermissionsForKind(kind: CapabilityKind): string[] {

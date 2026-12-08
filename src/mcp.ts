@@ -24,6 +24,8 @@ import { checkTaskCompletionGate, listTasks, type TaskStatus } from './tasks.js'
 import { closeLspPool, detectProjectLsp, lspPoolStats, queryLspServer, type LspOperation } from './lsp.js';
 import { callProxyTool, discoverProxyTools } from './mcp_proxy.js';
 import { listTools, runApprovedTool } from './tool_runner.js';
+import { previewProjectBlueprint } from './blueprints.js';
+import { listCollections, searchSkillsWithCollections } from './collections_lint.js';
 import { checkNativeDrift, getProjectSecurityPolicy, listAuditEvents, type AuditCategory } from './security_guard.js';
 import { checkGoalAndVerificationGate, getLatestCheckpoint, listGoals, listVerifications, type GoalStatus } from './goals.js';
 import type { CapabilityKind } from './types.js';
@@ -62,6 +64,8 @@ const tools = [
   { name: 'mcp_proxy_call', description: 'Invoke one allowlisted tool on an explicitly digest-approved downstream MCP server through the lazy MCP gateway. Output is bounded and secret-redacted.', inputSchema: { type: 'object', properties: { serverName: { type: 'string', minLength: 1, maxLength: 64 }, toolName: { type: 'string', minLength: 1, maxLength: 128 }, arguments: { type: 'object' } }, required: ['serverName', 'toolName'], additionalProperties: false }, annotations: { readOnlyHint: false } },
   { name: 'tool_list', description: 'List vetted project/user CLI tools registered in Companion (showing approval state, argument allowlists, and descriptions).', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
   { name: 'tool_run', description: 'Execute one explicitly digest-approved CLI tool inside the workspace with strict argument allowlists, scrubbed env, timeout, and secret-redacted output.', inputSchema: { type: 'object', properties: { name: { type: 'string', minLength: 1, maxLength: 64 }, args: { type: 'array', maxItems: 32, items: { type: 'string', maxLength: 300 } } }, required: ['name'], additionalProperties: false }, annotations: { readOnlyHint: false } },
+  { name: 'blueprint_status', description: 'Inspect current project companion.json blueprint and companion.lock.json lockfile alignment without changing trust or wiring.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
+  { name: 'collection_search', description: 'Search trusted skills with collection, tag, alias, and project-scoped preference boosts.', inputSchema: { type: 'object', properties: { query: { type: 'string', maxLength: 300 }, collection: { type: 'string', maxLength: 64 }, tag: { type: 'string', maxLength: 64 }, limit: { type: 'integer', minimum: 1, maximum: 20 } }, required: ['query'], additionalProperties: false }, annotations: { readOnlyHint: true } },
   { name: 'goal_status', description: 'Inspect tracked project goals, milestones, recent verification checks, security policy profile, and unified goal/verification completion gate status.', inputSchema: { type: 'object', properties: { status: { type: 'string', enum: ['active', 'completed', 'paused', 'cancelled'] } }, additionalProperties: false }, annotations: { readOnlyHint: true } },
   { name: 'checkpoint_latest', description: 'Retrieve the latest compact cross-harness session checkpoint (summary, next action, active goals, open tasks, verifications, pinned context) for the current project.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { readOnlyHint: true } },
   { name: 'audit_recent', description: 'Read recent secret-redacted Companion security guardrail, stop-gate, drift, and policy audit events.', inputSchema: { type: 'object', properties: { category: { type: 'string', enum: ['pre-tool', 'stop-gate', 'drift', 'policy', 'lsp'] }, limit: { type: 'integer', minimum: 1, maximum: 50 } }, additionalProperties: false }, annotations: { readOnlyHint: true } },
@@ -87,12 +91,65 @@ const runtimeInstructions = `Call skill_session_start before loading instruction
 const discoveryNote = 'When an exact required skill is missing and source discovery is appropriate, call skill_discover; it checks trusted local packages before searching registered sources and does not install or trust candidates. Import is a separate explicit source_install action.';
 const toolBudget = 6_000;
 const maxConcurrentToolCalls = 8;
-const runtimeTools = new Set(['skill_search', 'skill_resolve', 'skill_discover', 'dependency_resolve', 'skill_load', 'skill_load_v1', 'skill_read_resource', 'skill_session_start', 'skill_session_status', 'skill_session_close', 'memory_search', 'capability_status', 'capability_resolve', 'capability_load', 'lsp_status', 'lsp_query', 'mcp_proxy_discover', 'mcp_proxy_call', 'tool_list', 'tool_run', 'goal_status', 'checkpoint_latest', 'audit_recent', 'companion_doctor', 'prompt_budget', 'task_list', 'task_gate_status', 'context_search', 'context_handoff', 'harness_status', 'harness_matrix', 'bundle_status', 'companion_status', 'pack_list', 'project_status', 'product_status']);
+const runtimeTools = new Set(['skill_search', 'skill_resolve', 'skill_discover', 'dependency_resolve', 'skill_load', 'skill_load_v1', 'skill_read_resource', 'skill_session_start', 'skill_session_status', 'skill_session_close', 'memory_search', 'capability_status', 'capability_resolve', 'capability_load', 'lsp_status', 'lsp_query', 'mcp_proxy_discover', 'mcp_proxy_call', 'tool_list', 'tool_run', 'blueprint_status', 'collection_search', 'goal_status', 'checkpoint_latest', 'audit_recent', 'companion_doctor', 'prompt_budget', 'task_list', 'task_gate_status', 'context_search', 'context_handoff', 'harness_status', 'harness_matrix', 'bundle_status', 'companion_status', 'pack_list', 'project_status', 'product_status']);
 type Request = { jsonrpc?: string; id?: string | number | null; method?: string; params?: Record<string, unknown> };
 
 if (!isMainThread && workerData?.skillManagerMcpTool) {
   const data = workerData as { params: Record<string, unknown>; home: string; runId: string; harness: string; mode: 'runtime' | 'admin' };
   void callTool(data.params, data.home, data.runId, data.harness, data.mode).then(value => parentPort?.postMessage(value), error => parentPort?.postMessage({ content: [{ type: 'text', text: error instanceof Error ? error.message : 'Tool call failed.' }], isError: true }));
+}
+
+export async function dispatchMcpRequest(
+  request: Record<string, unknown>,
+  options: { home?: string; mode?: 'runtime' | 'admin'; skillSessions: SkillSessions; harness?: string }
+): Promise<Record<string, unknown> | null> {
+  const home = options.home ?? dataHome();
+  const mode = options.mode ?? 'runtime';
+  const harness = options.harness ?? 'mcp-http';
+  if (request.jsonrpc !== '2.0' || typeof request.method !== 'string') {
+    return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid JSON-RPC request.' } };
+  }
+  if (!Object.hasOwn(request, 'id')) return null;
+  const id = request.id as string | number | null;
+  const params = (request.params && typeof request.params === 'object' && !Array.isArray(request.params))
+    ? request.params as Record<string, unknown>
+    : {};
+  if (request.method === 'initialize') {
+    const requested = params.protocolVersion;
+    const protocolVersion = typeof requested === 'string' && legacyVersions.includes(requested) ? requested : legacyVersions[0];
+    return { jsonrpc: '2.0', id, result: { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'skill-manager', version: PRODUCT_VERSION }, instructions: `${mode === 'admin' ? instructions : runtimeInstructions} ${discoveryNote}` } };
+  }
+  if (request.method === 'tools/list') {
+    return { jsonrpc: '2.0', id, result: { tools: mode === 'admin' ? tools : tools.filter(t => runtimeTools.has(t.name)) } };
+  }
+  if (request.method === 'tools/call') {
+    const toolName = typeof params.name === 'string' ? params.name : '';
+    const toolArgs = (params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)) ? params.arguments as Record<string, unknown> : {};
+    if (mode === 'runtime' && !runtimeTools.has(toolName)) {
+      return { jsonrpc: '2.0', id, result: { ...result('Tool is unavailable in runtime mode.'), isError: true } };
+    }
+    if (toolName === 'skill_session_start') {
+      const project = projectStatus(process.cwd());
+      const session = options.skillSessions.start(project.projectId, toolArgs.sessionId as string | undefined);
+      return { jsonrpc: '2.0', id, result: { ...result(JSON.stringify({ ...session, projectRegistered: project.registered })), isError: false } };
+    }
+    if (toolName === 'skill_session_close') {
+      return { jsonrpc: '2.0', id, result: { ...result(JSON.stringify(options.skillSessions.close(toolArgs.sessionId))), isError: false } };
+    }
+    if (toolName === 'skill_session_status') {
+      return { jsonrpc: '2.0', id, result: { ...result(JSON.stringify(options.skillSessions.status(toolArgs.sessionId))), isError: false } };
+    }
+    if (['skill_load', 'skill_load_v1', 'skill_read_resource'].includes(toolName)) {
+      options.skillSessions.require(toolArgs.sessionId);
+    }
+    const res = await callTool(params, home, randomUUID(), harness, mode);
+    if (!res.isError && ['skill_load', 'skill_load_v1', 'skill_read_resource'].includes(toolName)) {
+      const out = res.content.map(c => c.text).join('\n');
+      options.skillSessions.record(toolArgs.sessionId as string, toolName, toolArgs, out);
+    }
+    return { jsonrpc: '2.0', id, result: res };
+  }
+  return { jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${request.method}` } };
 }
 
 export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' = 'runtime'): Promise<void> {
@@ -390,6 +447,19 @@ async function callTool(params: Record<string, unknown>, home: string, runId: st
     if (params.name === 'tool_run' && typeof args.name === 'string') {
       const extraArgs = Array.isArray(args.args) && args.args.every(a => typeof a === 'string') ? args.args as string[] : [];
       return bounded(JSON.stringify(runApprovedTool({ name: args.name, args: extraArgs, projectPath: process.cwd(), harness, home })));
+    }
+    if (params.name === 'blueprint_status') {
+      return bounded(JSON.stringify(previewProjectBlueprint(process.cwd(), home)));
+    }
+    if (params.name === 'collection_search' && typeof args.query === 'string') {
+      const results = searchSkillsWithCollections(args.query, {
+        projectPath: process.cwd(),
+        ...(typeof args.collection === 'string' && args.collection ? { collection: args.collection } : {}),
+        ...(typeof args.tag === 'string' && args.tag ? { tag: args.tag } : {}),
+        ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
+        home
+      });
+      return bounded(JSON.stringify({ results, collections: listCollections(home).map(c => ({ name: c.name, tags: c.tags, count: c.itemIds.length })) }));
     }
     if (params.name === 'goal_status') {
       const status = typeof args.status === 'string' ? args.status as GoalStatus : undefined;

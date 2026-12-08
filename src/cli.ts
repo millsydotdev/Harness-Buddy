@@ -23,6 +23,10 @@ import { approveLspServer, detectProjectLsp, listLspServers, queryLspServer, reg
 import { approveProxyServer, callProxyTool, discoverProxyTools, listProxyServers, registerProxyServer, removeProxyServer } from './mcp_proxy.js';
 import { approveTool, listTools, registerTool, removeTool, runApprovedTool } from './tool_runner.js';
 import { runUiQaCheck } from './ui_qa.js';
+import { applyProjectBlueprint, generateBlueprintLock, initProjectBlueprint, previewProjectBlueprint } from './blueprints.js';
+import { getProjectPreferences, lintSkillDirectory, listCollections, removeFromCollection, searchSkillsWithCollections, setProjectPreferences, upsertCollection } from './collections_lint.js';
+import { generateShellCompletion, type ShellKind } from './completions.js';
+import { startMcpHttpServer } from './mcp_http.js';
 import { checkNativeDrift, formatPreToolHookOutput, getProjectSecurityPolicy, listAuditEvents, setProjectSecurityPolicy, type AuditCategory, type SecurityPolicyProfile } from './security_guard.js';
 import { addMilestone, checkGoalAndVerificationGate, createGoal, formatUnifiedStopGateHookOutput, getLatestCheckpoint, listCheckpoints, listGoals, listVerifications, recordVerificationResult, runVerificationCheck, saveCheckpoint, updateGoal, updateMilestone, type GoalStatus, type MilestoneStatus } from './goals.js';
 import { approveMemory, deleteMemory, listMemories, listMemoryConsent, proposeMemory, pruneExpiredMemories, rejectMemory, searchMemories, setMemoryConsent, setMemoryEnabled, type MemoryScope } from './memory.js';
@@ -930,8 +934,110 @@ async function main(): Promise<void> {
       throw new Error('Usage: skill-manager plugin discover [claude] | marketplace list | list|status | review <id> | install <id> <harness> | enable|disable <id> <harness> | rollback <transaction>');
     }
     case 'mcp': {
-      if (rest[0] !== 'serve') throw new Error('Usage: skill-manager mcp serve [--admin]');
-      await runMcpServer(home, rest.includes('--admin') ? 'admin' : 'runtime');
+      if (rest[0] !== 'serve') throw new Error('Usage: skill-manager mcp serve [--admin] [--http [--port <port>] [--host 127.0.0.1]]');
+      const mode = rest.includes('--admin') ? 'admin' : 'runtime';
+      if (rest.includes('--http')) {
+        const portRaw = flagValue('--port', '3847');
+        const host = flagValue('--host', '127.0.0.1');
+        const started = await startMcpHttpServer({ host, port: Number(portRaw), home, mode });
+        console.error(`Skill-Manager HTTP MCP listening on ${started.url} (mode=${mode})`);
+        console.error(`Authorization: Bearer ${started.token}`);
+        await new Promise<void>(resolveShutdown => {
+          process.once('SIGINT', () => { void started.close().then(resolveShutdown); });
+          process.once('SIGTERM', () => { void started.close().then(resolveShutdown); });
+        });
+        return;
+      }
+      await runMcpServer(home, mode);
+      return;
+    }
+    case 'blueprint': {
+      const [action] = rest;
+      const projectPath = flagValue('--project', '') || process.cwd();
+      if (action === 'init') {
+        const profile = flagValue('--profile', '') as SecurityPolicyProfile | '';
+        output(initProjectBlueprint(projectPath, { ...(profile ? { securityProfile: profile } : {}), home }));
+        return;
+      }
+      if (action === 'lock') {
+        output(generateBlueprintLock(projectPath, home));
+        return;
+      }
+      if (action === 'preview' || action === 'status') {
+        output(previewProjectBlueprint(projectPath, home));
+        return;
+      }
+      if (action === 'apply') {
+        output(applyProjectBlueprint(projectPath, home));
+        return;
+      }
+      throw new Error('Usage: skill-manager blueprint init [--profile strict|balanced|fast] | lock | preview | apply [--project <dir>]');
+    }
+    case 'lint': {
+      if (!rest[0]) throw new Error('Usage: skill-manager lint <skill-directory>');
+      const report = lintSkillDirectory(rest[0]);
+      output(report);
+      if (!report.ok) process.exitCode = 1;
+      return;
+    }
+    case 'collection': {
+      const [action, first] = rest;
+      if (action === 'list') { output(listCollections(home)); return; }
+      if ((action === 'create' || action === 'add') && first) {
+        const tagsRaw = flagValue('--tags', '');
+        const aliasesRaw = flagValue('--aliases', '');
+        const items = flagValues('--item');
+        const description = flagValue('--description', '');
+        output(upsertCollection({
+          name: first,
+          ...(description ? { description } : {}),
+          ...(tagsRaw ? { tags: tagsRaw.split(',').map(s => s.trim()).filter(Boolean) } : {}),
+          ...(aliasesRaw ? { aliases: aliasesRaw.split(',').map(s => s.trim()).filter(Boolean) } : {}),
+          ...(items.length ? { itemIds: items } : {}),
+          home
+        }));
+        return;
+      }
+      if (action === 'remove' && first) {
+        output(removeFromCollection(first, flagValues('--item'), home));
+        return;
+      }
+      if (action === 'search' && first) {
+        output(searchSkillsWithCollections(first, {
+          projectPath: flagValue('--project', '') || process.cwd(),
+          ...(flagValue('--collection', '') ? { collection: flagValue('--collection', '') } : {}),
+          ...(flagValue('--tag', '') ? { tag: flagValue('--tag', '') } : {}),
+          home
+        }));
+        return;
+      }
+      throw new Error('Usage: skill-manager collection list | create|add <name> [--tags a,b] [--aliases x,y] [--item <id>] | remove <name> --item <id> | search <query>');
+    }
+    case 'prefer': {
+      if (rest[0] === 'project') {
+        const sub = rest[1] ?? 'get';
+        const projectPath = flagValue('--project', '') || process.cwd();
+        if (sub === 'get') { output(getProjectPreferences(projectPath, home)); return; }
+        if (sub === 'set') {
+          const skills = flagValues('--skill');
+          const collections = flagValues('--collection');
+          const tags = flagValues('--tag');
+          output(setProjectPreferences({
+            projectPath,
+            ...(skills.length ? { preferredSkills: skills } : {}),
+            ...(collections.length ? { preferredCollections: collections } : {}),
+            ...(tags.length ? { preferredTags: tags } : {}),
+            home
+          }));
+          return;
+        }
+      }
+      throw new Error('Usage: skill-manager prefer project get|set [--skill <id-or-name>] [--collection <name>] [--tag <tag>] [--project <dir>]');
+    }
+    case 'completion': {
+      const shell = (rest[0] ?? 'bash') as ShellKind;
+      if (!['bash', 'zsh', 'fish'].includes(shell)) throw new Error('Usage: skill-manager completion bash|zsh|fish');
+      console.log(generateShellCompletion(shell));
       return;
     }
     case 'init':
