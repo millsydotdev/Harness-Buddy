@@ -1,13 +1,15 @@
 # Roadmap
 
-The canonical implementation ledger is the [Feature Matrix](FEATURE-MATRIX.md); current status and evidence are in [Phase 6C.2B](PHASE-6C.2B.md). Earlier phase reports are historical.
+The canonical implementation ledger is the [Feature Matrix](FEATURE-MATRIX.md); current usability evidence is in [Phase 6UX.1.1](PHASE-6UX.1.1.md) and operational work is tracked in [Phase 6UX.2](PHASE-6UX.2.md), with broader product work in [Phase 6C.2B](PHASE-6C.2B.md). Earlier phase reports are historical.
+
+Phase 6N.1 establishes native-first guidance and initial catalogue publication. Phase 6N.2A separates catalogue solver limits, adds saved review plans, makes direct owned-file cleanup independent of transaction history, and records typed managed delivery ranges. Same-name replacement transactions, recovery across multiple filesystem destinations, task-level activity summaries and approved-policy enforcement remain open. Phase 6N.2 owns protected-operation enforcement and real native activation observability. Phase 6N.4 owns ranking changes and benchmark optimization.
 
 ## Product priorities
 
 1. Complete upstream lifecycle verification and its release gate.
 2. Deterministic dependency and compatibility resolution.
 3. Independent core distribution and optional harness adapters.
-4. Onboarding, CLI usability, and diagnostics.
+4. Complete Phase 6UX.2 current-head review and authorized owner-runtime acceptance before expanding harness scope.
 5. Universal harness compatibility.
 6. Discovery and large-library performance.
 7. Profiles, lockfiles, portability, and recovery.
@@ -101,6 +103,14 @@ Dependencies: transaction safety and stable public contracts.
 
 Acceptance: reproducible benchmarks and documented resource budgets guide changes; diagnostics and automation have stable machine-readable results.
 
+## Phase 6UX.1 — Installation, onboarding, and everyday usability
+
+**Focused implementation is complete; see [Phase 6UX.1.1](PHASE-6UX.1.1.md) for test and publication evidence.** The installed owner's old CLI/schema mismatch is diagnosed, but the real CLI and Codex MCP configuration remain unchanged pending separate authorization. Shell completion and broader usability research remain deferred.
+
+## Phase 6UX.2 — Review closure and operational acceptance
+
+CLI review findings have targeted regressions and replies; the latest findings cover nested review evidence, pagination, unreadable-registry counts, terminal-control escaping, and complete diagnostic recovery guidance. Current-head review, isolated package rehearsal, hosted CI status, and real owner-runtime operation are tracked separately in [Phase 6UX.2](PHASE-6UX.2.md). No real backup or configuration change is authorized. Keep Phase 6D.2 deferred until the operational outcome is documented.
+
 ## Decisions requiring an explicit product choice
 
 - What independent publisher-authentication model (if any) is required.
@@ -112,3 +122,7 @@ Acceptance: reproducible benchmarks and documented resource budgets guide change
 Inference, mandatory embeddings, an autonomous agent, script execution, hosted service, and GUI remain outside the current core. Phase 6B.2 completes journaled package mutation and process-kill recovery coverage. Backup restore remains disabled, suspected orphan stages are diagnostic-only, and resumable scanning remains incomplete. See [Phase 6B.2 status and evidence](PHASE-6B.2.md).
 
 Phase 6C.2B.1 hardened approved-source writers, persisted exact-candidate update plans, added npm catalogue discovery and staged candidate diffs, and disabled bulk legacy update apply. Phase 6C.2B.2 completed the required focused acceptance gate; the synthetic evidence and future product-quality limits are listed in [its evidence record](PHASE-6C.2B.2.md).
+
+## Phase 6D.2A — Full integration audit and shared-runtime correctness (P0)
+
+The retrieval foundation is implemented in [Phase 6D.2A.2](PHASE-6D.2A.2.md): exact logical candidate identity, shared MCP/Codex/CLI retrieval operations, dependency-plan continuations, paged receipt status, scoped CLI reads, typed delivery records, stable retrieval errors, and bounded session metadata. The phase gate remains open until that evidence record confirms every criterion, including an independently packed cross-transport workflow, supported Node validation, and current-head hosted checks. Phase 6D.2A.1 remains the historical baseline; broader protocol/workspace/repair acceptance continues in 6D.2A.3.

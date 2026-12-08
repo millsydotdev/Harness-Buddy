@@ -9,8 +9,9 @@ import type { PackageVersionRecord, Registry } from './types.js';
 export type RequiredSkillSelector = string | DependencyRoot;
 export type RequiredSkillResult = { selector: RequiredSkillSelector; status: 'exact-verified' | 'required-unavailable'; contentId?: string; logicalId?: string; version?: string | null; reason?: string };
 export type ResolveOptions = { harness?: string; budget?: number; maxCandidates?: number; maxRootCandidates?: number; dependencyLimits?: DependencyLimits; home?: string; preferredIds?: string[]; pack?: string; requiredSkills?: RequiredSkillSelector[] };
-export type ResolvedSkill = { id: string; logicalId?: string; name: string; score: number; estimatedTokens: number; reasons: string[]; dependencies: string[]; dependencyEdges: { logicalId: string; contentId: string; range?: string }[]; resourcePaths: string[]; required?: boolean; stage?: 'plan' | 'investigate' | 'implement' | 'verify' };
-type ResolveResult = { task: string; harness: string; budget: number; estimatedTokens: number; latencyMs: number; resolutionStatus: 'exact-verified' | 'similar-only' | 'required-unavailable' | 'no-match'; recommendationStatus: 'similar-only' | 'none'; requirements: RequiredSkillResult[]; recommendations: ResolvedSkill[]; skills: ResolvedSkill[]; stages: { stage: 'plan' | 'investigate' | 'implement' | 'verify'; skills: string[] }[]; dependencyPlan: (DependencyPlanResult & { skippedRoots: { id: string; reason: string; conflicts: DependencyPlanResult['conflicts'] }[]; rootCandidatesTruncated: boolean }) | null };
+export type ResolvedSkill = { id: string; logicalId?: string; namespace?: string; version?: string | null; contentHash?: string; name: string; score: number; estimatedTokens: number; reasons: string[]; dependencies: string[]; dependencyEdges: { logicalId: string; contentId: string; range?: string }[]; resourcePaths: string[]; role?: 'root' | 'required-dependency' | 'shared-dependency'; selected?: boolean; pinned?: boolean; required?: boolean; stage?: 'plan' | 'investigate' | 'implement' | 'verify' };
+export type ResolveCandidate = { name: string; namespace: string; logicalId: string; contentId: string; contentHash: string; version: string | null; score: number; reasons: string[]; selected: boolean; pinned: boolean; archived: boolean; runtimeEligible: boolean };
+type ResolveResult = { task: string; harness: string; budget: number; estimatedTokens: number; latencyMs: number; candidates: ResolveCandidate[]; candidatesTruncated: boolean; ambiguities: { displayName: string; logicalIds: string[]; contentIds: string[] }[]; resolutionStatus: 'exact-verified' | 'similar-only' | 'required-unavailable' | 'no-match'; recommendationStatus: 'similar-only' | 'none'; requirements: RequiredSkillResult[]; recommendations: ResolvedSkill[]; skills: ResolvedSkill[]; stages: { stage: 'plan' | 'investigate' | 'implement' | 'verify'; skills: string[] }[]; dependencyPlan: (DependencyPlanResult & { skippedRoots: { id: string; reason: string; conflicts: DependencyPlanResult['conflicts'] }[]; rootCandidatesTruncated: boolean }) | null };
 
 const tokens = (value: string): string[] => [...new Set((value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter(word => word.length > 1))];
 const lowSignal = new Set('a an and are as at be been being by can could did do does for from had has have how i if in into is it its may might me my no not of on one or our please should that the their them then there these this those to we what when where which who why will with would you your use using review draft plan create write writes writing written design test audit analyze analyse compare implement debug refactor explain summarize summarise research investigate outline build document secure improve suggest recommend check add continue extend finish fix update code small identify concise checklist cases reviewed command line data flow local reduce user brief about good name sound natural specific generic call action rewrite tell short codex skill skills resolver resolvers working work'.split(' '));
@@ -148,19 +149,19 @@ function resolveSkillsInternal(task: string, options: ResolveOptions = {}, candi
   const packIds = new Set(pack ?? []);
   const negatives = negativeTerms(task);
   const terms = taskTerms(task).filter(term => !negatives.has(term));
-  const candidates = new Map((terms.length ? searchTrustedSkills(terms.join(' '), 100, home) : []).map(hit => [hit.skill.id, hit]));
+  const candidateHits = new Map((terms.length ? searchTrustedSkills(terms.join(' '), 100, home) : []).map(hit => [hit.skill.id, hit]));
   const provisionalIds = new Set(candidateIds);
   for (const id of provisionalIds) {
     const draft = getSkill(id, home);
     if (draft.skill.runtimeTrust !== 'untrusted') throw new Error(`Evaluation candidates must be runtime-untrusted drafts: ${id}`);
     const words = draft.content.toLowerCase().match(/[\p{L}\p{N}_-]+/gu) ?? [];
-    candidates.set(id, { id, name: draft.skill.name, description: draft.skill.description, sha256: draft.skill.sha256, score: 0, preferred: false, skill: draft.skill, textMatches: terms.filter(term => words.some(word => word === term || term.length >= 4 && word.startsWith(term))), searchText: draft.content });
+    candidateHits.set(id, { id, name: draft.skill.name, description: draft.skill.description, sha256: draft.skill.sha256, score: 0, preferred: false, skill: draft.skill, textMatches: terms.filter(term => words.some(word => word === term || term.length >= 4 && word.startsWith(term))), searchText: draft.content });
   }
   for (const id of new Set([...preferredIds, ...packIds])) {
     const loadedSkill = trustedIndexedSkill(id, home);
-    if (loadedSkill) candidates.set(id, { ...loadedSkill.skill, score: 0, preferred: true, skill: loadedSkill.skill, textMatches: [], searchText: loadedSkill.content });
+    if (loadedSkill) candidateHits.set(id, { ...loadedSkill.skill, score: 0, preferred: true, skill: loadedSkill.skill, textMatches: [], searchText: loadedSkill.content });
   }
-  const scored = [...candidates.values()].filter(hit => hit.skill.name !== 'skill-manager')
+  const scored = [...candidateHits.values()].filter(hit => hit.skill.name !== 'skill-manager')
     .map(hit => {
       const skill = hit.skill;
       const nameTokens = tokens(skill.name);
@@ -184,54 +185,72 @@ function resolveSkillsInternal(task: string, options: ResolveOptions = {}, candi
     }).filter(item => (item.relevance >= 10 && item.enoughEvidence) || preferredIds.has(item.skill.id)).sort((a, b) => b.score - a.score || a.skill.name.localeCompare(b.skill.name) || a.skill.id.localeCompare(b.skill.id));
   // shortcut: long prompts can contain multiple intents, so allow their weaker specialists through.
   const minimumScore = (scored[0]?.score ?? 0) * (terms.length >= 8 ? 0.3 : 0.5);
-  const bestByName = new Map<string, typeof scored[number]>();
-  for (const item of scored) if (item.score >= minimumScore && !bestByName.has(item.skill.name)) bestByName.set(item.skill.name, item);
+  const dependencyCatalog = createDependencyCatalog(home);
+  const relevant = scored.filter(item => item.score >= minimumScore);
+  const candidateByIdentity = new Map<string, ResolveCandidate>();
+  for (const item of relevant) {
+    const ownRelations = dependencyCatalog.candidates.filter(row => row.contentId === item.skill.id);
+    const ownLogicalIds = new Set(ownRelations.map(row => row.logicalId));
+    for (const relation of dependencyCatalog.candidates.filter(row => row.contentId === item.skill.id || row.name === item.skill.name && !ownLogicalIds.has(row.logicalId))) {
+    const key = `${relation.logicalId}\0${relation.contentId}`;
+    candidateByIdentity.set(key, { name: relation.name, namespace: relation.namespace ?? '', logicalId: relation.logicalId, contentId: relation.contentId, contentHash: relation.contentHash, version: relation.version, score: item.score, reasons: item.reasons, selected: relation.selected ?? false, pinned: relation.pinned ?? false, archived: relation.archived ?? false, runtimeEligible: relation.eligible !== false });
+    }
+  }
+  const candidates = [...candidateByIdentity.values()].sort((a, b) => b.score - a.score || a.name.localeCompare(b.name) || a.namespace.localeCompare(b.namespace) || a.logicalId.localeCompare(b.logicalId) || (a.version ?? '').localeCompare(b.version ?? '') || a.contentId.localeCompare(b.contentId));
+  const candidatesTruncated = candidates.length > maxRootCandidates;
+  const shortlist = candidates.slice(0, maxRootCandidates);
+  const identitiesByName = new Map<string, Set<string>>();
+  for (const candidate of candidates.filter(candidate => candidate.runtimeEligible)) identitiesByName.set(candidate.name, (identitiesByName.get(candidate.name) ?? new Set()).add(candidate.logicalId));
+  const ambiguousNames = new Set([...identitiesByName].filter(([, identities]) => identities.size > 1).map(([name]) => name));
+  const ambiguities = [...ambiguousNames].sort().map(displayName => { const rows = candidates.filter(candidate => candidate.name === displayName); return { displayName, logicalIds: [...new Set(rows.map(row => row.logicalId))].sort(), contentIds: [...new Set(rows.map(row => row.contentId))].sort() }; });
+  const automaticCandidates = shortlist.filter(candidate => candidate.runtimeEligible && !ambiguousNames.has(candidate.name));
 
   if (candidateIds.length) {
-    const selected: ResolvedSkill[] = [...bestByName.values()].filter(item => provisionalIds.has(item.skill.id)).slice(0, maxRootCandidates).map(item => {
+    const selected: ResolvedSkill[] = relevant.filter(item => provisionalIds.has(item.skill.id)).slice(0, maxRootCandidates).map(item => {
       const draft = getSkill(item.skill.id, home);
       const routing = skillRoutingMetadataFromContent(draft.content);
       return { id: item.skill.id, name: item.skill.name, score: item.score, estimatedTokens: contextCost(draft), reasons: item.reasons, dependencies: [], dependencyEdges: [], resourcePaths: [], ...(routing.stage ? { stage: routing.stage } : {}) };
     });
     const stages = (['plan', 'investigate', 'implement', 'verify'] as const).flatMap(stage => { const skills = selected.filter(skill => skill.stage === stage).map(skill => skill.id); return skills.length ? [{ stage, skills }] : []; });
     const recommendations = selected.filter(skill => !verifiedRequiredIds.has(skill.id));
-    return { task, harness, budget, estimatedTokens: selected.length ? estimateTokens(contextHeader) + selected.reduce((total, skill) => total + skill.estimatedTokens, 0) : 0, latencyMs: Math.round((performance.now() - started) * 100) / 100, resolutionStatus: requirements.results.length ? requirements.results.every(item => item.status === 'exact-verified') ? 'exact-verified' : 'required-unavailable' : selected.length ? 'similar-only' : 'no-match', recommendationStatus: recommendations.length ? 'similar-only' : 'none', requirements: requirements.results, recommendations, skills: selected, stages, dependencyPlan: null };
+    return { task, harness, budget, estimatedTokens: selected.length ? estimateTokens(contextHeader) + selected.reduce((total, skill) => total + skill.estimatedTokens, 0) : 0, latencyMs: Math.round((performance.now() - started) * 100) / 100, candidates, candidatesTruncated, ambiguities, resolutionStatus: requirements.results.length ? requirements.results.every(item => item.status === 'exact-verified') ? 'exact-verified' : 'required-unavailable' : selected.length ? 'similar-only' : 'no-match', recommendationStatus: recommendations.length ? 'similar-only' : 'none', requirements: requirements.results, recommendations, skills: selected, stages, dependencyPlan: null };
   }
 
-  const dependencyCatalog = createDependencyCatalog(home);
   const skippedRoots: { id: string; reason: string; conflicts: DependencyPlanResult['conflicts'] }[] = [];
-  const rootCandidates = [...bestByName.values()].filter(item => !verifiedRequiredIds.has(item.skill.id));
-  const rootCandidatesTruncated = rootCandidates.length > maxRootCandidates;
+  const seenLogicalRoots = new Set<string>();
+  const rootCandidates = automaticCandidates.filter(candidate => {
+    if (verifiedRequiredIds.has(candidate.contentId) || seenLogicalRoots.has(candidate.logicalId)) return false;
+    seenLogicalRoots.add(candidate.logicalId);
+    return true;
+  });
+  const rootCandidatesTruncated = candidatesTruncated;
   const rootInfo = new Map<string, { score: number; reasons: string[] }>();
   const acceptedRoots: DependencyRoot[] = [...verifiedRequiredRoots];
-  for (const pkg of requiredPlan?.packages ?? []) if (verifiedRequiredIds.has(pkg.contentId)) rootInfo.set(pkg.logicalId, { score: Number.MAX_SAFE_INTEGER, reasons: ['Required selector matched an exact, trusted, integrity-verified package version.'] });
+  for (const pkg of requiredPlan?.packages ?? []) if (verifiedRequiredIds.has(pkg.contentId)) rootInfo.set(`${pkg.logicalId}\0${pkg.contentId}`, { score: Number.MAX_SAFE_INTEGER, reasons: ['Required selector matched an exact, trusted, integrity-verified package version.'] });
   let dependencyPlan: DependencyPlanResult | null = requiredPlan;
   let lastFailedPlan: DependencyPlanResult | null = null;
-  for (const candidate of rootCandidates.slice(0, maxRootCandidates)) {
-    const relations = dependencyCatalog.candidates.filter(item => item.contentId === candidate.skill.id && item.eligible !== false).sort((a, b) => a.logicalId.localeCompare(b.logicalId));
-    const relation = relations[0];
-    if (!relation) { skippedRoots.push({ id: candidate.skill.id, reason: 'No runtime-eligible logical package relationship is available.', conflicts: [] }); continue; }
-    const root: DependencyRoot = { logicalId: relation.logicalId, contentId: relation.contentId };
+  for (const candidate of rootCandidates) {
+    const root: DependencyRoot = { logicalId: candidate.logicalId, contentId: candidate.contentId };
     const proposed = [...acceptedRoots, root];
     const limits: DependencyLimits = { ...options.dependencyLimits, maxInstructionTokens: Math.max(1, Math.min(options.dependencyLimits?.maxInstructionTokens ?? 6000, availableTokens)) };
     const plan = resolveDependencyPlanFromCatalog(proposed, dependencyCatalog, limits);
     if (availableTokens < 1 && plan.status === 'resolved') {
-      skippedRoots.push({ id: candidate.skill.id, reason: 'Context budget cannot fit the resolver header and instructions.', conflicts: [] });
+      skippedRoots.push({ id: candidate.contentId, reason: 'Context budget cannot fit the resolver header and instructions.', conflicts: [] });
       continue;
     }
     if (plan.status === 'resolved') {
       acceptedRoots.push(root);
-      rootInfo.set(relation.logicalId, { score: candidate.score, reasons: candidate.reasons });
+      rootInfo.set(`${candidate.logicalId}\0${candidate.contentId}`, { score: candidate.score, reasons: candidate.reasons });
       dependencyPlan = plan;
     } else {
       lastFailedPlan = plan;
-      skippedRoots.push({ id: candidate.skill.id, reason: plan.reason?.reason ?? plan.conflicts[0]?.kind ?? plan.status, conflicts: plan.conflicts });
+      skippedRoots.push({ id: candidate.contentId, reason: plan.reason?.reason ?? plan.conflicts[0]?.kind ?? plan.status, conflicts: plan.conflicts });
     }
   }
   if (!dependencyPlan && lastFailedPlan) dependencyPlan = lastFailedPlan;
   const lock = dependencyPlan?.status === 'resolved' ? dependencyPlan : null;
   const selected: ResolvedSkill[] = [];
-  const byContent = new Map<string, ResolvedSkill>();
+  const byIdentity = new Map<string, ResolvedSkill>();
   const packagesByLogical = new Map((lock?.packages ?? []).map(pkg => [pkg.logicalId, pkg]));
   const orderedPackages: NonNullable<typeof lock>['packages'] = [];
   const visitedPackages = new Set<string>();
@@ -247,26 +266,30 @@ function resolveSkillsInternal(task: string, options: ResolveOptions = {}, candi
   for (const pkg of lock?.packages ?? []) visitPackage(pkg.logicalId);
   for (const pkg of orderedPackages) {
     const loaded = trustedIndexedSkill(pkg.contentId, home, pkg.logicalId);
-    const existing = byContent.get(pkg.contentId);
-    const root = rootInfo.get(pkg.logicalId);
+    const identityKey = `${pkg.logicalId}\0${pkg.contentId}`;
+    const existing = byIdentity.get(identityKey);
+    const root = rootInfo.get(`${pkg.logicalId}\0${pkg.contentId}`);
+    const incoming = (lock?.packages ?? []).filter(parent => parent.dependencies.some(edge => edge.logicalId === pkg.logicalId && edge.contentId === pkg.contentId)).length;
+    const relation = dependencyCatalog.candidates.find(candidate => candidate.logicalId === pkg.logicalId && candidate.contentId === pkg.contentId);
     const routing = skillRoutingMetadataFromContent(loaded.content);
     const dependencyEdges = [...(existing?.dependencyEdges ?? []), ...pkg.dependencies].filter((edge, index, all) => all.findIndex(value => value.logicalId === edge.logicalId && value.contentId === edge.contentId && value.range === edge.range) === index);
     const item: ResolvedSkill = {
-      id: pkg.contentId, logicalId: existing?.logicalId ?? pkg.logicalId, name: pkg.name, score: root?.score ?? existing?.score ?? 0,
-      estimatedTokens: existing?.estimatedTokens ?? contextCost(loaded), reasons: root?.reasons ?? existing?.reasons ?? [`Declared dependency of ${pkg.name}.`],
+      id: pkg.contentId, logicalId: pkg.logicalId, ...(pkg.namespace ? { namespace: pkg.namespace } : {}), version: pkg.version, contentHash: pkg.contentHash, name: pkg.name, score: root?.score ?? existing?.score ?? 0,
+      estimatedTokens: existing?.estimatedTokens ?? contextCost(loaded), reasons: root?.reasons ?? existing?.reasons ?? [`Declared dependency of ${pkg.name}.`], role: root ? 'root' : incoming > 1 ? 'shared-dependency' : 'required-dependency', selected: relation?.selected ?? false, pinned: relation?.pinned ?? false,
       dependencies: dependencyEdges.map(edge => edge.contentId), dependencyEdges, resourcePaths: trustedSkillResourcePaths(loaded, home), ...(verifiedRequiredIds.has(pkg.contentId) ? { required: true } : {}), ...(routing.stage ? { stage: routing.stage } : {})
     };
     if (existing) selected[selected.indexOf(existing)] = item; else selected.push(item);
-    byContent.set(pkg.contentId, item);
+    byIdentity.set(identityKey, item);
   }
   const estimatedTokens = selected.length ? estimateTokens(contextHeader) + selected.reduce((total, item) => total + item.estimatedTokens, 0) : 0;
+  for (const candidate of candidates.filter(candidate => ambiguousNames.has(candidate.name))) skippedRoots.push({ id: candidate.contentId, reason: 'Multiple relevant logical package identities share this display name; select an exact logical/content root.', conflicts: [{ kind: 'ambiguous', dependency: candidate.name, candidates: candidates.filter(item => item.name === candidate.name).map(item => item.logicalId) }] });
   const reportedPlan = dependencyPlan ? { ...dependencyPlan, skippedRoots, rootCandidatesTruncated } : null;
   const stages = (['plan', 'investigate', 'implement', 'verify'] as const).flatMap(stage => {
     const skills = selected.filter(skill => skill.stage === stage).map(skill => skill.id);
     return skills.length ? [{ stage, skills }] : [];
   });
   const recommendations = selected.filter(skill => !verifiedRequiredIds.has(skill.id));
-  return { task, harness, budget, estimatedTokens: selected.length ? estimatedTokens : 0, latencyMs: Math.round((performance.now() - started) * 100) / 100, resolutionStatus: requirements.results.length ? requirements.results.every(item => item.status === 'exact-verified') ? 'exact-verified' : 'required-unavailable' : selected.length ? 'similar-only' : 'no-match', recommendationStatus: recommendations.length ? 'similar-only' : 'none', requirements: requirements.results, recommendations, skills: selected, stages, dependencyPlan: reportedPlan };
+  return { task, harness, budget, estimatedTokens: selected.length ? estimatedTokens : 0, latencyMs: Math.round((performance.now() - started) * 100) / 100, candidates, candidatesTruncated, ambiguities, resolutionStatus: requirements.results.length ? requirements.results.every(item => item.status === 'exact-verified') ? 'exact-verified' : 'required-unavailable' : selected.length ? 'similar-only' : 'no-match', recommendationStatus: recommendations.length ? 'similar-only' : 'none', requirements: requirements.results, recommendations, skills: selected, stages, dependencyPlan: reportedPlan };
 }
 
 export function resolveSkills(task: string, options: ResolveOptions = {}): ReturnType<typeof resolveSkillsInternal> {

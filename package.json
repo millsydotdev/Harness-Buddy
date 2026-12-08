@@ -10,14 +10,16 @@
     "skill-manager": "dist/cli.js"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test dist/*.test.js",
+    "build": "tsc -p tsconfig.json && node scripts/write-build-info.mjs",
+    "test": "npm run build && node --test dist/*.test.js scripts/*.test.mjs",
     "test:package": "npm run build && node scripts/verify-packed-install.mjs",
     "benchmark": "node scripts/benchmark-catalogue.mjs",
+    "benchmark:discovery": "npm run build && node scripts/benchmark-discovery.mjs",
     "prepack": "npm run build"
   },
   "files": [
     "dist/approved_sources.js",
+    "dist/build-info.json",
     "dist/archive.js",
     "dist/blueprints.js",
     "dist/bundles.js",
@@ -45,23 +47,28 @@
     "dist/mcp_http.js",
     "dist/mcp_proxy.js",
     "dist/memory.js",
+    "dist/native_catalogue.js",
     "dist/native_config.js",
     "dist/packages.js",
     "dist/packs.js",
     "dist/product.js",
     "dist/project.js",
     "dist/remote.js",
+    "dist/retrieval_errors.js",
+    "dist/retrieval_service.js",
     "dist/resolver.js",
     "dist/review.js",
     "dist/routing.js",
     "dist/security_guard.js",
     "dist/skill_sessions.js",
+    "dist/skill_inventory.js",
     "dist/skills.js",
     "dist/sources.js",
     "dist/state_sync.js",
     "dist/store.js",
     "dist/tasks.js",
     "dist/telemetry.js",
+    "dist/tool_catalog.js",
     "dist/tool_runner.js",
     "dist/types.js",
     "dist/ui_qa.js",
@@ -71,10 +78,11 @@
     "docs",
     "!docs/INVENTORY.md",
     "!docs/MIGRATION.md",
-    "examples"
+    "examples",
+    "skills"
   ],
   "engines": {
-    "node": "^24.15.0 || ^26.0.0"
+    "node": "^22.13.0 || ^24.15.0 || ^26.0.0"
   },
   "dependencies": {
     "semver": "^7.8.6",

@@ -90,3 +90,7 @@ The normal production dependency tree contains no AI SDK. Codex SDK operations u
 # Phase 6B runtime boundaries
 
 Current status and remaining transaction gaps are in [Phase 6B.1](docs/PHASE-6B.1.md); historical implementation evidence is in [Phase 6B](docs/PHASE-6B.md). The registry journal now remains until index reconciliation completes under the registry lock, and portable pull stages verified new packages with registry publication. Backup restore still spans independent stores and is not a single crash-atomic transaction. MCP runtime mode is the default and has an explicit tool allowlist; `--admin` selects the administrative tool surface. Registry JSON remains authoritative and SQLite FTS remains rebuildable.
+
+## Phase 6D.2A integration boundary
+
+Phase 6D.2A adds a versioned retrieval-guidance generator in `src/guidance.ts`, MCP schema validation at the transport boundary, and explicit runtime/admin tool availability in `product_status`. This is not yet the complete shared application service layer in the target diagram: CLI, MCP, prompt hooks, Codex tools, and native publishing still have route-specific operations. See the [unified runtime contract](docs/UNIFIED-RUNTIME-CONTRACT.md).

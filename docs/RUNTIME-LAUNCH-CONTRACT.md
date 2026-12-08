@@ -1,0 +1,7 @@
+# Runtime launch contract
+
+Setup must bind managed harness configuration to the Skill-Manager build performing setup. `runtimeLaunchDescriptor` in `src/harness.ts` resolves and verifies an absolute `cli.js` entry point (resolving symlinks), uses `process.execPath`, records product version/build ID and runtime mode, and supplies the effective `SKILL_MANAGER_HOME`. MCP configuration writers use argv arrays and explicit environment values. Shell-based prompt hooks quote every argument and set the same data home. A same-name entry with different runtime arguments or data home is a conflict; setup does not silently accept or rewrite it.
+
+The descriptor intentionally represents the running process. It does not choose another Node binary from PATH. A source checkout without generated build metadata can report its build as unidentified; supported packaged builds include generated identity. The current implementation is used by Codex MCP setup, harness MCP setup and prompt-hook configuration. Harness status, compatibility diagnostics, setup repair plans and every legacy configuration format are not yet uniformly descriptor-backed.
+
+Regression coverage verifies a PATH decoy cannot replace the current CLI, symlink resolution, paths with spaces, explicit private data home, same-name foreign conflict, idempotent MCP setup and shell-quoted hook setup. Tests use temporary harness homes and do not modify owner configuration. See [Phase 6D.2A.1](PHASE-6D.2A.1.md) for incomplete diagnostics and client-validation work.

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import { parseDependencyDeclarations, resolveDependencyLock, type DependencyCandidate } from './dependencies.js';
+import { nativeCatalogueDependencyLimits } from './native_catalogue.js';
 
 const logical = (tail: string): string => `pkg--${tail.padStart(32, '0')}`;
 const content = (name: string, tail: string): string => `${name}--${tail.padStart(16, '0')}`;
@@ -116,11 +118,25 @@ test('dependency locks keep independent byte budgets and reject conflicts and pr
   const packageLimited = resolveDependencyLock([{ logicalId: app.logicalId }], [app, stable], { maxPackageBytes: 1000 });
   assert.equal(packageLimited.reason?.reason, 'package-byte-limit');
   assert.equal(packageLimited.usage.packageBytes, 1200);
-  assert.throws(() => resolveDependencyLock([{ logicalId: app.logicalId }], [app, stable], { maxPackages: 257 }), /no greater than 256/);
+  assert.throws(() => resolveDependencyLock([{ logicalId: app.logicalId }], [app, stable], { maxPackages: 501 }), /no greater than 500/);
   const conflict = resolveDependencyLock([{ logicalId: app.logicalId }], [app, { ...stable, conflicts: ['app'] }]);
   assert.equal(conflict.conflicts[0]?.kind, 'explicit-conflict');
   const prereleaseOnly = resolveDependencyLock([{ logicalId: app.logicalId }], [{ ...app, dependencies: [{ name: 'engine', range: '^2.0.0' }] }, prerelease]);
   assert.equal(prereleaseOnly.conflicts[0]?.kind, 'incompatible');
+});
+
+test('native catalogue dependency limits scale to 500 roots without applying a task token budget', () => {
+  const rows = Array.from({ length: 500 }, (_, index) => candidate(`skill-${index}`, logical(String(index + 1)), String(index + 1), '1.0.0', [], 100));
+  rows.forEach(row => { row.instructionTokens = 20_000; });
+  for (const size of [1, 32, 33, 100, 500]) {
+    const roots = rows.slice(0, size).map(row => ({ logicalId: row.logicalId }));
+    const started = performance.now();
+    const plan = resolveDependencyLock(roots, rows, nativeCatalogueDependencyLimits);
+    assert.equal(plan.status, 'resolved', `${size} roots; ${JSON.stringify(plan.reason)}`);
+    assert.equal(plan.packages.length, size);
+    assert.ok(performance.now() - started < 5_000, `${size} root planning exceeded five seconds`);
+  }
+  assert.throws(() => resolveDependencyLock(rows.map(row => ({ logicalId: row.logicalId })).concat({ logicalId: logical('501') }), rows, nativeCatalogueDependencyLimits), /between 1 and 500 root packages/);
 });
 
 test('dependency identities stay scoped and exhaustion never claims an unsatisfied graph', () => {
