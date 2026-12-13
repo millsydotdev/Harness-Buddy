@@ -37,9 +37,14 @@ try {
   const tree = JSON.parse(run(['ls', '--prefix', prefix, '--omit=dev', '--all', '--json'], { cwd: temp }));
   const serialized = JSON.stringify(tree);
   assert.equal(serialized.includes('@openai/codex-sdk'), false, 'core install unexpectedly contains the optional SDK');
-  const cli = join(prefix, 'node_modules', 'skill-manager', 'dist', 'cli.js');
-  assert.ok(existsSync(join(prefix, 'node_modules', '.bin', process.platform === 'win32' ? 'skill-manager.cmd' : 'skill-manager')));
-  assert.ok(existsSync(join(prefix, 'node_modules', 'skill-manager', 'skills', 'skill-manager', 'SKILL.md')), 'packed runtime is missing its Skill-Manager gateway skill');
+  const cli = join(prefix, 'node_modules', 'harness-buddy', 'dist', 'cli.js');
+  assert.ok(existsSync(join(prefix, 'node_modules', '.bin', process.platform === 'win32' ? 'harness-buddy.cmd' : 'harness-buddy')));
+  assert.ok(existsSync(join(prefix, 'node_modules', '.bin', process.platform === 'win32' ? 'skill-manager.cmd' : 'skill-manager')), 'legacy command alias is missing');
+  assert.ok(existsSync(join(prefix, 'node_modules', 'harness-buddy', 'skills', 'skill-manager', 'SKILL.md')), 'packed runtime is missing its compatibility gateway skill');
+  const tuiRenderer = join(prefix, 'node_modules', 'harness-buddy', 'dist', 'tui', 'renderer.js');
+  assert.ok(existsSync(join(prefix, 'node_modules', 'harness-buddy', 'dist', 'tui', 'discovery.js')), 'packed TUI is missing its discovery module');
+  const tuiImport = spawnSync(process.execPath, [tuiRenderer], { encoding: 'utf8', env });
+  assert.equal(tuiImport.status, 0, `packed TUI module graph failed to load\n${tuiImport.stderr}`);
   timingStart = Date.now();
   const initialized = spawnSync(process.execPath, [cli, 'init', '--json'], { encoding: 'utf8', env, timeout: 30_000 });
   assert.equal(initialized.status, 0, initialized.stderr);
@@ -49,7 +54,17 @@ try {
   assert.equal(version.status, 0, version.stderr);
   const versionJson = spawnSync(process.execPath, [cli, '--version', '--json'], { encoding: 'utf8', env });
   assert.equal(versionJson.status, 0, versionJson.stderr);
-  assert.equal(typeof JSON.parse(versionJson.stdout).buildId, 'string');
+  const packedVersion = JSON.parse(versionJson.stdout);
+  assert.equal(typeof packedVersion.buildId, 'string');
+  for (const commandName of ['harness-buddy', 'skill-manager']) {
+    const commandPath = join(prefix, 'node_modules', '.bin', process.platform === 'win32' ? `${commandName}.cmd` : commandName);
+    const command = process.platform === 'win32' ? process.execPath : commandPath;
+    const args = process.platform === 'win32' ? [cli, '--version', '--json'] : ['--version', '--json'];
+    const commandEnv = process.platform === 'win32' ? env : { ...env, PATH: dirname(process.execPath) };
+    const result = spawnSync(command, args, { encoding: 'utf8', env: commandEnv });
+    assert.equal(result.status, 0, `${commandName} executable failed\n${result.stderr}`);
+    assert.equal(JSON.parse(result.stdout).buildId, packedVersion.buildId, `${commandName} executable resolved a different build`);
+  }
   const help = spawnSync(process.execPath, [cli, '--help'], { encoding: 'utf8', env });
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /Getting started/);
@@ -62,7 +77,7 @@ try {
   const codexDiagnostic = spawnSync(process.execPath, [cli, 'codex', 'doctor', '--json'], { encoding: 'utf8', env, timeout: 30_000 });
   assert.equal(codexDiagnostic.status, 0, codexDiagnostic.stderr);
   assert.equal(JSON.parse(codexDiagnostic.stdout).sdk.available, false);
-  const imported = spawnSync(process.execPath, ['--input-type=module', '-e', "import * as core from 'skill-manager'; if (!core.runMcpServer || !core.resolveSkills || !core.resolveDependencyPlan) process.exit(2); core.resolveSkills('portable package smoke'); core.resolveDependencyPlan([{contentId:'missing--0000000000000000'}], process.env.SKILL_MANAGER_HOME); console.log(core.PRODUCT_VERSION)"], { cwd: prefix, encoding: 'utf8', env });
+  const imported = spawnSync(process.execPath, ['--input-type=module', '-e', "import * as core from 'harness-buddy'; if (!core.runMcpServer || !core.resolveSkills || !core.resolveDependencyPlan) process.exit(2); core.resolveSkills('portable package smoke'); core.resolveDependencyPlan([{contentId:'missing--0000000000000000'}], process.env.SKILL_MANAGER_HOME); console.log(core.PRODUCT_VERSION)"], { cwd: prefix, encoding: 'utf8', env });
   assert.equal(imported.status, 0, imported.stderr);
   const compatibility = spawnSync(process.execPath, [cli, 'compatibility', '--json'], { encoding: 'utf8', env });
   assert.equal(compatibility.status, 0, compatibility.stderr);
@@ -362,7 +377,7 @@ process.stdin.setEncoding('utf8').on('data', chunk => {
 });
 `, { mode: 0o755 });
   chmodSync(fakeAppServer, 0o755);
-  const codexDynamic = spawnSync(process.execPath, ['--input-type=module', '-e', `import { CodexAdapter } from ${JSON.stringify(join(prefix, 'node_modules/skill-manager/dist/codex.js'))}; const result = await new CodexAdapter().runWithDynamicTools('Find the same name source identity guidance.'); console.log(JSON.stringify({ response: result.response, toolCalls: result.toolCalls, successfulCalls: result.toolTrace.filter(item => item.success).length }));`], { encoding: 'utf8', env: { ...alternativesEnv, CODEX_CLI_PATH: fakeAppServer }, timeout: 30_000 });
+  const codexDynamic = spawnSync(process.execPath, ['--input-type=module', '-e', `import { CodexAdapter } from ${JSON.stringify(join(prefix, 'node_modules/harness-buddy/dist/codex.js'))}; const result = await new CodexAdapter().runWithDynamicTools('Find the same name source identity guidance.'); console.log(JSON.stringify({ response: result.response, toolCalls: result.toolCalls, successfulCalls: result.toolTrace.filter(item => item.success).length }));`], { encoding: 'utf8', env: { ...alternativesEnv, CODEX_CLI_PATH: fakeAppServer }, timeout: 30_000 });
   assert.equal(codexDynamic.status, 0, codexDynamic.stderr);
   assert.deepEqual(JSON.parse(codexDynamic.stdout), { response: 'fixture response', toolCalls: ['skill_resolve', 'skill_load_v1'], successfulCalls: 2 });
   managedRetrievalWorkflow.sameNameAlternatives = sameNameCandidates.length;
@@ -589,6 +604,6 @@ process.stdin.setEncoding('utf8').on('data', chunk => {
   assert.equal(failedSourceRead.status, 1);
   assert.equal(JSON.parse(failedSourceRead.stdout).error.code, 'UNSUPPORTED_SCHEMA');
   assert.equal(readFileSync(sourcePath, 'utf8'), unsupportedSource, 'unsupported source registry was modified');
-  assert.ok(readFileSync(join(prefix, 'node_modules', 'skill-manager', 'dist', 'core.js'), 'utf8'));
+  assert.ok(readFileSync(join(prefix, 'node_modules', 'harness-buddy', 'dist', 'core.js'), 'utf8'));
   console.log(JSON.stringify({ packedInstall: pack.filename, buildId: JSON.parse(versionJson.stdout).buildId, productionDependencyContainsCodexSdk: serialized.includes('@openai/codex-sdk'), packageCount: importedPackages.packages.length, dependencyClosure: resolved.packages.length, managedRetrievalWorkflow, updateVersions: versionsAfter.length, recoveryJournalPreserved: true, referenceRuntime: process.version, environment: `${process.platform}-${process.arch}`, timings, workflowElapsedMs: Date.now() - workflowStarted }));
 } finally { rmSync(temp, { recursive: true, force: true }); }

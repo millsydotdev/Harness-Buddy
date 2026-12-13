@@ -9,7 +9,7 @@ import type { DependencyRoot } from './dependencies.js';
 import { discoverRequiredSkill, installApprovedSkill, searchApprovedSources } from './approved_sources.js';
 import { evaluateAnswerChecks, evaluateResolver, validateAnswerChecks } from './evaluation.js';
 import { recordSkillFeedback } from './feedback.js';
-import { resolveSkills } from './resolver.js';
+import { resolveSkills, uniqueResolveCandidates } from './resolver.js';
 import { retrievalWorkflow } from './guidance.js';
 import { adminToolNames, availableToolNames, runtimeToolNames, tools, validateToolArguments } from './tool_catalog.js';
 import { harnessCapabilityMatrix, harnessStatus } from './harness.js';
@@ -54,6 +54,8 @@ function compactSkillResolution(value: SkillResolution): string {
   const logicalIdLimit = 5;
   const clip = (text: string, length: number): string => text.length > length ? `${text.slice(0, length - 1)}…` : text;
   const resolvedRoots = new Set(value.skills.filter(item => item.role === 'root').map(item => `${item.logicalId}\0${item.id}`));
+  const uniqueCandidates = uniqueResolveCandidates(value.candidates, resolvedRoots);
+  const candidatesTruncated = uniqueCandidates.length > candidateLimit;
   const dependencyPlan = value.dependencyPlan ? {
     status: value.dependencyPlan.status,
     packageTotal: value.dependencyPlan.packages.length,
@@ -70,9 +72,9 @@ function compactSkillResolution(value: SkillResolution): string {
     harness: value.harness,
     budget: value.budget,
     estimatedTokens: value.estimatedTokens,
-    candidateTotal: value.candidates.length,
-    candidatesTruncated: value.candidatesTruncated || value.candidates.length > candidateLimit,
-    candidates: value.candidates.slice(0, candidateLimit).map(item => ({ name: item.name, ...(item.description ? { description: clip(item.description, 72) } : {}), ...(item.namespace !== `unknown:${item.contentId}` ? { namespace: clip(item.namespace, 120) } : {}), logicalId: item.logicalId, contentId: item.contentId, contentHash: item.contentHash, ...(item.version !== null ? { version: clip(item.version, 80) } : {}), reasons: item.reasons.slice(0, 1).map(reason => clip(reason, 80)), ...(item.selected ? { selected: true } : {}), ...(item.pinned ? { pinned: true } : {}), ...(item.archived ? { archived: true } : {}), runtimeEligible: item.runtimeEligible, ...(resolvedRoots.has(`${item.logicalId}\0${item.contentId}`) ? { resolvedRoot: true } : {}) })),
+    candidateTotal: uniqueCandidates.length,
+    candidatesTruncated,
+    candidates: uniqueCandidates.slice(0, candidateLimit).map(item => ({ name: item.name, ...(item.description ? { description: clip(item.description, 72) } : {}), ...(item.namespace !== `unknown:${item.contentId}` ? { namespace: clip(item.namespace, 120) } : {}), logicalId: item.logicalId, contentId: item.contentId, contentHash: item.contentHash, ...(item.version !== null ? { version: clip(item.version, 80) } : {}), reasons: item.reasons.slice(0, 1).map(reason => clip(reason, 80)), ...(item.selected ? { selected: true } : {}), ...(item.pinned ? { pinned: true } : {}), ...(item.archived ? { archived: true } : {}), runtimeEligible: item.runtimeEligible, ...(resolvedRoots.has(`${item.logicalId}\0${item.contentId}`) ? { resolvedRoot: true } : {}) })),
     ambiguityTotal: value.ambiguities.length,
     ambiguitiesTruncated: value.ambiguities.length > ambiguityLimit,
     ambiguities: value.ambiguities.slice(0, ambiguityLimit).map(item => ({ displayName: item.displayName, logicalIds: item.logicalIds.slice(0, logicalIdLimit), logicalIdsTruncated: item.logicalIds.length > logicalIdLimit })),
@@ -85,6 +87,7 @@ function compactSkillResolution(value: SkillResolution): string {
     output = JSON.stringify({
       ...result,
       responseTruncated: true,
+      candidatesTruncated: candidatesTruncated || result.candidates.length > 3,
       candidates: result.candidates.slice(0, 3).map(({ reasons: _reasons, ...item }) => item),
       ambiguities: value.ambiguities.slice(0, 3).map(item => ({ displayName: item.displayName, logicalIds: item.logicalIds.slice(0, logicalIdLimit), logicalIdsTruncated: item.logicalIds.length > logicalIdLimit })),
       ambiguitiesTruncated: value.ambiguities.length > 3,
@@ -164,7 +167,7 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
   let initialized = false;
   let harness = 'mcp';
   const traceRunId = randomUUID();
-  const configuredCaseId = process.env.SKILL_MANAGER_TRACE_CASE_ID;
+  const configuredCaseId = process.env.HARNESS_BUDDY_TRACE_CASE_ID ?? process.env.SKILL_MANAGER_TRACE_CASE_ID;
   const traceCaseId = configuredCaseId && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(configuredCaseId) ? configuredCaseId : undefined;
   const active = new Map<string, Worker>();
   const idleWorkers: Worker[] = [];
@@ -297,7 +300,7 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
           const normalized = clientName.toLowerCase().replace(/[^a-z0-9]+/g, '-');
           if (normalized === 'agy' || normalized.startsWith('agy-')) harness = 'antigravity';
           else {
-            const knownHarness = ['codex', 'claude', 'gemini', 'opencode', 'cursor', 'antigravity', 'melvu', 'pi', 'goose'].find(name => normalized === name || normalized.startsWith(`${name}-`));
+            const knownHarness = ['codex', 'claude', 'gemini', 'opencode', 'cursor', 'antigravity', 'melvu', 'pi', 'goose', 'freebuff'].find(name => normalized === name || normalized.startsWith(`${name}-`));
             if (knownHarness) harness = knownHarness;
           }
         }
@@ -489,7 +492,7 @@ async function callTool(params: Record<string, unknown>, home: string, runId: st
     }
     if (params.name === 'memory_propose' && (args.scope === 'user' || args.scope === 'project' || args.scope === 'profile') && typeof args.title === 'string' && typeof args.body === 'string') {
       const id = proposeMemory({ scope: args.scope, title: args.title, body: args.body, ...(args.scope === 'project' ? { projectPath: process.cwd() } : {}), ...(args.scope === 'profile' && typeof args.profileName === 'string' ? { profileName: args.profileName } : {}), ...(typeof args.expiresAt === 'string' ? { expiresAt: args.expiresAt } : {}), provenance: harness, home });
-      return result(JSON.stringify({ id, status: 'pending', approval: 'skill-manager memory approve <id>' }));
+      return result(JSON.stringify({ id, status: 'pending', approval: 'harness-buddy memory approve <id>' }));
     }
     if (params.name === 'harness_status') return bounded(JSON.stringify(harnessStatus()));
     if (params.name === 'harness_matrix') return bounded(JSON.stringify(harnessCapabilityMatrix(undefined, process.cwd(), home)));

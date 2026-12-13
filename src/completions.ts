@@ -12,8 +12,8 @@ const topCommands = [
 export function generateShellCompletion(shell: ShellKind): string {
   const cmds = topCommands.join(' ');
   if (shell === 'bash') {
-    return `# bash completion for skill-manager
-_skill_manager_completions() {
+    return `# bash completion for harness-buddy (legacy alias: skill-manager)
+_harness_buddy_completions() {
   local cur prev
   COMPREPLY=()
   cur="\${COMP_WORDS[COMP_CWORD]}"
@@ -39,23 +39,25 @@ _skill_manager_completions() {
     completion) COMPREPLY=( \$(compgen -W "bash zsh fish" -- "\${cur}") ) ;;
   esac
 }
-complete -F _skill_manager_completions skill-manager
+complete -F _harness_buddy_completions harness-buddy
+complete -F _harness_buddy_completions skill-manager
 `;
   }
   if (shell === 'zsh') {
-    return `#compdef skill-manager
-_skill_manager() {
+    return `#compdef harness-buddy skill-manager
+_harness_buddy() {
   local -a commands
   commands=(
 ${topCommands.map(c => `    '${c}:${c} subcommand'`).join('\n')}
   )
   _describe 'command' commands
 }
-compdef _skill_manager skill-manager
+compdef _harness_buddy harness-buddy skill-manager
 `;
   }
-  return `# fish completion for skill-manager
+  return `# fish completion for harness-buddy (legacy alias: skill-manager)
+complete -c harness-buddy -f
 complete -c skill-manager -f
-${topCommands.map(c => `complete -c skill-manager -n '__fish_use_subcommand' -a '${c}'`).join('\n')}
+${topCommands.flatMap(c => [`complete -c harness-buddy -n '__fish_use_subcommand' -a '${c}'`, `complete -c skill-manager -n '__fish_use_subcommand' -a '${c}'`]).join('\n')}
 `;
 }

@@ -1,0 +1,18 @@
+ ◆  Harness Buddy                        1.0.0 · b06eb61429e3 
+  1 Home  2 Har  3 Lib  4 Doc  5 Goals  6 Replay              
+ Workspace  storage/Skill-Manager     Scope: Project + global 
+                                                              
+ Your envi╭────────────────────────────────────────╮          
+          │ Search resources                       │          
+ ╭────────│                                        │────────╮ 
+ │ Harness│ › codex  Installed · not detected      │        │ 
+ │   codex│   claude  Installed · not detected     │etected │ 
+ │ › claud│   gemini  Installed · not detected     │etected │ 
+ │ Showing│   opencode  Installed · not detected   │        │ 
+ │        │   pi  Installed · not detected         │        │ 
+ │        │ Enter inspect / Esc close              │        │ 
+ │        ╰────────────────────────────────────────╯        │ 
+ ╰──────────────────────────────────────────────────────────╯ 
+                                                              
+                                                              
+ ↑↓ Move  Enter Inspect  / Search  Ctrl+P  q Quit

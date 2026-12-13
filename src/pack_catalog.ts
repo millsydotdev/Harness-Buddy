@@ -110,7 +110,7 @@ export function registerSignedPackCatalog(catalogFilePath: string, home = dataHo
   assertNoRawSecrets(doc.entries, `catalog:${doc.catalogId}`);
   const trustedKey = listTrustedPublisherKeys(home).find(k => k.keyId === doc.keyId);
   if (!trustedKey) {
-    throw new Error(`Catalog publisher key "${doc.keyId}" is not in trusted-publishers.json; add it with \`skill-manager trust-key add\`.`);
+    throw new Error(`Catalog publisher key "${doc.keyId}" is not in trusted-publishers.json; add it with \`harness-buddy trust-key add\`.`);
   }
   const { signatureBase64, ...unsigned } = doc;
   const payload = canonicalCatalogPayload(unsigned);

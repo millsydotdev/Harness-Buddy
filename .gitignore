@@ -1,6 +1,7 @@
 node_modules/
 dist/
 .skill-manager/
+/.agents/
 library/skills/
 *.sqlite*
 *.tgz

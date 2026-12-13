@@ -1,0 +1,30 @@
+ ◆  Harness Buddy                                                              1.0.0 · b06eb61429e3 
+  1 Home  2 Harnesses  3 Library  4 Doctor  5 Goals  6 Replay                                       
+ Workspace  storage/Skill-Manager                                           Scope: Project + global 
+                                                                                                    
+ Your environment  2 detected  ·  10 installed  ·  0 verified                                       
+                                                                                                    
+ ╭────────────────────────────────────────────────────────────────────╮ ╭─────────────────────────╮ 
+ │ Harnesses                                                          │ │ Inspector               │ 
+ │   codex                                   Installed · not detected │ │                         │ 
+ │    user-level UserPromptSubmit hook and Codex App Server           │ │ claude                  │ 
+ │ › claude     ╭──────────────────────────────────────────────────────────────────╮· not detect… │ 
+ │    native ski│ Search resources                                                 │ yes          │ 
+ │   gemini     │                                                                  │no            │ 
+ │    native ski│ › codex  Installed · not detected                                │ unknown      │ 
+ │   opencode   │   claude  Installed · not detected                               │ured: no      │ 
+ │    native ski│   gemini  Installed · not detected                               │no            │ 
+ │   pi         │   opencode  Installed · not detected                             │              │ 
+ │    native ski│   pi  Installed · not detected                                   │              │ 
+ │   cursor     │ Type to filter · Enter inspect · Esc close                       │              │ 
+ │    native ski╰──────────────────────────────────────────────────────────────────╯              │ 
+ │   antigravity                             Installed · not detected │ │                         │ 
+ │    native skills, hooks.json, rules, workflows, plugins, or MCP; c…│ │                         │ 
+ │ Showing 1–7 of 13                                                  │ │                         │ 
+ │                                                                    │ │                         │ 
+ │                                                                    │ │                         │ 
+ │                                                                    │ │                         │ 
+ ╰────────────────────────────────────────────────────────────────────╯ ╰─────────────────────────╯ 
+                                                                                                    
+                                                                                                    
+ ↑↓ Navigate  Enter Inspect  ←→ Sections  / Search  Ctrl+P Actions  q Quit         Keyboard first

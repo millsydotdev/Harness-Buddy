@@ -42,7 +42,7 @@ export function renderTuiSnapshot(options: {
   const tabBar = tabs.map(([n, label]) => (n === tab ? style(`[${label}]`, '1;33', color) : style(` ${label} `, '2', color))).join(' ');
 
   const lines: string[] = [
-    style(fit('Skill-Manager Companion TUI (keys: 1-4 tabs, r refresh, q quit)', width), '1', color),
+    style(fit('Harness Buddy Companion TUI (keys: 1-4 tabs, r refresh, q quit)', width), '1', color),
     tabBar,
     hr
   ];
@@ -119,34 +119,10 @@ export async function runInteractiveTui(options: {
     }));
     return;
   }
-
-  let currentTab: TuiTab = options.tab ?? 1;
-  const draw = (): void => {
-    process.stdout.write('\u001b[2J\u001b[H');
-    process.stdout.write(renderTuiSnapshot({
-      tab: currentTab,
-      ...(options.projectPath ? { projectPath: options.projectPath } : {}),
-      ...(options.home ? { home: options.home } : {})
-    }));
-  };
-
-  process.stdin.setRawMode(true);
-  process.stdin.resume();
-  process.stdin.setEncoding('utf8');
-  draw();
-
-  await new Promise<void>(resolveDone => {
-    const cleanup = (): void => {
-      try { process.stdin.setRawMode(false); } catch { /* ignore */ }
-      process.stdin.pause();
-      process.stdin.off('data', onKey);
-      resolveDone();
-    };
-    const onKey = (chunk: string): void => {
-      if (chunk === 'q' || chunk === 'Q' || chunk === '\u0003') { cleanup(); return; }
-      if (chunk === '1' || chunk === '2' || chunk === '3' || chunk === '4') { currentTab = Number(chunk) as TuiTab; draw(); return; }
-      if (chunk === 'r' || chunk === 'R') { draw(); }
-    };
-    process.stdin.on('data', onKey);
+  const renderer = await import('./tui/renderer.js');
+  await renderer.runInkTui({
+    ...(options.projectPath ? { projectPath: options.projectPath } : {}),
+    ...(options.home ? { home: options.home } : {}),
+    initialRoute: options.tab === 2 ? 'library' : options.tab === 3 ? 'goals' : options.tab === 4 ? 'replay' : 'home'
   });
 }

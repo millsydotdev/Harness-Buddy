@@ -126,7 +126,7 @@ export function initProjectBlueprint(
 
 export function generateBlueprintLock(projectPath = process.cwd(), home = dataHome()): { path: string; lockfile: ProjectLockfile } {
   const blueprint = readProjectBlueprint(projectPath);
-  if (!blueprint) throw new Error('No companion.json found in project directory; run `skill-manager blueprint init` first.');
+  if (!blueprint) throw new Error('No companion.json found in project directory; run `harness-buddy blueprint init` first.');
   const registry = readRegistry(home);
   const lsps = listLspServers(home);
 

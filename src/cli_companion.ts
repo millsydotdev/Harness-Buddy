@@ -70,7 +70,7 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
           output(setMemoryConsent({ scope: scopeArg as MemoryScope, ...(scopeArg === 'project' ? { projectPath: flagValue('--project', '') } : {}), ...(scopeArg === 'profile' ? { profileName: flagValue('--profile', '') } : {}), optIn, allowedHarnesses, home }));
           return true;
         }
-        throw new Error('Usage: skill-manager memory consent list | set --scope user|project|profile [--project <path>] [--profile <name>] --opt-in|--opt-out [--harnesses h1,h2]');
+        throw new Error('Usage: harness-buddy memory consent list | set --scope user|project|profile [--project <path>] [--profile <name>] --opt-in|--opt-out [--harnesses h1,h2]');
       }
       if (action === 'enable' && first) { output(setMemoryEnabled(first, true, home)); return true; }
       if (action === 'disable' && first) { output(setMemoryEnabled(first, false, home)); return true; }
@@ -98,7 +98,7 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
         output({ id: proposeMemory({ scope, title, body, ...(scope === 'project' ? { projectPath } : {}), ...(scope === 'profile' ? { profileName } : {}), provenance, ...(expiresAt ? { expiresAt } : {}), home }), status: 'pending' });
         return true;
       }
-      throw new Error('Usage: skill-manager memory list|proposals [--scope user|project|profile] [--project path] [--profile name] | search <query> | propose <title> --body <summary> | approve|reject|enable|disable|delete <id> | prune | consent list|set');
+      throw new Error('Usage: harness-buddy memory list|proposals [--scope user|project|profile] [--project path] [--profile name] | search <query> | propose <title> --body <summary> | approve|reject|enable|disable|delete <id> | prune | consent list|set');
     }
     case 'task': {
       const [action, first] = rest;
@@ -139,7 +139,7 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
         output(checkTaskCompletionGate(projectPath, home));
         return true;
       }
-      throw new Error('Usage: skill-manager task list|add <title>|update <id> --status <s...>|done|block|skip|delete <id>|gate [--enforce on|off] [--project <dir>]');
+      throw new Error('Usage: harness-buddy task list|add <title>|update <id> --status <s...>|done|block|skip|delete <id>|gate [--enforce on|off] [--project <dir>]');
     }
     case 'context': {
       const [action, first] = rest;
@@ -169,7 +169,7 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
       if (action === 'enable' && first) { output(setContextEnabled(first, true, home)); return true; }
       if (action === 'disable' && first) { output(setContextEnabled(first, false, home)); return true; }
       if (action === 'delete' && first) { output({ deleted: deleteContext(first, home) }); return true; }
-      throw new Error('Usage: skill-manager context add <title> --body <text> [--scope global|project] [--kind architecture|convention|goal|doc-ref|handoff|constraint] [--pin] | list | search <query> | handoff | enable|disable|delete <id>');
+      throw new Error('Usage: harness-buddy context add <title> --body <text> [--scope global|project] [--kind architecture|convention|goal|doc-ref|handoff|constraint] [--pin] | list | search <query> | handoff | enable|disable|delete <id>');
     }
     case 'pack': {
       const [action, source] = rest;
@@ -180,7 +180,7 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
         const keyFile = flagValue('--key', '');
         const keyId = flagValue('--key-id', '');
         const publisher = flagValue('--publisher', '') || undefined;
-        if (!keyFile || !keyId) throw new Error('Usage: skill-manager pack sign <dir> --key <private.pem> --key-id <id> [--publisher <name>]');
+        if (!keyFile || !keyId) throw new Error('Usage: harness-buddy pack sign <dir> --key <private.pem> --key-id <id> [--publisher <name>]');
         output(signDirectory({ directory: source, privateKeyPem: readFileSync(resolve(keyFile), 'utf8'), keyId, ...(publisher ? { publisher } : {}) }));
         return true;
       }
@@ -194,7 +194,7 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
         if (subAction === 'list' || !subAction) { output({ catalogs: listPackCatalogs(home) }); return true; }
         if (subAction === 'add' && arg) { output(registerSignedPackCatalog(arg, home)); return true; }
         if (subAction === 'remove' && arg) { output({ catalogId: arg, removed: removePackCatalog(arg, home) }); return true; }
-        throw new Error('Usage: skill-manager pack catalog list|add <signed-catalog.json>|remove <catalog-id>');
+        throw new Error('Usage: harness-buddy pack catalog list|add <signed-catalog.json>|remove <catalog-id>');
       }
       if (action === 'search') {
         const query = rest.slice(1).filter((a, i, arr) => !a.startsWith('--') && arr[i - 1] !== '--tag' && arr[i - 1] !== '--kind').join(' ');
@@ -214,7 +214,7 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
         output(approveInstalledPack(source, { expectedDigest, approveActivation: rest.includes('--activation'), home }));
         return true;
       }
-      throw new Error('Usage: skill-manager pack preview <url|github:o/r|npm:pkg@ver|path> [--allow-declarative-agents] | install <source> [--expected-digest <sha256>] [--allow-declarative-agents] | approve <pack-id> --digest <sha256> [--activation] | list');
+      throw new Error('Usage: harness-buddy pack preview <url|github:o/r|npm:pkg@ver|path> [--allow-declarative-agents] | install <source> [--expected-digest <sha256>] [--allow-declarative-agents] | approve <pack-id> --digest <sha256> [--activation] | list');
     }
     case 'companion': {
       const [action, sub] = rest;
@@ -263,11 +263,11 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
         if (sub === 'index') { output(await indexSkillVectors({ provider, ...(endpoint ? { endpoint } : {}), ...(model ? { model } : {}), home })); return true; }
         if (sub === 'search') {
           const query = rest.slice(2).filter(a => !a.startsWith('--')).join(' ');
-          if (!query) throw new Error('Usage: skill-manager companion vectors search <query> [--provider local-ngrams|ollama]');
+          if (!query) throw new Error('Usage: harness-buddy companion vectors search <query> [--provider local-ngrams|ollama]');
           output(await hybridSearchSkills(query, { provider, ...(endpoint ? { endpoint } : {}), ...(model ? { model } : {}), home }));
           return true;
         }
-        throw new Error('Usage: skill-manager companion vectors status|index|search <query> [--provider local-ngrams|ollama]');
+        throw new Error('Usage: harness-buddy companion vectors status|index|search <query> [--provider local-ngrams|ollama]');
       }
       if (action === 'workspace') {
         const wsName = rest[2] ?? '';
@@ -283,7 +283,7 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
         if (sub === 'remove' && wsName && wsArg) { output(removeRepoFromWorkspace(wsName, wsArg, home)); return true; }
         if (sub === 'delete' && wsName) { output({ name: wsName, deleted: deleteWorkspaceGroup(wsName, home) }); return true; }
         if (sub === 'handoff') { output(buildWorkspaceHandoff(wsName || process.cwd(), home)); return true; }
-        throw new Error('Usage: skill-manager companion workspace list|create <name> [--repo <dir>]|add <name> <dir>|remove <name> <dir|label>|delete <name>|handoff [name|dir]');
+        throw new Error('Usage: harness-buddy companion workspace list|create <name> [--repo <dir>]|add <name> <dir>|remove <name> <dir|label>|delete <name>|handoff [name|dir]');
       }
       if (action === 'benchmark') {
         if (sub === 'list' || !sub) { output({ suites: listAbBenchmarkSuites(home) }); return true; }
@@ -291,7 +291,7 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
           const name = flagValue('--name', '');
           const model = flagValue('--model', '');
           const tasks = flagValues('--task');
-          if (!name || !model || !tasks.length) throw new Error('Usage: skill-manager companion benchmark init --name <name> --model <model> --task "<title>" [--task ...]');
+          if (!name || !model || !tasks.length) throw new Error('Usage: harness-buddy companion benchmark init --name <name> --model <model> --task "<title>" [--task ...]');
           output(initAbBenchmarkSuite({ name, model, tasks, home }));
           return true;
         }
@@ -299,7 +299,7 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
           const suiteId = flagValue('--suite', '');
           const trialId = flagValue('--trial', '');
           const arm = flagValue('--arm', '') as BenchmarkArmLabel;
-          if (!suiteId || !trialId || !arm) throw new Error('Usage: skill-manager companion benchmark record --suite <id> --trial <id> --arm A|B --duration-ms <n> --input-tokens <n> --output-tokens <n> --passed|--failed [--score <n>]');
+          if (!suiteId || !trialId || !arm) throw new Error('Usage: harness-buddy companion benchmark record --suite <id> --trial <id> --arm A|B --duration-ms <n> --input-tokens <n> --output-tokens <n> --passed|--failed [--score <n>]');
           const scoreRaw = flagValue('--score', '');
           output(recordAbTrialResult({
             suiteId, trialId, arm,
@@ -317,7 +317,7 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
           output(generateAbBenchmarkReport(rest[2], { unblind: rest.includes('--unblind'), home }));
           return true;
         }
-        throw new Error('Usage: skill-manager companion benchmark list|init|record|report <suite-id> [--unblind]');
+        throw new Error('Usage: harness-buddy companion benchmark list|init|record|report <suite-id> [--unblind]');
       }
       if (action === 'profile') {
         const scope = flagValue('--scope', 'global') as WiringScope;
@@ -332,7 +332,7 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
           output(setCompanionProfile({ scope, ...(projectPath ? { projectPath } : {}), ...(harnesses?.length ? { harnesses } : {}), ...(addIds.length ? { addIds } : {}), ...(removeIds.length ? { removeIds } : {}), ...(rest.includes('--allow-declarative-agents') ? { allowDeclarativeAgents: true } : {}), home }));
           return true;
         }
-        throw new Error('Usage: skill-manager companion profile get|set --scope global|project [--project <dir>] [--harnesses a,b] [--add <id>] [--remove <id>] [--allow-declarative-agents]');
+        throw new Error('Usage: harness-buddy companion profile get|set --scope global|project [--project <dir>] [--harnesses a,b] [--add <id>] [--remove <id>] [--allow-declarative-agents]');
       }
       if (action === 'sync') {
         if (rest.includes('--apply')) {
@@ -341,7 +341,7 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
           output(applyCompanionSync(planId, { home }));
           return true;
         }
-        if (!rest.includes('--dry-run')) throw new Error('Usage: skill-manager companion sync --scope global|project [--project <dir>] [--harnesses a,b] [--allow-declarative-agents] --dry-run | --apply --plan-id <id>');
+        if (!rest.includes('--dry-run')) throw new Error('Usage: harness-buddy companion sync --scope global|project [--project <dir>] [--harnesses a,b] [--allow-declarative-agents] --dry-run | --apply --plan-id <id>');
         const scope = flagValue('--scope', 'global') as WiringScope;
         if (!['global', 'project'].includes(scope)) throw new Error('Scope must be global or project.');
         const projectPath = scope === 'project' ? (flagValue('--project', '') || process.cwd()) : undefined;
@@ -381,7 +381,7 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
         output(rollbackCompanionSync(sub, { home }));
         return true;
       }
-      throw new Error('Usage: skill-manager companion status | doctor | budget [--budget <tokens>] | telemetry | onboard | replay | vectors | workspace | benchmark | ci-gate | digest | profile get|set ... | sync --scope global|project --dry-run|--apply --plan-id <id> | rollback <tx-id>');
+      throw new Error('Usage: harness-buddy companion status | doctor | budget [--budget <tokens>] | telemetry | onboard | replay | vectors | workspace | benchmark | ci-gate | digest | profile get|set ... | sync --scope global|project --dry-run|--apply --plan-id <id> | rollback <tx-id>');
     }
     case 'lsp': {
       const [action, first] = rest;
@@ -400,7 +400,7 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
       if (action === 'register' && first) {
         const cmd = flagValue('--command', '');
         const extRaw = flagValue('--extensions', '');
-        if (!cmd || !extRaw) throw new Error('Usage: skill-manager lsp register <name> --command <bin> --extensions .ts,.js [--args a,b]');
+        if (!cmd || !extRaw) throw new Error('Usage: harness-buddy lsp register <name> --command <bin> --extensions .ts,.js [--args a,b]');
         const argsRaw = flagValue('--args', '');
         const serverArgs = argsRaw ? argsRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
         const extensions = extRaw.split(',').map(s => s.trim()).filter(Boolean);
@@ -440,7 +440,7 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
         }));
         return true;
       }
-      throw new Error(`Usage: skill-manager lsp detect | list | register-preset <preset> | register <name> --command <bin> --extensions <.ext> | approve <name> [--digest <sha>] | remove <name> | query [file] --op ${lspOperations.join('|')}`);
+      throw new Error(`Usage: harness-buddy lsp detect | list | register-preset <preset> | register <name> --command <bin> --extensions <.ext> | approve <name> [--digest <sha>] | remove <name> | query [file] --op ${lspOperations.join('|')}`);
     }
     case 'proxy': {
       const [action, first, second] = rest;
@@ -486,14 +486,14 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
         output(await callProxyTool({ serverName: first, toolName: second, arguments: parsed, harness: 'cli', home }));
         return true;
       }
-      throw new Error('Usage: skill-manager proxy list | register <name> (--command <bin> [--args a,b] | --url <http>) [--allow-tools t1,t2] | approve <name> [--digest <sha>] | remove <name> | discover [query] [--server <name>] | call <server> <tool> [--args-json <json>]');
+      throw new Error('Usage: harness-buddy proxy list | register <name> (--command <bin> [--args a,b] | --url <http>) [--allow-tools t1,t2] | approve <name> [--digest <sha>] | remove <name> | discover [query] [--server <name>] | call <server> <tool> [--args-json <json>]');
     }
     case 'tool': {
       const [action, first] = rest;
       if (action === 'list') { output(listTools(home)); return true; }
       if (action === 'register' && first) {
         const cmd = flagValue('--command', '');
-        if (!cmd) throw new Error('Usage: skill-manager tool register <name> --command <bin> [--base-args a,b] [--allow-arg <regex>] [--allow-files] [--max-args N] [--description <text>]');
+        if (!cmd) throw new Error('Usage: harness-buddy tool register <name> --command <bin> [--base-args a,b] [--allow-arg <regex>] [--allow-files] [--max-args N] [--description <text>]');
         const baseRaw = flagValue('--base-args', '');
         const baseArgs = baseRaw ? baseRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
         const allowedArgPatterns = flagValues('--allow-arg');
@@ -528,7 +528,7 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
         if (!res.ok) process.exitCode = 1;
         return true;
       }
-      throw new Error('Usage: skill-manager tool list | register <name> --command <bin> [--base-args a,b] [--allow-arg <regex>] [--allow-files] | approve <name> [--digest <sha>] | remove <name> | run <name> [--project <dir>] [-- extra args...]');
+      throw new Error('Usage: harness-buddy tool list | register <name> --command <bin> [--base-args a,b] [--allow-arg <regex>] [--allow-files] | approve <name> [--digest <sha>] | remove <name> | run <name> [--project <dir>] [-- extra args...]');
     }
     case 'goal': {
       const [action, first, second] = rest;
@@ -581,12 +581,12 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
           output(updateMilestone(second, { ...(status ? { status } : {}), ...(evidenceSha ? { evidenceSha } : {}) }, home));
           return true;
         }
-        throw new Error('Usage: skill-manager goal milestone add <goal-id> <title> [--optional] [--criteria <text>] | goal milestone update <ms-id> --status pending|in_progress|done|skipped [--sha <sha>]');
+        throw new Error('Usage: harness-buddy goal milestone add <goal-id> <title> [--optional] [--criteria <text>] | goal milestone update <ms-id> --status pending|in_progress|done|skipped [--sha <sha>]');
       }
       if (action === 'verify' && first) {
         const cmd = flagValue('--command', '');
         if (!cmd || (!rest.includes('--passed') && !rest.includes('--failed'))) {
-          throw new Error('Usage: skill-manager goal verify <check-name> --command <cmd> --passed|--failed [--summary <text>] [--project <dir>]');
+          throw new Error('Usage: harness-buddy goal verify <check-name> --command <cmd> --passed|--failed [--summary <text>] [--project <dir>]');
         }
         const summary = flagValue('--summary', '');
         output(recordVerificationResult({
@@ -602,7 +602,7 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
       if (action === 'run' && first) {
         const sep = rest.indexOf('--');
         const argv = sep >= 0 ? rest.slice(sep + 1) : [];
-        if (!argv.length) throw new Error('Usage: skill-manager goal run <check-name> [--timeout <seconds>] -- <command> [args...]');
+        if (!argv.length) throw new Error('Usage: harness-buddy goal run <check-name> [--timeout <seconds>] -- <command> [args...]');
         const timeoutRaw = flagValue('--timeout', '');
         const result = runVerificationCheck({ projectPath, checkName: first, argv, ...(timeoutRaw ? { timeoutMs: Number(timeoutRaw) * 1000 } : {}), home });
         output(result);
@@ -632,7 +632,7 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
         output(checkGoalAndVerificationGate(projectPath, home));
         return true;
       }
-      throw new Error('Usage: skill-manager goal add <title> [--checks a,b] | list | update <id> --status ... | milestone add|update ... | verify <name> --command <cmd> --passed|--failed | verifications | gate');
+      throw new Error('Usage: harness-buddy goal add <title> [--checks a,b] | list | update <id> --status ... | milestone add|update ... | verify <name> --command <cmd> --passed|--failed | verifications | gate');
     }
     case 'checkpoint': {
       const [action, first] = rest;
@@ -640,7 +640,7 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
       if (action === 'save') {
         const summary = flagValue('--summary', '');
         const nextAction = flagValue('--next', '');
-        if (!summary || !nextAction) throw new Error('Usage: skill-manager checkpoint save --summary <text> --next <text> [--harness <name>] [--project <dir>]');
+        if (!summary || !nextAction) throw new Error('Usage: harness-buddy checkpoint save --summary <text> --next <text> [--harness <name>] [--project <dir>]');
         const sourceHarness = flagValue('--harness', 'cli');
         output(saveCheckpoint({ projectPath, summary, nextAction, sourceHarness, home }));
         return true;
@@ -654,7 +654,7 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
         output(listCheckpoints({ projectPath, limit: Number.isFinite(limit) ? limit : 10, home }));
         return true;
       }
-      throw new Error('Usage: skill-manager checkpoint save --summary <text> --next <text> [--harness <name>] | latest | list [limit]');
+      throw new Error('Usage: harness-buddy checkpoint save --summary <text> --next <text> [--harness <name>] | latest | list [limit]');
     }
     case 'telemetry': {
       output(buildTelemetrySummary({ projectPath: flagValue('--project', '') || process.cwd(), home }));
@@ -667,30 +667,30 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
       if (!passphrase) throw new Error(`Set passphrase in environment variable ${envName} (avoid passing passphrases as CLI arguments).`);
       if (action === 'export') {
         const out = flagValue('--out', '');
-        if (!out) throw new Error('Usage: skill-manager state export --out <file> [--passphrase-env ENV_VAR]');
+        if (!out) throw new Error('Usage: harness-buddy state export --out <file> [--passphrase-env ENV_VAR]');
         output(exportEncryptedStateBundle({ passphrase, outputPath: out, projectPath: flagValue('--project', '') || process.cwd(), home }));
         return true;
       }
       if (action === 'inspect') {
         const input = flagValue('--in', '');
-        if (!input) throw new Error('Usage: skill-manager state inspect --in <file> [--passphrase-env ENV_VAR]');
+        if (!input) throw new Error('Usage: harness-buddy state inspect --in <file> [--passphrase-env ENV_VAR]');
         output(inspectEncryptedStateBundle({ passphrase, inputPath: input }));
         return true;
       }
       if (action === 'import') {
         const input = flagValue('--in', '');
-        if (!input) throw new Error('Usage: skill-manager state import --in <file> [--passphrase-env ENV_VAR] [--apply]');
+        if (!input) throw new Error('Usage: harness-buddy state import --in <file> [--passphrase-env ENV_VAR] [--apply]');
         output(importEncryptedStateBundle({ passphrase, inputPath: input, apply: rest.includes('--apply'), home }));
         return true;
       }
-      throw new Error('Usage: skill-manager state export --out <file> | inspect --in <file> | import --in <file> [--apply]');
+      throw new Error('Usage: harness-buddy state export --out <file> | inspect --in <file> | import --in <file> [--apply]');
     }
     case 'ui': {
       const port = Number(flagValue('--port', '3850'));
       const host = flagValue('--host', '127.0.0.1');
       const projectPath = flagValue('--project', '') || process.cwd();
       const started = await startControlCenterServer({ host, port, projectPath, home });
-      console.error(`Skill-Manager Companion Control Center: ${started.url}`);
+      console.error(`Harness Buddy Companion Control Center: ${started.url}`);
       await new Promise<void>(resolveShutdown => {
         process.once('SIGINT', () => { void started.close().then(resolveShutdown); });
         process.once('SIGTERM', () => { void started.close().then(resolveShutdown); });

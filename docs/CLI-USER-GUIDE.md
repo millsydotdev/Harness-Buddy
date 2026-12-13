@@ -4,7 +4,7 @@ Native package selection and publication use `catalogue select`, `catalogue plan
 
 ## Discover commands
 
-Run `skill-manager help`, `skill-manager packages --help`, `skill-manager sources --help`, `skill-manager harness --help`, or `skill-manager setup --help`. Help and version queries do not read the package registry.
+Run `harness-buddy help`, `harness-buddy packages --help`, `harness-buddy sources --help`, `harness-buddy harness --help`, or `harness-buddy setup --help`. Help and version queries do not read the package registry.
 
 ## Output modes
 
@@ -34,13 +34,13 @@ Use `review report` to see review groups and `review <content-id>` to inspect on
 
 `status` reads bounded local registry metadata and reports content/version/trust/lifecycle counts, source registration count, index presence, and pending recovery. Cached or unknown values are labeled; status performs no network requests or full package hash scan. `doctor` reports Node and registry compatibility, bounded metadata shape, and whether package hashes were checked (they are not checked by doctor). Its read-only journal check validates the bounded transaction envelope, not the full package transaction. Run `maintenance run` for package integrity validation.
 
-`compatibility --server-version <version> --server-build-id <build-id>` compares known client metadata with this installation. `doctor --installations` explicitly shows the running CLI path and all PATH candidates without executing them. `doctor --skill-manager-mcp` reads only the configured Codex Skill-Manager MCP command and argument list; it redacts secret-like arguments and does not establish live connectivity. `doctor --integrations` reports broader optional Codex integration status.
+`compatibility --server-version <version> --server-build-id <build-id>` compares known client metadata with this installation. `doctor --installations` explicitly shows the running CLI path and all PATH candidates without executing them. `doctor --skill-manager-mcp` reads only the configured Codex Harness Buddy MCP command and argument list; it redacts secret-like arguments and does not establish live connectivity. `doctor --integrations` reports broader optional Codex integration status.
 
 ## Onboarding
 
 `setup --guided` previews core-only setup by default. Add `--library <path>` once per local root, `--project <path>` for managed project guidance, or `--harness codex` for that explicit integration. The output contains a plan ID; review it and repeat the same options with `--apply --plan-id <id>`. The command rejects a stale plan when registry, selected discovery content, or selected configuration changes. If a later step fails, the result lists completed and incomplete steps; take a fresh preview before retrying. Integration files are separate writes and are not one atomic transaction.
 
-The legacy `init` command remains broad and separate. `setup` without `--guided` continues to retain the historical alias behavior for compatibility.
+`init` configures only a uniquely detected active harness by default. With no active harness, it initializes the shared library without writing harness configuration. Use `init --harness <name>` to choose a harness, or `init --all` for broad setup across enabled native adapters. The legacy `init` command remains separate from guided `setup`.
 
 ## Shell completion
 

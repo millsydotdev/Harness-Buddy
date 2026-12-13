@@ -1,10 +1,10 @@
 # Harness integration contract
 
-Harness adapters are optional clients of Skill-Manager's local infrastructure. They do not move task reasoning or approval authority into the core. The current transport surface is CLI/JSON plus stdio MCP; this document defines the contract to stabilize as public interfaces. Phase 6A.1 adds experimental, process-local transfer receipts to MCP and Codex dynamic tools. They are session diagnostics and do not establish comprehension or authorization.
+Harness adapters are optional clients of Harness Buddy's local infrastructure. They do not move task reasoning or approval authority into the core. The current transport surface is CLI/JSON plus stdio MCP; this document defines the contract to stabilize as public interfaces. Phase 6A.1 adds experimental, process-local transfer receipts to MCP and Codex dynamic tools. They are session diagnostics and do not establish comprehension or authorization.
 
 ## Responsibilities
 
-| Skill-Manager | Harness |
+| Harness Buddy | Harness |
 | --- | --- |
 | Return bounded, deterministic trusted candidates with IDs, hashes, compatibility, dependency/conflict metadata, scores, and reasons | Interpret task intent and decide whether a candidate fits |
 | Return instructions/resources only after current exact-hash trust, permission, path, and integrity checks | Treat returned text as untrusted guidance for task execution; never infer authorization from it |
@@ -14,7 +14,7 @@ Harness adapters are optional clients of Skill-Manager's local infrastructure. T
 
 ## Stable operation sequence
 
-1. **Use native first:** discover and activate relevant harness-native skills without Skill-Manager calls or receipts.
+1. **Use native first:** discover and activate relevant harness-native skills without Harness Buddy calls or receipts.
 2. **Managed fallback:** when native candidates are insufficient, use `skill_resolve` or `skill_search`; compare exact identities and select only relevant packages. Dependency planning is read-only and does not grant authorization.
 3. **Load:** request an exact package ID. Verify package identity and follow any explicit paging through `complete: true`. A receipt session is optional.
 4. **Read a resource:** request a listed relative path only when needed. Every read rechecks trust, permission, path membership, executable policy and integrity. A receipt session is optional.
@@ -43,7 +43,7 @@ The 3 December 2026 local snapshot recorded live delivery and permission checks 
 
 ## Official protocol references checked
 
-Checked 4 December 2026. The [MCP 2025-06-18 tools specification](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/docs/specification/2025-06-18/server/tools.mdx) defines tool discovery and `tools/call`; the [stdio transport specification](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/docs/specification/2025-06-18/basic/transports/stdio.mdx) describes local process transport. MCP does not provide implicit application conversation continuity, so Skill-Manager uses explicit session IDs for its own transfer receipts. Pin a protocol revision for compatibility tests instead of assuming the newest revision is accepted by every client.
+Checked 4 December 2026. The [MCP 2025-06-18 tools specification](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/docs/specification/2025-06-18/server/tools.mdx) defines tool discovery and `tools/call`; the [stdio transport specification](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/docs/specification/2025-06-18/basic/transports/stdio.mdx) describes local process transport. MCP does not provide implicit application conversation continuity, so Harness Buddy uses explicit session IDs for its own transfer receipts. Pin a protocol revision for compatibility tests instead of assuming the newest revision is accepted by every client.
 
 The [OpenAI Agents SDK MCP guide](https://openai.github.io/openai-agents-python/mcp/) documents local stdio servers, tool filtering, and approval policies. Its MCP adapter is a client integration option; it does not justify making the SDK or a model a core dependency. OpenAI's [Codex platform overview](https://developers.openai.com/blog/codex-as-a-platform) describes the SDK and App Server as programmatic Codex integration layers. Keep those behind the optional Codex adapter.
 
@@ -52,7 +52,7 @@ The current OS/Node support policy and per-combination CI gate are in [Platform 
 
 Codex and Claude Code use native Agent Skills directories as primary delivery. Codex project/user roots are `.agents/skills` and `~/.agents/skills`; Claude project/user roots are `.claude/skills` and `~/.claude/skills`. Native export acceptance is distinct from actual-client certification.
 
-The default `skill-manager mcp serve` exposes only the runtime allowlist. Management tools are visible and callable only with the explicit `--admin` flag. Runtime clients must not infer tool availability from earlier combined-server versions; discover tools for the active mode on each connection. Session status is paged with `offset` and `limit` (maximum 20 reads per response); clients should close completed sessions. The exact receipt caps and expiration behavior are in [Phase 6B](PHASE-6B.md).
+The default `harness-buddy mcp serve` exposes only the runtime allowlist. Management tools are visible and callable only with the explicit `--admin` flag. Runtime clients must not infer tool availability from earlier combined-server versions; discover tools for the active mode on each connection. Session status is paged with `offset` and `limit` (maximum 20 reads per response); clients should close completed sessions. The exact receipt caps and expiration behavior are in [Phase 6B](PHASE-6B.md).
 
 Source registration, relocation, refresh, and package update planning remain local CLI administration operations. Runtime MCP output must not include private source paths. Existing approved-source search/import behavior remains constrained to a locally approved source and an exact candidate; it does not grant runtime trust to imported content. Update installation is not activation.
 

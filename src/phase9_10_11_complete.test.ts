@@ -64,7 +64,7 @@ test('Phase 9: Windows Credential Manager keyring URI, ci-gate, pre-commit hook,
     assert.equal(hookDry.action, 'would-add');
     const hookAdd = installGitPreCommitHook(project, { strictLock: true });
     assert.equal(hookAdd.action, 'added');
-    assert.match(readFileSync(hookAdd.path, 'utf8'), /skill-manager companion ci-gate --strict-lock/);
+    assert.match(readFileSync(hookAdd.path, 'utf8'), /harness-buddy companion ci-gate --strict-lock/);
     assert.equal(installGitPreCommitHook(project, { strictLock: true }).action, 'already-configured');
 
     // 4. Web UI Phase 8 endpoints: /api/workspaces, /api/security/meta, /api/policy, /api/guard/reset-loop, /api/replay
@@ -306,7 +306,7 @@ test('Phase 11: real harness cost telemetry, signed pack catalogs, pending memor
     // 4. Zero-dependency ANSI TUI snapshot across all 4 tabs
     for (const tab of [1, 2, 3, 4] as const) {
       const snap = renderTuiSnapshot({ tab, projectPath: project, width: 80, noColor: true, home });
-      assert.match(snap, /Skill-Manager Companion TUI/);
+      assert.match(snap, /Harness Buddy Companion TUI/);
       assert.doesNotMatch(snap, /\u001b/);
     }
 

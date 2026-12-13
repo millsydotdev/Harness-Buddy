@@ -14,14 +14,14 @@ Project selections are stored in `.skill-manager/native-catalogue.json`. The fil
 The catalogue resolves selected versions and their dependency closure against the local registry. Unselected versions use the manager's explicit package selection and pin rules. Publication requires current runtime eligibility and instruction permission. It includes `SKILL.md` and only individually permitted resources; executable resources remain excluded unless separately allowed. A same-name collision or foreign/modified managed file stops publication rather than overwriting it.
 
 ```sh
-skill-manager catalogue show --project .
-skill-manager catalogue select <logical-id> [content-id] --project . [--required]
-skill-manager catalogue unselect <logical-id> --project .
-skill-manager catalogue plan codex --project .
-skill-manager catalogue publish codex --project . --dry-run
-skill-manager catalogue plan codex --project . --save
-skill-manager catalogue publish codex --project . --plan <plan-id> --apply
-skill-manager catalogue reconcile codex --project . --dry-run
+harness-buddy catalogue show --project .
+harness-buddy catalogue select <logical-id> [content-id] --project . [--required]
+harness-buddy catalogue unselect <logical-id> --project .
+harness-buddy catalogue plan codex --project .
+harness-buddy catalogue publish codex --project . --dry-run
+harness-buddy catalogue plan codex --project . --save
+harness-buddy catalogue publish codex --project . --plan <plan-id> --apply
+harness-buddy catalogue reconcile codex --project . --dry-run
 ```
 
 `plan` is read-only. `plan --save` persists a 15-minute review plan in the private data home. Apply checks the exact project catalogue, registry revision, physical project path, harness and destination-tree hash, then re-resolves the saved exact selection. A stale plan must be previewed again. The destination scan is bounded at 20,000 entries and 512 MiB. The dependency planner has a separate 500-root, 500-package, 20,000-candidate and 50,000-step limit; native catalogues do not consume the task's instruction-token budget.

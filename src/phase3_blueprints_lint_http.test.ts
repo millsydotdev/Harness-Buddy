@@ -128,8 +128,10 @@ test('Phase 3: Managed rule blocks, Cursor .mdc, Goose YAML recipes, shell compl
   assert.match(gooseYaml, /title: release-check/);
 
   // 2. Shell completions
-  assert.match(generateShellCompletion('bash'), /complete -F _skill_manager_completions skill-manager/);
-  assert.match(generateShellCompletion('zsh'), /#compdef skill-manager/);
+  assert.match(generateShellCompletion('bash'), /complete -F _harness_buddy_completions harness-buddy/);
+  assert.match(generateShellCompletion('bash'), /complete -F _harness_buddy_completions skill-manager/);
+  assert.match(generateShellCompletion('zsh'), /#compdef harness-buddy skill-manager/);
+  assert.match(generateShellCompletion('fish'), /complete -c harness-buddy/);
   assert.match(generateShellCompletion('fish'), /complete -c skill-manager/);
 
   // 3. Loopback-only HTTP MCP server refuses non-loopback, enforces Bearer auth, serves tools/list & tools/call

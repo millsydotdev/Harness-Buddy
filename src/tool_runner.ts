@@ -213,7 +213,7 @@ export function runApprovedTool(options: {
   const record = readToolsRegistry(home).tools.find(t => t.name === key);
   if (!record) throw new Error(`Unknown CLI tool: ${options.name}`);
   if (!record.approved || record.approvedSha256 !== record.sha256) {
-    throw new Error(`CLI tool "${record.name}" is not approved for digest ${record.sha256}. Run \`skill-manager tool approve ${record.name} --digest ${record.sha256}\`.`);
+    throw new Error(`CLI tool "${record.name}" is not approved for digest ${record.sha256}. Run \`harness-buddy tool approve ${record.name} --digest ${record.sha256}\`.`);
   }
 
   const physicalProject = realpathSync(resolve(options.projectPath ?? process.cwd()));

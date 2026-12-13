@@ -7,7 +7,7 @@ import { scanSkills } from './skills.js';
 import { dataHome, readRegistry, searchIndex, skillPermissions } from './store.js';
 import type { DiscoveredSkill, Registry, ScanResult } from './types.js';
 
-const nativeHarnesses: NativeHarness[] = ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose'];
+const nativeHarnesses: NativeHarness[] = ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose', 'freebuff'];
 const idFor = (skill: DiscoveredSkill): string => `${skill.name}--${skill.sha256.slice(0, 16)}`;
 const digest = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 

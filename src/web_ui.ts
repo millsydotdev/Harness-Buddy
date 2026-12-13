@@ -56,7 +56,7 @@ function renderControlCenterHtml(token: string): string {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Skill-Manager Companion Control Center</title>
+<title>Harness Buddy Companion Control Center</title>
 <style>
   :root[data-theme="dark"] {
     --bg:#121316; --surface:#1a1c21; --surface-alt:#22252c; --border:#2e323c;
@@ -103,7 +103,7 @@ function renderControlCenterHtml(token: string): string {
 <body>
 <header>
   <div>
-    <h1>Skill-Manager Companion Control Center</h1>
+    <h1>Harness Buddy Companion Control Center</h1>
     <div class="muted">Loopback-only governance console. Live SSE stream: <span id="sseState">connecting</span></div>
   </div>
   <nav class="bar" aria-label="Console sections">
@@ -609,7 +609,7 @@ export async function startControlCenterServer(options: {
       if (req.method === 'GET' && pathname === '/') {
         if (!tokenValid(providedToken, token)) {
           res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' });
-          res.end('Unauthorized: open the exact URL with ?token=... printed by `skill-manager ui`.\n');
+          res.end('Unauthorized: open the exact URL with ?token=... printed by `harness-buddy ui`.\n');
           return;
         }
         res.writeHead(200, {

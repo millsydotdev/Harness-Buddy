@@ -5,9 +5,9 @@ description: Use for substantive coding, research, design, testing, security, or
 
 # Skill Manager gateway
 
-Use the active harness’s native skill discovery and activation first. Use Skill-Manager when native candidates are missing or insufficient. Do not scan every skill directory or load the entire library.
+Use the active harness’s native skill discovery and activation first. Use Harness Buddy when native candidates are missing or insufficient. Do not scan every skill directory or load the entire library.
 
-1. Use only tools listed by the active runtime profile. Native discovery and activation need no Skill-Manager receipt.
+1. Use only tools listed by the active runtime profile. Native discovery and activation need no Harness Buddy receipt.
 2. If managed discovery is needed, use `skill_resolve` first and compare exact identity, version, runtime eligibility, and relevance. Use `skill_search` when candidates are weak or the task spans domains. No match is valid.
 3. Check dependency closure for selected managed skills when needed. An unresolved dependency conflict means the closure is incomplete.
 4. Retrieve complete selected instructions with `skill_load_v1`. Follow explicit paging through `complete: true`; do not treat one page as the full skill.

@@ -11,7 +11,7 @@ import { clearLoopBreaker, getProjectSecurityPolicy, listAuditEvents, setProject
 import { readRegistry } from './store.js';
 import type { CapabilityKind } from './types.js';
 
-const nativeHarnesses: NativeHarness[] = ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose'];
+const nativeHarnesses: NativeHarness[] = ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose', 'freebuff'];
 
 /**
  * Handles governance, guardrails, bundles, capabilities, plugins, blueprints, collections,
@@ -34,7 +34,7 @@ export function handleGovernanceCliCommand(ctx: CliCommandContext): boolean {
           output(setProjectSecurityPolicy({ projectPath, profile, home }));
           return true;
         }
-        throw new Error('Usage: skill-manager guard policy get|set [--profile strict|balanced|fast] [--project <dir>]');
+        throw new Error('Usage: harness-buddy guard policy get|set [--profile strict|balanced|fast] [--project <dir>]');
       }
       if (action === 'reset-loop') {
         output(clearLoopBreaker(projectPath, home));
@@ -59,7 +59,7 @@ export function handleGovernanceCliCommand(ctx: CliCommandContext): boolean {
         }));
         return true;
       }
-      throw new Error('Usage: skill-manager guard install [--dry-run] | uninstall | reset-loop | policy get|set --profile strict|balanced|fast | guard audit [limit] [--category pre-tool|stop-gate|drift|policy|lsp]');
+      throw new Error('Usage: harness-buddy guard install [--dry-run] | uninstall | reset-loop | policy get|set --profile strict|balanced|fast | guard audit [limit] [--category pre-tool|stop-gate|drift|policy|lsp]');
     }
     case 'bundle': {
       const [action, first] = rest;
@@ -94,7 +94,7 @@ export function handleGovernanceCliCommand(ctx: CliCommandContext): boolean {
         output(rollbackBundle(first, { home }));
         return true;
       }
-      throw new Error('Usage: skill-manager bundle preview <dir> --harness <harness> [--scope global|project] [--project <dir>] [--host-version <ver>] [--include <id>] [--exclude <id>] | apply --plan-id <id> --approve <component>=<sha256>... | status | rollback <transaction-id>');
+      throw new Error('Usage: harness-buddy bundle preview <dir> --harness <harness> [--scope global|project] [--project <dir>] [--host-version <ver>] [--include <id>] [--exclude <id>] | apply --plan-id <id> --approve <component>=<sha256>... | status | rollback <transaction-id>');
     }
     case 'capability': {
       const [action, first, second] = rest;
@@ -119,7 +119,7 @@ export function handleGovernanceCliCommand(ctx: CliCommandContext): boolean {
       if (action === 'import') {
         const kind = first as CapabilityKind;
         const source = second ?? '';
-        if (!kind || !source) throw new Error('Usage: skill-manager capability import <kind> <directory> [--name <name>] [--description <text>] [--allow-declarative-agents]');
+        if (!kind || !source) throw new Error('Usage: harness-buddy capability import <kind> <directory> [--name <name>] [--description <text>] [--allow-declarative-agents]');
         const name = flagValue('--name', '');
         const description = flagValue('--description', '');
         output(importCapability(kind, source, { ...(name ? { name } : {}), ...(description ? { description } : {}), allowDeclarativeAgents: rest.includes('--allow-declarative-agents'), home }));
@@ -141,7 +141,7 @@ export function handleGovernanceCliCommand(ctx: CliCommandContext): boolean {
         output(restoreWiring(first, home, baseDir));
         return true;
       }
-      throw new Error('Usage: skill-manager capability list | resolve <query> [--kind <kind>] | load <id> | import <kind> <directory> | preview <id> <harness> [--scope global|project] | trust <id> | approve-activation <id> | wire <id> <harness> [--scope global|project] | restore <transaction>');
+      throw new Error('Usage: harness-buddy capability list | resolve <query> [--kind <kind>] | load <id> | import <kind> <directory> | preview <id> <harness> [--scope global|project] | trust <id> | approve-activation <id> | wire <id> <harness> [--scope global|project] | restore <transaction>');
     }
     case 'plugin': {
       const [action, first, second] = rest;
@@ -173,7 +173,7 @@ export function handleGovernanceCliCommand(ctx: CliCommandContext): boolean {
         return true;
       }
       if (action === 'rollback' && first) { output(restoreWiring(first, home)); return true; }
-      throw new Error('Usage: skill-manager plugin discover [claude] | marketplace list | list|status | review <id> | install <id> <harness> | enable|disable <id> <harness> | rollback <transaction>');
+      throw new Error('Usage: harness-buddy plugin discover [claude] | marketplace list | list|status | review <id> | install <id> <harness> | enable|disable <id> <harness> | rollback <transaction>');
     }
     case 'blueprint': {
       const [action] = rest;
@@ -195,10 +195,10 @@ export function handleGovernanceCliCommand(ctx: CliCommandContext): boolean {
         output(applyProjectBlueprint(projectPath, home));
         return true;
       }
-      throw new Error('Usage: skill-manager blueprint init [--profile strict|balanced|fast] | lock | preview | apply [--project <dir>]');
+      throw new Error('Usage: harness-buddy blueprint init [--profile strict|balanced|fast] | lock | preview | apply [--project <dir>]');
     }
     case 'lint': {
-      if (!rest[0]) throw new Error('Usage: skill-manager lint <skill-directory>');
+      if (!rest[0]) throw new Error('Usage: harness-buddy lint <skill-directory>');
       const report = lintSkillDirectory(rest[0]);
       output(report);
       if (!report.ok) process.exitCode = 1;
@@ -235,7 +235,7 @@ export function handleGovernanceCliCommand(ctx: CliCommandContext): boolean {
         }));
         return true;
       }
-      throw new Error('Usage: skill-manager collection list | create|add <name> [--tags a,b] [--aliases x,y] [--item <id>] | remove <name> --item <id> | search <query>');
+      throw new Error('Usage: harness-buddy collection list | create|add <name> [--tags a,b] [--aliases x,y] [--item <id>] | remove <name> --item <id> | search <query>');
     }
     case 'prefer': {
       const [kind, name, action] = rest;
@@ -256,7 +256,7 @@ export function handleGovernanceCliCommand(ctx: CliCommandContext): boolean {
           }));
           return true;
         }
-        throw new Error('Usage: skill-manager prefer project get|set [--skill <id-or-name>] [--collection <name>] [--tag <tag>] [--project <dir>]');
+        throw new Error('Usage: harness-buddy prefer project get|set [--skill <id-or-name>] [--collection <name>] [--tag <tag>] [--project <dir>]');
       }
       if (kind === 'skill' && name && ['--add', '--remove'].includes(action ?? '')) {
         setPreferredSkill(name, action === '--add', home);
@@ -274,11 +274,11 @@ export function handleGovernanceCliCommand(ctx: CliCommandContext): boolean {
         output({ preferredPack: name, skills: ids });
         return true;
       }
-      throw new Error('Usage: skill-manager prefer project get|set [...] | prefer skill <id> --add|--remove | prefer pack <name> --add <trusted-id>... | prefer pack <name> --remove');
+      throw new Error('Usage: harness-buddy prefer project get|set [...] | prefer skill <id> --add|--remove | prefer pack <name> --add <trusted-id>... | prefer pack <name> --remove');
     }
     case 'completion': {
       const shell = (rest[0] ?? 'bash') as ShellKind;
-      if (!['bash', 'zsh', 'fish'].includes(shell)) throw new Error('Usage: skill-manager completion bash|zsh|fish');
+      if (!['bash', 'zsh', 'fish'].includes(shell)) throw new Error('Usage: harness-buddy completion bash|zsh|fish');
       console.log(generateShellCompletion(shell));
       return true;
     }

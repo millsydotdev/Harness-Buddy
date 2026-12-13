@@ -102,7 +102,7 @@ export function reviewSkill(id: string, home = dataHome()): Assessment {
 export function approveReviewGroup(id: string, target: 'runtime' | 'sync', home = dataHome()): { group: string; approved: number } {
   const report = reviewReport(home);
   const group = report.groups.find(item => item.id === id);
-  if (!group) throw new Error('Unknown or stale review group. Re-run `skill-manager review report`.');
+  if (!group) throw new Error('Unknown or stale review group. Re-run `harness-buddy review report`.');
   if (target === 'runtime' && (['critical', 'high'].includes(group.risk) || group.skills.some(skill => !skill.localRuntimeEligible))) throw new Error('This group is not eligible for batch runtime trust; inspect packages individually.');
   if (target === 'sync' && (group.license !== 'permissive' || ['project-specific', 'unknown'].includes(group.provenance))) throw new Error('This group requires permissive licensing and known provenance before sync approval.');
   const registry = readRegistry(home);

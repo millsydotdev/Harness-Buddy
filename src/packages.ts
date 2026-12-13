@@ -72,6 +72,37 @@ export function mergePackageVersion(records: PackageVersionRecord[], incoming: P
   records.sort((a, b) => a.logicalId.localeCompare(b.logicalId) || (a.version === null ? (b.version === null ? 0 : 1) : b.version === null ? -1 : semver.compare(b.version, a.version)) || (a.version ?? '').localeCompare(b.version ?? '') || a.contentId.localeCompare(b.contentId));
 }
 
+/**
+ * Harness roots hold copies of one library package. Collapse unselected local/legacy identities
+ * for the same content into one record so resolve does not list every root as a separate package.
+ * Groups with lifecycle state stay untouched, so a selection or pin never moves silently.
+ */
+export function consolidateContentBoundPackageVersions(registry: Registry): number {
+  const groups = new Map<string, PackageVersionRecord[]>();
+  for (const version of registry.packageVersions) {
+    const contentBound = version.namespace.startsWith('local:') || version.namespace.startsWith('unknown:');
+    if (version.version !== null || !contentBound) continue;
+    const rows = groups.get(version.contentId);
+    if (rows) rows.push(version); else groups.set(version.contentId, [version]);
+  }
+  const lifecycle = registry.packageLifecycle?.packages;
+  let removed = 0;
+  for (const rows of groups.values()) {
+    if (rows.length < 2 || rows.some(row => lifecycle?.[row.logicalId])) continue;
+    rows.sort((a, b) => Number(b.namespace.startsWith('unknown:')) - Number(a.namespace.startsWith('unknown:')) || a.logicalId.localeCompare(b.logicalId));
+    const winner = rows[0]!;
+    for (const other of rows.slice(1)) {
+      for (const source of other.provenance) {
+        if (!winner.provenance.some(current => current.canonicalSource === source.canonicalSource && current.sourceRevision === source.sourceRevision && current.contentHash === source.contentHash && current.updatePlanId === source.updatePlanId)) winner.provenance.push(source);
+      }
+      registry.packageVersions = registry.packageVersions.filter(version => version !== other);
+      removed++;
+    }
+  }
+  if (removed) registry.packageVersions.sort((a, b) => a.logicalId.localeCompare(b.logicalId) || (a.version === null ? (b.version === null ? 0 : 1) : b.version === null ? -1 : semver.compare(b.version, a.version)) || (a.version ?? '').localeCompare(b.version ?? '') || a.contentId.localeCompare(b.contentId));
+  return removed;
+}
+
 export function legacyPackageVersions(skills: SkillRecord[]): PackageVersionRecord[] {
   return skills.map(skill => {
     const namespace = `unknown:${skill.id}`;

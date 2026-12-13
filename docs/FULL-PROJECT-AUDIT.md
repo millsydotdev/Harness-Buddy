@@ -1,5 +1,7 @@
 # Full project audit — Phase 6A.1
 
+> Architecture follow-up: this historical audit's statement that the Codex SDK was a required runtime dependency was superseded. The current package keeps it out of runtime dependencies, and core package operations do not import it. The Harness Buddy adapter-independence correction is tracked in the current source, [Project Direction](PROJECT-DIRECTION.md), and [Target Architecture](TARGET-ARCHITECTURE.md); the dated Phase 6A.1 findings below are retained as historical evidence.
+
 ## Scope and method
 
 This audit rechecks the reconciled implementation on `codex/phase-6-universal-harnesses`, including tracked and previously untracked source, tests, package metadata, workflow, examples, and documentation. It considers the whole source surface (`approved_sources`, archive, capabilities, CLI, Codex, evaluation, feedback, guidance, harness, maintenance, MCP, memory, project, remote, resolver, review, routing, skill sessions, skills, sources, store, and shared types), and uses existing fixture tests plus the current changes. It does not inspect the private local skill library or registry, alter trust/configuration state, execute imported skill content, or run a live model.

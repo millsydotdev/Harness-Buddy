@@ -21,7 +21,7 @@ This is an implementation inventory, not a claim that each current harness relea
 
 Each adapter should expose a reviewed runtime launch descriptor (executable/entry point, Node, arguments, version/build identity, data-home, mode, and config scope); preview/apply/disconnect/verify/repair operations; exact configuration identity and stale-state checks; and honest evidence fields. An adapter must not infer live connection from a file, native skill directory, or historical verification alone.
 
-Each actual-client certification must record harness and version, Skill-Manager build, protocol, configuration identity, exact synthetic skill, timestamp, and observed discovery/load/resource operations. Do not claim revocation over independent native copies. Do not overwrite foreign same-name entries. Any broader permissions must remain opt-in.
+Each actual-client certification must record harness and version, Harness Buddy build, protocol, configuration identity, exact synthetic skill, timestamp, and observed discovery/load/resource operations. Do not claim revocation over independent native copies. Do not overwrite foreign same-name entries. Any broader permissions must remain opt-in.
 
 ## Next evidence needed
 

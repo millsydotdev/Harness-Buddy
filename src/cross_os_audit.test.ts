@@ -78,7 +78,7 @@ test('Cross-OS & Multi-Harness: Cursor flat hooks + permission contract, Claude 
     const winCmd = formatPromptHookCommand('claude', { cliOverride: 'C:\\Program Files\\nodejs\\skill-manager.cmd', platform: 'win32' });
     assert.equal(winCmd, '"C:\\Program Files\\nodejs\\skill-manager.cmd" hook prompt --harness claude');
     const winDefaultCmd = formatPromptHookCommand('claude', { platform: 'win32' });
-    assert.match(winDefaultCmd, /^set "SKILL_MANAGER_HOME=.*?" && "/);
+    assert.match(winDefaultCmd, /^set "HARNESS_BUDDY_HOME=.*?" && set "SKILL_MANAGER_HOME=.*?" && "/);
 
     // Windows backslash sensitive-file path detection
     const winSshWrite = evaluatePreToolUse('claude', {
