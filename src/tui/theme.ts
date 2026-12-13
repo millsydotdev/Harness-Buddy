@@ -3,6 +3,7 @@ export const tuiTheme = {
   surface: '#151519',
   surfaceRaised: '#202025',
   border: '#36363d',
+  borderFocus: '#5a3440',
   accent: '#ed5368',
   accentSurface: '#3b2026',
   text: '#eeeeef',

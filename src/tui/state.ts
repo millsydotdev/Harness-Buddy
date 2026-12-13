@@ -12,6 +12,12 @@ export interface TuiState {
   notice?: string | undefined;
 }
 
+export interface RankedMatch<T> {
+  item: T;
+  index: number;
+  score: number;
+}
+
 export type TuiAction =
   | { type: 'route'; route: TuiRoute }
   | { type: 'focus'; focus: TuiFocus }
@@ -56,14 +62,37 @@ export function reduceTuiState(state: TuiState, action: TuiAction): TuiState {
 }
 
 export function fuzzyMatch(query: string, candidate: string): boolean {
+  return fuzzyScore(query, candidate) > Number.NEGATIVE_INFINITY;
+}
+
+export function fuzzyScore(query: string, candidate: string): number {
   const needle = query.trim().toLocaleLowerCase();
-  if (!needle) return true;
+  if (!needle) return 0;
   const haystack = candidate.toLocaleLowerCase();
+  const exact = haystack.indexOf(needle);
+  if (exact === 0) return 1000 - Math.min(needle.length, 100);
+  if (exact > 0) return 800 - Math.min(exact, 100);
+  const words = haystack.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+  const wordPrefix = words.findIndex(word => word.startsWith(needle));
+  if (wordPrefix >= 0) return 700 - wordPrefix;
+
   let cursor = 0;
+  let gaps = 0;
+  let first = -1;
+  let previous = -1;
   for (const character of needle) {
     cursor = haystack.indexOf(character, cursor);
-    if (cursor < 0) return false;
+    if (cursor < 0) return Number.NEGATIVE_INFINITY;
+    if (first < 0) first = cursor;
+    if (previous >= 0) gaps += cursor - previous - 1;
+    previous = cursor;
     cursor++;
   }
-  return true;
+  return 400 - Math.min(first, 100) - Math.min(gaps * 4, 250);
+}
+
+export function rankedFuzzyMatches<T>(query: string, items: readonly T[], candidate: (item: T) => string): RankedMatch<T>[] {
+  return items.map((item, index) => ({ item, index, score: fuzzyScore(query, candidate(item)) }))
+    .filter(match => match.score > Number.NEGATIVE_INFINITY)
+    .sort((left, right) => right.score - left.score || left.index - right.index);
 }

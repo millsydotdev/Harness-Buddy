@@ -6,7 +6,7 @@ export interface TuiDimensions {
 }
 
 export function tuiLayoutMode({ columns, rows }: TuiDimensions): TuiLayoutMode {
-  if (columns < 56 || rows < 16) return 'minimal';
+  if (columns < 68 || rows < 20) return 'minimal';
   if (columns < 96 || rows < 25) return 'compact';
   return 'wide';
 }

@@ -29,7 +29,14 @@ export function harnessItem(row: TuiHarnessRow, unicode = true): TuiItem {
     title: row.id,
     status,
     subtitle: row.mechanism,
-    detail: `Installed: ${row.installed ? 'yes' : 'no'}\nDetected: ${row.detected ? 'yes' : 'no'}\nConnected: ${row.connected === null ? 'unknown' : row.connected ? 'yes' : 'no'}\nMCP configured: ${row.mcpConfigured === null ? 'unknown' : row.mcpConfigured ? 'yes' : 'no'}\nVerified: ${row.verified ? 'yes' : 'no'}`,
+    detail: [
+      `Availability: ${row.installed ? 'Installed' : 'Not installed'}`,
+      `Detection: ${row.detected ? 'Detected' : 'Not detected'}`,
+      `Connection: ${row.connected === null ? 'Unknown' : row.connected ? 'Connected' : 'Not connected'}`,
+      `MCP configuration: ${row.mcpConfigured === null ? 'Unknown' : row.mcpConfigured ? 'Configured' : 'Not configured'}`,
+      `Verification: ${row.verified ? 'Verified' : 'Not verified'}`,
+      `Integration: ${row.mechanism}`
+    ].join('\n'),
     tone: row.connected === true || row.verified ? 'success' : row.connected === false ? 'warning' : 'muted'
   };
 }
@@ -58,7 +65,7 @@ export function doctorItems(model: TuiDashboardModel): TuiItem[] {
     {
       key: 'native-drift',
       title: 'Harness configuration drift',
-      status: model.nativeDrift.ok ? 'Clean' : `${model.nativeDrift.driftedCount} drifted · ${model.nativeDrift.missingCount} missing`,
+      status: model.nativeDrift.ok ? 'No drift reported' : `${model.nativeDrift.driftedCount} drifted · ${model.nativeDrift.missingCount} missing`,
       subtitle: `${model.nativeDrift.checkedFiles} files checked`,
       detail: `Files checked: ${model.nativeDrift.checkedFiles}\nDrifted: ${model.nativeDrift.driftedCount}\nMissing: ${model.nativeDrift.missingCount}`,
       tone: model.nativeDrift.ok ? 'success' : 'warning'
@@ -97,42 +104,47 @@ export function replayItems(model: TuiDashboardModel): TuiItem[] {
   }));
 }
 
-export function AppHeader(props: { model: TuiDashboardModel; columns: number; unicode: boolean }): ReactElement {
+export function AppHeader(props: { model?: TuiDashboardModel; columns: number; unicode: boolean }): ReactElement {
+  const marker = props.unicode ? '◆' : '*';
   const name = 'Harness Buddy';
-  const build = props.model.buildId.length > 16 ? props.model.buildId.slice(0, 12) : props.model.buildId;
+  const right = props.model ? `${props.model.version} · ${props.model.buildId.slice(0, 12)}` : 'Local environment';
   return h(Box, { width: Math.max(1, props.columns), height: 1, justifyContent: 'space-between' },
-    h(Text, { color: theme.accent, bold: true }, `${props.unicode ? '◆' : '*'}  ${name}`),
-    h(Text, { color: theme.muted, wrap: 'truncate' }, `${props.model.version} · ${build}`));
+    h(Text, { color: theme.accent, bold: true }, `${marker}  ${name}`),
+    h(Text, { color: theme.subtle, wrap: 'truncate' }, right));
 }
 
 const routeLabels = [
-  ['home', 'Home'],
-  ['harnesses', 'Harnesses'],
-  ['library', 'Library'],
-  ['doctor', 'Doctor'],
-  ['goals', 'Goals'],
-  ['replay', 'Replay']
+  ['home', 'Home', 'Hm'],
+  ['harnesses', 'Harnesses', 'Har'],
+  ['library', 'Library', 'Lib'],
+  ['doctor', 'Doctor', 'Doc'],
+  ['goals', 'Goals', 'Go'],
+  ['replay', 'Replay', 'Rep']
 ] as const;
 
-export function NavigationBar(props: { route: string; mode: TuiLayoutMode; columns: number }): ReactElement {
-  const content = routeLabels.map(([route, label], index) => {
+export function NavigationBar(props: { route: string; focus: 'navigation' | 'list' | 'inspector'; mode: TuiLayoutMode; columns: number; unicode: boolean }): ReactElement {
+  const content = routeLabels.map(([route, label, short], index) => {
     const active = route === props.route;
-    const short = route === 'harnesses' ? 'Har' : route === 'library' ? 'Lib' : route === 'doctor' ? 'Doc' : label;
     const text = props.mode === 'minimal' ? `${index + 1} ${short.slice(0, 2)}` : `${index + 1} ${props.mode === 'compact' ? short : label}`;
     return h(Text, { key: route, color: active ? theme.text : theme.muted, backgroundColor: active ? theme.accentSurface : theme.surfaceRaised, bold: active }, ` ${text} `);
   });
-  return h(Box, { width: Math.max(1, props.columns), height: 1, backgroundColor: theme.surfaceRaised, flexDirection: 'row', overflow: 'hidden' }, ...content);
+  return h(Box, { width: Math.max(1, props.columns), height: 1, backgroundColor: theme.surfaceRaised, flexDirection: 'row', overflow: 'hidden' },
+    ...content,
+    props.mode === 'wide'
+      ? h(Box, { flexGrow: 1, justifyContent: 'flex-end' }, h(Text, { color: props.focus === 'navigation' ? theme.text : theme.subtle }, props.focus === 'navigation' ? 'NAV' : ''))
+      : null);
 }
 
-export function WorkspaceScope(props: { model: TuiDashboardModel; columns: number }): ReactElement {
+export function WorkspaceScope(props: { model: TuiDashboardModel; columns: number; mode: TuiLayoutMode }): ReactElement {
   const name = props.model.projectPath.split(/[\\/]/).filter(Boolean).slice(-2).join('/');
+  const label = props.mode === 'minimal' ? name || props.model.projectPath : `Workspace  ${name || props.model.projectPath}`;
   return h(Box, { width: Math.max(1, props.columns), height: 1, justifyContent: 'space-between' },
-    h(Text, { color: theme.muted, wrap: 'truncate' }, `Workspace  ${name || props.model.projectPath}`),
-    h(Text, { color: theme.muted, wrap: 'truncate' }, `Scope: ${props.model.scope}`));
+    h(Text, { color: theme.muted, wrap: 'truncate' }, label),
+    props.mode === 'wide' ? h(Text, { color: theme.subtle, wrap: 'truncate' }, `Scope: ${props.model.scope}`) : null);
 }
 
 export function StatusIndicator(props: { label: string; value: string; tone?: TuiItem['tone'] }): ReactElement {
-  return h(Box, { flexDirection: 'row' }, h(Text, { color: theme.muted }, `${props.label}  `), h(Text, { color: toneColor(props.tone), bold: true }, props.value));
+  return h(Box, { flexDirection: 'row' }, h(Text, { color: theme.subtle }, `${props.label}  `), h(Text, { color: toneColor(props.tone), bold: true }, props.value));
 }
 
 export function SelectableResourceList(props: {
@@ -145,7 +157,7 @@ export function SelectableResourceList(props: {
   unicode: boolean;
 }): ReactElement {
   const perItemLines = props.mode === 'wide' ? 2 : 1;
-  const capacity = Math.max(1, Math.min(Math.floor(Math.max(1, props.rows - 7) / perItemLines), props.mode === 'wide' ? 8 : 10));
+  const capacity = Math.max(1, Math.min(Math.floor(Math.max(1, props.rows - 5) / perItemLines), props.mode === 'wide' ? 18 : 14));
   const range = visibleRange(props.items.length, props.selected, capacity);
   const children: ReactElement[] = [h(Text, { key: 'title', color: theme.text, bold: true }, props.title)];
   if (!props.items.length) {
@@ -153,32 +165,70 @@ export function SelectableResourceList(props: {
   } else {
     for (let index = range.start; index < range.end; index++) {
       const item = props.items[index]!;
-      const active = props.focused && index === props.selected;
-      children.push(h(Box, { key: item.key, width: '100%', height: 1, backgroundColor: active ? theme.accentSurface : undefined, flexDirection: 'row', justifyContent: 'space-between' },
-        h(Text, { color: active ? theme.text : theme.muted, bold: active, wrap: 'truncate' }, `${active ? props.unicode ? '›' : '>' : ' '} ${item.title}`),
+      const active = index === props.selected;
+      const selected = props.focused && active;
+      children.push(h(Box, { key: item.key, width: '100%', height: 1, backgroundColor: selected ? theme.accentSurface : undefined, flexDirection: 'row', justifyContent: 'space-between' },
+        h(Text, { color: active ? theme.text : theme.muted, bold: active, wrap: 'truncate' }, `${selected ? props.unicode ? '›' : '>' : active ? props.unicode ? '·' : ':' : ' '} ${item.title}`),
         h(Text, { color: toneColor(item.tone), wrap: 'truncate' }, item.status)));
       if (props.mode === 'wide') children.push(h(Text, { key: `${item.key}-sub`, color: theme.subtle, wrap: 'truncate' }, `   ${item.subtitle}`));
     }
-    if (range.start > 0 || range.end < props.items.length) children.push(h(Text, { key: 'scroll', color: theme.subtle }, `Showing ${range.start + 1}–${range.end} of ${props.items.length}`));
+    if (range.start > 0 || range.end < props.items.length) children.push(h(Text, { key: 'scroll', color: theme.subtle }, `${range.start + 1}–${range.end} of ${props.items.length}  ·  use ↑↓ or PgUp/PgDn`));
   }
-  return h(Box, { flexDirection: 'column', flexGrow: 1, borderStyle: props.unicode ? 'round' : 'classic', borderColor: theme.border, paddingX: 1, paddingY: 0, overflow: 'hidden' }, ...children);
+  return h(Box, { flexDirection: 'column', flexGrow: 1, borderStyle: props.unicode ? 'round' : 'classic', borderColor: props.focused ? theme.borderFocus : theme.border, paddingX: 1, paddingY: 0, overflow: 'hidden' }, ...children);
 }
 
 export function ContextualInspector(props: { title: string; item?: TuiItem | undefined; focused: boolean; unicode: boolean }): ReactElement {
-  return h(Box, { flexDirection: 'column', flexGrow: 1, borderStyle: props.unicode ? 'round' : 'classic', borderColor: props.focused ? theme.accent : theme.border, paddingX: 1, overflow: 'hidden' },
-    h(Text, { color: theme.text, bold: true }, props.title),
+  return h(Box, { flexDirection: 'column', flexGrow: 1, borderStyle: props.unicode ? 'round' : 'classic', borderColor: props.focused ? theme.accent : theme.border, paddingX: 1, paddingY: 0, overflow: 'hidden' },
+    h(Text, { color: theme.subtle, bold: true }, props.title),
     props.item
       ? h(Box, { flexDirection: 'column', marginTop: 1 },
         h(Text, { color: theme.text, bold: true, wrap: 'truncate' }, props.item.title),
         h(Text, { color: toneColor(props.item.tone), wrap: 'truncate' }, props.item.status),
         h(Text, { color: theme.muted, wrap: 'wrap' }, props.item.detail))
-      : h(Text, { color: theme.muted }, 'Select an item to inspect it.'));
+      : h(Text, { color: theme.muted, wrap: 'wrap' }, 'Select a harness to inspect its detected configuration.'));
+}
+
+export function HomeEnvironment(props: { model: TuiDashboardModel; selectedHarness?: TuiHarnessRow }): ReactElement {
+  const detected = props.model.harnesses.filter(row => row.detected).length;
+  const installed = props.model.harnesses.filter(row => row.installed).length;
+  const connected = props.model.harnesses.filter(row => row.connected === true).length;
+  const verified = props.model.harnesses.filter(row => row.verified).length;
+  const trustedSkills = props.model.skills.filter(skill => skill.runtimeTrust === 'trusted').length;
+  const issues = props.model.harnesses.filter(row => row.detected && row.connected === false);
+  const drift = props.model.nativeDrift;
+
+  return h(Box, { flexDirection: 'column', paddingX: 1, overflow: 'hidden' },
+    h(Text, { color: theme.subtle, bold: true }, 'Environment'),
+    h(Box, { flexDirection: 'row', flexWrap: 'wrap' },
+      h(StatusIndicator, { label: 'Detected', value: String(detected) }),
+      h(Text, { color: theme.border }, '   '),
+      h(StatusIndicator, { label: 'Installed', value: String(installed) }),
+      h(Text, { color: theme.border }, '   '),
+      h(StatusIndicator, { label: 'Connected', value: String(connected), tone: connected ? 'success' : 'muted' }),
+      h(Text, { color: theme.border }, '   '),
+      h(StatusIndicator, { label: 'Verified', value: String(verified), tone: verified ? 'success' : 'muted' })),
+    h(Box, { marginTop: 1, flexDirection: 'column' },
+      h(Text, { color: theme.subtle, bold: true }, 'Resources'),
+      h(Text, { color: theme.muted, wrap: 'truncate' }, `${trustedSkills} trusted skills  ·  ${props.model.capabilityCount} capabilities`)),
+    h(Box, { marginTop: 1, flexDirection: 'column' },
+      h(Text, { color: theme.subtle, bold: true }, 'Configuration'),
+      h(Text, { color: drift.ok ? theme.success : theme.warning, wrap: 'truncate' }, drift.ok
+        ? `No drift reported · ${drift.checkedFiles} files checked`
+        : `${drift.driftedCount} drifted · ${drift.missingCount} missing · ${drift.checkedFiles} checked`)),
+    h(Box, { marginTop: 1, flexDirection: 'column' },
+      h(Text, { color: theme.subtle, bold: true }, issues.length ? 'Connection attention' : 'Connection status'),
+      issues.length
+        ? h(Text, { color: theme.warning, wrap: 'truncate' }, issues.slice(0, 2).map(row => row.id).join(' · '))
+        : h(Text, { color: theme.muted, wrap: 'truncate' }, 'No detected connection failures')),
+    props.selectedHarness
+      ? h(Box, { marginTop: 1 }, h(Text, { color: theme.subtle, wrap: 'truncate' }, `${props.selectedHarness.mechanism}${props.selectedHarness.mcpConfigured === true ? ' · MCP configured' : ''}`))
+      : null);
 }
 
 export function FloatingDialog(props: { title: string; hint: string; columns: number; rows: number; children: ReactElement[]; unicode: boolean }): ReactElement {
-  const width = Math.max(24, Math.min(props.columns - 4, Math.floor(props.columns * 0.68)));
-  const height = Math.max(5, Math.min(props.rows - 2, 10));
-  return h(Box, { position: 'absolute', top: Math.max(0, Math.floor((props.rows - height) / 2)), left: Math.max(0, Math.floor((props.columns - width) / 2)), width, height, flexDirection: 'column', borderStyle: props.unicode ? 'round' : 'classic', borderColor: theme.accent, backgroundColor: theme.surface, paddingX: 1, overflow: 'hidden' },
+  const width = Math.max(18, Math.min(Math.max(18, props.columns - 2), Math.min(72, Math.max(38, Math.floor(props.columns * 0.66)))));
+  const height = Math.max(5, Math.min(Math.max(5, props.rows - 2), 12));
+  return h(Box, { position: 'absolute', top: Math.max(0, Math.floor((props.rows - height) / 2)), left: Math.max(0, Math.floor((props.columns - width) / 2)), width, height, flexDirection: 'column', borderStyle: props.unicode ? 'round' : 'classic', borderColor: theme.borderFocus, backgroundColor: theme.surface, paddingX: 1, overflow: 'hidden' },
     h(Text, { color: theme.accent, bold: true, wrap: 'truncate' }, props.title),
     ...props.children,
     h(Box, { flexGrow: 1 }),
@@ -186,28 +236,31 @@ export function FloatingDialog(props: { title: string; hint: string; columns: nu
 }
 
 export function SearchInput(props: { query: string; unicode: boolean }): ReactElement {
-  return h(Box, { marginTop: 1 }, h(Text, { color: theme.muted }, '/ '), h(Text, { color: theme.text }, props.query), h(Text, { color: theme.accent, bold: true }, props.unicode ? '▏' : '|'));
+  return h(Box, { marginTop: 1, height: 1, backgroundColor: theme.surfaceRaised, paddingX: 1 },
+    h(Text, { color: theme.accent, bold: true }, props.unicode ? '⌕ ' : '/ '),
+    h(Text, { color: theme.text }, props.query),
+    h(Text, { color: theme.accent, bold: true }, props.unicode ? '▏' : '|'));
 }
 
 export function Notification(props: { message?: string | undefined }): ReactElement | null {
-  return props.message ? h(Text, { color: theme.warning, wrap: 'truncate' }, `! ${props.message}`) : null;
+  return props.message ? h(Text, { color: theme.success, wrap: 'truncate' }, `${props.message}`) : null;
 }
 
-export function ShortcutFooter(props: { columns: number; mode: TuiLayoutMode; unicode: boolean; notice?: string }): ReactElement {
+export function ShortcutFooter(props: { columns: number; mode: TuiLayoutMode; unicode: boolean; focus: 'navigation' | 'list' | 'inspector'; notice?: string }): ReactElement {
   const vertical = props.unicode ? '↑↓' : 'Up/Down';
-  const horizontal = props.unicode ? '←→' : 'Left/Right';
+  const focus = props.focus === 'navigation' ? 'Sections' : props.focus === 'inspector' ? 'Inspector' : 'Harnesses';
   const keys = props.mode === 'minimal'
-    ? `${vertical} Move  Enter Open  / Search  q Quit`
+    ? `${vertical} Move  Enter Inspect  / Search  q Quit`
     : props.mode === 'compact'
-      ? `${vertical} Move  Enter Inspect  / Search  Ctrl+P  q Quit`
-      : `${vertical} Navigate  Enter Inspect  ${horizontal} Sections  / Search  Ctrl+P Actions  q Quit`;
+      ? `${vertical} Move  Enter Inspect  Tab Focus  / Search  Ctrl+P Actions  q Quit`
+      : `${vertical} Move  Enter Inspect  Tab Focus  ←→ Sections  / Search  Ctrl+P Actions  r Refresh  q Quit`;
   return h(Box, { width: Math.max(1, props.columns - 2), height: 1, justifyContent: 'space-between' },
     h(Text, { color: theme.muted, wrap: 'truncate' }, props.notice ?? keys),
-    props.mode === 'wide' ? h(Text, { color: theme.subtle }, 'Keyboard first') : null);
+    props.mode === 'wide' ? h(Text, { color: theme.subtle }, props.focus === 'navigation' ? 'NAV' : focus.toUpperCase()) : null);
 }
 
 export function LoadingState(): ReactElement {
-  return h(Text, { color: theme.muted }, 'Loading local environment…');
+  return h(Text, { color: theme.muted }, 'Reading local environment…');
 }
 
 export function ErrorState(props: { message: string }): ReactElement {
