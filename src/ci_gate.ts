@@ -197,7 +197,7 @@ export function installGitPreCommitHook(projectPath = process.cwd(), options: { 
   if (!existsSync(gitDir)) throw new Error('No .git directory found in project root.');
   const hooksDir = join(gitDir, 'hooks');
   const hookPath = join(hooksDir, 'pre-commit');
-  const cmd = `skill-manager companion ci-gate${options.strictLock ? ' --strict-lock' : ''}`;
+  const cmd = `harness-buddy companion ci-gate${options.strictLock ? ' --strict-lock' : ''}`;
   const block = `${HOOK_BEGIN}\n${cmd} || exit 1\n${HOOK_END}`;
 
   const existing = existsSync(hookPath) ? readFileSync(hookPath, 'utf8') : '';

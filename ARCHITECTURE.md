@@ -2,7 +2,7 @@
 
 ## Product boundary
 
-Skill-Manager is independent, local-first infrastructure for managing Agent Skills. It owns package storage, metadata, deterministic discovery, integrity checks, and trust policy. The consuming harness owns reasoning, planning, and task execution. Harness adapters are optional clients of shared core services; package management and discovery do not require an AI service or a particular harness. See [Project Direction](docs/PROJECT-DIRECTION.md) and [Target Architecture](docs/TARGET-ARCHITECTURE.md) for the intended product boundary and future design. This file describes the current implementation, including experimental support services.
+Harness Buddy is independent, local-first infrastructure for managing Agent Skills. It owns package storage, metadata, deterministic discovery, integrity checks, and trust policy. The consuming harness owns reasoning, planning, and task execution. Harness adapters are optional clients of shared core services; package management and discovery do not require an AI service or a particular harness. See [Project Direction](docs/PROJECT-DIRECTION.md) and [Target Architecture](docs/TARGET-ARCHITECTURE.md) for the intended product boundary and future design. This file describes the current implementation, including experimental support services.
 
 Current optional features include approved-source acquisition, skill authoring, evaluation, scoped memory, feedback, maintenance, backup, and restoration. Their presence does not make model use, autonomous task execution, or skill execution part of the core product.
 

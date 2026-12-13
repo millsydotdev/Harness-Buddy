@@ -492,7 +492,7 @@ async function callTool(params: Record<string, unknown>, home: string, runId: st
     }
     if (params.name === 'memory_propose' && (args.scope === 'user' || args.scope === 'project' || args.scope === 'profile') && typeof args.title === 'string' && typeof args.body === 'string') {
       const id = proposeMemory({ scope: args.scope, title: args.title, body: args.body, ...(args.scope === 'project' ? { projectPath: process.cwd() } : {}), ...(args.scope === 'profile' && typeof args.profileName === 'string' ? { profileName: args.profileName } : {}), ...(typeof args.expiresAt === 'string' ? { expiresAt: args.expiresAt } : {}), provenance: harness, home });
-      return result(JSON.stringify({ id, status: 'pending', approval: 'skill-manager memory approve <id>' }));
+      return result(JSON.stringify({ id, status: 'pending', approval: 'harness-buddy memory approve <id>' }));
     }
     if (params.name === 'harness_status') return bounded(JSON.stringify(harnessStatus()));
     if (params.name === 'harness_matrix') return bounded(JSON.stringify(harnessCapabilityMatrix(undefined, process.cwd(), home)));

@@ -609,7 +609,7 @@ export async function startControlCenterServer(options: {
       if (req.method === 'GET' && pathname === '/') {
         if (!tokenValid(providedToken, token)) {
           res.writeHead(401, { 'content-type': 'text/plain; charset=utf-8' });
-          res.end('Unauthorized: open the exact URL with ?token=... printed by `skill-manager ui`.\n');
+          res.end('Unauthorized: open the exact URL with ?token=... printed by `harness-buddy ui`.\n');
           return;
         }
         res.writeHead(200, {

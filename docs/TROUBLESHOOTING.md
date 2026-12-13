@@ -7,15 +7,15 @@ This means the selected executable cannot read the registry schema it encountere
 Run these read-only checks in the same shell that launches the harness:
 
 ```sh
-command -v skill-manager
-skill-manager doctor --installations --json
-skill-manager doctor --skill-manager-mcp --json
-skill-manager --version --json
-skill-manager compatibility --json
-skill-manager doctor --json
+command -v harness-buddy
+harness-buddy doctor --installations --json
+harness-buddy doctor --skill-manager-mcp --json
+harness-buddy --version --json
+harness-buddy compatibility --json
+harness-buddy doctor --json
 ```
 
-On macOS/Linux, list duplicate PATH candidates with `type -a skill-manager`; on Windows use `where.exe skill-manager`. The opt-in installation report lists PATH candidates without executing them. `doctor --skill-manager-mcp` reads only the Skill-Manager command and arguments from the known Codex config file; configuration presence does not prove that an MCP process is running. Compare the configured executable's `--version --json`, `compatibility --json`, and `doctor --json`, then restart the harness and query MCP `product_status` to verify the running process build ID.
+On macOS/Linux, list duplicate PATH candidates with `type -a harness-buddy` and `type -a skill-manager`; on Windows use `where.exe harness-buddy` and `where.exe skill-manager`. The opt-in installation report lists PATH candidates without executing them. `doctor --skill-manager-mcp` reads the legacy manager entry from the known Codex config file; configuration presence does not prove that an MCP process is running. Compare the configured executable's `--version --json`, `compatibility --json`, and `doctor --json`, then restart the harness and query MCP `product_status` to verify the running process build ID.
 
 These commands do not identify every external process already running or inspect arbitrary harness configuration. If the CLI sees an incompatible schema, stop writers and preserve the data home unchanged. Capture the sanitized reports and have the owner choose a compatible executable. Never downgrade a registry or restore a backup in place to make a mismatch disappear.
 
@@ -27,11 +27,11 @@ This reproduces the cause: the selected old CLI does not support the registry's 
 
 The old global installation must not create the real backup because it cannot parse the registry. The compatible built-in backup is partial: it covers the registry, immutable package store, approved-source metadata and supported sidecars, plus memory export. It omits the whole data home, active update-plan/transaction state, Codex configuration, and external project metadata; verification hashes every package file. Do not use it on a real library where that could inspect excluded package contents. Before a real change, obtain approval for a private, byte-preserving snapshot of the complete data home and the exact affected external configuration files. Do not restore a backup in place.
 
-To check whether an already-running MCP server is stale, compare the selected CLI build ID from `skill-manager --version --json` with the running server's `product_status` response. Pass that CLI build ID as `clientBuildId`; `cliServerBuildMismatch: true` means the server process is serving a different build. Restarting the harness is a separate owner action.
+To check whether an already-running MCP server is stale, compare the selected CLI build ID from `harness-buddy --version --json` with the running server's `product_status` response. Pass that CLI build ID as `clientBuildId`; `cliServerBuildMismatch: true` means the server process is serving a different build. Restarting the harness is a separate owner action.
 
 ## Node runtime mismatch
 
-Skill-Manager supports Node `^24.15.0 || ^26.0.0`. Check `node --version` and the resolved CLI path. Install a supported runtime in an isolated prefix if needed; do not change a system-wide runtime as part of troubleshooting.
+Harness Buddy supports Node `^22.13.0 || ^24.15.0 || ^26.0.0`. Check `node --version` and the resolved CLI path. Install a supported runtime in an isolated prefix if needed; do not change a system-wide runtime as part of troubleshooting.
 
 ## Pending recovery
 

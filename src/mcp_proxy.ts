@@ -575,7 +575,7 @@ function requireApprovedProxyServer(name: string, home: string): ProxyMcpServerR
   const server = readProxyRegistry(home).servers.find(s => s.name === name.trim().toLowerCase());
   if (!server) throw new Error(`Unknown MCP proxy server: ${name}`);
   if (!server.approved || server.approvedSha256 !== server.sha256) {
-    throw new Error(`MCP proxy server "${server.name}" is not approved for its exact digest (${server.sha256}). Run \`skill-manager proxy approve ${server.name} --digest ${server.sha256}\`.`);
+    throw new Error(`MCP proxy server "${server.name}" is not approved for its exact digest (${server.sha256}). Run \`harness-buddy proxy approve ${server.name} --digest ${server.sha256}\`.`);
   }
   return server;
 }

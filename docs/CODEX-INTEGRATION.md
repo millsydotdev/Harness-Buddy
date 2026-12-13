@@ -2,13 +2,13 @@
 
 ## Ordinary Codex sessions
 
-`skill-manager harness connect codex` adds a concise managed block to `$CODEX_HOME/AGENTS.md` and a `UserPromptSubmit` command hook to `$CODEX_HOME/hooks.json` (default `$HOME/.codex`). The supported hook passes the prompt to `skill-manager hook prompt`. For substantial prompts, the hook resolves only hash-verified, runtime-trusted packages and returns their instructions as `additionalContext`; for trivial prompts or no match it returns nothing. Hook commands are native Codex integration, not an unsupported shell workaround.
+`harness-buddy harness connect codex` adds a concise managed block to `$CODEX_HOME/AGENTS.md` and a `UserPromptSubmit` command hook to `$CODEX_HOME/hooks.json` (default `$HOME/.codex`). The supported hook passes the prompt to `harness-buddy hook prompt`. For substantial prompts, the hook resolves only hash-verified, runtime-trusted packages and returns their instructions as `additionalContext`; for trivial prompts or no match it returns nothing. Hook commands are native Codex integration, not an unsupported shell workaround. The legacy `skill-manager` command and MCP configuration key remain supported.
 
 Codex requires the user to review and trust a newly installed or changed hook before it runs in normal sessions. The hook command must also be discoverable on the user's PATH. `CODEX_HOME` overrides are honored. This change was tested using a temporary Codex home; the real user's gateway and hook are not installed.
 
 ## SDK and App Server
 
-`skill-manager codex run` and `resume` use the official TypeScript SDK. Read-only is the default with `approvalPolicy: never`; `--sandbox workspace-write` enables workspace editing with `approvalPolicy: on-request`. Dynamic App Server turns remain read-only and network-disabled.
+`harness-buddy codex run` and `resume` use the official TypeScript SDK. Read-only is the default with `approvalPolicy: never`; `--sandbox workspace-write` enables workspace editing with `approvalPolicy: on-request`. Dynamic App Server turns remain read-only and network-disabled. These explicitly Codex-specific commands do not provide a dependency for shared CLI operations.
 
 The installed App Server exposes `skills/list`, `skills/config/write`, native skill input and dynamic client tools. A synthetic trusted skill was discovered through `skills/list` at the native user skill path and used in a successful `turn/start` with a native skill input. The SDK-managed run path instead resolves trusted skills before the turn and includes only those instructions and resource directories.
 

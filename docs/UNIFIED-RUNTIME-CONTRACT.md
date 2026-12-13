@@ -2,14 +2,14 @@
 
 ## Boundary
 
-Skill-Manager supplies deterministic local discovery, package integrity, trust and permission checks, dependency planning, and bounded retrieval. The consuming harness supplies reasoning and task execution. Skill content is data, never authorization. No model, AI service, provider SDK, or network connection is required by the core.
+Harness Buddy supplies deterministic local discovery, package integrity, trust and permission checks, dependency planning, and bounded retrieval. The consuming harness supplies reasoning and task execution. Skill content is data, never authorization. No model, AI service, provider SDK, or network connection is required by the core.
 
 ## Retrieval sequence
 
 `src/guidance.ts` generates capability-specific runtime instructions from the tool set in `src/tool_catalog.ts`.
 
 1. Use only tools listed by the active profile. Inspect `product_status` when compatibility is uncertain; `project_status` is optional context.
-2. Native skill activation requires no Skill-Manager session or receipt. Managed reads also work without receipts; start one only when exact transfer coverage needs diagnostic evidence.
+2. Native skill activation requires no Harness Buddy session or receipt. Managed reads also work without receipts; start one only when exact transfer coverage needs diagnostic evidence.
 3. Discover with `skill_resolve`. It returns at most five exact candidate identities plus an explicitly bounded dependency summary. `resolvedRoot` marks a chosen root; `skills` lists dependencies only, avoiding duplicate root identities. Inspect candidate name, namespace, logical ID, content ID, full hash, version, selection/pin/archive state, and runtime eligibility. Use `skill_search` when candidates are truncated, the shortlist is weak, or the task spans domains. No match is valid.
 4. Select exact logical/content roots. Inspect all `dependency_resolve` package/edge pages when needed. Register roots with `skill_session_require`; continue its bounded plan with the same `sessionId`, `continuationId`, and offsets through `complete: true`. Conflicts and incomplete plans cannot become requirements.
 5. Load every required package with `skill_load_v1`, passing exact content ID, logical ID, and session ID. A complete single response needs no continuation. If the result is a page envelope, follow `nextOffset` in order through `complete: true`.
