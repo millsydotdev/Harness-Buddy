@@ -8,12 +8,43 @@ import semver from 'semver';
 import { createDependencyCatalog, resolveDependencyPlanFromCatalog, type DependencyPlanResult } from './dependency_service.js';
 import type { DependencyLimits, DependencyRoot } from './dependencies.js';
 import type { PackageVersionRecord, Registry } from './types.js';
+import { runtimeEligibility } from './lifecycle-state.js';
 
 export type RequiredSkillSelector = string | DependencyRoot;
 export type RequiredSkillResult = { selector: RequiredSkillSelector; status: 'exact-verified' | 'required-unavailable'; contentId?: string; logicalId?: string; version?: string | null; reason?: string };
 export type ResolveOptions = { harness?: string; budget?: number; maxCandidates?: number; maxRootCandidates?: number; dependencyLimits?: DependencyLimits; home?: string; cwd?: string; preferredIds?: string[]; pack?: string; requiredSkills?: RequiredSkillSelector[] };
 export type ResolvedSkill = { id: string; logicalId?: string; namespace?: string; version?: string | null; contentHash?: string; name: string; score: number; estimatedTokens: number; reasons: string[]; dependencies: string[]; dependencyEdges: { logicalId: string; contentId: string; range?: string }[]; resourcePaths: string[]; role?: 'root' | 'required-dependency' | 'shared-dependency'; selected?: boolean; pinned?: boolean; required?: boolean; stage?: 'plan' | 'investigate' | 'implement' | 'verify' };
 export type ResolveCandidate = { name: string; description?: string; namespace: string; logicalId: string; contentId: string; contentHash: string; version: string | null; score: number; reasons: string[]; selected: boolean; pinned: boolean; archived: boolean; runtimeEligible: boolean };
+
+function candidateRank(item: ResolveCandidate, resolvedRoots?: ReadonlySet<string>): number {
+  return (item.runtimeEligible ? 8 : 0) + (item.selected ? 4 : 0) + (item.pinned ? 2 : 0) + (item.archived ? 0 : 1) + (resolvedRoots?.has(`${item.logicalId}\0${item.contentId}`) ? 1 : 0);
+}
+
+/** Keep one display candidate per skill name, preferring the runtime-trusted or active copy. */
+export function uniqueResolveCandidates(candidates: ResolveCandidate[], resolvedRoots: ReadonlySet<string>): ResolveCandidate[] {
+  const order = new Map(candidates.map((item, index) => [item, index]));
+  const ranked = [...candidates].sort((a, b) => candidateRank(b, resolvedRoots) - candidateRank(a, resolvedRoots) || order.get(a)! - order.get(b)!);
+  const seen = new Set<string>();
+  return ranked.filter(candidate => {
+    if (seen.has(candidate.name)) return false;
+    seen.add(candidate.name);
+    return true;
+  });
+}
+
+function dedupeContentBoundCandidates(candidates: ResolveCandidate[]): ResolveCandidate[] {
+  const byContent = new Map<string, number>();
+  const result: ResolveCandidate[] = [];
+  for (const candidate of candidates) {
+    const contentBound = candidate.namespace.startsWith('local:') || candidate.namespace.startsWith('unknown:');
+    if (!contentBound) { result.push(candidate); continue; }
+    const key = `${candidate.name}\0${candidate.contentHash}`;
+    const index = byContent.get(key);
+    if (index === undefined) { byContent.set(key, result.length); result.push(candidate); continue; }
+    if (candidateRank(candidate) > candidateRank(result[index]!)) result[index] = candidate;
+  }
+  return result;
+}
 type ResolveResult = { task: string; harness: string; budget: number; estimatedTokens: number; latencyMs: number; candidates: ResolveCandidate[]; candidatesTruncated: boolean; ambiguities: { displayName: string; logicalIds: string[]; contentIds: string[] }[]; resolutionStatus: 'exact-verified' | 'similar-only' | 'required-unavailable' | 'no-match'; recommendationStatus: 'similar-only' | 'none'; requirements: RequiredSkillResult[]; recommendations: ResolvedSkill[]; skills: ResolvedSkill[]; stages: { stage: 'plan' | 'investigate' | 'implement' | 'verify'; skills: string[] }[]; dependencyPlan: (DependencyPlanResult & { skippedRoots: { id: string; reason: string; conflicts: DependencyPlanResult['conflicts'] }[]; rootCandidatesTruncated: boolean }) | null };
 
 const tokens = (value: string): string[] => [...new Set((value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter(word => word.length > 1))];
@@ -318,7 +349,11 @@ function requiredRoots(selectors: RequiredSkillSelector[], registry: Registry): 
             const state = registry.packageLifecycle?.packages[item.logicalId];
             return state?.pinnedContentId === item.contentId || state?.selectedContentId === item.contentId;
           });
-          const chosen = preferred.length === 1 ? preferred[0] : undefined;
+          const eligible = rows.filter(item => {
+            const skill = registry.skills.find(record => record.id === item.contentId);
+            return Boolean(skill && skill.sha256 === item.contentHash && runtimeEligibility(registry, skill, { logicalId: item.logicalId }).eligible);
+          });
+          const chosen = preferred.length === 1 ? preferred[0] : eligible.length === 1 ? eligible[0] : undefined;
           if (chosen) root = { logicalId: chosen.logicalId, contentId: chosen.contentId };
           else reason = 'ambiguous-identity';
         }
@@ -501,7 +536,7 @@ function resolveSkillsInternal(task: string, options: ResolveOptions = {}, candi
       candidateByIdentity.set(key, { name: relation.name, ...(desc ? { description: desc } : {}), namespace: relation.namespace ?? '', logicalId: relation.logicalId, contentId: relation.contentId, contentHash: relation.contentHash, version: relation.version, score: item.score, reasons: item.reasons, selected: relation.selected ?? false, pinned: relation.pinned ?? false, archived: relation.archived ?? false, runtimeEligible: relation.eligible !== false });
     }
   }
-  const rawCandidates = [...candidateByIdentity.values()].sort((a, b) => b.score - a.score || a.name.localeCompare(b.name) || a.namespace.localeCompare(b.namespace) || a.logicalId.localeCompare(b.logicalId) || (a.version ?? '').localeCompare(b.version ?? '') || a.contentId.localeCompare(b.contentId));
+  const rawCandidates = dedupeContentBoundCandidates([...candidateByIdentity.values()].sort((a, b) => b.score - a.score || a.name.localeCompare(b.name) || a.namespace.localeCompare(b.namespace) || a.logicalId.localeCompare(b.logicalId) || (a.version ?? '').localeCompare(b.version ?? '') || a.contentId.localeCompare(b.contentId)));
   const identitiesByName = new Map<string, Set<string>>();
   const candidatesByName = new Map<string, ResolveCandidate[]>();
   for (const candidate of rawCandidates.filter(candidate => candidate.runtimeEligible)) {
@@ -529,6 +564,9 @@ function resolveSkillsInternal(task: string, options: ResolveOptions = {}, candi
     const aAmb = ambiguousNames.has(a.name) ? 1 : 0;
     const bAmb = ambiguousNames.has(b.name) ? 1 : 0;
     if (aAmb !== bAmb) return aAmb - bAmb;
+    const aTrusted = a.runtimeEligible ? 1 : 0;
+    const bTrusted = b.runtimeEligible ? 1 : 0;
+    if (aTrusted !== bTrusted) return bTrusted - aTrusted;
     const aCanon = canonicalWinnerByName.get(a.name)?.contentId === a.contentId ? 1 : 0;
     const bCanon = canonicalWinnerByName.get(b.name)?.contentId === b.contentId ? 1 : 0;
     if (aCanon !== bCanon) return bCanon - aCanon;

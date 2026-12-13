@@ -40,7 +40,7 @@ Use `review report` to see review groups and `review <content-id>` to inspect on
 
 `setup --guided` previews core-only setup by default. Add `--library <path>` once per local root, `--project <path>` for managed project guidance, or `--harness codex` for that explicit integration. The output contains a plan ID; review it and repeat the same options with `--apply --plan-id <id>`. The command rejects a stale plan when registry, selected discovery content, or selected configuration changes. If a later step fails, the result lists completed and incomplete steps; take a fresh preview before retrying. Integration files are separate writes and are not one atomic transaction.
 
-The legacy `init` command remains broad and separate. `setup` without `--guided` continues to retain the historical alias behavior for compatibility.
+`init` configures only the active harness by default. It detects Freebuff, Claude, or Gemini from the environment and otherwise uses Codex. Use `init --harness <name>` to choose a harness, or `init --all` for broad setup across every supported harness. The legacy `init` command remains separate from `setup`. `setup` without `--guided` continues to retain the historical alias behavior for compatibility.
 
 ## Shell completion
 

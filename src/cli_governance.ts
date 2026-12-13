@@ -11,7 +11,7 @@ import { clearLoopBreaker, getProjectSecurityPolicy, listAuditEvents, setProject
 import { readRegistry } from './store.js';
 import type { CapabilityKind } from './types.js';
 
-const nativeHarnesses: NativeHarness[] = ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose'];
+const nativeHarnesses: NativeHarness[] = ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose', 'freebuff'];
 
 /**
  * Handles governance, guardrails, bundles, capabilities, plugins, blueprints, collections,

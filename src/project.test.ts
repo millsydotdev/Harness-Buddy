@@ -50,6 +50,38 @@ test('project init creates AGENTS.md and rejects malformed managed markers', () 
   assert.throws(() => initializeProject(outOfOrder), /incomplete or duplicated/);
 });
 
+test('init configures only the active Freebuff harness and leaves Codex, Claude, and Gemini untouched', () => {
+  const root = temp();
+  const harnessHome = temp();
+  const codexHome = temp();
+  const library = join(temp(), 'data');
+  mkdirSync(join(harnessHome, '.claude'), { recursive: true });
+  mkdirSync(join(harnessHome, '.gemini'), { recursive: true });
+  writeFileSync(join(harnessHome, '.claude/CLAUDE.md'), '# keep claude\n');
+  writeFileSync(join(harnessHome, '.gemini/GEMINI.md'), '# keep gemini\n');
+  const cli = join(process.cwd(), 'dist/cli.js');
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', cli, 'init', '--json'], {
+    cwd: root,
+    encoding: 'utf8',
+    env: { ...process.env, HOME: harnessHome, SKILL_MANAGER_HOME: library, CODEX_HOME: codexHome, FREEBUFF_APP_VERSION: '0.0.211' }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const output = JSON.parse(result.stdout) as { activeHarness: string; codexMcp: { connected: boolean }; harnessMcp: { harness: string }[]; userGateways: unknown[]; promptHooks: unknown[] };
+  assert.equal(output.activeHarness, 'freebuff');
+  assert.equal(output.codexMcp.connected, false);
+  assert.deepEqual(output.harnessMcp.map(item => item.harness), ['freebuff']);
+  assert.deepEqual(output.userGateways, []);
+  assert.deepEqual(output.promptHooks, []);
+  assert.equal(existsSync(join(codexHome, 'AGENTS.md')), false);
+  assert.equal(existsSync(join(codexHome, 'hooks.json')), false);
+  assert.equal(readFileSync(join(harnessHome, '.claude/CLAUDE.md'), 'utf8'), '# keep claude\n');
+  assert.equal(readFileSync(join(harnessHome, '.gemini/GEMINI.md'), 'utf8'), '# keep gemini\n');
+  assert.equal(existsSync(join(harnessHome, '.claude.json')), false);
+  assert.equal(existsSync(join(harnessHome, '.gemini/settings.json')), false);
+  assert.equal(existsSync(join(harnessHome, '.claude/skills')), false);
+  assert.equal(existsSync(join(harnessHome, '.gemini/config/skills')), false);
+});
+
 test('project init initializes the shared library on first use and dry-run leaves both untouched', () => {
   const root = temp();
   const home = join(temp(), 'library');
@@ -67,24 +99,30 @@ test('project init initializes the shared library on first use and dry-run leave
     env: { ...process.env, HOME: harnessHome, SKILL_MANAGER_HOME: home, SKILL_MANAGER_SKILL_ROOTS: sourceRoot, CODEX_HOME: codexHome }
   });
 
-  const preview = run('--dry-run');
+  const preview = run('--dry-run', '--all');
   assert.equal(preview.status, 0, preview.stderr);
-  assert.equal(JSON.parse(preview.stdout).action, 'create');
-  assert.equal(JSON.parse(preview.stdout).skills.discovered, 1);
-  assert.equal(JSON.parse(preview.stdout).harnessMcp.find((item: {harness:string}) => item.harness === 'claude').action, 'added');
+  const previewJson = JSON.parse(preview.stdout);
+  assert.equal(previewJson.action, 'create');
+  assert.equal(previewJson.skills.discovered, 1);
+  assert.equal(previewJson.harnessMcp.find((item: {harness:string}) => item.harness === 'claude').action, 'added');
+  assert.ok(previewJson.harnessMcp.some((item: {harness:string}) => item.harness === 'freebuff'));
   assert.equal(existsSync(join(harnessHome, '.claude.json')), false);
   assert.equal(existsSync(home), false);
   assert.equal(existsSync(join(codexHome, 'config.toml')), false);
   assert.equal(existsSync(join(root, 'AGENTS.md')), false);
 
-  const applied = run();
+  const applied = run('--all');
   assert.equal(applied.status, 0, applied.stderr);
-  assert.equal(JSON.parse(applied.stdout).libraryInitialized, true);
-  assert.equal(JSON.parse(applied.stdout).imported, 1);
-  assert.equal(typeof JSON.parse(applied.stdout).codexGateway.connected, 'boolean');
-  const codexMcp = JSON.parse(applied.stdout).codexMcp;
+  const appliedJson = JSON.parse(applied.stdout);
+  assert.equal(appliedJson.libraryInitialized, true);
+  assert.equal(appliedJson.imported, 1);
+  assert.deepEqual(appliedJson.userGateways.map((item: {harness:string}) => item.harness), ['gemini-antigravity', 'claude']);
+  assert.deepEqual(appliedJson.promptHooks.map((item: {harness:string}) => item.harness), ['claude', 'gemini']);
+  assert.deepEqual(appliedJson.harnessMcp.map((item: {harness:string}) => item.harness), ['antigravity', 'gemini', 'claude', 'cursor', 'pi', 'opencode', 'freebuff', 'goose']);
+  assert.equal(typeof appliedJson.codexGateway.connected, 'boolean');
+  const codexMcp = appliedJson.codexMcp;
   assert.equal(typeof codexMcp.connected, 'boolean');
-  const claudeMcp = JSON.parse(applied.stdout).harnessMcp.find((item: {harness:string}) => item.harness === 'claude');
+  const claudeMcp = appliedJson.harnessMcp.find((item: {harness:string}) => item.harness === 'claude');
   assert.equal(claudeMcp.action, 'added');
   assert.deepEqual(JSON.parse(readFileSync(join(harnessHome, '.claude.json'), 'utf8')).mcpServers['skill-manager'].args, [cli, 'mcp', 'serve']);
   const mcp = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', cli, 'mcp', 'serve', '--admin'], {
@@ -97,7 +135,7 @@ test('project init initializes the shared library on first use and dry-run leave
   assert.ok(mcpReply.result.tools.some(tool => tool.name === 'skill_review'));
   assert.equal(JSON.parse(readFileSync(join(home, 'registry.json'), 'utf8')).version, 4);
   assert.match(readFileSync(join(root, 'AGENTS.md'), 'utf8'), /Skill-Manager/);
-  const rerun = JSON.parse(run().stdout);
+  const rerun = JSON.parse(run('--all').stdout);
   assert.equal(rerun.action, 'unchanged');
   if (codexMcp.connected) assert.equal(rerun.codexMcp.alreadyConfigured, true);
 });

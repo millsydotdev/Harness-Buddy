@@ -14,7 +14,7 @@ import { syncSkillVectorIncremental } from './vector_search.js';
 import { runtimeEligibility } from './lifecycle-state.js';
 import { RetrievalError } from './retrieval_errors.js';
 import type { DiscoveredSkill, PackageProvenance, Registry, ScanResult, SkillFile, SkillRecord } from './types.js';
-import { mergePackageVersion, packageVersionFor } from './packages.js';
+import { consolidateContentBoundPackageVersions, mergePackageVersion, packageVersionFor } from './packages.js';
 
 const hash = (value: Buffer | string): string => createHash('sha256').update(value).digest('hex');
 const packageHash = (files: SkillFile[], version: 1 | 2 = files.some(file => file.mode !== undefined) ? 2 : 1): string => hash(files.map(file => version === 2 ? `${file.path}\0${file.sha256}\0${file.size}\0${file.mode}\0${file.classification}` : `${file.path}\0${file.sha256}\0${file.size}`).join('\n'));
@@ -367,12 +367,19 @@ export function importSkills(scan = scanSkills(), home = dataHome(), expectedRev
       const existing = byHash.get(item.sha256);
       if (existing) {
         const versionRecord = packageVersionFor(existing, item.provenance ?? { sourceType: 'unknown', canonicalSource: `unknown:${existing.id}`, contentHash: existing.sha256, acquiredAt: new Date().toISOString(), verification: 'content-hash' });
-        mergePackageVersion([...registry.packageVersions], versionRecord);
+        const contentBound = versionRecord.version === null && (versionRecord.namespace.startsWith('local:') || versionRecord.namespace.startsWith('unknown:'));
+        const existingVersion = contentBound
+          ? registry.packageVersions.find(version => version.contentId === existing.id && version.version === null && (version.namespace.startsWith('local:') || version.namespace.startsWith('unknown:')))
+          : registry.packageVersions.find(version => version.logicalId === versionRecord.logicalId && version.version === versionRecord.version && version.contentId === versionRecord.contentId);
+        if (existingVersion) {
+          for (const source of versionRecord.provenance) if (!existingVersion.provenance.some(current => current.canonicalSource === source.canonicalSource && current.sourceRevision === source.sourceRevision && current.contentHash === source.contentHash && current.updatePlanId === source.updatePlanId)) existingVersion.provenance.push(source);
+        } else {
+          mergePackageVersion(registry.packageVersions, versionRecord);
+        }
         if (!existing.sources.some(source => source.path === item.path)) existing.sources.push({ path: item.path, ...(item.harness === 'Git install' ? {} : { rootPath: item.rootPath }), harness: item.harness, firstSeen: new Date().toISOString() });
         for (const reason of item.reviewReasons) if (!existing.reviewReasons.includes(reason)) existing.reviewReasons.push(reason);
         const projectSpecific = existing.sources.some(source => isProjectSpecificSource(source.path));
         existing.reviewReasons = projectSpecific ? [...new Set([...existing.reviewReasons, 'Project-specific source location.'])] : existing.reviewReasons.filter(reason => reason !== 'Project-specific source location.');
-        mergePackageVersion(registry.packageVersions, versionRecord);
         continue;
       }
       const id = `${item.name}--${item.sha256.slice(0, 16)}`;
@@ -406,6 +413,7 @@ export function importSkills(scan = scanSkills(), home = dataHome(), expectedRev
       rmSync(join(home, 'transactions', transactionId, `${item.name}--${item.sha256.slice(0, 16)}`), { recursive: true, force: true });
     }
   }
+  consolidateContentBoundPackageVersions(registry);
   registry.skills.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
   let publishRegistry = registry;
   let publishMoves = packageMoves;

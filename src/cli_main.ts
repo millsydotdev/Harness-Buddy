@@ -8,7 +8,7 @@ import { approveSkill, checkSourceUpdates, createSkillSource, getSkill, importSk
 import { dataHome, readRegistry, rebuildIndex, writeRegistry, recentHookActivity, recentSkillToolTraces, skillPermissions, isExecutableResource, transactionDiagnostics, searchIndex, registryRevision } from './store.js';
 import { resolveSkills } from './resolver.js';
 import { approveReviewGroup, applyRuntimeTrustPlan, restoreRuntimeTrustPlan, reviewReport } from './review.js';
-import { connectGuardHooksAll, antigravityConsolidateApply, antigravityConsolidationDryRun, buildAntigravityPlugin, codexConsolidateApply, codexConsolidationDryRun, codexGatewayConnected, codexPromptHookConnected, codexHome, connectAntigravity, connectAntigravityHooks, connectCodex, connectCodexMcp, connectGemini, connectHarnessMcpAll, connectPromptHooksAll, connectUserGateways, disconnectAntigravity, disconnectCodex, disconnectCodexMcp, findExecutable, formatAntigravityPreInvocation, formatAntigravitySessionStart, harnessCapabilityMatrix, harnessStatus, preflightCodexMcp, recordHarnessVerification, restoreAntigravityConsolidation, runPromptHook, restoreCodex, writeReviewSummary } from './harness.js';
+import { connectGuardHooksAll, antigravityConsolidateApply, antigravityConsolidationDryRun, buildAntigravityPlugin, codexConsolidateApply, codexConsolidationDryRun, codexGatewayConnected, codexPromptHookConnected, codexHome, connectAntigravity, connectAntigravityHooks, connectCodex, connectCodexMcp, connectFreebuff, connectFreebuffPersonalSkill, connectGemini, connectHarnessMcpAll, detectActiveHarness, connectPromptHooksAll, connectUserGateways, disconnectAntigravity, disconnectCodex, disconnectCodexMcp, findExecutable, formatAntigravityPreInvocation, formatAntigravitySessionStart, harnessCapabilityMatrix, harnessStatus, preflightCodexMcp, recordHarnessVerification, restoreAntigravityConsolidation, runPromptHook, restoreCodex, writeReviewSummary } from './harness.js';
 import { syncDryRun, syncPull, syncPush } from './remote.js';
 import { runMcpServer } from './mcp.js';
 import { initializeProject } from './project.js';
@@ -132,7 +132,7 @@ const topHelp = `skill-manager — local-first Agent Skill package manager
 Getting started
   setup --guided [--core-only] [--library PATH] [--harness codex]  Preview onboarding
   setup --guided --apply                                      Apply the reviewed setup plan
-  init [--dry-run]                                            Legacy broad initialization
+  init [--project [PATH]] [--harness <name>] [--all] [--dry-run]  Initialize library, import skills, set harnesses
   status [--skills] | doctor | compatibility                    Inspect local installation
   doctor --installations                                     Show selected CLI and PATH duplicates
   doctor --skill-manager-mcp                                 Inspect only the configured Codex Skill-Manager MCP stanza
@@ -161,7 +161,8 @@ Harness integrations
   mcp serve [--admin]
 
 Projects and dependencies
-  init --project [PATH] [--dry-run] | dependencies resolve <package-id...>
+  init [--project [PATH]] [--harness <name>] [--all] [--dry-run]  Initialize library, import skills, set harnesses
+  dependencies resolve <package-id...>
   catalogue show|select|unselect|plan|publish|reconcile --project PATH [harness] [--save|--plan ID --apply]
 
 Maintenance and recovery
@@ -180,9 +181,10 @@ function contextualHelp(group: string, action?: string): string {
     watch: `Watch — poll known skill roots in the foreground\n\n  watch [--interval-ms N] [--json]\n\nDefault interval is 30000 ms; minimum is 1000 ms. Stop with Ctrl-C.`,
     packages: `Packages — list and manage immutable package versions\n\n  packages list [--offset N --limit N] [--json]\n  packages show <logical-id> | versions <logical-id> | status <logical-id>\n  packages select|deselect|pin|unpin|archive|unarchive|uninstall|rollback <logical-id> [content-id] --dry-run|--apply --plan-id ID\n  packages outdated --source ID|--all | update <logical-id> --source ID --candidate ID --dry-run\n\nMutations require a preview and exact plan ID. Unambiguous display names are accepted only by read commands.`,
     sources: `Sources — manage explicitly approved package sources\n\n  sources list | add <source> | show <source-id> | search <query>\n  sources refresh|versions|revoke <source-id> | install <source-id> <candidate-id>\n  sources relocate <source-id> <new-location> [--apply --plan-id ID]\n\nSource discovery is read-only; installation uses exact candidate identities.`,
-    harness: `Harness — inspect or explicitly configure integrations\n\n  harness status | detect | list\n  harness connect codex|--all | disconnect codex | restore codex [transaction-id]\n  harness consolidate codex --dry-run|--apply\n\nDiagnostics do not start external model processes. Setup does not connect detected harnesses unless selected.`,
+    harness: `Harness — inspect or explicitly configure integrations\n\n  harness status | detect | list\n  harness connect codex|freebuff|--all | disconnect codex | restore codex [transaction-id]\n  harness consolidate codex --dry-run|--apply\n\nDiagnostics do not start external model processes. Setup does not connect detected harnesses unless selected.`,
     import: `Import — import packages from known skill roots\n\n  import --all\n  import --candidate <name--hash> --dry-run\n  import --candidate <name--hash> --apply --plan-id <id>\n\nCandidate plans bind the exact package hash and registry revision. Imports remain untrusted.`,
-    setup: `Setup — guided, preview-first onboarding\n\n  setup --guided [--core-only] [--library PATH ...] [--harness codex] [--project PATH]\n  setup --guided --apply [same selections]\n  setup --guided --preview-only\n\nThe legacy 'init' command remains broad and can import packages and configure harnesses.`,
+    setup: `Setup — guided, preview-first onboarding\n\n  setup --guided [--core-only] [--library PATH ...] [--harness codex] [--project PATH]\n  setup --guided --apply [same selections]\n  setup --guided --preview-only\n\nThe legacy 'init' command configures only the active harness by default; add --all for broad setup across every supported harness.`,
+    init: `Init — initialize the library and configure a harness\n\n  init [--project [PATH]] [--harness <name>] [--all] [--dry-run]\n\ninit initializes the local library, imports skills from known roots, and configures the active harness. By default it configures only the active harness. It detects Freebuff, Claude, or Gemini from the environment and otherwise uses Codex. Use --harness to choose one, or --all for broad setup across every supported harness. --project also updates the project AGENTS.md and adds the project Freebuff skill.`,
   };
   return usage[group] ?? topHelp;
 }
@@ -371,18 +373,20 @@ function validateLibrary(packageIds?: Set<string>): { valid: number; invalid: { 
   return { valid: skills.length - invalid.length, invalid };
 }
 
-const nativeHarnesses: NativeHarness[] = ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose'];
-function linkPersonalGateway(targets: NativeHarness[] = nativeHarnesses, dryRun = false): { id?: string; links: { harness: NativeHarness; state: 'already-linked' | 'would-link' | 'linked' | 'skipped-not-native'; transaction?: string }[]; reason?: string } {
+const nativeHarnesses: NativeHarness[] = ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose', 'freebuff'];
+function linkPersonalGateway(targets: NativeHarness[] = nativeHarnesses, dryRun = false, projectPath?: string): { id?: string; links: { harness: NativeHarness; state: 'already-linked' | 'would-link' | 'linked' | 'skipped-not-native'; transaction?: string }[]; reason?: string } {
   const registry = readRegistry(home);
   const skill = registry.skills
     .filter(item => item.name === 'skill-manager-personal' && runtimeEligibility(registry, item).eligible && skillPermissions(item, home, registry.trustPolicy ?? { version: 1, skills: {} }).instructionLoading)
     .sort((a, b) => b.importedAt.localeCompare(a.importedAt))[0];
   if (!skill) return { links: [], reason: 'No runtime-trusted skill-manager-personal package is available.' };
+  const baseDir = projectPath ?? process.env.HOME ?? process.cwd();
+  const scope = projectPath ? 'project' as const : 'global' as const;
   const links = targets.map(harness => {
     if (capabilitySupport('skill', harness) !== 'native') return { harness, state: 'skipped-not-native' as const };
-    if (nativeSkillLinked(skill.id, harness, process.env.HOME ?? process.cwd(), home)) return { harness, state: 'already-linked' as const };
+    if (nativeSkillLinked(skill.id, harness, baseDir, home, scope)) return { harness, state: 'already-linked' as const };
     if (dryRun) return { harness, state: 'would-link' as const };
-    const result = wireCapability(skill.id, harness, process.env.HOME ?? process.cwd(), home);
+    const result = wireCapability(skill.id, harness, baseDir, home, scope);
     return { harness, state: 'linked' as const, transaction: result.transaction };
   });
   return { id: skill.id, links };
@@ -425,7 +429,7 @@ async function main(): Promise<void> {
       }
       if (action === 'plan' || action === 'publish' || action === 'reconcile') {
         const harness = first as NativeHarness | undefined;
-        if (!harness || !['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose'].includes(harness)) throw new Error('Usage: skill-manager catalogue plan|publish|reconcile <harness> --project PATH [--save|--plan ID --apply]');
+        if (!harness || !['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose', 'freebuff'].includes(harness)) throw new Error('Usage: skill-manager catalogue plan|publish|reconcile <harness> --project PATH [--save|--plan ID --apply]');
         const planIndex = rest.indexOf('--plan');
         const planId = planIndex >= 0 ? rest[planIndex + 1] : undefined;
         if (rest.includes('--apply') && !planId) throw new Error('Apply requires a saved reviewed plan: run catalogue plan <harness> --project PATH --save, then pass its plan ID.');
@@ -710,23 +714,34 @@ async function main(): Promise<void> {
       const requestedPath = projectFlag >= 0 ? rest[projectFlag + 1] : undefined;
       const projectPath = projectFlag >= 0 ? resolve(requestedPath && !requestedPath.startsWith('--') ? requestedPath : process.cwd()) : undefined;
       const dryRun = rest.includes('--dry-run');
+      const allHarnesses = rest.includes('--all');
+      const activeHarness = flagValue('--harness', detectActiveHarness());
+      if (!allHarnesses && !nativeHarnesses.includes(activeHarness as NativeHarness)) throw new Error(`Unsupported harness: ${activeHarness}. Use --all or one of: ${nativeHarnesses.join(', ')}.`);
+      const targets = allHarnesses ? nativeHarnesses : [activeHarness as NativeHarness];
+      const codexActive = targets.includes('codex');
+      const freebuffActive = targets.includes('freebuff');
+      const freebuffPersonal = (dry: boolean) => freebuffActive
+        ? connectFreebuffPersonalSkill(undefined, dry)
+        : { path: join(process.env.HOME ?? '', '.freebuff/skills/skill-manager-personal.md'), action: 'skipped' as const, reason: `Active harness is ${activeHarness}.` };
       const projectPreview = projectPath ? initializeProject(projectPath, true) : undefined;
       const scan = scanSkills(projectPath ?? process.cwd());
       if (dryRun) {
-        output({ initialized: false, libraryInitialized: false, scope: 'user', dryRun: true, ...projectPreview, dataHome: home, project: projectPreview, skills: skillImportSummary(scan), nativeLinks: linkPersonalGateway(nativeHarnesses, true), promptHooks: connectPromptHooksAll(undefined, true), harnessMcp: connectHarnessMcpAll(undefined, true), imported: 0 });
+        output({ initialized: false, libraryInitialized: false, scope: 'user', dryRun: true, activeHarness, allHarnesses, ...projectPreview, dataHome: home, project: projectPreview, skills: skillImportSummary(scan), nativeLinks: linkPersonalGateway(targets, true), projectNativeLinks: projectPath && freebuffActive ? linkPersonalGateway(['freebuff'], true, projectPath) : [], freebuffPersonalSkill: freebuffPersonal(true), userGateways: connectUserGateways(undefined, true, targets), promptHooks: connectPromptHooksAll(undefined, true, targets), harnessMcp: connectHarnessMcpAll(undefined, true, targets), imported: 0 });
         return;
       }
-      preflightCodexMcp();
+      if (codexActive) preflightCodexMcp();
       initializeLibrary();
       const imported = importSkills(scan);
-      const nativeLinks = linkPersonalGateway();
-      const codexGateway = connectCodex();
-      const codexMcp = connectCodexMcp();
-      const userGateways = connectUserGateways();
-      const promptHooks = connectPromptHooksAll();
-      const harnessMcp = connectHarnessMcpAll();
+      const nativeLinks = linkPersonalGateway(targets);
+      const codexGateway = codexActive ? connectCodex() : { connected: false, skipped: `Active harness is ${activeHarness}.` };
+      const codexMcp = codexActive ? connectCodexMcp() : { connected: false, skipped: `Active harness is ${activeHarness}.` };
+      const userGateways = connectUserGateways(undefined, false, targets);
+      const promptHooks = connectPromptHooksAll(undefined, false, targets);
+      const harnessMcp = connectHarnessMcpAll(undefined, false, targets);
       const project = projectPath ? initializeProject(projectPath) : undefined;
-      output({ initialized: true, libraryInitialized: true, scope: 'user', ...project, dataHome: home, project, skills: skillImportSummary(scan), imported: imported.imported, duplicated: imported.duplicated, excluded: imported.excluded, failed: imported.failed, registry: registryCounts(), nativeLinks, codexGateway, codexMcp, userGateways, promptHooks, harnessMcp });
+      const projectNativeLinks = projectPath && freebuffActive ? linkPersonalGateway(['freebuff'], false, projectPath) : [];
+      const freebuffPersonalSkill = freebuffPersonal(false);
+      output({ initialized: true, libraryInitialized: true, scope: 'user', activeHarness, allHarnesses, ...project, dataHome: home, project, skills: skillImportSummary(scan), imported: imported.imported, duplicated: imported.duplicated, excluded: imported.excluded, failed: imported.failed, registry: registryCounts(), nativeLinks, projectNativeLinks, freebuffPersonalSkill, codexGateway, codexMcp, userGateways, promptHooks, harnessMcp });
       return;
     }
     case 'scan': {
@@ -1211,7 +1226,13 @@ async function main(): Promise<void> {
           output({ ...connectGemini(undefined, dryRun), guardHooks: connectGuardHooksAll(undefined, dryRun).filter(item => item.harness === 'gemini'), nativeLinks: linkPersonalGateway(['gemini'], dryRun) });
           return;
         }
-        if (!['codex', '--all'].includes(target ?? '')) throw new Error('Usage: skill-manager harness connect codex|antigravity|gemini|--all [--dry-run]');
+        if (target === 'freebuff') {
+          const projectFlag = rest.indexOf('--project');
+          const projectPath = projectFlag >= 0 ? resolve(rest[projectFlag + 1] && !rest[projectFlag + 1]!.startsWith('--') ? rest[projectFlag + 1]! : process.cwd()) : undefined;
+          output({ ...connectFreebuff(undefined, dryRun), nativeLinks: linkPersonalGateway(['freebuff'], dryRun), projectNativeLinks: projectPath ? linkPersonalGateway(['freebuff'], dryRun, projectPath) : [] });
+          return;
+        }
+        if (!['codex', '--all'].includes(target ?? '')) throw new Error('Usage: skill-manager harness connect codex|antigravity|gemini|freebuff [--project <path>]|--all [--dry-run]');
         preflightCodexMcp();
         const nativeLinks = linkPersonalGateway(target === '--all' ? nativeHarnesses : ['codex'], dryRun);
         const codexGateway = dryRun ? { connected: codexGatewayConnected(), path: join(codexHome(), 'AGENTS.md'), dryRun: true } : connectCodex();
@@ -1246,7 +1267,7 @@ async function main(): Promise<void> {
         output(rest.includes('--apply') ? await codexConsolidateApply(plan) : plan);
         return;
       }
-      throw new Error('Usage: skill-manager harness list|detect|status|matrix|build-plugin antigravity --output <dir>|connect codex|antigravity|gemini|--all [--dry-run]|record-verification <harness> --route native-skills|mcp --version <version> --skill-id <id> --sha256 <hash> --observed [--permissions-verified]|disconnect codex|antigravity|consolidate codex|antigravity --dry-run|--apply|restore codex|antigravity [transaction-id]');
+      throw new Error('Usage: skill-manager harness list|detect|status|matrix|build-plugin antigravity --output <dir>|connect codex|antigravity|gemini|freebuff|--all [--dry-run]|record-verification <harness> --route native-skills|mcp --version <version> --skill-id <id> --sha256 <hash> --observed [--permissions-verified]|disconnect codex|antigravity|consolidate codex|antigravity --dry-run|--apply|restore codex|antigravity [transaction-id]');
     }
     case 'migrate': {
       if (rest[0] === 'restore') {
@@ -1258,7 +1279,7 @@ async function main(): Promise<void> {
       }
       if (rest[0] === 'in') {
         const target = rest[1] && !rest[1].startsWith('--') ? rest[1] : 'all';
-        if (!['all', 'codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor'].includes(target) || !['--dry-run', '--apply'].some(item => rest.includes(item))) throw new Error('Usage: skill-manager migrate in [all|codex|claude|gemini|opencode|antigravity|melvu|pi|cursor] --dry-run|--apply');
+        if (!['all', 'codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'freebuff'].includes(target) || !['--dry-run', '--apply'].some(item => rest.includes(item))) throw new Error('Usage: skill-manager migrate in [all|codex|claude|gemini|opencode|antigravity|melvu|pi|cursor|freebuff] --dry-run|--apply');
         const scan = scanSkills();
         const skills = target === 'all' ? scan.skills : scan.skills.filter(skill => skill.harness.toLowerCase().includes(target));
         if (rest.includes('--apply')) {
@@ -1270,7 +1291,7 @@ async function main(): Promise<void> {
       if (rest[0] === 'out') {
         const target = rest[1] as NativeHarness | undefined;
         const id = rest[2] ?? '';
-        if (!target || !['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose'].includes(target) || !id || !['--dry-run', '--apply'].some(item => rest.includes(item))) throw new Error('Usage: skill-manager migrate out <codex|claude|gemini|opencode|antigravity|melvu|pi|cursor|goose> <skill-id> --dry-run|--apply');
+        if (!target || !['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose', 'freebuff'].includes(target) || !id || !['--dry-run', '--apply'].some(item => rest.includes(item))) throw new Error('Usage: skill-manager migrate out <codex|claude|gemini|opencode|antigravity|melvu|pi|cursor|goose|freebuff> <skill-id> --dry-run|--apply');
         if (rest.includes('--apply')) output(wireCapability(id, target, process.env.HOME ?? process.cwd(), home));
         else {
           const { skill, resources, path: packagePath } = getSkill(id, home);

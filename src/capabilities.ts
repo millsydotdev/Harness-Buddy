@@ -129,7 +129,7 @@ export function approveCapabilitySync(id: string, home = dataHome()): Capability
   return record;
 }
 
-export type NativeHarness = 'codex' | 'claude' | 'gemini' | 'opencode' | 'antigravity' | 'melvu' | 'pi' | 'cursor' | 'goose';
+export type NativeHarness = 'codex' | 'claude' | 'gemini' | 'opencode' | 'antigravity' | 'melvu' | 'pi' | 'cursor' | 'goose' | 'freebuff';
 export type WiringScope = 'global' | 'project';
 const nativeRoots: Record<NativeHarness, Partial<Record<CapabilityKind, string>>> = {
   codex: { agent: '.codex/agents', subagent: '.codex/agents', rule: '.', 'prompt-command': '.codex/prompts', workflow: '.codex/prompts', skill: '.agents/skills', plugin: '.codex/plugins', hook: '.', mcp: '.', lsp: '.' },
@@ -140,7 +140,8 @@ const nativeRoots: Record<NativeHarness, Partial<Record<CapabilityKind, string>>
   melvu: { agent: '.melvu/agents', subagent: '.melvu/agents', skill: '.melvu/skills', rule: '.melvu/rules', workflow: '.melvu/commands', 'prompt-command': '.melvu/commands', plugin: '.melvu/plugins', hook: '.', mcp: '.', lsp: '.' },
   pi: { agent: '.pi/agent/agents', subagent: '.pi/agent/agents', skill: '.pi/agent/skills', rule: '.pi/agent/rules', workflow: '.pi/agent/commands', 'prompt-command': '.pi/agent/commands', plugin: '.pi/agent/plugins', hook: '.', mcp: '.', lsp: '.' },
   cursor: { agent: '.cursor/agents', subagent: '.cursor/agents', skill: '.cursor/skills', rule: '.cursor/rules', workflow: '.cursor/commands', 'prompt-command': '.cursor/commands', plugin: '.cursor/plugins', hook: '.', mcp: '.', lsp: '.' },
-  goose: { agent: '.config/goose/agents', subagent: '.config/goose/agents', skill: '.agents/skills', rule: '.config/goose/rules', workflow: '.config/goose/recipes', 'prompt-command': '.config/goose/recipes', plugin: '.config/goose/plugins', hook: '.', mcp: '.', lsp: '.' }
+  goose: { agent: '.config/goose/agents', subagent: '.config/goose/agents', skill: '.agents/skills', rule: '.config/goose/rules', workflow: '.config/goose/recipes', 'prompt-command': '.config/goose/recipes', plugin: '.config/goose/plugins', hook: '.', mcp: '.', lsp: '.' },
+  freebuff: { skill: '.agents/skills', mcp: '.agents' }
 };
 const projectNativeRoots: Record<NativeHarness, Partial<Record<CapabilityKind, string>>> = {
   codex: { agent: '.codex/agents', subagent: '.codex/agents', rule: '.', skill: '.agents/skills', plugin: '.codex/plugins', hook: '.', mcp: '.', lsp: '.' },
@@ -151,7 +152,8 @@ const projectNativeRoots: Record<NativeHarness, Partial<Record<CapabilityKind, s
   melvu: { agent: '.melvu/agents', subagent: '.melvu/agents', skill: '.melvu/skills', rule: '.melvu/rules', workflow: '.melvu/commands', 'prompt-command': '.melvu/commands', plugin: '.melvu/plugins', hook: '.', mcp: '.', lsp: '.' },
   pi: { agent: '.pi/agents', subagent: '.pi/agents', skill: '.pi/skills', rule: '.pi/rules', workflow: '.pi/commands', 'prompt-command': '.pi/commands', plugin: '.pi/plugins', hook: '.', mcp: '.', lsp: '.' },
   cursor: { agent: '.cursor/agents', subagent: '.cursor/agents', skill: '.cursor/skills', rule: '.cursor/rules', workflow: '.cursor/commands', 'prompt-command': '.cursor/commands', plugin: '.cursor/plugins', hook: '.', mcp: '.', lsp: '.' },
-  goose: { agent: '.goose/agents', subagent: '.goose/agents', skill: '.agents/skills', rule: '.goose/rules', workflow: '.goose/recipes', 'prompt-command': '.goose/recipes', plugin: '.goose/plugins', hook: '.', mcp: '.', lsp: '.' }
+  goose: { agent: '.goose/agents', subagent: '.goose/agents', skill: '.agents/skills', rule: '.goose/rules', workflow: '.goose/recipes', 'prompt-command': '.goose/recipes', plugin: '.goose/plugins', hook: '.', mcp: '.', lsp: '.' },
+  freebuff: { skill: '.agents/skills', rule: '.', mcp: '.agents' }
 };
 
 function rootsForScope(scope: WiringScope): Record<NativeHarness, Partial<Record<CapabilityKind, string>>> {
@@ -169,6 +171,20 @@ export type CapabilitySupportInfo = { support: CapabilitySupport; evidence: 'off
 export function capabilitySupportInfo(kind: CapabilityKind, harness: NativeHarness, scope: WiringScope = 'global', allowDeclarativeAgents = false): CapabilitySupportInfo {
   if ((kind === 'agent' || kind === 'subagent') && !allowDeclarativeAgents) {
     return { support: 'unsupported', evidence: 'official-contract', reason: 'Declarative agent wiring is disabled by Skill-Manager policy.' };
+  }
+  if (harness === 'freebuff' && kind === 'rule') {
+    return scope === 'project'
+      ? { support: 'native', evidence: 'official-contract', reason: 'Freebuff reads project AGENTS.md; the managed-block renderer merges a rule into it without altering user prose.' }
+      : { support: 'unsupported', evidence: 'official-contract', reason: 'Freebuff documents no global instruction file; rules use project AGENTS.md.' };
+  }
+  if (harness === 'freebuff' && kind === 'mcp') {
+    return { support: 'native', evidence: 'official-contract', reason: 'Freebuff reads stdio MCP servers from .agents/mcp.json in the project or home directory.' };
+  }
+  if (harness === 'freebuff' && kind === 'hook') {
+    return { support: 'unsupported', evidence: 'official-contract', reason: 'Freebuff hooks are Desktop approval settings with no documented file contract; this adapter does not write them.' };
+  }
+  if (harness === 'freebuff' && kind !== 'skill') {
+    return { support: 'unsupported', evidence: 'official-contract', reason: `Freebuff documents no ${kind} discovery surface for Skill-Manager to wire.` };
   }
   if (harness === 'codex' && kind === 'rule') {
     return { support: 'native', evidence: 'official-contract', reason: 'Managed-block Markdown rule renderer merges idempotently into AGENTS.md without altering user prose.' };
@@ -197,7 +213,7 @@ export function capabilitySupportInfo(kind: CapabilityKind, harness: NativeHarne
   if (harness === 'goose' && ['rule', 'agent', 'subagent'].includes(kind)) {
     return { support: 'unsupported', evidence: 'official-contract', reason: 'Goose uses AGENTS.md guidance and YAML recipes; this capability kind has no standalone Goose file adapter.' };
   }
-  if (kind === 'skill' && ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'goose', 'pi', 'cursor'].includes(harness)) {
+  if (kind === 'skill' && ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'goose', 'pi', 'cursor', 'freebuff'].includes(harness)) {
     return { support: 'native', evidence: 'official-contract', reason: 'Agent Skills package format and harness discovery path are documented.' };
   }
   if (kind === 'agent' || kind === 'subagent') {
@@ -339,10 +355,12 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
       if (capability.kind === 'rule') {
         if (capability.files.length !== 1 || !/\.(?:md|mdc)$/i.test(file.path)) throw new Error('Rule wiring requires one Markdown rule file.');
         const rawText = readFileSync(join(packageRoot, file.path), 'utf8');
-        if (harness === 'codex' || harness === 'gemini') {
-          const relFile = harness === 'codex'
-            ? (scope === 'project' ? 'AGENTS.md' : '.codex/AGENTS.md')
-            : (scope === 'project' ? 'GEMINI.md' : '.gemini/GEMINI.md');
+        if (harness === 'codex' || harness === 'gemini' || harness === 'freebuff') {
+          const relFile = harness === 'freebuff'
+            ? 'AGENTS.md'
+            : harness === 'codex'
+              ? (scope === 'project' ? 'AGENTS.md' : '.codex/AGENTS.md')
+              : (scope === 'project' ? 'GEMINI.md' : '.gemini/GEMINI.md');
           const destPath = join(homeDir, relFile);
           let existingText = '';
           if (existsSync(destPath)) {
@@ -494,8 +512,10 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
             ? '.cursor/mcp.json'
             : harness === 'pi'
               ? (scope === 'project' ? '.pi/mcp.json' : '.pi/agent/mcp.json')
-              : harness === 'melvu'
-                ? '.melvu/mcp.json'
+              : harness === 'freebuff'
+                ? '.agents/mcp.json'
+                : harness === 'melvu'
+                  ? '.melvu/mcp.json'
                 : (scope === 'project' ? '.opencode/opencode.json' : '.config/opencode/opencode.json');
   const openCodeJsonc = scope === 'project' ? '.opencode/opencode.jsonc' : '.config/opencode/opencode.jsonc';
   const openCodeJson = scope === 'project' ? '.opencode/opencode.json' : '.config/opencode/opencode.json';
@@ -754,10 +774,10 @@ export function resolveTrustedCapabilities(query: string, options: { kind?: Capa
   return scored.slice(0, Math.max(1, Math.min(20, options.limit ?? 10)));
 }
 
-export function nativeSkillLinked(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome()): boolean {
+export function nativeSkillLinked(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome(), scope: WiringScope = 'global'): boolean {
   const registry = readRegistry(home);
   const skill = registry.skills.find(item => item.id === id);
-  const target = nativeCapabilityTarget('skill', harness, homeDir);
+  const target = nativeCapabilityTarget('skill', harness, homeDir, scope);
   if (!skill || !target || !runtimeEligibility(registry, skill).eligible || !skillPermissions(skill, home, registry.trustPolicy ?? { version: 1, skills: {} }).instructionLoading) return false;
   try {
     const manifest = readPublicationManifest(publicationManifestPath(id, harness, target, home), id, harness, target, resolve(homeDir)).value
@@ -775,7 +795,7 @@ export function nativeSkillLinked(id: string, harness: NativeHarness, homeDir = 
 export function knownNativeSkillPublications(id: string, homeDir = process.env.HOME ?? process.cwd(), home = dataHome()): NativeHarness[] {
   const skill = readRegistry(home).skills.find(item => item.id === id);
   if (!skill) return [];
-  return (['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose'] as NativeHarness[]).filter(harness => {
+  return (['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose', 'freebuff'] as NativeHarness[]).filter(harness => {
     const target = nativeCapabilityTarget('skill', harness, homeDir);
     if (!target) return false;
     try {

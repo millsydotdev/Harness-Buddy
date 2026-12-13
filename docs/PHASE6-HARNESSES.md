@@ -25,12 +25,23 @@ Context token counts are estimates based on UTF-8 size and Unicode code points, 
 | Pi | Native skills and stdio/HTTP MCP | Live local-model MCP delivery and allowed/denied resource reads were verified on 3 December 2026 in an isolated Pi config. |
 | Cursor | Native skills and stdio/HTTP MCP | Native skill delivery is detectable. `mcpConfigured` inspects the user MCP file and current workspace `.cursor/mcp.json`. |
 | Goose | Shared Agent Skills root and stdio MCP extension | Live local-model MCP delivery and allowed/denied resource reads were verified on 3 December 2026. The shared native guide is also discovered under `~/.agents/skills`. |
+| Freebuff Desktop / CLI | Native `.agents/skills`, project `AGENTS.md` rules, and stdio MCP from `.agents/mcp.json` | `harness connect freebuff` writes the shared `~/.agents/mcp.json`. Desktop keeps approvals and connection state in `~/.freebuff/mcp.json`, so the server shows as needing approval until the user runs it in Integrations → Custom. Not live-verified. |
 | Aider | No documented native MCP config | Executable detection is reported; no client connection status is inferred. |
 | OpenAI Agents SDK | Local stdio MCP client/server integration | The earlier 8-tool allowlist was discovered with SDK 0.26.2 and MCP 2.3.0 in a temporary environment. The updated 12-tool allowlist and session workflow were not rechecked with the SDK. No model session or skill instruction delivery was run. See [OpenAI Agents SDK examples](OPENAI-AGENTS-SDK.md). |
 
 Status inspection is read-only. Explicit setup through `init` or `harness connect --all` updates supported native skill links, Claude/Gemini prompt hooks, and inspected MCP settings while preserving unrelated entries. Melvu's connector hub and Aider's unsupported MCP surface remain unknown. Only the user and current-workspace files listed above are checked; a missing result does not rule out machine-wide settings. A configured entry is not a live verification claim.
 
 Use the repeatable [harness verification procedure](HARNESS-VERIFICATION.md) to distinguish temporary-directory adapter tests, native discovery, MCP connection, and live skill delivery.
+
+### Freebuff setup
+
+Freebuff reads `.agents/mcp.json` from the project, its parent, and the home directory. Later files win, so the home file overrides a project entry with the same name. `skill-manager harness connect freebuff` writes the `skill-manager` stdio server to `~/.agents/mcp.json` and links the personal gateway skill into `.agents/skills`. `init` and `harness connect --all` include the same MCP entry.
+
+Freebuff Desktop loads native skills from the project `.agents/skills` directory only; the home `~/.agents/skills` root is read by the Freebuff CLI, not by Desktop. `harness connect freebuff --project <path>` and `init --project` install the personal gateway into the project automatically. They also write the gateway to Freebuff's own personal skill store at `~/.freebuff/skills/skill-manager-personal.md`, which the app's local skill list and account import read. Other managed skills use `catalogue select <logical-id> <content-id>`, `catalogue plan freebuff --project <path> --save`, and `catalogue publish freebuff --project <path> --plan <id> --apply`. A project skill runs as `/name` in a new chat.
+
+The Settings → Skills panel lists account skills, not project skills. Desktop imports personal skills from `~/.freebuff/skills`, `~/.claude/skills`, and `~/.agents/skills` when it syncs the signed-in account, and materializes them under `~/.config/freebuff-desktop/account-skills`. Without that sync the panel stays empty even when project skills load in chats.
+
+Freebuff Desktop reads `~/.agents/mcp.json` but starts nothing until the server is approved. Open **Integrations → Custom**, select the `skill-manager` server, choose **Review**, then **Run it and show me its tools**, and enable the tools the agent may use. Desktop writes its own approvals to `~/.freebuff/mcp.json`; removing the server there also removes the shared entry. Project instruction files are off by default in Desktop, so enable them before `AGENTS.md` guidance is applied.
 
 ### Melvu connector setup
 

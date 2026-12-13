@@ -13,6 +13,7 @@ The following table is the machine-specific status recorded on 3 December 2026. 
 | Melvu | Yes | Native skill linked; hub connection not inspected | Not verified; no CLI session route was available | Native skill and optional connectors hub; [setup steps](PHASE6-HARNESSES.md#melvu-connector-setup) |
 | Cursor | App present | Yes; native skill and MCP entry | Not verified; `cursor-agent` CLI is absent | Native skill and MCP |
 | Goose | Yes | `goose skills list` discovers the shared guide; MCP entry is configured | Live-verified 3 Dec 2026 with local-model MCP delivery and allowed/denied resource reads. | Shared Agent Skills root and MCP extension |
+| Freebuff Desktop / CLI | Yes | `harness connect freebuff` writes the shared `~/.agents/mcp.json`; Desktop approval is separate | Not live-verified | Native `.agents/skills`, project `AGENTS.md`, and stdio MCP |
 | Aider | Binary detected | Unknown; no documented native skill or MCP route | Not verified | No supported route identified |
 | OpenAI Agents SDK | Not installed in host; earlier temporary check used SDK 0.26.2 | Earlier 8-tool allowlist was discovered over local stdio MCP (MCP 2.3.0); current 12-tool allowlist was not rechecked with the SDK | No model session | See [examples](OPENAI-AGENTS-SDK.md) |
 | Custom | Environment marker only | No | No | Unsupported |

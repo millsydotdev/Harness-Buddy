@@ -9,7 +9,7 @@ import type { DependencyRoot } from './dependencies.js';
 import { discoverRequiredSkill, installApprovedSkill, searchApprovedSources } from './approved_sources.js';
 import { evaluateAnswerChecks, evaluateResolver, validateAnswerChecks } from './evaluation.js';
 import { recordSkillFeedback } from './feedback.js';
-import { resolveSkills } from './resolver.js';
+import { resolveSkills, uniqueResolveCandidates } from './resolver.js';
 import { retrievalWorkflow } from './guidance.js';
 import { adminToolNames, availableToolNames, runtimeToolNames, tools, validateToolArguments } from './tool_catalog.js';
 import { harnessCapabilityMatrix, harnessStatus } from './harness.js';
@@ -54,6 +54,8 @@ function compactSkillResolution(value: SkillResolution): string {
   const logicalIdLimit = 5;
   const clip = (text: string, length: number): string => text.length > length ? `${text.slice(0, length - 1)}…` : text;
   const resolvedRoots = new Set(value.skills.filter(item => item.role === 'root').map(item => `${item.logicalId}\0${item.id}`));
+  const uniqueCandidates = uniqueResolveCandidates(value.candidates, resolvedRoots);
+  const candidatesTruncated = uniqueCandidates.length > candidateLimit;
   const dependencyPlan = value.dependencyPlan ? {
     status: value.dependencyPlan.status,
     packageTotal: value.dependencyPlan.packages.length,
@@ -70,9 +72,9 @@ function compactSkillResolution(value: SkillResolution): string {
     harness: value.harness,
     budget: value.budget,
     estimatedTokens: value.estimatedTokens,
-    candidateTotal: value.candidates.length,
-    candidatesTruncated: value.candidatesTruncated || value.candidates.length > candidateLimit,
-    candidates: value.candidates.slice(0, candidateLimit).map(item => ({ name: item.name, ...(item.description ? { description: clip(item.description, 72) } : {}), ...(item.namespace !== `unknown:${item.contentId}` ? { namespace: clip(item.namespace, 120) } : {}), logicalId: item.logicalId, contentId: item.contentId, contentHash: item.contentHash, ...(item.version !== null ? { version: clip(item.version, 80) } : {}), reasons: item.reasons.slice(0, 1).map(reason => clip(reason, 80)), ...(item.selected ? { selected: true } : {}), ...(item.pinned ? { pinned: true } : {}), ...(item.archived ? { archived: true } : {}), runtimeEligible: item.runtimeEligible, ...(resolvedRoots.has(`${item.logicalId}\0${item.contentId}`) ? { resolvedRoot: true } : {}) })),
+    candidateTotal: uniqueCandidates.length,
+    candidatesTruncated,
+    candidates: uniqueCandidates.slice(0, candidateLimit).map(item => ({ name: item.name, ...(item.description ? { description: clip(item.description, 72) } : {}), ...(item.namespace !== `unknown:${item.contentId}` ? { namespace: clip(item.namespace, 120) } : {}), logicalId: item.logicalId, contentId: item.contentId, contentHash: item.contentHash, ...(item.version !== null ? { version: clip(item.version, 80) } : {}), reasons: item.reasons.slice(0, 1).map(reason => clip(reason, 80)), ...(item.selected ? { selected: true } : {}), ...(item.pinned ? { pinned: true } : {}), ...(item.archived ? { archived: true } : {}), runtimeEligible: item.runtimeEligible, ...(resolvedRoots.has(`${item.logicalId}\0${item.contentId}`) ? { resolvedRoot: true } : {}) })),
     ambiguityTotal: value.ambiguities.length,
     ambiguitiesTruncated: value.ambiguities.length > ambiguityLimit,
     ambiguities: value.ambiguities.slice(0, ambiguityLimit).map(item => ({ displayName: item.displayName, logicalIds: item.logicalIds.slice(0, logicalIdLimit), logicalIdsTruncated: item.logicalIds.length > logicalIdLimit })),
@@ -85,6 +87,7 @@ function compactSkillResolution(value: SkillResolution): string {
     output = JSON.stringify({
       ...result,
       responseTruncated: true,
+      candidatesTruncated: candidatesTruncated || result.candidates.length > 3,
       candidates: result.candidates.slice(0, 3).map(({ reasons: _reasons, ...item }) => item),
       ambiguities: value.ambiguities.slice(0, 3).map(item => ({ displayName: item.displayName, logicalIds: item.logicalIds.slice(0, logicalIdLimit), logicalIdsTruncated: item.logicalIds.length > logicalIdLimit })),
       ambiguitiesTruncated: value.ambiguities.length > 3,
@@ -297,7 +300,7 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
           const normalized = clientName.toLowerCase().replace(/[^a-z0-9]+/g, '-');
           if (normalized === 'agy' || normalized.startsWith('agy-')) harness = 'antigravity';
           else {
-            const knownHarness = ['codex', 'claude', 'gemini', 'opencode', 'cursor', 'antigravity', 'melvu', 'pi', 'goose'].find(name => normalized === name || normalized.startsWith(`${name}-`));
+            const knownHarness = ['codex', 'claude', 'gemini', 'opencode', 'cursor', 'antigravity', 'melvu', 'pi', 'goose', 'freebuff'].find(name => normalized === name || normalized.startsWith(`${name}-`));
             if (knownHarness) harness = knownHarness;
           }
         }

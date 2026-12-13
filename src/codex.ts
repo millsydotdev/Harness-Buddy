@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import type { ApprovalMode, SandboxMode } from '@openai/codex-sdk';
-import { resolveSkills } from './resolver.js';
+import { resolveSkills, uniqueResolveCandidates } from './resolver.js';
 import type { DependencyRoot } from './dependencies.js';
 import { loadTrustedSkill, trustedSkill, trustedSkillDirectoryExposure, trustedSkillResourcePaths } from './skills.js';
 import { dataHome, estimateTokens, recordSkillToolTrace, skillToolTraceDetails, type SkillToolTrace } from './store.js';
@@ -192,8 +192,9 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
           const resolved = Array.isArray(args.requiredSkills)
             ? resolveSkills(query, { budget: resolveBudget, requiredSkills: args.requiredSkills as import('./resolver.js').RequiredSkillSelector[] })
             : retrieval.resolve(query, resolveBudget);
+          const resolvedRoots = new Set(resolved.skills.filter(item => item.role === 'root').map(item => `${item.logicalId ?? ''}\0${item.id}`));
           response = JSON.stringify({
-            candidates: resolved.candidates,
+            candidates: uniqueResolveCandidates(resolved.candidates, resolvedRoots),
             candidatesTruncated: resolved.candidatesTruncated,
             ambiguities: resolved.ambiguities,
             resolutionStatus: resolved.resolutionStatus,

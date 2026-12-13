@@ -112,11 +112,13 @@ test('pins block replacement until deliberate unpin and archived versions stay e
 
 test('shared immutable content remains available through another selected identity and identity-specific loads stay scoped', () => {
   const home = temp(), rootA = temp(), rootB = temp();
-  const body = 'Shared exact content used by independent local source identities.';
+  const body = 'Shared exact content used by independent source identities.';
   addSkill(rootA, 'shared-skill', 'shared-skill', body);
   addSkill(rootB, 'shared-skill', 'shared-skill', body);
   importRoot(rootA, home);
-  importRoot(rootB, home);
+  const scanB = scanSkills(temp(), [{ path: rootB, harness: 'fixture' }]);
+  scanB.skills[0]!.provenance = { sourceType: 'npm', canonicalSource: 'npm:@shared/shared-skill', declaredVersion: '1.0.0', contentHash: scanB.skills[0]!.sha256, acquiredAt: new Date().toISOString(), verification: 'content-hash' };
+  importSkills(scanB, home);
   const registry = readRegistry(home), id = registry.skills[0]!.id;
   trustSkill(id, home);
   const logicalA = registry.packageVersions[0]!.logicalId;
