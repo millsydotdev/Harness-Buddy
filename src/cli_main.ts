@@ -36,6 +36,7 @@ import { BUILD_ID, NODE_ENGINE, PRODUCT_VERSION } from './product.js';
 import { RetrievalError, SkillRetrievalService } from './retrieval_service.js';
 import { applySavedNativeCataloguePlan, planNativeCatalogue, readNativeCatalogue, saveNativeCataloguePlan, writeNativeCatalogue } from './native_catalogue.js';
 import { skillGapReport, skillImportPlan, skillInventoryReport, watchSkillInventory } from './skill_inventory.js';
+import { handleShortcutCommand } from './shortcuts.js';
 
 const args = process.argv.slice(2);
 const json = args.includes('--json');
@@ -137,6 +138,8 @@ Getting started
   status [--skills] | doctor | compatibility                    Inspect local installation
   doctor --installations                                     Show selected CLI and PATH duplicates
   doctor --skill-manager-mcp                                 Inspect the legacy Harness Buddy MCP stanza
+  shortcut install|remove|status                              Manage the optional hb command shortcut
+  tui [--snapshot]                                             Open the optional terminal dashboard
 
 Library and discovery
   scan [--no-report] | import --all | import --candidate ID --dry-run|--apply --plan-id ID
@@ -406,6 +409,15 @@ async function main(): Promise<void> {
   if (await handleCompanionCliCommand(cmdCtx)) return;
   if (handleGovernanceCliCommand(cmdCtx)) return;
   switch (command) {
+    case 'shortcut': {
+      output(handleShortcutCommand(rest[0]));
+      return;
+    }
+    case 'tui': {
+      const { runInteractiveTui } = await import('./tui.js');
+      await runInteractiveTui({ projectPath: process.cwd(), snapshot: rest.includes('--snapshot') });
+      return;
+    }
     case 'discover': {
       const selector = rest[0];
       if (!selector || selector.startsWith('--')) throw new Error('Usage: harness-buddy discover <skill-name|content-id> [--query <text>]');

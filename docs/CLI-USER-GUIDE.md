@@ -45,3 +45,9 @@ Use `review report` to see review groups and `review <content-id>` to inspect on
 ## Shell completion
 
 Shell completion scripts are not included in this milestone. Use contextual help or shell history; completion remains a tracked usability gap.
+
+## Optional `hb` shortcut
+
+`harness-buddy` is the official command. `skill-manager` remains available as a compatibility alias. To add the optional short command to the same executable directory as `harness-buddy`, run `harness-buddy shortcut install`; use `harness-buddy shortcut status` to inspect it and `harness-buddy shortcut remove` to remove it. Installation refuses an existing `hb` executable on `PATH` or a recognized shell alias/function in the user's shell profile. It does not edit shell profiles or replace existing files. The shortcut forwards arguments and keeps the current directory, so `hb tui` opens the optional dashboard in the current project context. The same commands work in Linux, macOS, Windows, and WSL; on Windows both Command Prompt and PowerShell launchers are installed. The TUI remains optional and can also be started with `harness-buddy tui`.
+
+The short name is already used by unrelated tools, including [HookBridge](https://docs.hookbridge.io/guides/cli/installation/), [HarnessBridge](https://pkg.go.dev/github.com/mlaccetti/harness-bridge), and [Hatchbox](https://github.com/hatchbox-ai/hatchbox-cli). Install the shortcut only when the local conflict check says the name is available; do not rename those tools or use uppercase `HB` as a workaround.

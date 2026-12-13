@@ -80,6 +80,7 @@
     "dist/skill_sessions.js",
     "dist/skill_inventory.js",
     "dist/skills.js",
+    "dist/shortcuts.js",
     "dist/sources.js",
     "dist/state_sync.js",
     "dist/store.js",
