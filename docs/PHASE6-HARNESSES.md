@@ -21,7 +21,6 @@ Context token counts are estimates based on UTF-8 size and Unicode code points, 
 | Gemini CLI | Native skills, `BeforeAgent` context hook, and stdio MCP | Uses the shared `~/.agents/skills` root for its native personal guide. Existing same-name skills in `~/.gemini/skills` remain untouched and may be shadowed. MCP connections remain gated by Gemini's trusted-workspace setting; `mcpConfigured` checks settings presence only. |
 | OpenCode | Native skills and stdio/HTTP MCP | Live local-model MCP delivery and allowed/denied resource reads were verified on 3 December 2026. The disposable project config used the V1 format required by installed version 1.18.35. |
 | Antigravity | Native skills and stdio MCP; plugins can bundle skills, MCP, agents, rules, and hooks | Native skill delivery and MCP configuration are detected. A plugin is optional packaging for the shared library route; see [official plugin format](https://antigravity.google/docs/build-plugins/). |
-| Melvu | Native skills and MCP connectors hub | Native skill delivery is detectable. Hub connection is not inspected. |
 | Pi | Native skills and stdio/HTTP MCP | Live local-model MCP delivery and allowed/denied resource reads were verified on 3 December 2026 in an isolated Pi config. |
 | Cursor | Native skills and stdio/HTTP MCP | Native skill delivery is detectable. `mcpConfigured` inspects the user MCP file and current workspace `.cursor/mcp.json`. |
 | Goose | Shared Agent Skills root and stdio MCP extension | Live local-model MCP delivery and allowed/denied resource reads were verified on 3 December 2026. The shared native guide is also discovered under `~/.agents/skills`. |
@@ -29,7 +28,7 @@ Context token counts are estimates based on UTF-8 size and Unicode code points, 
 | Aider | No documented native MCP config | Executable detection is reported; no client connection status is inferred. |
 | OpenAI Agents SDK | Local stdio MCP client/server integration | The earlier 8-tool allowlist was discovered with SDK 0.26.2 and MCP 2.3.0 in a temporary environment. The updated 12-tool allowlist and session workflow were not rechecked with the SDK. No model session or skill instruction delivery was run. See [OpenAI Agents SDK examples](OPENAI-AGENTS-SDK.md). |
 
-Status inspection is read-only. Explicit setup through `init` or `harness connect --all` updates supported native skill links, Claude/Gemini prompt hooks, and inspected MCP settings while preserving unrelated entries. Melvu's connector hub and Aider's unsupported MCP surface remain unknown. Only the user and current-workspace files listed above are checked; a missing result does not rule out machine-wide settings. A configured entry is not a live verification claim.
+Status inspection is read-only. Explicit setup through `init` or `harness connect --all` updates supported native skill links, Claude/Gemini prompt hooks, and inspected MCP settings while preserving unrelated entries. Aider's unsupported MCP surface remains unknown. Only the user and current-workspace files listed above are checked; a missing result does not rule out machine-wide settings. A configured entry is not a live verification claim.
 
 Use the repeatable [harness verification procedure](HARNESS-VERIFICATION.md) to distinguish temporary-directory adapter tests, native discovery, MCP connection, and live skill delivery.
 
@@ -43,10 +42,6 @@ The Settings → Skills panel lists account skills, not project skills. Desktop 
 
 Freebuff Desktop reads `~/.agents/mcp.json` but starts nothing until the server is approved. Open **Integrations → Custom**, select the `skill-manager` server, choose **Review**, then **Run it and show me its tools**, and enable the tools the agent may use. Desktop writes its own approvals to `~/.freebuff/mcp.json`; removing the server there also removes the shared entry. Project instruction files are off by default in Desktop, so enable them before `AGENTS.md` guidance is applied.
 
-### Melvu connector setup
-
-Skill-Manager links the personal gateway skill into Melvu's native skill directory. The local `harness list` command does not inspect Melvu's connectors hub, so it cannot report whether the MCP server has been imported there. In Melvu, open the connectors hub and import the existing `skill-manager` MCP server configuration if it is listed. Otherwise add a local stdio server using the executable returned by `command -v skill-manager` and arguments `mcp serve`. Then verify the Skill-Manager tools appear in the project session. Melvu documents both native skills and importing existing MCP servers in its [features guide](https://melvu.app/features).
-
 ## Remaining Phase 6 work
 
 1. Inspect each harness's MCP settings through a read-only, version-specific route before reporting connection state.
@@ -59,7 +54,6 @@ Skill-Manager links the personal gateway skill into Melvu's native skill directo
 - [Antigravity skills](https://antigravity.google/docs/skills)
 - [Gemini CLI skills](https://github.com/google-gemini/gemini-cli/blob/main/docs/cli/skills.md) and [hooks](https://github.com/google-gemini/gemini-cli/blob/main/docs/hooks/reference.md)
 - [OpenAI Agents SDK skills](https://openai.github.io/openai-agents-python/sandbox_agents/) and [MCP](https://openai.github.io/openai-agents-python/mcp/)
-- [Melvu features](https://melvu.app/features)
 - [OpenCode skills](https://opencode.ai/docs/skills) and [MCP](https://opencode.ai/docs/mcp-servers/)
 - [Cursor MCP](https://cursor.com/guides/coding-agent-mcp)
 - [Antigravity MCP](https://antigravity.google/docs/mcp)

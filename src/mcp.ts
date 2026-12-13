@@ -300,7 +300,7 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
           const normalized = clientName.toLowerCase().replace(/[^a-z0-9]+/g, '-');
           if (normalized === 'agy' || normalized.startsWith('agy-')) harness = 'antigravity';
           else {
-            const knownHarness = ['codex', 'claude', 'gemini', 'opencode', 'cursor', 'antigravity', 'melvu', 'pi', 'goose', 'freebuff'].find(name => normalized === name || normalized.startsWith(`${name}-`));
+            const knownHarness = ['codex', 'claude', 'gemini', 'opencode', 'cursor', 'antigravity', 'pi', 'goose', 'freebuff'].find(name => normalized === name || normalized.startsWith(`${name}-`));
             if (knownHarness) harness = knownHarness;
           }
         }

@@ -18,6 +18,7 @@ export interface TuiState {
   librarySort: TuiLibrarySort;
   discoveryQuery: string;
   inspectorOffset: number;
+  inspectorAdvanced: boolean;
   notice?: string | undefined;
 }
 
@@ -43,6 +44,7 @@ export type TuiAction =
   | { type: 'reset-library-filters' }
   | { type: 'discovery-query'; query: string }
   | { type: 'inspector-scroll'; delta: number }
+  | { type: 'inspector-advanced'; enabled: boolean }
   | { type: 'palette-move'; delta: number; total: number }
   | { type: 'notice'; notice?: string }
   | { type: 'reset-selection' };
@@ -61,13 +63,14 @@ export const initialTuiState: TuiState = {
   libraryHarness: 'all',
   librarySort: 'name',
   discoveryQuery: '',
-  inspectorOffset: 0
+  inspectorOffset: 0,
+  inspectorAdvanced: false
 };
 
 export function reduceTuiState(state: TuiState, action: TuiAction): TuiState {
   switch (action.type) {
     case 'route':
-      return { ...state, route: action.route, focus: 'list', selected: 0, overlay: null, query: '', inspectorOffset: 0 };
+      return { ...state, route: action.route, focus: 'list', selected: 0, overlay: null, query: '', inspectorOffset: 0, inspectorAdvanced: false };
     case 'focus':
       return { ...state, focus: action.focus };
     case 'select':
@@ -96,6 +99,8 @@ export function reduceTuiState(state: TuiState, action: TuiAction): TuiState {
       return { ...state, discoveryQuery: action.query, selected: 0 };
     case 'inspector-scroll':
       return { ...state, inspectorOffset: Math.max(0, Math.min(100_000, state.inspectorOffset + action.delta)) };
+    case 'inspector-advanced':
+      return { ...state, inspectorAdvanced: action.enabled, inspectorOffset: 0 };
     case 'palette-move':
       return { ...state, paletteSelection: action.total > 0 ? (state.paletteSelection + action.delta + action.total) % action.total : 0 };
     case 'notice':

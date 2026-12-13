@@ -61,7 +61,6 @@ function rootsForScan(cwd = process.cwd()): { path: string; harness: string }[] 
     [join(home, '.gemini/config/skills'), 'Antigravity'],
     [join(home, '.gemini/antigravity-cli/skills'), 'Antigravity CLI'],
     [join(home, '.gemini/antigravity/skills'), 'Antigravity'],
-    [join(home, '.melvu/skills'), 'Melvu'],
     [join(home, '.pi/agent/skills'), 'Pi'],
     [join(home, '.cursor/skills'), 'Cursor'],
     [join(home, '.config/opencode/skills'), 'OpenCode'],

@@ -445,7 +445,7 @@ async function main(): Promise<void> {
       }
       if (action === 'plan' || action === 'publish' || action === 'reconcile') {
         const harness = first as NativeHarness | undefined;
-        if (!harness || !['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose', 'freebuff'].includes(harness)) throw new Error('Usage: harness-buddy catalogue plan|publish|reconcile <harness> --project PATH [--save|--plan ID --apply]');
+        if (!harness || !['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'pi', 'cursor', 'goose', 'freebuff'].includes(harness)) throw new Error('Usage: harness-buddy catalogue plan|publish|reconcile <harness> --project PATH [--save|--plan ID --apply]');
         const planIndex = rest.indexOf('--plan');
         const planId = planIndex >= 0 ? rest[planIndex + 1] : undefined;
         if (rest.includes('--apply') && !planId) throw new Error('Apply requires a saved reviewed plan: run catalogue plan <harness> --project PATH --save, then pass its plan ID.');
@@ -996,13 +996,13 @@ async function main(): Promise<void> {
         const payload = (raw.trim() ? JSON.parse(raw) : {}) as Record<string, unknown>;
         const harness = flagValue('--harness', '');
         if (!harness) throw new Error('Prompt hooks require an explicit --harness value.');
-        if (!['codex', 'claude', 'gemini', 'antigravity', 'opencode', 'cursor', 'pi', 'goose', 'melvu'].includes(harness)) throw new Error('Unsupported prompt hook harness.');
+        if (!['codex', 'claude', 'gemini', 'antigravity', 'opencode', 'cursor', 'pi', 'goose'].includes(harness)) throw new Error('Unsupported prompt hook harness.');
         if (rest[0] === 'session-start') {
           if (harness === 'antigravity') console.log(JSON.stringify(formatAntigravitySessionStart(payload, home)));
           return;
         }
         if (rest[0] === 'pre-tool') {
-          const out = formatPreToolHookOutput(harness as 'antigravity' | 'claude' | 'gemini' | 'codex' | 'opencode' | 'cursor' | 'pi' | 'goose' | 'melvu', payload, home);
+          const out = formatPreToolHookOutput(harness as 'antigravity' | 'claude' | 'gemini' | 'codex' | 'opencode' | 'cursor' | 'pi' | 'goose', payload, home);
           console.log(JSON.stringify(out));
           return;
         }
@@ -1360,7 +1360,7 @@ async function main(): Promise<void> {
       }
       if (rest[0] === 'in') {
         const target = rest[1] && !rest[1].startsWith('--') ? rest[1] : 'all';
-        if (!['all', 'codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'freebuff'].includes(target) || !['--dry-run', '--apply'].some(item => rest.includes(item))) throw new Error('Usage: harness-buddy migrate in [all|codex|claude|gemini|opencode|antigravity|melvu|pi|cursor|freebuff] --dry-run|--apply');
+        if (!['all', 'codex', 'claude', 'gemini', 'opencode', 'antigravity', 'pi', 'cursor', 'freebuff'].includes(target) || !['--dry-run', '--apply'].some(item => rest.includes(item))) throw new Error('Usage: harness-buddy migrate in [all|codex|claude|gemini|opencode|antigravity|pi|cursor|freebuff] --dry-run|--apply');
         const scan = scanSkills();
         const skills = target === 'all' ? scan.skills : scan.skills.filter(skill => skill.harness.toLowerCase().includes(target));
         if (rest.includes('--apply')) {
@@ -1372,7 +1372,7 @@ async function main(): Promise<void> {
       if (rest[0] === 'out') {
         const target = rest[1] as NativeHarness | undefined;
         const id = rest[2] ?? '';
-        if (!target || !['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose', 'freebuff'].includes(target) || !id || !['--dry-run', '--apply'].some(item => rest.includes(item))) throw new Error('Usage: harness-buddy migrate out <codex|claude|gemini|opencode|antigravity|melvu|pi|cursor|goose|freebuff> <skill-id> --dry-run|--apply');
+        if (!target || !['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'pi', 'cursor', 'goose', 'freebuff'].includes(target) || !id || !['--dry-run', '--apply'].some(item => rest.includes(item))) throw new Error('Usage: harness-buddy migrate out <codex|claude|gemini|opencode|antigravity|pi|cursor|goose|freebuff> <skill-id> --dry-run|--apply');
         if (rest.includes('--apply')) output(wireCapability(id, target, process.env.HOME ?? process.cwd(), home));
         else {
           const { skill, resources, path: packagePath } = getSkill(id, home);

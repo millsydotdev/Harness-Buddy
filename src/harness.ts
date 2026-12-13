@@ -58,7 +58,7 @@ const preToolHookCommand = (harness = 'antigravity', cliOverride?: string): stri
 const postToolHookCommand = (harness = 'antigravity', cliOverride?: string): string => `${quoteExecutable(cliOverride ?? managerExecutable())} hook post-tool --harness ${harness}`;
 const stopHookCommand = (harness = 'antigravity', cliOverride?: string): string => `${quoteExecutable(cliOverride ?? managerExecutable())} hook stop --harness ${harness}`;
 const isPromptHook = (command: unknown): boolean => typeof command === 'string' && (/(?:^|[\\/])skill-manager(?:\.cmd|\.exe)?["']?\s+hook prompt(?: --harness (?:codex|claude|gemini|antigravity))?$/.test(command) || /(?:^|\s)['"][^'"]*cli\.js['"] ['"]?hook['"]? ['"]?prompt['"]? ['"]?--harness['"]? ['"]?(?:codex|claude|gemini|antigravity)['"]?$/.test(command));
-const harnesses = ['codex', 'claude', 'gemini', 'antigravity', 'melvu', 'openai-agents-sdk', 'custom'];
+const harnesses = ['codex', 'claude', 'gemini', 'antigravity', 'openai-agents-sdk', 'custom'];
 export function findExecutable(name: string, env: NodeJS.ProcessEnv = process.env, platform = process.platform): string | undefined {
   const configured = name === 'codex' ? env.CODEX_CLI_PATH : undefined;
   const candidates = configured ? [configured] : (env.PATH ?? '').split(delimiter).filter(Boolean).flatMap(directory => {
@@ -292,7 +292,7 @@ export function connectPromptHooksAll(home = process.env.HOME ?? homedir(), dryR
   });
 }
 
-const guardHookPattern = /^\s*(?:"([^"]+)"|'([^']+)'|(\S+))\s+hook (?:pre-tool|post-tool|stop) --harness (?:claude|gemini|codex|opencode|cursor|pi|goose|melvu)\s*$/;
+const guardHookPattern = /^\s*(?:"([^"]+)"|'([^']+)'|(\S+))\s+hook (?:pre-tool|post-tool|stop) --harness (?:claude|gemini|codex|opencode|cursor|pi|goose)\s*$/;
 
 function isGuardHookCommand(command: string): boolean {
   const match = guardHookPattern.exec(command);
@@ -302,7 +302,7 @@ function isGuardHookCommand(command: string): boolean {
 
 const claudeSettingsPath = (home: string): string => join(process.env.CLAUDE_CONFIG_DIR ?? join(home, '.claude'), 'settings.json');
 
-type JsonGuardHarness = 'claude' | 'gemini' | 'codex' | 'cursor' | 'pi' | 'melvu';
+type JsonGuardHarness = 'claude' | 'gemini' | 'codex' | 'cursor' | 'pi';
 
 function guardHookSpec(harness: JsonGuardHarness, home: string, cli?: string): { path: string; events: { event: string; matcher?: string; command: string; timeout: number }[] } {
   const bin = cli ?? managerExecutable();
@@ -356,14 +356,7 @@ function guardHookSpec(harness: JsonGuardHarness, home: string, cli?: string): {
       ]
     };
   }
-  return {
-    path: join(home, '.melvu/hooks.json'),
-    events: [
-      { event: 'PreToolUse', command: preToolHookCommand('melvu', bin), timeout: 10 },
-      { event: 'PostToolUse', command: postToolHookCommand('melvu', bin), timeout: 10 },
-      { event: 'Stop', command: stopHookCommand('melvu', bin), timeout: 10 }
-    ]
-  };
+  throw new Error(`Unsupported JSON guard harness: ${harness}.`);
 }
 
 function renderOpenCodeGuardPlugin(bin: string): string {
@@ -395,12 +388,12 @@ export default SkillManagerGuardPlugin;
 
 /**
  * Installs Companion guard hooks (PreToolUse guardrails, auto-verification/todo PostToolUse, unified Stop gate)
- * across detected harnesses (Claude, Gemini, Codex, Cursor, Pi, Melvu, OpenCode, and Goose).
+ * across detected harnesses (Claude, Gemini, Codex, Cursor, Pi, OpenCode, and Goose).
  * Idempotent: replaces only previous Harness Buddy guard entries and preserves all unrelated user config.
  */
 export function connectGuardHooksAll(home = process.env.HOME ?? homedir(), dryRun = false, cliOverride?: string, only?: string[]): { harness: string; path: string; action: 'added' | 'updated' | 'would-add' | 'already-configured' | 'skipped' | 'error'; events: string[]; reason?: string }[] {
   const bin = cliOverride ?? managerExecutable();
-  const jsonHarnesses: JsonGuardHarness[] = (['claude', 'gemini', 'codex', 'cursor', 'pi', 'melvu'] as JsonGuardHarness[]).filter(harness => !only || only.includes(harness));
+  const jsonHarnesses: JsonGuardHarness[] = (['claude', 'gemini', 'codex', 'cursor', 'pi'] as JsonGuardHarness[]).filter(harness => !only || only.includes(harness));
   const jsonResults: { harness: string; path: string; action: 'added' | 'updated' | 'would-add' | 'already-configured' | 'skipped' | 'error'; events: string[]; reason?: string }[] = jsonHarnesses.map(harness => {
     const spec = guardHookSpec(harness, home, cliOverride);
     const path = spec.path;
@@ -519,7 +512,7 @@ export function connectGuardHooksAll(home = process.env.HOME ?? homedir(), dryRu
 }
 
 export function disconnectGuardHooksAll(home = process.env.HOME ?? homedir()): { harness: string; path: string; removed: number }[] {
-  const jsonHarnesses: JsonGuardHarness[] = ['claude', 'gemini', 'codex', 'cursor', 'pi', 'melvu'];
+  const jsonHarnesses: JsonGuardHarness[] = ['claude', 'gemini', 'codex', 'cursor', 'pi'];
   const results: { harness: string; path: string; removed: number }[] = jsonHarnesses.map(harness => {
     const path = guardHookSpec(harness, home).path;
     if (!existsSync(path)) return { harness, path, removed: 0 };
@@ -924,9 +917,9 @@ function skillManagerMcpConfigured(files: McpConfigFile[]): boolean | null {
   return unreadable ? null : false;
 }
 
-type VerifiedHarness = 'codex' | 'claude' | 'gemini' | 'opencode' | 'antigravity' | 'melvu' | 'pi' | 'cursor' | 'goose' | 'freebuff' | 'aider' | 'openai-agents-sdk';
+type VerifiedHarness = 'codex' | 'claude' | 'gemini' | 'opencode' | 'antigravity' | 'pi' | 'cursor' | 'goose' | 'freebuff' | 'aider' | 'openai-agents-sdk';
 type HarnessVerification = { harness: VerifiedHarness; route: 'native-skills' | 'mcp'; version: string; skillId: string; sha256: string; verifiedAt: string; permissionsVerified: boolean };
-const verifiedHarnesses: VerifiedHarness[] = ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose', 'freebuff', 'aider', 'openai-agents-sdk'];
+const verifiedHarnesses: VerifiedHarness[] = ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'pi', 'cursor', 'goose', 'freebuff', 'aider', 'openai-agents-sdk'];
 const harnessVerificationPath = (home: string): string => join(home, 'harness-verifications.json');
 
 function isHarnessVerification(value: unknown): value is HarnessVerification {
@@ -982,7 +975,6 @@ export function harnessStatus(home = process.env.HOME ?? homedir(), project = pr
     { id: 'pi', installed: Boolean(executable('pi')), detected: Boolean(executable('pi')) && (hasSkillPackage(join(home, '.pi/agent/skills')) || existsSync(join(home, '.pi/agent'))), connected: hasSkillPackage(join(home, '.pi/agent/skills')) ? true : null, mcpConfigured: skillManagerMcpConfigured([{ path: join(piAgent, 'mcp.json'), format: 'json', servers: 'mcpServers' }, { path: join(project, '.pi/mcp.json'), format: 'json', servers: 'mcpServers' }]), verified: false, mechanism: 'native skill directory or MCP; configuration presence is checked separately' },
     { id: 'cursor', installed: Boolean(executable('cursor') ?? executable('cursor-agent')), detected: Boolean(executable('cursor') ?? executable('cursor-agent')) && (hasSkillPackage(join(home, '.cursor/skills')) || existsSync(join(home, '.cursor'))), connected: hasSkillPackage(join(home, '.cursor/skills')) ? true : null, mcpConfigured: skillManagerMcpConfigured([{ path: join(home, '.cursor/mcp.json'), format: 'json', servers: 'mcpServers' }, { path: join(project, '.cursor/mcp.json'), format: 'json', servers: 'mcpServers' }]), verified: false, mechanism: 'native skill directory or MCP; configuration presence is checked separately' },
     { id: 'antigravity', installed: Boolean(executable('antigravity') ?? executable('agy')), detected: Boolean(executable('antigravity') ?? executable('agy')) && existsSync(join(home, '.gemini')), connected: ([join(home, '.gemini/config/skills'), join(home, '.gemini/antigravity-cli/skills'), join(home, '.gemini/antigravity/skills')].some(hasSkillPackage) || antigravityPromptHookConnected(home)) ? true : null, mcpConfigured: skillManagerMcpConfigured([{ path: join(home, '.gemini/config/mcp_config.json'), format: 'json', servers: 'mcpServers' }, { path: join(project, '.agents/mcp_config.json'), format: 'json', servers: 'mcpServers' }]), verified: false, mechanism: 'native skills, hooks.json, rules, workflows, plugins, or MCP; configuration presence is checked separately' },
-    { id: 'melvu', installed: Boolean(executable('melvu')), detected: Boolean(executable('melvu')) && existsSync(join(home, '.melvu')), connected: hasSkillPackage(join(home, '.melvu/skills')) ? true : null, mcpConfigured: existsSync(join(home, '.melvu/mcp.json')) ? skillManagerMcpConfigured([{ path: join(home, '.melvu/mcp.json'), format: 'json', servers: 'mcpServers' }]) : null, verified: false, mechanism: 'native skills, rules, commands, hooks, plugins, or MCP' },
     { id: 'goose', installed: Boolean(executable('goose')), detected: Boolean(executable('goose')), connected: hasSkillPackage(join(home, '.agents/skills')) ? true : null, mcpConfigured: skillManagerMcpConfigured([{ path: join(home, '.config/goose/config.yaml'), format: 'yaml', servers: 'extensions' }]), verified: false, mechanism: 'shared Agent Skills root or configured MCP; live session is checked separately' },
     { id: 'freebuff', installed: freebuffDetected, detected: freebuffDetected, connected: (hasSkillPackage(join(project, '.agents/skills')) || hasSkillPackage(join(home, '.agents/skills'))) ? true : null, mcpConfigured: skillManagerMcpConfigured([{ path: join(home, '.agents/mcp.json'), format: 'json', servers: 'mcpServers' }, { path: join(project, '.agents/mcp.json'), format: 'json', servers: 'mcpServers' }]), verified: false, mechanism: 'native .agents/skills, project AGENTS.md, or stdio MCP from .agents/mcp.json; Desktop approval of the server is separate' },
     { id: 'aider', installed: Boolean(executable('aider')), detected: Boolean(executable('aider')), connected: null, mcpConfigured: null, verified: false, mechanism: 'MCP server available; client configuration not inspected' },
@@ -1498,7 +1490,7 @@ export function restoreAntigravityConsolidation(
 }
 
 const matrixKinds: CapabilityKind[] = ['skill', 'rule', 'workflow', 'prompt-command', 'shell-command', 'tool', 'hook', 'mcp', 'lsp', 'plugin', 'agent', 'subagent'];
-const nativeHarnessIds = new Set<NativeHarness>(['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose', 'freebuff']);
+const nativeHarnessIds = new Set<NativeHarness>(['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'pi', 'cursor', 'goose', 'freebuff']);
 const harnessContractMeta: Record<string, { declaredSupport: 'supported' | 'mcp-only' | 'unsupported'; minimumVersion: string | null; hookEvent: string | null; nativeConfigPaths: string[] }> = {
   antigravity: { declaredSupport: 'supported', minimumVersion: '2.0.0', hookEvent: 'SessionStart + PreInvocation + PreToolUse + PostToolUse + Stop', nativeConfigPaths: ['~/.gemini/config/mcp_config.json', '~/.gemini/config/lsp_config.json', '~/.gemini/config/hooks.json', '~/.gemini/config/skills/', '~/.gemini/config/rules/', '~/.gemini/config/workflows/', '~/.gemini/config/plugins/', '~/.gemini/GEMINI.md'] },
   gemini: { declaredSupport: 'supported', minimumVersion: '0.50.0', hookEvent: 'BeforeAgent + BeforeTool + AfterTool', nativeConfigPaths: ['~/.gemini/settings.json', '~/.gemini/lsp.json', '~/.gemini/commands/', '~/.gemini/extensions/', '~/.agents/skills/', '~/.gemini/GEMINI.md'] },
@@ -1508,7 +1500,6 @@ const harnessContractMeta: Record<string, { declaredSupport: 'supported' | 'mcp-
   cursor: { declaredSupport: 'supported', minimumVersion: '0.45.0', hookEvent: 'hooks.json', nativeConfigPaths: ['~/.cursor/mcp.json', '~/.cursor/lsp.json', '~/.cursor/hooks.json', '~/.cursor/skills/', '~/.cursor/rules/', '~/.cursor/commands/', '~/.cursor/plugins/', '~/.cursor/agents/'] },
   pi: { declaredSupport: 'supported', minimumVersion: '1.0.0', hookEvent: 'hooks.json', nativeConfigPaths: ['~/.pi/agent/mcp.json', '~/.pi/agent/lsp.json', '~/.pi/agent/hooks.json', '~/.pi/agent/skills/', '~/.pi/agent/rules/', '~/.pi/agent/commands/', '~/.pi/agent/plugins/', '~/.pi/agent/agents/'] },
   goose: { declaredSupport: 'supported', minimumVersion: '1.50.0', hookEvent: 'hooks.json', nativeConfigPaths: ['~/.config/goose/config.yaml', '~/.config/goose/lsp.json', '~/.config/goose/hooks.json', '~/.config/goose/rules/', '~/.config/goose/recipes/', '~/.config/goose/plugins/', '~/.config/goose/agents/', '~/.agents/skills/'] },
-  melvu: { declaredSupport: 'supported', minimumVersion: null, hookEvent: 'hooks.json', nativeConfigPaths: ['~/.melvu/mcp.json', '~/.melvu/lsp.json', '~/.melvu/hooks.json', '~/.melvu/skills/', '~/.melvu/rules/', '~/.melvu/commands/', '~/.melvu/plugins/', '~/.melvu/agents/'] },
   freebuff: { declaredSupport: 'supported', minimumVersion: null, hookEvent: null, nativeConfigPaths: ['~/.agents/mcp.json', '~/.agents/skills/', 'AGENTS.md'] },
   aider: { declaredSupport: 'mcp-only', minimumVersion: null, hookEvent: null, nativeConfigPaths: [] },
   'openai-agents-sdk': { declaredSupport: 'mcp-only', minimumVersion: null, hookEvent: null, nativeConfigPaths: [] },

@@ -4,7 +4,7 @@ Keep route availability and actual skill delivery as separate checks. `harness l
 
 ## Automated local checks
 
-Run `npm test`. The suite checks MCP tool behavior and verifies native skill copy and rollback for Codex, Claude Code, Gemini CLI, OpenCode, Antigravity, Melvu, Pi, and Cursor in temporary directories. These checks do not start the harness applications.
+Run `npm test`. The suite checks MCP tool behavior and verifies native skill copy and rollback for Codex, Claude Code, Gemini CLI, OpenCode, Antigravity, Pi, Goose, and Cursor in temporary directories. These checks do not start the harness applications.
 
 Run `harness-buddy harness list --json` to inspect the current machine. `connected: true` means a native skill route or managed Codex gateway was found. `mcpConfigured: true` means a Harness Buddy server entry exists in one of the inspected client config files; it does not establish that the server starts or that the harness used it. `false` applies only to those inspected files, and system-wide configs may exist outside the inspected set. The inspected clients and paths are listed in [the harness plan](PHASE6-HARNESSES.md). `connected: null` means a route has not been confirmed. `verified: true` is reserved for an observed session that loaded a trusted skill.
 
@@ -53,7 +53,7 @@ Keep a concise record per harness: date, harness version, route, test skill ID a
 | Goose | 1.53.0 | A local Qwen session loaded the trusted guide and returned the shared CLI path from its instructions. `goose skills list` also discovers the guide from the shared `.agents/skills` root. | A declared text resource on trusted `security-review--0c412dfe9cff1b15` was read; an undeclared resource path was denied. No persistent Goose profile or provider config was changed. |
 | Cursor agent | 3.27.22 | Not verified; the `cursor-agent` launcher is absent. Its help command attempted to install it, so that command was stopped. | Not run. |
 | Aider | 0.86.2 | No native Agent Skills or documented MCP route is available to verify. | Not applicable. |
-| Antigravity / Melvu | — | Detected, but no CLI session route was available in this environment. | Not run. |
+| Antigravity | — | No CLI session route was available in this environment. | Not run. |
 | OpenAI Agents SDK | 0.26.2 (temporary environment), MCP 2.3.0 | Local stdio smoke check discovered the eight allowlisted Skill-Manager tools. | No model call or live skill instruction delivery was run. |
 
 The Codex session also reported existing MCP startup failures from unrelated user configuration; native skill delivery still succeeded. Persistent harness configuration, authentication, and credentials were left unchanged. OpenCode and Pi used disposable local configs; Goose used `--no-profile` and `--no-session`. No hosted model was used.

@@ -12,7 +12,7 @@ import { verifyDirectorySignature, type SignatureVerificationResult } from './si
 import { dataHome } from './store.js';
 import type { CapabilityKind } from './types.js';
 
-const supportedHarnesses: NativeHarness[] = ['antigravity', 'gemini', 'codex', 'claude', 'opencode', 'cursor', 'pi', 'goose', 'melvu'];
+const supportedHarnesses: NativeHarness[] = ['antigravity', 'gemini', 'codex', 'claude', 'opencode', 'cursor', 'pi', 'goose'];
 
 export type PackSourceType = 'https-archive' | 'npm' | 'git' | 'local-archive' | 'local-directory';
 

@@ -2794,7 +2794,7 @@ test('trusted skills wire and restore across documented native skill harnesses',
   assert.equal(nativeCapabilityTarget('skill', 'gemini', harnessHome), join(harnessHome, '.agents/skills'));
   assert.equal(nativeCapabilityTarget('skill', 'goose', harnessHome), join(harnessHome, '.agents/skills'));
   assert.equal(capabilitySupport('skill', 'cursor'), 'native');
-  for (const harness of ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'goose'] as const) {
+  for (const harness of ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'pi', 'goose'] as const) {
     const wired = wireCapability(skill.id, harness, harnessHome, library);
     const nativeSkill = join(wired.target, 'portable-skill', 'SKILL.md');
     assert.equal(existsSync(nativeSkill), true, `${harness} destination`);
@@ -3440,7 +3440,7 @@ test('runtime launch descriptor resolves symlinks and preserves paths with space
 test('harness inventory separates native detection, unknown MCP connections, and live verification', () => {
   const root = temp();
   const rows = harnessStatus(root, process.cwd(), join(root, 'library'));
-  for (const id of ['codex','claude','gemini','opencode','antigravity','melvu','pi','cursor','goose','freebuff','aider','openai-agents-sdk']) {
+  for (const id of ['codex','claude','gemini','opencode','antigravity','pi','cursor','goose','freebuff','aider','openai-agents-sdk']) {
     const row = rows.find(item => item.id === id);
     assert.ok(row, `missing ${id}`);
     assert.equal(typeof row.installed, 'boolean');
@@ -3495,8 +3495,8 @@ test('harness connect --all links the trusted gateway everywhere and is idempote
   const run = () => spawnSync(process.execPath, ['dist/cli.js', 'harness', 'connect', '--all', '--json'], { encoding: 'utf8', env });
   const first = run(); assert.equal(first.status, 0, first.stderr);
   const firstResult = JSON.parse(first.stdout) as {nativeLinks:{id:string;links:{harness:string;state:string}[]}};
-  assert.equal(firstResult.nativeLinks.links.length, 10);
-  assert.equal(firstResult.nativeLinks.links.filter(link => link.state === 'linked').length, 7);
+  assert.equal(firstResult.nativeLinks.links.length, 9);
+  assert.equal(firstResult.nativeLinks.links.filter(link => link.state === 'linked').length, 6);
   assert.deepEqual(firstResult.nativeLinks.links.filter(link => link.state === 'skipped-not-native').map(link => link.harness), []);
   assert.equal(firstResult.nativeLinks.links.filter(link => link.state === 'already-linked').length, 3);
   assert.match(readFileSync(join(codexHome, 'AGENTS.md'), 'utf8'), /native discovery and activation tools first/);
@@ -3552,7 +3552,6 @@ test('harness inventory reads OpenCode, Pi, Cursor, Antigravity, and Goose confi
     const rows = harnessStatus(home, project);
     for (const id of ['opencode', 'pi', 'cursor', 'antigravity', 'goose']) assert.equal(rows.find(item => item.id === id)?.mcpConfigured, true, id);
     assert.equal(rows.find(item => item.id === 'aider')?.mcpConfigured, null);
-    assert.equal(rows.find(item => item.id === 'melvu')?.mcpConfigured, null);
   } finally {
     if (oldPiDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = oldPiDir;
     if (oldOpenCodeConfig === undefined) delete process.env.OPENCODE_CONFIG; else process.env.OPENCODE_CONFIG = oldOpenCodeConfig;

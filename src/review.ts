@@ -24,7 +24,7 @@ function provenance(harnesses: string[], projectSpecific: boolean): string {
   if (projectSpecific) return 'project-specific';
   if (harnesses.some(source => /plugins|extensions/i.test(source))) return 'installed-plugin-upstream-unverified';
   if (harnesses.some(source => /configured skill root/i.test(source))) return 'user-configured-root-author-unverified';
-  if (harnesses.length && harnesses.every(source => /Codex|Claude Code|Gemini CLI|Melvu/i.test(source))) return 'user-managed-install-author-unverified';
+  if (harnesses.length && harnesses.every(source => /Codex|Claude Code|Gemini CLI/i.test(source))) return 'user-managed-install-author-unverified';
   return 'unknown';
 }
 

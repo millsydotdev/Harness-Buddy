@@ -5,7 +5,6 @@
 - Fedora Linux 44, x86_64, zsh
 - Node.js 22.23.1, npm 11.18.0, Git 2.56.0, GitHub CLI 2.97.0
 - Codex CLI 0.158.0, authenticated with the user's ChatGPT account
-- Claude Code 2.1.311, Gemini CLI 0.62.0, Antigravity and Melvu executables detected
 - Codex configuration has 13 MCP server entries and skills configuration; no credentials or config values were copied into the repository
 - Private repository created and verified: https://github.com/millsydotdev/Skill-Manager
 
@@ -21,9 +20,8 @@
 | Gemini CLI | 31 |
 | Gemini extensions | 12 |
 | Antigravity | 0 |
-| Melvu | 308 |
 | Additional project skill root | 7 |
-| **Total** | **3,857** |
+| **Total** | **3,549** |
 
 - Valid package locations: 3,816
 - Invalid or credential-like packages excluded: 41

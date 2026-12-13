@@ -3,7 +3,7 @@ import { Box, Text } from 'ink';
 import type { TuiCapabilityRow, TuiDashboardModel, TuiDiscoverySourceRow, TuiHarnessRow, TuiPackCatalogRow, TuiResourceRow, TuiSkillRow } from './model.js';
 import type { TuiLayoutMode } from './layout.js';
 import { visibleRange } from './layout.js';
-import { harnessStatusLabel } from './model.js';
+import { harnessDisplayName, harnessStatusLabel } from './model.js';
 import { fuzzyScore } from './state.js';
 import { tuiTheme as theme } from './theme.js';
 
@@ -23,6 +23,7 @@ export interface TuiItem {
   discoveryType?: 'approved-skill' | 'signed-pack' | 'source' | 'catalog';
   source?: string;
   sortKey?: string;
+  advancedDetail?: string;
 }
 
 function toneColor(tone: TuiItem['tone']): string {
@@ -33,25 +34,36 @@ function toneColor(tone: TuiItem['tone']): string {
 }
 
 export function harnessItem(row: TuiHarnessRow, unicode = true): TuiItem {
+  const name = harnessDisplayName(row.id) ?? row.id;
+  const kinds = row.resources.map(resource => resourceKindLabel(resource.kind)).join(', ');
   const status = harnessStatusLabel(row).replaceAll(' · ', unicode ? ' · ' : ' - ');
   return {
     key: row.id,
-    title: row.id,
+    title: name,
     status,
-    subtitle: row.mechanism,
+    subtitle: kinds ? `Your resources: ${kinds}` : 'AI tool',
     detail: [
+      `Installed: ${row.installed ? 'Yes' : 'No'}`,
+      `Found on this device: ${row.detected ? 'Yes' : 'No'}`,
+      `MCP setup: ${row.mcpConfigured === null ? 'Unknown' : row.mcpConfigured ? 'Configured' : 'Not configured'}`,
+      `Live check: ${row.verified ? 'Verified' : 'Not checked'}`,
+      `Adapter evidence: ${row.connected === null ? 'Unknown' : row.connected ? 'Present' : 'Not present'}`,
+      kinds ? `Resources associated here: ${row.resources.map(resource => `${resource.count} ${resourceKindLabel(resource.kind, true).toLowerCase()}`).join(', ')}` : 'No resources are associated with this tool yet.',
+      'Press a for advanced setup details.'
+    ].join('\n'),
+    advancedDetail: [
+      `Internal adapter: ${row.id}`,
       `${row.installed ? 'Installed' : 'Not installed'} · ${row.detected ? 'Detected' : 'Not detected'}`,
-      `Route ${row.connected === null ? 'unknown' : row.connected ? 'present' : 'not detected'} · MCP ${row.mcpConfigured === null ? 'unknown' : row.mcpConfigured ? 'configured' : 'not configured'}`,
-      `Support: ${row.declaredSupport ?? 'unknown'} · ${row.verificationStatus ?? 'unobserved'}`,
-      `Version: ${row.version ?? 'not observed'}${row.minimumVersion ? ` · minimum ${row.minimumVersion}` : ''}`,
-      `Route: ${row.verified ? 'live verified' : 'not verified'} · via ${row.mechanism}`,
-      `Resources: ${row.resources.length ? row.resources.map(resource => `${resource.kind} ${resource.count}`).join(' · ') : 'none attributed to this harness'}`,
-      'Resource counts are discovery attribution, not a live session inventory.',
-      'Capabilities · global / project',
-      ...row.capabilities.map(capability => `${capability.kind}: ${capability.global} / ${capability.project}${capability.evidence ? ` · ${capability.evidence}` : ''}${capability.reason ? ` · ${capability.reason}` : ''}`),
-      `Known global configuration locations: ${row.configurationLocations.join(' · ') || 'not declared'}`,
-      `Project configuration targets: ${row.projectConfigurationLocations.join(' · ') || 'not declared'}`,
-      'Missing dependency status: not reported by the current harness-status API.'
+      `MCP setup: ${row.mcpConfigured === null ? 'Unknown' : row.mcpConfigured ? 'Configured' : 'Not configured'}`,
+      `Adapter evidence: ${row.connected === null ? 'Unknown' : row.connected ? 'Present' : 'Not present'}`,
+      `Live check: ${row.verified ? 'Verified' : 'Not checked'}`,
+      `Support record: ${row.declaredSupport ?? 'Unknown'} · ${row.verificationStatus ?? 'Not checked'}`,
+      `Version: ${row.version ?? 'Not observed'}${row.minimumVersion ? ` · minimum ${row.minimumVersion}` : ''}`,
+      `Detection method: ${row.mechanism}`,
+      ...row.capabilities.map(capability => `${capability.kind}: ${capability.global} / ${capability.project} · ${capability.evidence}${capability.reason ? ` · ${capability.reason}` : ''}`),
+      `Personal setup locations: ${row.configurationLocations.join(' · ') || 'Not listed'}`,
+      `Workspace setup locations: ${row.projectConfigurationLocations.join(' · ') || 'Not listed'}`,
+      'Resource totals come from library attribution, not a live session inventory.'
     ].join('\n'),
     tone: row.connected === true || row.verified ? 'success' : row.connected === false ? 'warning' : 'muted',
     kind: 'harness'
@@ -73,7 +85,7 @@ export function capabilityItem(row: TuiCapabilityRow): TuiItem {
   const status = row.trusted ? row.activationApproved ? 'Trusted · approved' : 'Trusted · not approved' : 'Needs review';
   const available = row.availableHarnesses.length
     ? `${row.availableHarnesses.slice(0, 4).join(', ')}${row.availableHarnesses.length > 4 ? ` +${row.availableHarnesses.length - 4}` : ''}`
-    : 'No supported harness route';
+    : 'No supported AI tool';
   return {
     key: row.id,
     title: row.name,
@@ -85,28 +97,64 @@ export function capabilityItem(row: TuiCapabilityRow): TuiItem {
 }
 
 export function resourceItem(row: TuiResourceRow): TuiItem {
-  const support = Object.entries(row.supportByHarness).map(([harness, status]) => `${harness}: ${status}`).join('\n');
+  const support = Object.entries(row.supportByHarness).filter(([, status]) => status !== 'unsupported')
+    .map(([harness]) => harnessDisplayName(harness) ?? harness).join(', ');
   const detail = [
-    `Kind: ${row.kind} · Version: ${row.version ?? 'not declared'}`,
-    `Installed scope: ${row.scope}`,
-    `Trust: ${row.trust} · Activation: ${row.activation}`,
+    `Type: ${resourceKindLabel(row.kind)}`,
+    `Location: ${row.scope.replaceAll('Global', 'Personal')}`,
+    `Trust: ${row.trust}`,
+    `Use: ${row.activation === 'Instruction loading only' ? 'Loads instructions only' : row.activation === 'Approved' ? 'Approved for use' : 'Not approved for use'}`,
+    `Works with: ${support || 'No installed tools listed'}`,
+    row.description || 'No description provided.',
+    'Press a for package and permission details.'
+  ].join('\n');
+  const advancedDetail = [
+    `Package ID: ${row.id}`,
+    `Kind: ${row.kind} · Version: ${row.version ?? 'Not declared'}`,
     `Source: ${row.provenance}`,
     `Files: ${row.fileCount} · SHA-256: ${row.sha256}`,
-    `Permissions: ${row.permissions.join(', ') || 'none declared'}`,
-    `Dependencies: not inspected by this list view`,
-    'Harness support:', support || 'No declared harness routes'
+    `Permissions: ${row.permissions.join(', ') || 'None declared'}`,
+    'Dependency details are not loaded in this list view.',
+    'Tool support · personal / workspace',
+    ...Object.entries(row.supportByHarness).filter(([, value]) => value !== 'unsupported').map(([harness, value]) => `${harnessDisplayName(harness) ?? harness}: ${value}`)
   ].join('\n');
+  const useState = row.kind === 'skill' ? '' : row.activation === 'Approved' ? 'Ready to use' : 'Approval needed';
+  const trustLabel = row.trust === 'Trusted' ? 'Trusted' : row.trust === 'Quarantined' ? 'Quarantined' : 'Needs review';
   return {
     key: row.id,
     title: row.name,
-    status: `${row.trust} · ${row.activation}`,
-    subtitle: `${row.kind} · ${row.version ?? 'unversioned'} · ${row.scope}`,
+    status: useState ? `${trustLabel} · ${useState}` : trustLabel,
+    subtitle: `${resourceKindLabel(row.kind)} · ${row.scope.replaceAll('Global', 'Personal')}`,
     detail,
+    advancedDetail,
     tone: row.trust === 'Trusted' ? 'success' : row.trust === 'Quarantined' ? 'error' : 'warning',
     kind: row.kind,
     compatibleHarnesses: row.compatibleHarnesses,
     sortKey: row.installedAt
   };
+}
+
+export function resourceKindLabel(kind: string, compact = false): string {
+  const labels: Record<string, [string, string]> = {
+    skill: ['Skills', 'Skills'], agent: ['Agents & subagents', 'Agents'],
+    mcp: ['MCP servers', 'MCP'], plugin: ['Plugins', 'Plugins'],
+    command: ['Commands', 'Commands'], rule: ['Rules & instructions', 'Rules'],
+    hook: ['Hooks', 'Hooks'], workflow: ['Workflows', 'Workflows'],
+    'prompt-command': ['Prompt commands', 'Prompt cmds'],
+    tool: ['Tools', 'Tools'], lsp: ['Language tools', 'Language tools']
+  };
+  return labels[kind.toLocaleLowerCase()]?.[compact ? 1 : 0] ?? `${kind.slice(0, 1).toLocaleUpperCase()}${kind.slice(1)}s`;
+}
+
+export function dashboardResourceKindCounts(resources: readonly Pick<TuiResourceRow, 'kind'>[]): { kind: string; count: number }[] {
+  const counts = new Map<string, number>();
+  for (const resource of resources) {
+    const kind = resource.kind.toLocaleLowerCase();
+    counts.set(kind, (counts.get(kind) ?? 0) + 1);
+  }
+  const order = ['skill', 'agent', 'mcp', 'plugin', 'rule', 'command', 'workflow', 'hook', 'prompt-command', 'tool', 'lsp'];
+  return [...order.filter(kind => counts.has(kind)), ...[...counts.keys()].filter(kind => !order.includes(kind)).sort()]
+    .map(kind => ({ kind, count: counts.get(kind)! }));
 }
 
 export function filterTuiLibraryItems(items: readonly TuiItem[], options: { query: string; kind: string; harness: string; sort: 'name' | 'kind' | 'recent' }): TuiItem[] {
@@ -123,9 +171,10 @@ export function filterTuiLibraryItems(items: readonly TuiItem[], options: { quer
 
 export function approvedSourceItem(row: TuiDiscoverySourceRow): TuiItem {
   return {
-    key: `source:${row.id}`, title: row.label, status: 'Approved source',
-    subtitle: `${row.type} · revision ${row.configRevision}`,
-    detail: `Source ID: ${row.id}\nType: ${row.type}\nConfiguration revision: ${row.configRevision}\nSearch checks this approved source when you enter a query.`,
+    key: `source:${row.id}`, title: row.label, status: 'Approved collection',
+    subtitle: 'Available to search',
+    detail: `Search this approved collection when you enter a query.`,
+    advancedDetail: `Collection ID: ${row.id}\nType: ${row.type}\nConfiguration revision: ${row.configRevision}`,
     tone: 'muted', kind: 'source', sourceId: row.id, discoveryType: 'source'
   };
 }
@@ -133,8 +182,9 @@ export function approvedSourceItem(row: TuiDiscoverySourceRow): TuiItem {
 export function packCatalogItem(row: TuiPackCatalogRow): TuiItem {
   return {
     key: `catalog:${row.id}`, title: row.name, status: `${row.entryCount} signed entries`,
-    subtitle: `Signed by ${row.publisher} · ${row.id}`,
-    detail: `Catalogue: ${row.id}\nPublisher: ${row.publisher}\nTrusted signing key: ${row.keyId}\nSigned: ${row.signedAt}\nEntries: ${row.entryCount}\nSearch uses the locally verified catalogue.`,
+    subtitle: `Signed by ${row.publisher}`,
+    detail: `Verified collection from ${row.publisher}. Search checks its ${row.entryCount} entries after you type a query.`,
+    advancedDetail: `Catalogue ID: ${row.id}\nSigning key: ${row.keyId}\nSigned: ${row.signedAt}\nEntries: ${row.entryCount}`,
     tone: 'success', kind: 'catalog', discoveryType: 'catalog'
   };
 }
@@ -143,7 +193,7 @@ export function doctorItems(model: TuiDashboardModel): TuiItem[] {
   return [
     {
       key: 'policy',
-      title: 'Project security policy',
+      title: 'Workspace safety',
       status: model.policyProfile,
       subtitle: 'Current project policy profile',
       detail: `Profile: ${model.policyProfile}`,
@@ -151,13 +201,23 @@ export function doctorItems(model: TuiDashboardModel): TuiItem[] {
     },
     {
       key: 'native-drift',
-      title: 'Harness configuration drift',
-      status: model.nativeDrift.ok ? 'No drift reported' : `${model.nativeDrift.driftedCount} drifted · ${model.nativeDrift.missingCount} missing`,
-      subtitle: `${model.nativeDrift.checkedFiles} files checked`,
-      detail: `Files checked: ${model.nativeDrift.checkedFiles}\nDrifted: ${model.nativeDrift.driftedCount}\nMissing: ${model.nativeDrift.missingCount}`,
+      title: 'Setup files',
+      status: model.nativeDrift.ok ? 'No changes found' : `${model.nativeDrift.driftedCount} changed · ${model.nativeDrift.missingCount} missing`,
+      subtitle: `${model.nativeDrift.checkedFiles} setup files checked`,
+      detail: `Setup files checked: ${model.nativeDrift.checkedFiles}\nChanged: ${model.nativeDrift.driftedCount}\nMissing: ${model.nativeDrift.missingCount}`,
       tone: model.nativeDrift.ok ? 'success' : 'warning'
     }
   ];
+}
+
+function activityLabel(title: string): string {
+  const known: Record<string, string> = {
+    'skill read resource': 'Read a resource',
+    'skill load v1': 'Used a skill',
+    'skill search': 'Searched your skills'
+  };
+  const normalized = title.toLocaleLowerCase().replaceAll(/[-_]/g, ' ');
+  return known[normalized] ?? title.replaceAll(/[-_]/g, ' ');
 }
 
 export function goalItems(model: TuiDashboardModel): TuiItem[] {
@@ -171,7 +231,7 @@ export function goalItems(model: TuiDashboardModel): TuiItem[] {
   }));
   const audits = model.audits.map(event => ({
     key: `audit:${event.id}`,
-    title: `${event.source} · ${event.title}`,
+    title: activityLabel(event.title),
     status: event.outcome,
     subtitle: event.timestamp,
     detail: event.detail,
@@ -183,7 +243,7 @@ export function goalItems(model: TuiDashboardModel): TuiItem[] {
 export function replayItems(model: TuiDashboardModel): TuiItem[] {
   return model.replay.map(event => ({
     key: event.id,
-    title: `${event.source} · ${event.title}`,
+    title: activityLabel(event.title),
     status: event.outcome,
     subtitle: event.timestamp,
     detail: event.detail,
@@ -194,7 +254,7 @@ export function replayItems(model: TuiDashboardModel): TuiItem[] {
 export function AppHeader(props: { model?: TuiDashboardModel; columns: number; unicode: boolean }): ReactElement {
   const marker = props.unicode ? '◆' : '*';
   const name = 'Harness Buddy';
-  const right = props.model ? `${props.model.version} · ${props.model.buildId.slice(0, 12)}` : 'Local environment';
+  const right = props.model ? `v${props.model.version}` : 'Local environment';
   return h(Box, { width: Math.max(1, props.columns), height: 1, justifyContent: 'space-between' },
     h(Text, { color: theme.accent, bold: true }, `${marker}  ${name}`),
     h(Text, { color: theme.subtle, wrap: 'truncate' }, right));
@@ -202,24 +262,21 @@ export function AppHeader(props: { model?: TuiDashboardModel; columns: number; u
 
 const routeLabels = [
   ['home', 'Home', 'Hm'],
-  ['harnesses', 'Harnesses', 'Har'],
+  ['harnesses', 'AI tools', 'Tools'],
   ['library', 'Library', 'Lib'],
-  ['discover', 'Discover', 'Dis'],
-  ['doctor', 'Doctor', 'Doc'],
-  ['goals', 'Goals', 'Go'],
-  ['replay', 'Replay', 'Rep']
+  ['discover', 'Discover', 'Find']
 ] as const;
 
 export function NavigationBar(props: { route: string; focus: 'navigation' | 'list' | 'inspector'; mode: TuiLayoutMode; columns: number; unicode: boolean }): ReactElement {
   const content = routeLabels.map(([route, label, short], index) => {
     const active = route === props.route;
     const text = props.mode === 'minimal' ? `${index + 1} ${short}` : `${index + 1} ${label}`;
-    return h(Text, { key: route, color: active ? theme.text : theme.muted, backgroundColor: active ? theme.accentSurface : theme.surfaceRaised, bold: active }, ` ${text} `);
+    return h(Text, { key: route, color: active ? theme.text : theme.muted, backgroundColor: active ? theme.accentSurface : theme.surfaceRaised, bold: active }, ` ${active ? '◆ ' : '  '}${text} `);
   });
   return h(Box, { width: Math.max(1, props.columns), height: 1, backgroundColor: theme.surfaceRaised, flexDirection: 'row', overflow: 'hidden' },
     ...content,
     props.mode === 'wide'
-      ? h(Box, { flexGrow: 1, justifyContent: 'flex-end' }, h(Text, { color: props.focus === 'navigation' ? theme.text : theme.subtle }, props.focus === 'navigation' ? 'NAV' : ''))
+      ? h(Box, { flexGrow: 1, justifyContent: 'flex-end' }, h(Text, { color: theme.subtle }, '/ Search   Ctrl+P More'))
       : null);
 }
 
@@ -228,7 +285,7 @@ export function WorkspaceScope(props: { model: TuiDashboardModel; columns: numbe
   const label = props.mode === 'minimal' ? name || props.model.projectPath : `Workspace  ${name || props.model.projectPath}`;
   return h(Box, { width: Math.max(1, props.columns), height: 1, justifyContent: 'space-between' },
     h(Text, { color: theme.muted, wrap: 'truncate' }, label),
-    props.mode === 'wide' ? h(Text, { color: theme.subtle, wrap: 'truncate' }, `Context: ${props.contextHarness && props.contextHarness !== 'all' ? props.contextHarness : 'all harnesses'} · ${props.model.scope}`) : null);
+    props.mode === 'wide' ? h(Text, { color: theme.subtle, wrap: 'truncate' }, props.contextHarness && props.contextHarness !== 'all' ? `${harnessDisplayName(props.contextHarness) ?? props.contextHarness} · Workspace + personal` : 'Across your AI tools') : null);
 }
 
 export function StatusIndicator(props: { label: string; value: string; tone?: TuiItem['tone'] }): ReactElement {
@@ -272,76 +329,129 @@ function wrapCellLine(line: string, width: number): string[] {
   const result: string[] = [];
   let current = '';
   for (const word of line.split(/\s+/).filter(Boolean)) {
-    if (!current) { current = word.slice(0, width); if (word.length > width) { result.push(current); current = ''; } continue; }
-    if (current.length + word.length + 1 <= width) current += ` ${word}`;
-    else { result.push(current); current = ''; if (word.length <= width) current = word; else { for (let i = 0; i < word.length; i += width) result.push(word.slice(i, i + width)); } }
+    if (!current) {
+      if (cellWidth(word) <= width) current = word;
+      else {
+        let chunk = '';
+        for (const character of word) {
+          if (cellWidth(chunk) + cellWidth(character) > width) { result.push(chunk); chunk = ''; }
+          chunk += character;
+        }
+        if (chunk) result.push(chunk);
+      }
+    } else if (cellWidth(current) + cellWidth(word) + 1 <= width) current += ` ${word}`;
+    else { result.push(current); current = ''; if (cellWidth(word) <= width) current = word; else { let chunk = ''; for (const character of word) { if (cellWidth(chunk) + cellWidth(character) > width) { result.push(chunk); chunk = ''; } chunk += character; } if (chunk) result.push(chunk); } }
   }
   if (current) result.push(current);
   return result.length ? result : [''];
 }
 
-export function ContextualInspector(props: { title: string; item?: TuiItem | undefined; focused: boolean; unicode: boolean; columns: number; rows: number; offset: number }): ReactElement {
+function cellWidth(value: string): number {
+  let width = 0;
+  for (const character of value) {
+    if (/\p{Mark}|\p{Cf}/u.test(character)) continue;
+    const point = character.codePointAt(0) ?? 0;
+    width += point >= 0x1100 && (point <= 0x115f || point === 0x2329 || point === 0x232a || (point >= 0x2e80 && point <= 0xa4cf) || (point >= 0xac00 && point <= 0xd7a3) || (point >= 0xf900 && point <= 0xfaff) || (point >= 0xfe10 && point <= 0xfe6f) || (point >= 0xff00 && point <= 0xff60) || (point >= 0x1f300 && point <= 0x1faff) || (point >= 0x20000 && point <= 0x3fffd)) ? 2 : 1;
+  }
+  return width;
+}
+
+function takeCells(value: string, width: number): string {
+  let used = 0;
+  let result = '';
+  for (const character of value) {
+    const next = cellWidth(character);
+    if (used + next > width) break;
+    used += next;
+    result += character;
+  }
+  return result;
+}
+
+export function ContextualInspector(props: { title: string; item?: TuiItem | undefined; focused: boolean; advanced?: boolean; unicode: boolean; columns: number; rows: number; offset: number }): ReactElement {
   const width = Math.max(8, props.columns - 6);
-  const details = (props.item?.detail ?? 'Select a harness or resource to inspect its detected configuration.')
+  const selectedDetails = props.advanced ? props.item?.advancedDetail ?? props.item?.detail : props.item?.detail;
+  const details = (selectedDetails ?? 'Select an item to see its details.')
     .split('\n').flatMap(line => wrapCellLine(line, width));
   const capacity = Math.max(1, props.rows - 6);
   const start = Math.max(0, Math.min(props.offset, Math.max(0, details.length - capacity)));
   const end = Math.min(details.length, start + capacity);
   const children: ReactElement[] = [
-    h(Text, { key: 'name', color: theme.subtle, bold: true, wrap: 'truncate' }, props.title),
+    h(Text, { key: 'name', color: theme.subtle, bold: true, wrap: 'truncate' }, `${props.title}${props.advanced ? ' · Advanced' : ''}`),
     ...(props.item ? [
       h(Text, { key: 'item', color: theme.text, bold: true, wrap: 'truncate' }, props.item.title),
       h(Text, { key: 'status', color: toneColor(props.item.tone), wrap: 'truncate' }, props.item.status)
     ] : [])
   ];
-  for (let index = start; index < end; index++) children.push(h(Text, { key: `line-${index}`, color: theme.muted, wrap: 'truncate' }, details[index]!));
+  for (let index = start; index < end; index++) children.push(h(Text, { key: `line-${index}`, color: theme.muted, wrap: 'truncate' }, takeCells(details[index]!, width)));
+  if (props.item?.advancedDetail) children.push(h(Text, { key: 'advanced-hint', color: theme.accent }, props.advanced ? 'a  Hide advanced details' : 'a  Advanced details'));
   if (details.length > capacity) children.push(h(Text, { key: 'scroll', color: theme.subtle }, `${start + 1}–${end} / ${details.length} · ↑↓ scroll`));
   return h(Box, { flexDirection: 'column', flexGrow: 1, borderStyle: props.unicode ? 'round' : 'classic', borderColor: props.focused ? theme.accent : theme.border, paddingX: 1, paddingY: 0, overflow: 'hidden' }, ...children);
 }
 
-export function HomeEnvironment(props: { model: TuiDashboardModel; compact?: boolean }): ReactElement {
-  const detected = props.model.harnesses.filter(row => row.detected).length;
-  const installed = props.model.harnesses.filter(row => row.installed).length;
-  const routePresent = props.model.harnesses.filter(row => row.connected === true).length;
-  const verified = props.model.harnesses.filter(row => row.verified).length;
-  const trustedSkills = props.model.skills.filter(skill => skill.runtimeTrust === 'trusted').length;
-  const recent = props.model.replay.at(-1);
-  const issues = props.model.harnesses.filter(row => row.detected && row.connected === false);
-  const drift = props.model.nativeDrift;
-
-  return h(Box, { flexDirection: 'column', paddingX: 1, overflow: 'hidden' },
-    h(Text, { color: theme.subtle, bold: true }, 'Environment'),
-    props.compact
-      ? h(Text, { color: theme.muted }, `${detected} detected · ${routePresent} routes present`)
-      : h(Box, { flexDirection: 'row', flexWrap: 'wrap' },
-        h(StatusIndicator, { label: 'Detected', value: String(detected) }),
-        h(Text, { color: theme.border }, '   '),
-        h(StatusIndicator, { label: 'Installed', value: String(installed) }),
-        h(Text, { color: theme.border }, '   '),
-        h(StatusIndicator, { label: 'Routes present', value: String(routePresent), tone: routePresent ? 'success' : 'muted' }),
-        h(Text, { color: theme.border }, '   '),
-        h(StatusIndicator, { label: 'Verified', value: String(verified), tone: verified ? 'success' : 'muted' })),
-    h(Box, { marginTop: 1, flexDirection: 'column' },
-      h(Text, { color: theme.subtle, bold: true }, 'Resources'),
-      h(Text, { color: theme.muted, wrap: 'truncate' }, props.compact
-        ? `${trustedSkills} trusted skills · ${props.model.capabilityCount} capabilities`
-        : `${trustedSkills} trusted skills  ·  ${props.model.capabilityCount} capabilities`)),
-    h(Box, { marginTop: 1, flexDirection: 'column' },
-      h(Text, { color: theme.subtle, bold: true }, 'Configuration'),
-      h(Text, { color: drift.ok ? theme.success : theme.warning, wrap: 'truncate' }, drift.ok
-        ? props.compact ? `No drift · ${drift.checkedFiles} checked` : 'No drift reported'
-        : `${drift.driftedCount} drifted · ${drift.missingCount} missing`),
-      !props.compact ? h(Text, { color: theme.muted, wrap: 'truncate' }, `${drift.checkedFiles} files checked`) : null),
-    h(Box, { marginTop: 1, flexDirection: 'column' },
-      h(Text, { color: theme.subtle, bold: true }, issues.length ? 'Route attention' : 'Route status'),
-      issues.length
-        ? h(Text, { color: theme.warning, wrap: 'truncate' }, issues.slice(0, 2).map(row => row.id).join(' · '))
-        : h(Text, { color: theme.muted, wrap: 'truncate' }, props.compact ? 'No route gaps' : 'No detected route gaps')),
-    !props.compact && recent
-      ? h(Box, { marginTop: 1, flexDirection: 'column' },
-        h(Text, { color: theme.subtle, bold: true }, 'Recent activity'),
-        h(Text, { color: theme.muted, wrap: 'truncate' }, `${recent.source} · ${recent.title}`))
-      : null);
+export function HomeDashboard(props: { model: TuiDashboardModel; columns: number; rows: number; mode: TuiLayoutMode; unicode: boolean }): ReactElement {
+  if (props.mode === 'minimal') {
+    const resourceTotal = props.model.resources.length.toLocaleString();
+    const ready = props.model.harnesses.filter(row => row.verified || row.connected === true).length;
+    const reviewCount = props.model.resources.filter(resource => resource.trust === 'Needs review').length;
+    return h(Box, { flexDirection: 'column', width: props.columns, height: props.rows, overflow: 'hidden' },
+      h(Text, { color: theme.text, bold: true, wrap: 'truncate' }, 'Your AI workspace'),
+      h(Text, { color: theme.muted, wrap: 'truncate' }, `${props.model.harnesses.length} AI tools · ${resourceTotal} resources`),
+      h(Text, { color: theme.success, wrap: 'truncate' }, `${ready} tools verified`),
+      h(Text, { color: reviewCount ? theme.warning : theme.muted, wrap: 'truncate' }, reviewCount ? `${reviewCount.toLocaleString()} resources need review` : 'Your library is up to date'),
+      h(Text, { color: theme.subtle, wrap: 'truncate' }, props.model.harnesses.slice(0, 2).map(row => harnessDisplayName(row.id) ?? row.id).join(' · ')),
+      h(Text, { color: theme.subtle, wrap: 'truncate' }, `${props.model.resources.length.toLocaleString()} resources in your library`));
+  }
+  const width = Math.max(1, Math.floor((props.columns - 3) / 2));
+  const height = Math.max(4, Math.floor((props.rows - 3) / 2));
+  const toolCapacity = Math.max(2, height - 2);
+  const visibleTools = props.model.harnesses.slice(0, toolCapacity - 1);
+  const tools = visibleTools.length < props.model.harnesses.length
+    ? [...visibleTools, { id: `more-${visibleTools.length}`, remaining: props.model.harnesses.length - visibleTools.length }]
+    : visibleTools;
+  const kinds = dashboardResourceKindCounts(props.model.resources);
+  const reviewCount = props.model.resources.filter(resource => resource.trust === 'Needs review').length;
+  const setupCount = props.model.harnesses.filter(row => row.detected && row.connected === false).length;
+  const latest = [...props.model.audits, ...props.model.replay]
+    .sort((left, right) => right.timestamp.localeCompare(left.timestamp)).slice(0, Math.min(3, height - 2));
+  const panel = (title: string, trailing: string, children: ReactElement[], key: string): ReactElement => h(Box, {
+    key, width, height: children.length + 3, flexDirection: 'column', backgroundColor: theme.surface,
+    borderStyle: props.unicode ? 'round' : 'classic', borderColor: theme.border,
+    paddingX: 1, overflow: 'hidden'
+  }, h(Box, { height: 1, flexDirection: 'row', justifyContent: 'space-between' },
+    h(Box, { flexGrow: 1, flexShrink: 1, overflow: 'hidden' }, h(Text, { color: theme.text, bold: true, wrap: 'truncate' }, title)),
+    trailing ? h(Box, { flexShrink: 0, marginLeft: 1 }, h(Text, { color: theme.accent, bold: true }, trailing)) : null), ...children);
+  const toolLines = tools.length
+    ? tools.map(row => 'remaining' in row
+      ? h(Text, { key: row.id, color: theme.muted, wrap: 'truncate' }, `${row.remaining} more AI tools`)
+      : h(Box, { key: row.id, width: '100%', height: 1, flexDirection: 'row', justifyContent: 'space-between' },
+        h(Box, { flexGrow: 1, flexShrink: 1, overflow: 'hidden' }, h(Text, { color: theme.text, wrap: 'truncate' }, harnessDisplayName(row.id) ?? row.id)),
+        h(Box, { flexShrink: 0 }, h(Text, { color: row.verified ? theme.success : row.connected === false ? theme.warning : theme.muted, wrap: 'truncate' }, harnessStatusLabel(row)))))
+    : [h(Text, { key: 'none', color: theme.muted, wrap: 'truncate' }, 'No supported AI tools found yet.')];
+  const resourceLines = kinds.map(row => h(Box, { key: row.kind, width: '100%', height: 1, flexDirection: 'row', justifyContent: 'space-between' },
+    h(Box, { flexGrow: 1, flexShrink: 1, overflow: 'hidden' }, h(Text, { color: theme.muted, wrap: 'truncate' }, resourceKindLabel(row.kind, true))),
+    h(Box, { flexShrink: 0 }, h(Text, { color: theme.text, bold: true }, row.count.toLocaleString()))));
+  const reviewLines: ReactElement[] = [
+    h(Text, { key: 'review', color: reviewCount ? theme.warning : theme.success, wrap: 'truncate' }, reviewCount ? `${reviewCount.toLocaleString()} items need review` : 'Your library is up to date'),
+    h(Text, { key: 'setup', color: setupCount ? theme.warning : theme.muted, wrap: 'truncate' }, setupCount ? `${setupCount} AI tools need setup` : `${props.model.harnesses.filter(row => row.verified).length} tools verified`),
+    ...(!props.model.nativeDrift.ok ? [h(Text, { key: 'files', color: theme.warning, wrap: 'truncate' }, 'Some setup files changed')] : [])
+  ];
+  const activityLines: ReactElement[] = latest.map((event, index) => h(Box, { key: `${event.id}-${index}`, height: 1 },
+    h(Text, { color: theme.muted, wrap: 'truncate' }, `${activityLabel(event.title)} · ${event.source} · ${event.outcome}`)));
+  if (!activityLines.length) activityLines.push(h(Text, { key: 'empty', color: theme.muted, wrap: 'truncate' }, 'Your recent changes will appear here.'));
+  const content = [
+    panel('Your AI tools', String(props.model.harnesses.length), toolLines, 'tools'),
+    panel('Your resources', props.model.resources.length.toLocaleString(), resourceLines.length ? resourceLines : [h(Text, { key: 'empty', color: theme.muted }, 'Your resources will appear here.')], 'resources'),
+    panel('Needs your attention', reviewCount || setupCount ? String(reviewCount + setupCount) : '✓', reviewLines, 'attention'),
+    panel('Recent activity', '', activityLines, 'activity')
+  ];
+  return h(Box, { flexDirection: 'column', width: Math.max(1, props.columns), height: Math.max(1, props.rows), overflow: 'hidden' },
+    h(Box, { height: 1, flexDirection: 'row', justifyContent: 'space-between', marginBottom: 1 },
+      h(Text, { color: theme.text, bold: true }, 'Your AI workspace'),
+      h(Text, { color: theme.subtle, wrap: 'truncate' }, `${props.model.harnesses.length} tools · ${props.model.resources.length.toLocaleString()} resources`)),
+    h(Box, { flexDirection: 'row', flexWrap: 'wrap', columnGap: 1, rowGap: 1, overflow: 'hidden' }, ...content),
+    h(Box, { flexGrow: 1 }),
+    props.columns >= 72 ? h(Text, { color: theme.accent, wrap: 'truncate' }, `${props.unicode ? '›' : '>'} 2 AI tools     3 Library · t Type     4 Discover    ·    Ctrl+P More`) : null);
 }
 
 export function FloatingDialog(props: { title: string; hint: string; columns: number; rows: number; children: ReactElement[]; unicode: boolean }): ReactElement {
@@ -388,7 +498,7 @@ export function ShortcutFooter(props: { columns: number; mode: TuiLayoutMode; un
       : props.columns < 118
         ? `${vertical} Move  Enter Inspect  Tab Focus  ←→ Sections  / Search  ^P Actions  q Quit`
         : `${vertical} Move  Enter Inspect  Tab Focus  ←→ Sections  / Search  Ctrl+P Actions  r Refresh  q Quit`;
-  const viewKeys = props.route === 'library' ? 'f Filter  t Kind  c Harness  s Sort  m Manage'
+  const viewKeys = props.route === 'library' ? 'f Filter  t Type  c AI tool  s Sort  m Manage'
     : props.route === 'discover' ? 'Type Search  Esc Clear/Back  / Workspace search  Ctrl+C Quit  m Manage'
       : props.route === 'harnesses' ? 'Enter Set context  c Compatibility filter' : '';
   return h(Box, { width: Math.max(1, props.columns - 2), height: 1, justifyContent: 'space-between' },

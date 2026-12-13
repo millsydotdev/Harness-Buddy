@@ -10,7 +10,6 @@ The following table is the machine-specific status recorded on 3 December 2026. 
 | OpenCode | Yes | Yes; native skill and local MCP entry | Live-verified 3 Dec 2026 with local-model MCP delivery and allowed/denied resource reads. | Native skill and MCP |
 | Pi | Yes | Yes; native skill and MCP entry | Live-verified 3 Dec 2026 with local-model MCP delivery and allowed/denied resource reads. Its list command also reports unrelated configured MCP failures. | Native skill and MCP |
 | Antigravity | App present | Yes; native skill and MCP entry | Not verified; no CLI session route was available | Native skill and MCP |
-| Melvu | Yes | Native skill linked; hub connection not inspected | Not verified; no CLI session route was available | Native skill and optional connectors hub; [setup steps](PHASE6-HARNESSES.md#melvu-connector-setup) |
 | Cursor | App present | Yes; native skill and MCP entry | Not verified; `cursor-agent` CLI is absent | Native skill and MCP |
 | Goose | Yes | `goose skills list` discovers the shared guide; MCP entry is configured | Live-verified 3 Dec 2026 with local-model MCP delivery and allowed/denied resource reads. | Shared Agent Skills root and MCP extension |
 | Freebuff Desktop / CLI | Yes | `harness connect freebuff` writes the shared `~/.agents/mcp.json`; Desktop approval is separate | Not live-verified | Native `.agents/skills`, project `AGENTS.md`, and stdio MCP |

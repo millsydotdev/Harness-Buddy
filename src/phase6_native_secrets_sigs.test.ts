@@ -108,10 +108,10 @@ test('Phase 6: comment-preserving JSONC patcher preserves // and /* */ comments 
   assert.match(updated, /v2\.js/);
 });
 
-test('Phase 6: guard hooks install idempotently and cleanly uninstall across all 8 non-Antigravity harnesses', () => {
+test('Phase 6: guard hooks install idempotently and cleanly uninstall across all 7 non-Antigravity harnesses', () => {
   const hostHome = tempDir('guards-host');
   try {
-    for (const dir of ['.claude', '.gemini', '.codex', '.cursor', '.pi/agent', '.melvu', '.config/opencode', '.config/goose']) {
+    for (const dir of ['.claude', '.gemini', '.codex', '.cursor', '.pi/agent', '.config/opencode', '.config/goose']) {
       mkdirSync(join(hostHome, dir), { recursive: true });
     }
     const prevClaude = process.env.CLAUDE_CONFIG_DIR;
@@ -120,7 +120,7 @@ test('Phase 6: guard hooks install idempotently and cleanly uninstall across all
     delete process.env.PI_CODING_AGENT_DIR;
     try {
       const first = connectGuardHooksAll(hostHome, false, 'skill-manager');
-      assert.equal(first.length, 8);
+      assert.equal(first.length, 7);
       for (const r of first) {
         assert.equal(r.action, 'added', `expected added for ${r.harness}, got ${r.action} (${r.reason ?? ''})`);
       }
@@ -135,7 +135,7 @@ test('Phase 6: guard hooks install idempotently and cleanly uninstall across all
       assert.ok(existsSync(join(hostHome, '.config/opencode/plugins/skill-manager-guard.mjs')));
       assert.ok(existsSync(join(hostHome, '.config/goose/hooks.yaml')));
 
-      // Clean uninstall removes all Companion guard hooks across all 8 harnesses.
+      // Clean uninstall removes all Companion guard hooks across all 7 harnesses.
       const removed = disconnectGuardHooksAll(hostHome);
       for (const r of removed) {
         assert.ok(r.removed >= 1, `expected removed >= 1 for ${r.harness}`);

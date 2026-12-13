@@ -1,7 +1,7 @@
 import { createElement as h, useEffect, useReducer, useState, type ReactElement } from 'react';
 import { Box, Text, useApp, useInput, useWindowSize } from 'ink';
 import type { TuiDashboardModel } from './model.js';
-import { buildTuiDashboardModel } from './model.js';
+import { buildTuiDashboardModel, harnessDisplayName } from './model.js';
 import { tuiLayoutMode, visibleRange } from './layout.js';
 import { fuzzyScore, initialTuiState, reduceTuiState, type RankedMatch, type TuiLibrarySort, type TuiRoute } from './state.js';
 import { tuiTheme as theme } from './theme.js';
@@ -15,11 +15,11 @@ import {
   FloatingDialog,
   goalItems,
   harnessItem,
-  HomeEnvironment,
   LoadingState,
   NavigationBar,
   Notification,
   ManagementDialog,
+  HomeDashboard,
   replayItems,
   resourceItem,
   packCatalogItem,
@@ -31,6 +31,7 @@ import {
   WorkspaceScope
 } from './components.js';
 import { searchTuiDiscovery } from './discovery.js';
+import { resourceKindLabel } from './components.js';
 import { trustSkill } from '../skills.js';
 import { approveCapabilityActivation, previewCapabilityWiring, trustCapability, wireCapability, type NativeHarness, type WiringScope } from '../capabilities.js';
 import { installApprovedSkill } from '../approved_sources.js';
@@ -44,15 +45,15 @@ export interface TuiAppProps {
   initialRoute?: TuiRoute;
 }
 
-const routes: TuiRoute[] = ['home', 'harnesses', 'library', 'discover', 'doctor', 'goals', 'replay'];
+const routes: TuiRoute[] = ['home', 'harnesses', 'library', 'discover'];
 const actions = [
   { label: 'Open Home', route: 'home' as const },
-  { label: 'Inspect harnesses', route: 'harnesses' as const },
-  { label: 'Browse resource library', route: 'library' as const },
-  { label: 'Discover resources', route: 'discover' as const },
-  { label: 'Open configuration health', route: 'doctor' as const },
-  { label: 'Review goals and audits', route: 'goals' as const },
-  { label: 'Open session replay', route: 'replay' as const },
+  { label: 'Browse AI tools', route: 'harnesses' as const },
+  { label: 'Browse your library', route: 'library' as const },
+  { label: 'Find resources', route: 'discover' as const },
+  { label: 'More · Setup and health', route: 'doctor' as const },
+  { label: 'More · Goals and reviews', route: 'goals' as const },
+  { label: 'More · Recent activity', route: 'replay' as const },
   { label: 'Refresh local environment', route: 'refresh' as const }
 ];
 
@@ -102,12 +103,12 @@ function managementConfirmation(action: TuiManagementAction): { title: string; d
 }
 
 function routeTitle(route: TuiRoute): string {
-  return route === 'home' ? 'Environment'
-    : route === 'harnesses' ? 'Harnesses'
-      : route === 'library' ? 'Resource library'
-        : route === 'discover' ? 'Discovery'
-          : route === 'doctor' ? 'Configuration health'
-          : route === 'goals' ? 'Goals & audits' : 'Session replay';
+  return route === 'home' ? 'Your AI workspace'
+    : route === 'harnesses' ? 'AI tools'
+      : route === 'library' ? 'Your library'
+        : route === 'discover' ? 'Discover resources'
+          : route === 'doctor' ? 'Setup and health'
+          : route === 'goals' ? 'Goals and reviews' : 'Recent activity';
 }
 
 function routeItems(route: TuiRoute, model: TuiDashboardModel, unicode: boolean): TuiItem[] {
@@ -188,16 +189,6 @@ function DialogContents(props: {
   const children = actions.map((action, index) => h(Box, { key: action.label, height: 1, backgroundColor: index === props.selected ? theme.accentSurface : undefined },
     h(Text, { color: index === props.selected ? theme.text : theme.muted, bold: index === props.selected, wrap: 'truncate' }, `${index === props.selected ? props.unicode ? '›' : '>' : ' '} ${action.label}`)));
   return h(FloatingDialog, { title: 'Actions', hint: '↑↓ move   Enter run   Esc close', columns: props.columns, rows: props.rows, unicode: props.unicode, children });
-}
-
-function statusSummary(model: TuiDashboardModel, columns: number): string {
-  const detected = model.harnesses.filter(row => row.detected).length;
-  const routePresent = model.harnesses.filter(row => row.connected === true).length;
-  const verified = model.harnesses.filter(row => row.verified).length;
-  const skills = model.skills.filter(skill => skill.runtimeTrust === 'trusted').length;
-  if (columns < 68) return `${detected} detected · ${verified} verified`;
-  if (columns < 140) return `${detected} detected · ${routePresent} routes · ${verified} verified`;
-  return `${detected} detected   ·   ${routePresent} routes present   ·   ${verified} verified routes   ·   ${skills} trusted skills`;
 }
 
 function eraseLastCodePoint(value: string): string {
@@ -290,7 +281,7 @@ export function TuiApp(props: TuiAppProps): ReturnType<typeof h> {
     ? discoveryLoading ? [{ key: 'discovery-loading', title: 'Searching approved sources', status: 'In progress', subtitle: 'Search runs only against registered sources and verified catalogues', detail: '', tone: 'muted' as const }]
       : [...discoveryItems, ...(discoveryError ? [{ key: 'discovery-error', title: 'Some search results are unavailable', status: 'Partial results', subtitle: 'Other returned results remain inspectable', detail: discoveryError, tone: 'warning' as const }] : [])]
     : items;
-  const contentItems = state.route === 'home' ? (model?.harnesses ?? []).map(row => harnessItem(row, capabilities.unicode))
+  const contentItems = state.route === 'home' ? []
     : state.route === 'library' ? libraryItems
       : state.route === 'discover' ? discoveredItems : items;
   const searchResults = model ? buildTuiSearchIndex(model, capabilities.unicode) : [];
@@ -424,7 +415,7 @@ export function TuiApp(props: TuiAppProps): ReturnType<typeof h> {
           const targetIndex = targetItems.findIndex(item => item.key === picked.item.key);
           dispatch({ type: 'select', index: Math.max(0, targetIndex) });
           dispatch({ type: 'focus', focus: 'inspector' });
-          if (picked.route === 'harnesses' && picked.item.kind === 'harness') dispatch({ type: 'context-harness', harness: picked.item.title.toLowerCase() });
+          if (picked.route === 'harnesses' && picked.item.kind === 'harness') dispatch({ type: 'context-harness', harness: picked.item.key });
         }
         return;
       }
@@ -461,7 +452,11 @@ export function TuiApp(props: TuiAppProps): ReturnType<typeof h> {
     if (isControlLetter(input, key.ctrl, 'p')) { dispatch({ type: 'overlay', overlay: 'palette' }); return; }
     if (input === '/') { dispatch({ type: 'overlay', overlay: 'search' }); return; }
     if (input === 'r' || input === 'R') { refresh(); return; }
-    if (/^[1-7]$/.test(input)) { dispatch({ type: 'route', route: routes[Number(input) - 1]! }); return; }
+    if (/^[1-4]$/.test(input)) { dispatch({ type: 'route', route: routes[Number(input) - 1]! }); return; }
+    if (state.focus === 'inspector' && (input === 'a' || input === 'A') && current?.advancedDetail) {
+      dispatch({ type: 'inspector-advanced', enabled: !state.inspectorAdvanced });
+      return;
+    }
     if (state.route === 'library') {
       if (input === 'm' || input === 'M') { setManagementIndex(0); setManagementOpen(true); return; }
       if (input === 'f' || input === 'F') { dispatch({ type: 'library-filtering', filtering: true }); dispatch({ type: 'focus', focus: 'list' }); return; }
@@ -484,7 +479,7 @@ export function TuiApp(props: TuiAppProps): ReturnType<typeof h> {
       }
     }
     if (state.route === 'harnesses' && (input === 'c' || input === 'C')) {
-      dispatch({ type: 'context-harness', harness: current?.kind === 'harness' ? current.title.toLowerCase() : 'all' });
+      dispatch({ type: 'context-harness', harness: current?.kind === 'harness' ? current.key : 'all' });
       return;
     }
     if (state.route === 'discover' && (input === 'm' || input === 'M')) {
@@ -529,30 +524,32 @@ export function TuiApp(props: TuiAppProps): ReturnType<typeof h> {
       return;
     }
     if (key.return) {
-      if (state.route === 'harnesses' && current?.kind === 'harness') dispatch({ type: 'context-harness', harness: current.title.toLowerCase() });
+      if (state.route === 'harnesses' && current?.kind === 'harness') dispatch({ type: 'context-harness', harness: current.key });
       dispatch({ type: 'focus', focus: state.focus === 'inspector' ? 'list' : 'inspector' });
     }
   });
 
-  const listRows = Math.max(1, rows - (mode === 'minimal' ? 5 : 9));
+  const listRows = Math.max(1, rows - (mode === 'minimal' ? 5 : 8));
   const inspectorColumns = Math.max(30, Math.floor(Math.max(1, columns - 2) * 0.38));
   const summary = model ? state.route === 'discover'
-    ? `${model.discoverySources.length} approved sources · ${model.packCatalogs.length} signed catalogues${state.discoveryQuery ? ` · ${discoverySearchedSources} searched` : ''}`
-    : statusSummary(model, columns) : 'Discovering local integrations';
+    ? `${model.discoverySources.length} collections${model.packCatalogs.length ? ` · ${model.packCatalogs.length} verified packs` : ''}${state.discoveryQuery ? ` · ${discoverySearchedSources} searched` : ''}`
+    : state.route === 'home' ? '' : `${model.harnesses.length} AI tools` : 'Loading your workspace';
 
   return h(Box, { width: Math.max(1, columns), height: Math.max(1, rows), flexDirection: 'column', backgroundColor: theme.background, paddingX: columns > 4 ? 1 : 0, overflow: 'hidden' },
     h(AppHeader, { ...(model ? { model } : {}), columns: Math.max(1, columns - 2), unicode: capabilities.unicode }),
     h(NavigationBar, { route: state.route, focus: state.focus, mode, columns: Math.max(1, columns - 2), unicode: capabilities.unicode }),
     model && mode !== 'minimal' ? h(WorkspaceScope, { model, columns: Math.max(1, columns - 2), mode, contextHarness: state.contextHarness }) : null,
-    h(Box, { height: 1, flexDirection: 'row', justifyContent: 'space-between', marginTop: mode === 'minimal' ? 0 : 1 },
-      h(Text, { color: theme.text, bold: true, wrap: 'truncate' }, state.route === 'home' ? columns < 120 ? 'Environment' : 'Development environment' : routeTitle(state.route)),
-      h(Text, { color: theme.muted, wrap: 'truncate' }, summary)),
+    state.route !== 'home' ? h(Box, { height: 1, flexDirection: 'row', justifyContent: 'space-between', marginTop: mode === 'minimal' ? 0 : 1 },
+      h(Text, { color: theme.text, bold: true, wrap: 'truncate' }, routeTitle(state.route)),
+      h(Text, { color: theme.muted, wrap: 'truncate' }, summary)) : null,
     !model || model.error
       ? h(Box, { flexGrow: 1, height: listRows, marginTop: 1, justifyContent: 'center', alignItems: 'center' }, model?.error ? h(ErrorState) : h(LoadingState))
+      : state.route === 'home'
+        ? h(HomeDashboard, { model, columns: Math.max(1, columns - 2), rows: listRows, mode, unicode: capabilities.unicode })
       : h(Box, { flexDirection: mode === 'wide' ? 'row' : 'column', flexGrow: 1, height: listRows, marginTop: 1, overflow: 'hidden' },
       mode === 'wide' || state.focus !== 'inspector'
         ? h(SelectableResourceList, {
-          title: state.route === 'home' || state.route === 'harnesses' ? `Harnesses · ${model?.harnesses.length ?? 0}` : state.route === 'library' ? `Resources · ${libraryItems.length} / ${model?.resources.length ?? 0}` : state.route === 'discover' ? `Discovery · ${discoveredItems.length} results` : state.route === 'doctor' ? 'Health checks' : state.route === 'goals' ? 'Goals and recent audits' : 'Session events',
+          title: state.route === 'harnesses' ? `AI tools · ${model?.harnesses.length ?? 0}` : state.route === 'library' ? `Resources · ${libraryItems.length} / ${model?.resources.length ?? 0}` : state.route === 'discover' ? `Results · ${discoveredItems.length}` : state.route === 'doctor' ? 'Your setup' : state.route === 'goals' ? 'Goals and reviews' : 'Recent activity',
           items: contentItems,
           selected: currentIndex,
           mode,
@@ -560,27 +557,19 @@ export function TuiApp(props: TuiAppProps): ReturnType<typeof h> {
           focused: state.focus === 'list',
           unicode: capabilities.unicode,
           ...(state.route === 'library'
-            ? { subheading: `${state.libraryKind} · ${state.libraryHarness} · ${state.librarySort}${state.libraryFiltering ? ` · filter: ${state.libraryQuery}_` : state.libraryQuery ? ` · ${state.libraryQuery}` : ''}` }
+            ? { subheading: `${state.libraryKind === 'all' ? 'All types' : resourceKindLabel(state.libraryKind)} · ${state.libraryHarness === 'all' ? 'All AI tools' : harnessDisplayName(state.libraryHarness) ?? state.libraryHarness} · Sort: ${state.librarySort}${state.libraryFiltering ? ` · Filter: ${state.libraryQuery}_` : state.libraryQuery ? ` · ${state.libraryQuery}` : ''}` }
             : state.route === 'discover'
-              ? { subheading: state.discoveryQuery ? `Search: ${state.discoveryQuery}${discoveryLoading ? ' · searching…' : ''}` : 'Type a query to search registered sources and locally verified pack catalogues.' }
+              ? { subheading: state.discoveryQuery ? `Search: ${state.discoveryQuery}${discoveryLoading ? ' · searching…' : ''}` : 'Type a query to search your approved collections and signed catalogues.' }
               : {}),
-          emptyMessage: state.route === 'home' || state.route === 'harnesses' ? 'No harnesses detected here.'
+          emptyMessage: state.route === 'harnesses' ? 'No supported AI tools were found.'
             : state.route === 'library' ? 'No resources match these filters.'
-              : state.route === 'discover' ? model?.discoveryError ?? 'No matches. Search only checks registered sources and signed catalogues.'
-              : state.route === 'goals' ? 'No goals or audit events recorded.'
+              : state.route === 'discover' ? model?.discoveryError ?? 'No matches. Search checks your approved collections and verified pack catalogues.'
+              : state.route === 'goals' ? 'No goals or reviews yet.'
                 : state.route === 'replay' ? 'No replay events recorded.' : 'No health checks available.'
         })
         : null,
-      state.route === 'home' && model
-        ? mode === 'wide'
-          ? h(Box, { width: inspectorColumns, flexShrink: 0, marginLeft: 1, flexDirection: 'column', overflow: 'hidden' },
-            h(ContextualInspector, { title: 'Selected harness', item: current, focused: state.focus === 'inspector', unicode: capabilities.unicode, columns: inspectorColumns, rows: Math.max(8, Math.floor(listRows * 0.68)), offset: state.inspectorOffset }),
-            h(Box, { marginTop: 1 }, h(HomeEnvironment, { model, compact: columns < 120 || rows < 32 })))
-          : state.focus === 'inspector'
-            ? h(ContextualInspector, { title: 'Selected harness', item: current, focused: true, unicode: capabilities.unicode, columns: Math.max(1, columns - 2), rows: listRows, offset: state.inspectorOffset })
-            : null
-        : mode === 'wide' || state.focus === 'inspector'
-          ? h(Box, { width: mode === 'wide' ? inspectorColumns : '100%', flexShrink: 0, marginLeft: mode === 'wide' ? 1 : 0 }, h(ContextualInspector, { title: state.contextHarness === 'all' ? 'Inspector' : `Inspector · ${state.contextHarness}`, item: current, focused: state.focus === 'inspector', unicode: capabilities.unicode, columns: inspectorColumns, rows: listRows, offset: state.inspectorOffset }))
+      mode === 'wide' || state.focus === 'inspector'
+          ? h(Box, { width: mode === 'wide' ? inspectorColumns : '100%', flexShrink: 0, marginLeft: mode === 'wide' ? 1 : 0 }, h(ContextualInspector, { title: state.contextHarness === 'all' ? 'Details' : `Details · ${harnessDisplayName(state.contextHarness) ?? state.contextHarness}`, item: current, focused: state.focus === 'inspector', advanced: state.inspectorAdvanced, unicode: capabilities.unicode, columns: inspectorColumns, rows: listRows, offset: state.inspectorOffset }))
           : null),
     h(Box, { height: 1, marginTop: mode === 'minimal' ? 0 : 1 }, h(Notification, { message: state.notice })),
     h(ShortcutFooter, { columns: Math.max(1, columns - 2), mode, unicode: capabilities.unicode, focus: state.focus, route: state.route, ...(state.notice ? { notice: state.notice } : {}) }),

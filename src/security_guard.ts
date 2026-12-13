@@ -633,7 +633,7 @@ export function evaluatePreToolUse(
 }
 
 export function formatPreToolHookOutput(
-  harness: 'antigravity' | 'claude' | 'gemini' | 'codex' | 'opencode' | 'cursor' | 'pi' | 'goose' | 'melvu',
+  harness: 'antigravity' | 'claude' | 'gemini' | 'codex' | 'opencode' | 'cursor' | 'pi' | 'goose',
   payload: {
     toolCall?: { name?: unknown; args?: unknown };
     tool_name?: unknown;

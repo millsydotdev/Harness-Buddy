@@ -28,6 +28,6 @@ Discovery, recommendation, activation, instruction transfer, resource transfer, 
 | Codex | Agent Skills directory; project `.agents/skills`, user `~/.agents/skills` | MCP and optional prompt hook | Synthetic and packed fixtures; live client discovery is recorded separately in Phase 6N.1 |
 | Claude Code | `.claude/skills` directories | MCP and optional prompt hook | Synthetic and packed fixtures; live client discovery is recorded separately in Phase 6N.1 |
 | Gemini CLI, Goose | Shared Agent Skills roots where supported | Harness-specific MCP configuration | Adapter inventory only; no universal live-compatibility claim |
-| OpenCode, Pi, Cursor, Antigravity, Melvu | Adapter-specific native roots | Optional MCP where documented | Existing wiring support is not certification of current client behavior |
+| OpenCode, Pi, Cursor, Antigravity | Adapter-specific native roots | Optional MCP where documented | Existing wiring support is not certification of current client behavior |
 
 The native route should work when MCP is stopped. MCP may extend discovery and provide permission-checked updates, but it is not a prerequisite for native activation.

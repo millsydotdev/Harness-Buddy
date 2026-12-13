@@ -31,9 +31,25 @@ export interface TuiHarnessRow {
   resources: { kind: string; count: number }[];
 }
 
+const harnessNames: Readonly<Record<string, string>> = {
+  codex: 'Codex',
+  claude: 'Claude Code',
+  gemini: 'Gemini CLI',
+  opencode: 'OpenCode',
+  antigravity: 'Antigravity',
+  pi: 'Pi',
+  cursor: 'Cursor',
+  goose: 'Goose',
+  freebuff: 'FreeBuff',
+  aider: 'Aider'
+};
+
+export function harnessDisplayName(id: string): string | undefined {
+  return harnessNames[id.toLocaleLowerCase()];
+}
+
 export function isUserFacingHarness(row: Pick<TuiHarnessRow, 'installed' | 'detected' | 'connected' | 'mcpConfigured' | 'declaredSupport'>): boolean {
-  if (row.connected === true || row.mcpConfigured === true) return true;
-  return row.declaredSupport === 'supported' && (row.installed || row.detected);
+  return row.connected === true || row.mcpConfigured === true || (row.declaredSupport === 'supported' && (row.installed || row.detected));
 }
 
 export interface TuiSkillRow {
@@ -156,7 +172,7 @@ export function buildTuiDashboardModel(options: { projectPath?: string; home?: s
       const nativeKinds = Object.keys((contract?.capabilities ?? {}) as Record<string, unknown>);
       const harnessCapabilities = nativeKinds.map(kind => {
         const nativeId = row.id as Parameters<typeof capabilitySupportInfo>[1];
-        const isNative = ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose', 'freebuff'].includes(row.id);
+        const isNative = row.id in harnessNames && row.id !== 'aider';
         const globalInfo = isNative ? capabilitySupportInfo(kind as CapabilityKind, nativeId, 'global') : undefined;
         const projectInfo = isNative ? capabilitySupportInfo(kind as CapabilityKind, nativeId, 'project') : undefined;
         const global = globalInfo?.support ?? String((contract?.capabilities as Record<string, unknown> | undefined)?.[kind] ?? 'unsupported');
@@ -170,7 +186,7 @@ export function buildTuiDashboardModel(options: { projectPath?: string; home?: s
         };
       });
       const projectLocations = harnessCapabilities.flatMap(capability => {
-        if (capability.project !== 'native' || !['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose', 'freebuff'].includes(row.id)) return [];
+        if (capability.project !== 'native' || !(row.id in harnessNames) || row.id === 'aider') return [];
         const target = nativeCapabilityTarget(capability.kind as CapabilityKind, row.id as Parameters<typeof capabilitySupportInfo>[1], projectPath, 'project');
         return target ? [target] : [];
       });
@@ -190,7 +206,7 @@ export function buildTuiDashboardModel(options: { projectPath?: string; home?: s
       projectConfigurationLocations: [...new Set(projectLocations)],
       capabilities: harnessCapabilities,
       resources: [...(resourceCounts.get(row.id) ?? new Map())].map(([kind, count]) => ({ kind, count }))
-    }; }).filter(isUserFacingHarness);
+    }; }).filter(row => row.id in harnessNames && isUserFacingHarness(row));
     model.skills = registry.skills.map(skill => ({
       id: skill.id,
       name: skill.name,
@@ -209,7 +225,7 @@ export function buildTuiDashboardModel(options: { projectPath?: string; home?: s
         trusted: status?.trusted ?? false,
         activationApproved: status?.activationApproved ?? false,
         description: capability.description,
-        availableHarnesses: Object.entries(status?.targets ?? {}).filter(([, support]) => support !== 'unsupported').map(([harness]) => harness)
+        availableHarnesses: Object.entries(status?.targets ?? {}).filter(([harness, support]) => support !== 'unsupported' && harness in harnessNames).map(([harness]) => harness)
       };
     });
     model.goals = listGoals({ projectPath, home }).map(goal => ({
@@ -310,9 +326,9 @@ export function buildTuiDashboardModel(options: { projectPath?: string; home?: s
 }
 
 export function harnessStatusLabel(row: TuiHarnessRow): string {
-  if (row.connected === true) return 'Route present';
-  if (!row.detected) return row.installed ? 'Installed · not detected' : 'Not detected';
-  if (row.connected === false) return 'Detected · no route';
-  if (row.verified) return 'Route verified';
-  return 'Detected · route unknown';
+  if (row.verified) return 'Verified';
+  if (row.mcpConfigured === true) return 'MCP configured';
+  if (row.connected === true) return 'Resources found';
+  if (row.detected) return 'Detected';
+  return row.installed ? 'Installed' : 'Not installed';
 }

@@ -25,7 +25,7 @@ Assessment and documentation are published on the development branch. The initia
 | `npm audit` | Pass; zero reported vulnerabilities | Advisory database and dependency graph can change |
 | `npm pack --dry-run --json` | Pass; build succeeded and package contained 50 entries | Dry run does not publish or prove consumer install behavior |
 | Installed runtime maintenance validation | 1,871 packages valid; index rebuilt | The command created a local backup snapshot and rebuilt the installed index; no trust or harness settings were changed |
-| Harness status | Codex, Claude, Gemini, OpenCode, Pi, Cursor, Antigravity, Melvu, Goose, and Aider detected/configured to varying levels | OpenCode, Pi, Goose report live permission verification; Codex live route was observed but its permission check is false; other installed routes lack live verification or are unknown |
+| Harness status | Codex, Claude, Gemini, OpenCode, Pi, Cursor, Antigravity, Goose, and Aider detected/configured to varying levels | OpenCode, Pi, Goose report live permission verification; Codex live route was observed but its permission check is false; other installed routes lack live verification or are unknown |
 | Remote identity | `millsydotdev/Skill-Manager`, private, default branch `main` | Read-only repository metadata check |
 | Remote branch comparison | Remote phase-6 branch at `7edde255`; local branch is two commits ahead | No push performed by the baseline checks |
 

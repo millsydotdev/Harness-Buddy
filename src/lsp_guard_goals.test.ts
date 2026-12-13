@@ -435,7 +435,7 @@ test('Goals, Milestones, SHA-bound Verification Gate, Unified Stop Gate, Cross-H
     // Prompt-budget monitor
     const budget = promptBudgetReport({ homeDir: fakeHome, projectPath: project, budgetTokens: 2000, home });
     assert.equal(budget.schemaVersion, 1);
-    assert.equal(budget.harnesses.length, 9);
+    assert.equal(budget.harnesses.length, 8);
 
     // Runtime MCP smoke checks for all 7 new read-only tools!
     const mockScript = writeMockLspServer(serverDir);

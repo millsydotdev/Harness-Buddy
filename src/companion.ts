@@ -18,7 +18,7 @@ import { checkNativeDrift, recordAuditEvent, type DriftItem } from './security_g
 import { dataHome, estimateTokens, readRegistry } from './store.js';
 import type { CapabilityKind } from './types.js';
 
-const allNativeHarnesses: NativeHarness[] = ['antigravity', 'gemini', 'codex', 'claude', 'opencode', 'cursor', 'pi', 'goose', 'melvu'];
+const allNativeHarnesses: NativeHarness[] = ['antigravity', 'gemini', 'codex', 'claude', 'opencode', 'cursor', 'pi', 'goose'];
 
 export type CompanionProfile = {
   version: 1;

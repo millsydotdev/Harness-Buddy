@@ -39,7 +39,7 @@ The current session receipt implementation is in-memory and is lost when the ser
 
 For each adapter and supported version, keep fixtures for initialization, tool discovery, search/resolve, complete paged load, denied resource, stale hash, cancellation, malformed arguments, and structured errors. Use handshake and tool-discovery checks without model calls for protocol compatibility. Use separate live-session tests for actual delivery and permission behavior; configuration presence alone is not verification.
 
-The 3 December 2026 local snapshot recorded live delivery and permission checks for OpenCode, Pi, and Goose, and Codex native route delivery without permission verification. It listed Claude, Gemini, Cursor, and Antigravity as configured without live verification; Melvu and Aider as unknown; and the OpenAI Agents SDK as an example-only connection check. Phase 6A.1 did not repeat those live tests. Treat the snapshot as historical, machine-specific evidence, not current or general compatibility.
+The 3 December 2026 local snapshot recorded live delivery and permission checks for OpenCode, Pi, and Goose, and Codex native route delivery without permission verification. It listed Claude, Gemini, Cursor, and Antigravity as configured without live verification; Aider as unknown; and the OpenAI Agents SDK as an example-only connection check. Phase 6A.1 did not repeat those live tests. Treat the snapshot as historical, machine-specific evidence, not current or general compatibility.
 
 ## Official protocol references checked
 

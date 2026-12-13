@@ -53,7 +53,7 @@ function writeMixedBundleFixture(dir: string, version: string, ruleText = 'Alway
     description: 'Harmless mixed native bundle fixture.',
     publisher: 'local-fixture',
     license: 'MIT',
-    minHostVersions: { antigravity: '2.0.0', melvu: '1.0.0' },
+    minHostVersions: { antigravity: '2.0.0' },
     components: [
       { id: 'craft-skill', kind: 'skill', name: 'craft-skill', version, path: 'components/craft-skill', required: true },
       { id: 'focus-rule', kind: 'rule', name: 'focus-rule', version, path: 'components/focus-rule', required: true, dependsOn: ['craft-skill'] },
@@ -85,7 +85,7 @@ test('Rank 5: mixed native bundle enforces preview, host floor, dependencies, ex
     assert.equal(tooOld.valid, false);
     assert.ok(tooOld.blockers.some(b => /minimum required floor/.test(b)));
 
-    // 2. Unsupported required component (OpenCode-only JS tool on melvu) is clearly separated from optional components.
+    // 2. Unsupported required component (OpenCode-only JS tool on Codex) is clearly separated from optional components.
     const unsupportedDir = join(base, 'bundle-unsupported');
     writeMixedBundleFixture(unsupportedDir, '1.0.0', 'V1 rule text.');
     mkdirSync(join(unsupportedDir, 'components/custom-tool'), { recursive: true });
@@ -93,10 +93,10 @@ test('Rank 5: mixed native bundle enforces preview, host floor, dependencies, ex
     const manifestWithTool = JSON.parse(readFileSync(join(unsupportedDir, 'bundle.json'), 'utf8')) as { components: Record<string, unknown>[] };
     manifestWithTool.components.push({ id: 'custom-tool', kind: 'tool', name: 'custom-tool', version: '1.0.0', path: 'components/custom-tool', required: true });
     writeFileSync(join(unsupportedDir, 'bundle.json'), JSON.stringify(manifestWithTool, null, 2));
-    const unsupportedPlan = previewBundlePlan(unsupportedDir, { harness: 'melvu', hostVersion: '1.0.0', homeDir: fakeHome, home: library });
+    const unsupportedPlan = previewBundlePlan(unsupportedDir, { harness: 'codex', homeDir: fakeHome, home: library });
     assert.equal(unsupportedPlan.valid, false);
     assert.equal(unsupportedPlan.components.find(c => c.id === 'custom-tool')?.support, 'unsupported');
-    assert.equal(unsupportedPlan.components.find(c => c.id === 'docs-mcp')?.selected, false);
+    assert.equal(unsupportedPlan.components.find(c => c.id === 'docs-mcp')?.selected, true);
 
     // 3. Valid preview on Antigravity selecting optional hook & MCP while excluding quick-cmd.
     const planV1 = previewBundlePlan(bundleV1, {

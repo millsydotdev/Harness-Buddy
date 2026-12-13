@@ -6,7 +6,7 @@ import { tuiLayoutMode, visibleRange } from './tui/layout.js';
 import { detectTuiTerminalCapabilities } from './tui/terminal.js';
 import { fuzzyMatch, fuzzyScore, rankedFuzzyMatches, initialTuiState, reduceTuiState } from './tui/state.js';
 import { buildTuiSearchIndex, managementActionsFor, rankTuiSearchResults, TuiApp } from './tui/app.js';
-import { SelectableResourceList, filterTuiLibraryItems } from './tui/components.js';
+import { HomeDashboard, SelectableResourceList, dashboardResourceKindCounts, filterTuiLibraryItems } from './tui/components.js';
 import type { TuiDashboardModel } from './tui/model.js';
 import { harnessStatusLabel, isUserFacingHarness } from './tui/model.js';
 
@@ -23,7 +23,10 @@ const fixture: TuiDashboardModel = {
   capabilities: [{ id: 'rule-1', name: 'safe-edits', kind: 'rule', trusted: true, activationApproved: false, description: 'Synthetic capability fixture', availableHarnesses: ['codex'] }],
   resources: [
     { id: 'skill-1', name: 'test-skill', kind: 'skill', description: 'Synthetic test fixture', version: '1.2.0', provenance: 'npm:fixture', compatibleHarnesses: ['codex'], supportByHarness: { codex: 'native', claude: 'unsupported' }, scope: 'Global', trust: 'Trusted', activation: 'Instruction loading only', permissions: ['instructionLoading: allowed'], fileCount: 2, sha256: 'a'.repeat(64), installedAt: '2026-12-12T00:00:00Z' },
-    { id: 'rule-1', name: 'safe-edits', kind: 'rule', description: 'Synthetic capability fixture', version: null, provenance: 'local', compatibleHarnesses: ['codex'], supportByHarness: { codex: 'native' }, scope: 'Project', trust: 'Trusted', activation: 'Not approved', permissions: ['prompt-scope'], fileCount: 1, sha256: 'b'.repeat(64), installedAt: '2026-12-13T00:00:00Z' }
+    { id: 'rule-1', name: 'safe-edits', kind: 'rule', description: 'Synthetic capability fixture', version: null, provenance: 'local', compatibleHarnesses: ['codex'], supportByHarness: { codex: 'native' }, scope: 'Project', trust: 'Trusted', activation: 'Not approved', permissions: ['prompt-scope'], fileCount: 1, sha256: 'b'.repeat(64), installedAt: '2026-12-13T00:00:00Z' },
+    ...['agent', 'mcp', 'plugin', 'command', 'workflow', 'hook', 'prompt-command'].map((kind, index) => ({
+      id: `${kind}-1`, name: `fixture-${kind}`, kind, description: 'Synthetic capability fixture', version: null, provenance: 'local', compatibleHarnesses: ['codex'], supportByHarness: { codex: 'native' }, scope: 'Private library', trust: 'Needs review', activation: 'Not approved', permissions: [], fileCount: 1, sha256: String(index).repeat(64), installedAt: '2026-12-13T00:00:00Z'
+    }))
   ],
   discoverySources: [{ id: 'source-1', label: 'team skills', type: 'git', configRevision: 1 }],
   packCatalogs: [{ id: 'catalog-1', name: 'Team packs', publisher: 'Team', keyId: 'key-1', entryCount: 4, signedAt: '2026-12-13T00:00:00Z' }],
@@ -69,7 +72,7 @@ test('global search indexes each existing view and preserves its destination', (
   assert.equal(index.find(row => row.item.key === 'replay-1')?.route, 'replay');
   assert.equal(index.find(row => row.item.key === 'catalog:catalog-1')?.route, 'discover');
   const matches = rankTuiSearchResults('cod', index).map(row => row.item.item.title);
-  assert.deepEqual(matches, ['Codex', 'Claude Code']);
+  assert.deepEqual(matches, ['Codex', 'Claude Code', 'fixture-command', 'fixture-prompt-command']);
 });
 
 test('layout and virtualized list ranges adapt to terminal dimensions', () => {
@@ -121,9 +124,11 @@ test('terminal capability detection respects TTY, TERM, color and Unicode enviro
 });
 
 test('harness status labels do not claim detection when only installed state is known', () => {
-  assert.equal(harnessStatusLabel({ id: 'Codex', installed: true, detected: false, connected: false, mcpConfigured: false, verified: false, mechanism: 'MCP', configurationLocations: [], projectConfigurationLocations: [], capabilities: [], resources: [] }), 'Installed · not detected');
-  assert.equal(harnessStatusLabel({ id: 'Gemini CLI', installed: true, detected: true, connected: false, mcpConfigured: false, verified: false, mechanism: 'MCP', configurationLocations: [], projectConfigurationLocations: [], capabilities: [], resources: [] }), 'Detected · no route');
-  assert.equal(harnessStatusLabel({ id: 'Claude Code', installed: true, detected: true, connected: true, mcpConfigured: null, verified: true, mechanism: 'Hooks', configurationLocations: [], projectConfigurationLocations: [], capabilities: [], resources: [] }), 'Route present');
+  assert.equal(harnessStatusLabel({ id: 'Codex', installed: true, detected: false, connected: false, mcpConfigured: false, verified: false, mechanism: 'MCP', configurationLocations: [], projectConfigurationLocations: [], capabilities: [], resources: [] }), 'Installed');
+  assert.equal(harnessStatusLabel({ id: 'Gemini CLI', installed: true, detected: true, connected: false, mcpConfigured: false, verified: false, mechanism: 'MCP', configurationLocations: [], projectConfigurationLocations: [], capabilities: [], resources: [] }), 'Detected');
+  assert.equal(harnessStatusLabel({ id: 'Goose', installed: true, detected: true, connected: true, mcpConfigured: false, verified: false, mechanism: 'MCP', configurationLocations: [], projectConfigurationLocations: [], capabilities: [], resources: [] }), 'Resources found');
+  assert.equal(harnessStatusLabel({ id: 'Claude Code', installed: true, detected: true, connected: false, mcpConfigured: true, verified: false, mechanism: 'MCP', configurationLocations: [], projectConfigurationLocations: [], capabilities: [], resources: [] }), 'MCP configured');
+  assert.equal(harnessStatusLabel({ id: 'Claude Code', installed: true, detected: true, connected: true, mcpConfigured: null, verified: true, mechanism: 'Hooks', configurationLocations: [], projectConfigurationLocations: [], capabilities: [], resources: [] }), 'Verified');
 });
 
 test('explorer hides SDK and MCP availability rows without user configuration evidence', () => {
@@ -139,10 +144,19 @@ test('Ink renders the real TUI shell from isolated fixture data', () => {
   const snapshot = renderToString(createElement(TuiApp, { model: fixture }), { columns: 100 });
   assert.match(snapshot, /Harness Buddy/);
   assert.match(snapshot, /1 Home/);
-  assert.match(snapshot, /Codex/);
-  assert.match(snapshot, /Claude Code/);
-  assert.match(snapshot, /Environment/);
+  assert.match(snapshot, /Your AI workspace/);
+  assert.match(snapshot, /Your AI tools/);
+  assert.match(snapshot, /Your resources/);
+  assert.doesNotMatch(snapshot, /3 Library.*4 Discover.*5/);
+  assert.doesNotMatch(snapshot, /Internal adapter|Detection method/);
   assert.doesNotMatch(snapshot, /\u001b\[/);
+});
+
+test('wide dashboard sizes panels to their content and lists every represented resource kind', () => {
+  assert.deepEqual(dashboardResourceKindCounts(fixture.resources).map(row => row.kind), ['skill', 'agent', 'mcp', 'plugin', 'rule', 'command', 'workflow', 'hook', 'prompt-command']);
+  const snapshot = renderToString(createElement(HomeDashboard, { model: fixture, columns: 156, rows: 44, mode: 'wide', unicode: true }), { columns: 160 });
+  for (const label of ['Skills', 'Agents', 'MCP', 'Plugins', 'Rules', 'Commands', 'Workflows', 'Hooks', 'Prompt cmds']) assert.match(snapshot, new RegExp(label));
+  assert.match(snapshot, /prompt hook · hook · ok/);
 });
 
 test('Ink preserves wide Unicode resources in character-cell output', () => {
@@ -163,13 +177,14 @@ test('existing goals/audit and replay views remain available through the new she
   const replay = renderToString(createElement(TuiApp, { model: fixture, initialRoute: 'replay' }), { columns: 100 });
   const library = renderToString(createElement(TuiApp, { model: fixture, initialRoute: 'library' }), { columns: 100 });
   const discover = renderToString(createElement(TuiApp, { model: fixture, initialRoute: 'discover' }), { columns: 100 });
-  assert.match(goals, /Goals & audits/);
+  assert.match(goals, /Goals and reviews/);
   assert.match(goals, /Test goal/);
-  assert.match(replay, /Session replay/);
-  assert.match(replay, /prompt-hook/);
+  assert.match(replay, /Recent activity/);
+  assert.match(replay, /prompt hook/);
   assert.match(library, /safe-edits/);
-  assert.match(library, /Trusted · Not approved/);
-  assert.match(discover, /Discovery/);
+  assert.match(library, /Trusted · Approval needed/);
+  assert.doesNotMatch(library, /Package ID|SHA-256/);
+  assert.match(discover, /Discover resources/);
   assert.match(discover, /team skills/);
   assert.match(discover, /Team packs/);
 });

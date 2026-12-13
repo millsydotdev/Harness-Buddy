@@ -11,7 +11,7 @@ import { clearLoopBreaker, getProjectSecurityPolicy, listAuditEvents, setProject
 import { readRegistry } from './store.js';
 import type { CapabilityKind } from './types.js';
 
-const nativeHarnesses: NativeHarness[] = ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose', 'freebuff'];
+const nativeHarnesses: NativeHarness[] = ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'pi', 'cursor', 'goose', 'freebuff'];
 
 /**
  * Handles governance, guardrails, bundles, capabilities, plugins, blueprints, collections,
@@ -168,7 +168,7 @@ export function handleGovernanceCliCommand(ctx: CliCommandContext): boolean {
         return true;
       }
       if (['enable', 'disable'].includes(action ?? '') && first && second) {
-        if (!['claude', 'gemini', 'opencode', 'codex', 'antigravity', 'melvu', 'pi', 'cursor'].includes(second)) throw new Error('Unknown plugin harness.');
+        if (!['claude', 'gemini', 'opencode', 'codex', 'antigravity', 'pi', 'cursor'].includes(second)) throw new Error('Unknown plugin harness.');
         output(setPluginEnabled(first, second as NativeHarness, action === 'enable', home, process.env.HOME ?? process.cwd()));
         return true;
       }

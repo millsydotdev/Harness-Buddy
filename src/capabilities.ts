@@ -192,7 +192,7 @@ export function capabilitySupportInfo(kind: CapabilityKind, harness: NativeHarne
   if (harness === 'goose' && ['rule', 'agent', 'subagent'].includes(kind)) {
     return { support: 'unsupported', evidence: 'official-contract', reason: 'Goose uses AGENTS.md guidance and YAML recipes; this capability kind has no standalone Goose file adapter.' };
   }
-  if (kind === 'skill' && ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'goose', 'pi', 'cursor', 'freebuff'].includes(harness)) {
+  if (kind === 'skill' && ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'goose', 'pi', 'cursor', 'freebuff'].includes(harness)) {
     return { support: 'native', evidence: 'official-contract', reason: 'Agent Skills package format and harness discovery path are documented.' };
   }
   if (kind === 'agent' || kind === 'subagent') {
@@ -424,11 +424,12 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
               ? '.codex/lsp.json'
               : harness === 'cursor'
                 ? '.cursor/lsp.json'
-                : harness === 'pi'
-                  ? (scope === 'project' ? '.pi/lsp.json' : '.pi/agent/lsp.json')
-                  : harness === 'goose'
-                    ? (scope === 'project' ? '.goose/lsp.json' : '.config/goose/lsp.json')
-                    : '.melvu/lsp.json';
+              : harness === 'pi'
+                ? (scope === 'project' ? '.pi/lsp.json' : '.pi/agent/lsp.json')
+                : harness === 'goose'
+                  ? (scope === 'project' ? '.goose/lsp.json' : '.config/goose/lsp.json')
+                  : undefined;
+    if (!targetRel) throw new Error('Harness does not support LSP configuration wiring.');
     const outputPath = join(homeDir, targetRel);
     const merged = mergeNativeLspConfig(harness, readJsonObject(outputPath), packageConfig);
     return [{ path: relative(homeDir, outputPath), content: Buffer.from(`${JSON.stringify(merged, null, 2)}\n`) }];
@@ -476,11 +477,9 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
               ? '.cursor/hooks.json'
               : harness === 'pi'
                 ? (scope === 'project' ? '.pi/hooks.json' : '.pi/agent/hooks.json')
-                : harness === 'goose'
-                  ? (scope === 'project' ? '.goose/hooks.json' : '.config/goose/hooks.json')
-                  : harness === 'melvu'
-                    ? '.melvu/hooks.json'
-                    : '.gemini/settings.json'
+              : harness === 'goose'
+                ? (scope === 'project' ? '.goose/hooks.json' : '.config/goose/hooks.json')
+                : '.gemini/settings.json'
     : harness === 'claude'
       ? (scope === 'project' ? '.mcp.json' : '.claude.json')
       : harness === 'gemini'
@@ -493,8 +492,6 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
               ? (scope === 'project' ? '.pi/mcp.json' : '.pi/agent/mcp.json')
               : harness === 'freebuff'
                 ? '.agents/mcp.json'
-                : harness === 'melvu'
-                  ? '.melvu/mcp.json'
                 : (scope === 'project' ? '.opencode/opencode.json' : '.config/opencode/opencode.json');
   const openCodeJsonc = scope === 'project' ? '.opencode/opencode.jsonc' : '.config/opencode/opencode.jsonc';
   const openCodeJson = scope === 'project' ? '.opencode/opencode.json' : '.config/opencode/opencode.json';
@@ -775,7 +772,7 @@ export function nativeSkillLinked(id: string, harness: NativeHarness, homeDir = 
 export function knownNativeSkillPublications(id: string, homeDir = process.env.HOME ?? process.cwd(), home = dataHome()): NativeHarness[] {
   const skill = readRegistry(home).skills.find(item => item.id === id);
   if (!skill) return [];
-  return (['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'melvu', 'pi', 'cursor', 'goose', 'freebuff'] as NativeHarness[]).filter(harness => {
+  return (['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'pi', 'cursor', 'goose', 'freebuff'] as NativeHarness[]).filter(harness => {
     const target = nativeCapabilityTarget('skill', harness, homeDir);
     if (!target) return false;
     try {
@@ -939,7 +936,7 @@ export function pluginStatus(home = dataHome(), homeDir = process.env.HOME ?? pr
   return registry.capabilities.filter(item => item.kind === 'plugin').map(item => {
     let installed = false;
     let integrity: 'valid' | 'changed' | 'not-installed' = 'not-installed';
-    for (const harness of ['claude', 'gemini', 'opencode', 'antigravity', 'codex', 'cursor', 'pi', 'goose', 'melvu'] as const) {
+    for (const harness of ['claude', 'gemini', 'opencode', 'antigravity', 'codex', 'cursor', 'pi', 'goose'] as const) {
       const root = join(resolve(homeDir), nativeRoots[harness].plugin!, item.name);
       if (!existsSync(root)) continue;
       try {
@@ -962,7 +959,7 @@ export function pluginStatus(home = dataHome(), homeDir = process.env.HOME ?? pr
 export function discoverPlugins(home = dataHome(), homeDir = process.env.HOME ?? process.cwd()): { harness: NativeHarness; name: string; path: string; registered: boolean }[] {
   const registry = readRegistry(home);
   const result: { harness: NativeHarness; name: string; path: string; registered: boolean }[] = [];
-  for (const harness of ['claude', 'gemini', 'opencode', 'antigravity', 'codex', 'cursor', 'pi', 'goose', 'melvu'] as const) {
+  for (const harness of ['claude', 'gemini', 'opencode', 'antigravity', 'codex', 'cursor', 'pi', 'goose'] as const) {
     const root = join(resolve(homeDir), nativeRoots[harness].plugin!);
     if (!existsSync(root) || lstatSync(root).isSymbolicLink() || !lstatSync(root).isDirectory()) continue;
     for (const entry of readdirSync(root, { withFileTypes: true })) {

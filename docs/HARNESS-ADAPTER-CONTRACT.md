@@ -12,7 +12,6 @@ This is an implementation inventory, not a claim that each current harness relea
 | Goose | Shared native skills target and generic MCP status where discoverable | Connector connection is not inspected as live protocol evidence. |
 | Cursor | MCP configuration and native skills | Local fixture only; user/project scope precedence and current support not verified. |
 | Antigravity | MCP configuration variants and native skills | Local fixture only; actual CLI/client discovery not verified. |
-| Melvu | Native skills; MCP connection is not inspected | Implementation is partial. |
 | Aider | Detection/status only; no certified native skill or MCP setup route | Not implemented as a verified adapter. |
 | OpenAI Agents SDK | Non-autonomous Python example and MCP check in `examples/openai-agents-sdk/` | Example is not a certified adapter; dependency/runtime setup and current SDK compatibility need verification. |
 | Custom MCP client | Stdio MCP runtime/admin modes | Protocol behavior is locally tested with model-free reference clients, not every client implementation. |

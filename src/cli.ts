@@ -14,7 +14,7 @@ function fastFlagValue(args: string[], name: string, fallback: string): string {
   return idx >= 0 && args[idx + 1] && !args[idx + 1]!.startsWith('--') ? args[idx + 1]! : fallback;
 }
 
-const supportedHookHarnesses = new Set(['codex', 'claude', 'gemini', 'antigravity', 'opencode', 'cursor', 'pi', 'goose', 'melvu']);
+const supportedHookHarnesses = new Set(['codex', 'claude', 'gemini', 'antigravity', 'opencode', 'cursor', 'pi', 'goose']);
 
 async function runFastHook(sub: 'pre-tool' | 'post-tool' | 'stop'): Promise<void> {
   if (process.env.SKILL_MANAGER_SKIP_PROMPT_HOOK === '1') return;
@@ -27,7 +27,7 @@ async function runFastHook(sub: 'pre-tool' | 'post-tool' | 'stop'): Promise<void
     const payload = (raw.trim() ? JSON.parse(raw) : {}) as Record<string, unknown>;
     if (sub === 'pre-tool') {
       const { formatPreToolHookOutput } = await import('./security_guard.js');
-      const out = formatPreToolHookOutput(harness as 'antigravity' | 'claude' | 'gemini' | 'codex' | 'opencode' | 'cursor' | 'pi' | 'goose' | 'melvu', payload);
+      const out = formatPreToolHookOutput(harness as 'antigravity' | 'claude' | 'gemini' | 'codex' | 'opencode' | 'cursor' | 'pi' | 'goose', payload);
       console.log(JSON.stringify(out));
       return;
     }

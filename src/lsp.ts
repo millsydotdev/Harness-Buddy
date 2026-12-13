@@ -517,7 +517,7 @@ export function mergeNativeLspConfig(
     return next;
   }
 
-  // Standard lspServers container (Antigravity, Gemini, Codex, Cursor, Pi, Goose, Melvu)
+  // Standard lspServers container (Antigravity, Gemini, Codex, Cursor, Pi, Goose)
   const existingServers = (next.lspServers && typeof next.lspServers === 'object' && !Array.isArray(next.lspServers))
     ? { ...(next.lspServers as Record<string, unknown>) }
     : {};
