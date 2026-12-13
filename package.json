@@ -90,6 +90,7 @@
     "dist/tui.js",
     "dist/tui/app.js",
     "dist/tui/components.js",
+    "dist/tui/discovery.js",
     "dist/tui/layout.js",
     "dist/tui/model.js",
     "dist/tui/renderer.js",

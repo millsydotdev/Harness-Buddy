@@ -41,6 +41,10 @@ try {
   assert.ok(existsSync(join(prefix, 'node_modules', '.bin', process.platform === 'win32' ? 'harness-buddy.cmd' : 'harness-buddy')));
   assert.ok(existsSync(join(prefix, 'node_modules', '.bin', process.platform === 'win32' ? 'skill-manager.cmd' : 'skill-manager')), 'legacy command alias is missing');
   assert.ok(existsSync(join(prefix, 'node_modules', 'harness-buddy', 'skills', 'skill-manager', 'SKILL.md')), 'packed runtime is missing its compatibility gateway skill');
+  const tuiRenderer = join(prefix, 'node_modules', 'harness-buddy', 'dist', 'tui', 'renderer.js');
+  assert.ok(existsSync(join(prefix, 'node_modules', 'harness-buddy', 'dist', 'tui', 'discovery.js')), 'packed TUI is missing its discovery module');
+  const tuiImport = spawnSync(process.execPath, [tuiRenderer], { encoding: 'utf8', env });
+  assert.equal(tuiImport.status, 0, `packed TUI module graph failed to load\n${tuiImport.stderr}`);
   timingStart = Date.now();
   const initialized = spawnSync(process.execPath, [cli, 'init', '--json'], { encoding: 'utf8', env, timeout: 30_000 });
   assert.equal(initialized.status, 0, initialized.stderr);
@@ -50,7 +54,17 @@ try {
   assert.equal(version.status, 0, version.stderr);
   const versionJson = spawnSync(process.execPath, [cli, '--version', '--json'], { encoding: 'utf8', env });
   assert.equal(versionJson.status, 0, versionJson.stderr);
-  assert.equal(typeof JSON.parse(versionJson.stdout).buildId, 'string');
+  const packedVersion = JSON.parse(versionJson.stdout);
+  assert.equal(typeof packedVersion.buildId, 'string');
+  for (const commandName of ['harness-buddy', 'skill-manager']) {
+    const commandPath = join(prefix, 'node_modules', '.bin', process.platform === 'win32' ? `${commandName}.cmd` : commandName);
+    const command = process.platform === 'win32' ? process.execPath : commandPath;
+    const args = process.platform === 'win32' ? [cli, '--version', '--json'] : ['--version', '--json'];
+    const commandEnv = process.platform === 'win32' ? env : { ...env, PATH: dirname(process.execPath) };
+    const result = spawnSync(command, args, { encoding: 'utf8', env: commandEnv });
+    assert.equal(result.status, 0, `${commandName} executable failed\n${result.stderr}`);
+    assert.equal(JSON.parse(result.stdout).buildId, packedVersion.buildId, `${commandName} executable resolved a different build`);
+  }
   const help = spawnSync(process.execPath, [cli, '--help'], { encoding: 'utf8', env });
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /Getting started/);
