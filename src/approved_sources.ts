@@ -132,7 +132,7 @@ function readApprovedSources(home: string): ApprovedSource[] {
     const file = readFileSync(path);
     if (file.byteLength > maxSourceRegistryBytes) throw new Error('Approved source registry exceeds its 512 KiB limit.');
     const parsed = JSON.parse(file.toString('utf8')) as SourceFile;
-    if (![1, 2, 3].includes(parsed.version)) throw new Error('Unsupported approved source registry version. Run `skill-manager compatibility --json` and upgrade Skill-Manager before accessing approved sources.');
+    if (![1, 2, 3].includes(parsed.version)) throw new Error('Unsupported approved source registry version. Run `harness-buddy compatibility --json` and upgrade Harness Buddy before accessing approved sources.');
     if (!Array.isArray(parsed.sources) || parsed.sources.length > maxSources || parsed.sources.some(source => {
       if (!source || typeof source.id !== 'string' || !/^source--[a-f0-9]{16}$/.test(source.id) || typeof source.source !== 'string' || !source.source || source.source.length > 4096 || (parsed.version === 1 && source.id !== sourceId(source.source)) || typeof source.approvedAt !== 'string') return true;
       if (parsed.version < 3) return false;

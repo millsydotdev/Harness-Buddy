@@ -1,6 +1,6 @@
 # Target architecture
 
-Current state: the repository has a local package manager, deterministic catalogue, CLI, MCP server, Codex adapter, and harness configuration services. This target describes boundaries to preserve and interfaces to complete; it is not a claim that every box is a stable public API. See the [Phase 6A.1 audit](PHASE-6A.1.md) and the granular [feature matrix](FEATURE-MATRIX.md).
+Current state: the repository has a local package manager, deterministic catalogue, CLI, MCP server, optional Codex adapter, other harness configuration paths, and a shared adapter registry. This target describes boundaries to preserve and interfaces to complete; it is not a claim that every box is a stable public API. See the [Phase 6A.1 audit](PHASE-6A.1.md) and the granular [feature matrix](FEATURE-MATRIX.md).
 
 Phase 6D.2A.1 adds `src/tool_catalog.ts` as the shared schema/profile authority, keeps `src/skills.ts` as the managed resource authorization boundary, and adds exact closure registration to receipts. CLI, MCP and Codex adapters still have transport-specific control flow; the complete transport-independent service layer, common paging/error contracts and independently packed protocol acceptance remain open. See [Phase 6D.2A.1](PHASE-6D.2A.1.md).
 
@@ -54,6 +54,7 @@ CLI / public library API
 
 - Keep package operations behind typed core functions; CLI, MCP, and adapters call those functions instead of implementing trust checks independently.
 - Keep `src/codex.ts` optional at the product boundary. The SDK is now an optional peer and explicit Codex commands load it dynamically; core entry points and MCP do not import it.
+- Keep every native harness behind an optional adapter boundary. Adapter registration and enablement must be independent, shared discovery must have no implicit harness preference, and each adapter owns its own paths, formats, and configuration behavior.
 - Keep registry changes serialized and revision-checked. Make multi-file package replacement transactional with a recovery record and reconcile the search index after commit.
 - Keep source metadata, package identity, publisher/source identity, version, content hash, and local provenance distinct. Do not place private paths in portable manifests.
 - Make errors structured at public boundaries: invalid input, not found, untrusted, denied, stale version, conflict, resource limit, and storage failure.

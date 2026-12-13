@@ -1,8 +1,8 @@
 # Core and optional adapters
 
-Skill-Manager core stores, validates, resolves, and serves Agent Skill packages. It does not infer, plan tasks, execute skills, or require credentials. Import `skill-manager` for the core API or use the installed CLI/MCP server.
+Harness Buddy core stores, validates, resolves, and serves Agent Skill packages. It does not infer, plan tasks, execute skills, or require credentials. Core operations work without any installed harness. Import `harness-buddy` for the core API or use the installed CLI/MCP server.
 
-The core runtime dependencies are `semver` and `yaml`. `@openai/codex-sdk` is a development dependency only; it is absent from the published runtime dependency graph and no peer is declared, because npm automatically installed optional peers in the isolated package check. To use explicit Codex task execution, install the SDK separately alongside Skill-Manager: `npm install --global @openai/codex-sdk@^0.172.0` for a global install, or add the same package to the local prefix/project where Skill-Manager is installed. Only `codex run` and `codex resume` need the SDK. Codex CLI App Server operations such as `codex doctor`, dynamic tools, native skill listing, and consolidation use the installed Codex executable and protocol without requiring the SDK. Missing SDK errors are isolated to explicit task execution.
+The shared runtime does not require a harness executable or provider SDK. `@openai/codex-sdk` is optional and is loaded only for explicit Codex task execution. Codex CLI App Server operations use the Codex executable; other adapters retain their own native configuration and capabilities. Missing Codex tooling affects only the explicitly selected Codex operations.
 
 Codex CLI configuration and executable-only operations are separate from the SDK. Generic MCP `serve` works without a harness executable. The runtime MCP tool surface is read-only; administrative tools require `mcp serve --admin`. The server never launches a model. See [the harness integration contract](HARNESS-INTEGRATION-CONTRACT.md).
 

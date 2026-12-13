@@ -18,9 +18,9 @@ const supportedHookHarnesses = new Set(['codex', 'claude', 'gemini', 'antigravit
 
 async function runFastHook(sub: 'pre-tool' | 'post-tool' | 'stop'): Promise<void> {
   if (process.env.SKILL_MANAGER_SKIP_PROMPT_HOOK === '1') return;
-  const harness = fastFlagValue(argv, '--harness', 'codex');
+  const harness = fastFlagValue(argv, '--harness', '');
   if (!supportedHookHarnesses.has(harness)) {
-    throw new Error('Unsupported prompt hook harness.');
+    throw new Error(harness ? 'Unsupported prompt hook harness.' : 'Prompt hooks require an explicit --harness value.');
   }
   try {
     const raw = await readStdinFast();
@@ -57,6 +57,7 @@ async function runFastHook(sub: 'pre-tool' | 'post-tool' | 'stop'): Promise<void
     else if (sub === 'pre-tool' && harness === 'antigravity') console.log(JSON.stringify({ decision: 'allow' }));
     else if (sub === 'pre-tool' && harness === 'cursor') console.log(JSON.stringify({ permission: 'allow' }));
     else if (sub === 'stop' && harness === 'antigravity') console.log(JSON.stringify({ decision: 'allow' }));
+    else { console.error(error instanceof Error ? error.message : 'Hook failed.'); process.exitCode = 1; }
   }
 }
 

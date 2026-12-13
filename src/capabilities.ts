@@ -9,6 +9,10 @@ import { assertNoRawSecrets, impliedPermissionsForKind, mergeAntigravityHooks, m
 import { mergeNativeLspConfig } from './lsp.js';
 import { recordAuditEvent } from './security_guard.js';
 import type { CapabilityKind, CapabilityRecord, Registry, SkillFile } from './types.js';
+import type { NativeHarness } from './harness_adapters.js';
+import { harnessAdapterEnabled, nativeRoots, projectNativeRoots } from './harness_adapters.js';
+
+export type { NativeHarness } from './harness_adapters.js';
 
 const kinds: CapabilityKind[] = ['skill', 'rule', 'workflow', 'tool', 'mcp', 'lsp', 'prompt-command', 'shell-command', 'agent', 'subagent', 'plugin', 'hook'];
 const skippedDirs = new Set(['.git', 'node_modules', '.cache', '__pycache__']);
@@ -47,7 +51,7 @@ function packageFiles(root: string, formatVersion?: 2): { files: SkillFile[]; co
 }
 
 export function importCapability(kind: CapabilityKind, source: string, options: CapabilityOptions = {}): CapabilityRecord {
-  if (!kinds.includes(kind) || kind === 'skill') throw new Error('Import skills with `skill-manager install`; capability import accepts tools, rules, workflows, MCPs, commands, plugins, hooks, and opt-in declarative agents.');
+  if (!kinds.includes(kind) || kind === 'skill') throw new Error('Import skills with `harness-buddy install`; capability import accepts tools, rules, workflows, MCPs, commands, plugins, hooks, and opt-in declarative agents.');
   if ((kind === 'agent' || kind === 'subagent') && !options.allowDeclarativeAgents) throw new Error('Agent and subagent capabilities are disabled; delegation is not supported.');
   const home = options.home ?? dataHome();
   const root = resolve(source);
@@ -129,32 +133,7 @@ export function approveCapabilitySync(id: string, home = dataHome()): Capability
   return record;
 }
 
-export type NativeHarness = 'codex' | 'claude' | 'gemini' | 'opencode' | 'antigravity' | 'melvu' | 'pi' | 'cursor' | 'goose' | 'freebuff';
 export type WiringScope = 'global' | 'project';
-const nativeRoots: Record<NativeHarness, Partial<Record<CapabilityKind, string>>> = {
-  codex: { agent: '.codex/agents', subagent: '.codex/agents', rule: '.', 'prompt-command': '.codex/prompts', workflow: '.codex/prompts', skill: '.agents/skills', plugin: '.codex/plugins', hook: '.', mcp: '.', lsp: '.' },
-  claude: { agent: '.claude/agents', subagent: '.claude/agents', 'prompt-command': '.claude/commands', rule: '.claude/rules', workflow: '.claude/commands', skill: '.claude/skills', plugin: '.claude/skills', hook: '.', mcp: '.', lsp: '.' },
-  gemini: { agent: '.gemini/agents', subagent: '.gemini/agents', rule: '.', 'prompt-command': '.gemini/commands', workflow: '.gemini/commands', skill: '.agents/skills', plugin: '.gemini/extensions', hook: '.', mcp: '.', lsp: '.' },
-  opencode: { agent: '.config/opencode/agents', subagent: '.config/opencode/agents', 'prompt-command': '.config/opencode/commands', 'shell-command': '.config/opencode/commands', workflow: '.config/opencode/commands', tool: '.config/opencode/tools', skill: '.config/opencode/skills', plugin: '.config/opencode/plugins', hook: '.', mcp: '.', lsp: '.' },
-  antigravity: { agent: '.gemini/config/agents', subagent: '.gemini/config/agents', skill: '.gemini/config/skills', rule: '.gemini/config/rules', workflow: '.gemini/config/workflows', 'prompt-command': '.gemini/config/workflows', plugin: '.gemini/config/plugins', hook: '.', mcp: '.', lsp: '.' },
-  melvu: { agent: '.melvu/agents', subagent: '.melvu/agents', skill: '.melvu/skills', rule: '.melvu/rules', workflow: '.melvu/commands', 'prompt-command': '.melvu/commands', plugin: '.melvu/plugins', hook: '.', mcp: '.', lsp: '.' },
-  pi: { agent: '.pi/agent/agents', subagent: '.pi/agent/agents', skill: '.pi/agent/skills', rule: '.pi/agent/rules', workflow: '.pi/agent/commands', 'prompt-command': '.pi/agent/commands', plugin: '.pi/agent/plugins', hook: '.', mcp: '.', lsp: '.' },
-  cursor: { agent: '.cursor/agents', subagent: '.cursor/agents', skill: '.cursor/skills', rule: '.cursor/rules', workflow: '.cursor/commands', 'prompt-command': '.cursor/commands', plugin: '.cursor/plugins', hook: '.', mcp: '.', lsp: '.' },
-  goose: { agent: '.config/goose/agents', subagent: '.config/goose/agents', skill: '.agents/skills', rule: '.config/goose/rules', workflow: '.config/goose/recipes', 'prompt-command': '.config/goose/recipes', plugin: '.config/goose/plugins', hook: '.', mcp: '.', lsp: '.' },
-  freebuff: { skill: '.agents/skills', mcp: '.agents' }
-};
-const projectNativeRoots: Record<NativeHarness, Partial<Record<CapabilityKind, string>>> = {
-  codex: { agent: '.codex/agents', subagent: '.codex/agents', rule: '.', skill: '.agents/skills', plugin: '.codex/plugins', hook: '.', mcp: '.', lsp: '.' },
-  claude: { agent: '.claude/agents', subagent: '.claude/agents', 'prompt-command': '.claude/commands', rule: '.claude/rules', workflow: '.claude/commands', skill: '.claude/skills', plugin: '.claude/skills', hook: '.', mcp: '.', lsp: '.' },
-  gemini: { agent: '.gemini/agents', subagent: '.gemini/agents', rule: '.', 'prompt-command': '.gemini/commands', workflow: '.gemini/commands', skill: '.agents/skills', plugin: '.gemini/extensions', hook: '.', mcp: '.', lsp: '.' },
-  opencode: { agent: '.opencode/agents', subagent: '.opencode/agents', 'prompt-command': '.opencode/commands', 'shell-command': '.opencode/commands', workflow: '.opencode/commands', tool: '.opencode/tools', skill: '.opencode/skills', plugin: '.opencode/plugins', hook: '.', mcp: '.', lsp: '.' },
-  antigravity: { agent: '.agents/agents', subagent: '.agents/agents', skill: '.agents/skills', rule: '.agents/rules', workflow: '.agents/workflows', 'prompt-command': '.agents/workflows', plugin: '.agents/plugins', hook: '.', mcp: '.', lsp: '.' },
-  melvu: { agent: '.melvu/agents', subagent: '.melvu/agents', skill: '.melvu/skills', rule: '.melvu/rules', workflow: '.melvu/commands', 'prompt-command': '.melvu/commands', plugin: '.melvu/plugins', hook: '.', mcp: '.', lsp: '.' },
-  pi: { agent: '.pi/agents', subagent: '.pi/agents', skill: '.pi/skills', rule: '.pi/rules', workflow: '.pi/commands', 'prompt-command': '.pi/commands', plugin: '.pi/plugins', hook: '.', mcp: '.', lsp: '.' },
-  cursor: { agent: '.cursor/agents', subagent: '.cursor/agents', skill: '.cursor/skills', rule: '.cursor/rules', workflow: '.cursor/commands', 'prompt-command': '.cursor/commands', plugin: '.cursor/plugins', hook: '.', mcp: '.', lsp: '.' },
-  goose: { agent: '.goose/agents', subagent: '.goose/agents', skill: '.agents/skills', rule: '.goose/rules', workflow: '.goose/recipes', 'prompt-command': '.goose/recipes', plugin: '.goose/plugins', hook: '.', mcp: '.', lsp: '.' },
-  freebuff: { skill: '.agents/skills', rule: '.', mcp: '.agents' }
-};
 
 function rootsForScope(scope: WiringScope): Record<NativeHarness, Partial<Record<CapabilityKind, string>>> {
   return scope === 'project' ? projectNativeRoots : nativeRoots;
@@ -170,7 +149,7 @@ export type CapabilitySupportInfo = { support: CapabilitySupport; evidence: 'off
 
 export function capabilitySupportInfo(kind: CapabilityKind, harness: NativeHarness, scope: WiringScope = 'global', allowDeclarativeAgents = false): CapabilitySupportInfo {
   if ((kind === 'agent' || kind === 'subagent') && !allowDeclarativeAgents) {
-    return { support: 'unsupported', evidence: 'official-contract', reason: 'Declarative agent wiring is disabled by Skill-Manager policy.' };
+    return { support: 'unsupported', evidence: 'official-contract', reason: 'Declarative agent wiring is disabled by Harness Buddy policy.' };
   }
   if (harness === 'freebuff' && kind === 'rule') {
     return scope === 'project'
@@ -184,7 +163,7 @@ export function capabilitySupportInfo(kind: CapabilityKind, harness: NativeHarne
     return { support: 'unsupported', evidence: 'official-contract', reason: 'Freebuff hooks are Desktop approval settings with no documented file contract; this adapter does not write them.' };
   }
   if (harness === 'freebuff' && kind !== 'skill') {
-    return { support: 'unsupported', evidence: 'official-contract', reason: `Freebuff documents no ${kind} discovery surface for Skill-Manager to wire.` };
+    return { support: 'unsupported', evidence: 'official-contract', reason: `Freebuff documents no ${kind} discovery surface for Harness Buddy to wire.` };
   }
   if (harness === 'codex' && kind === 'rule') {
     return { support: 'native', evidence: 'official-contract', reason: 'Managed-block Markdown rule renderer merges idempotently into AGENTS.md without altering user prose.' };
@@ -254,7 +233,7 @@ export function capabilitySupportInfo(kind: CapabilityKind, harness: NativeHarne
     ? { support: 'partial', evidence: 'official-contract', reason: 'OpenCode shell blocks execute outside the agent tool permission flow and require explicit review.' }
     : { support: 'unsupported', evidence: 'official-contract', reason: 'This adapter does not implement native shell command wiring for the selected harness.' };
   if (rootsForScope(scope)[harness][kind]) {
-    return { support: 'preview-only', evidence: 'adapter-fixture', reason: 'Destination is covered by Skill-Manager fixtures only; host discovery and file format are not established.' };
+    return { support: 'preview-only', evidence: 'adapter-fixture', reason: 'Destination is covered by Harness Buddy fixtures only; host discovery and file format are not established.' };
   }
   return { support: 'unsupported', evidence: 'official-contract', reason: `No ${scope} adapter is defined for ${kind} on ${harness}.` };
 }
@@ -614,6 +593,7 @@ export function previewCapabilityWiring(id: string, harness: NativeHarness, home
 }
 
 export function wireCapability(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome(), scope: WiringScope = 'global', allowDeclarativeAgents = false): { transaction: string; harness: NativeHarness; scope: WiringScope; id: string; target: string; support: string; health: NativeConfigHealthReport } {
+  if (!harnessAdapterEnabled(harness)) throw new Error(`The ${harness} adapter is disabled.`);
   let capability: CapabilityRecord;
   let packageRoot: string;
   let skillResourcePaths: Set<string> | undefined;

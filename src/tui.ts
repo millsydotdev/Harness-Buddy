@@ -42,7 +42,7 @@ export function renderTuiSnapshot(options: {
   const tabBar = tabs.map(([n, label]) => (n === tab ? style(`[${label}]`, '1;33', color) : style(` ${label} `, '2', color))).join(' ');
 
   const lines: string[] = [
-    style(fit('Skill-Manager Companion TUI (keys: 1-4 tabs, r refresh, q quit)', width), '1', color),
+    style(fit('Harness Buddy Companion TUI (keys: 1-4 tabs, r refresh, q quit)', width), '1', color),
     tabBar,
     hr
   ];

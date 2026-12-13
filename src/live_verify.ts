@@ -65,7 +65,7 @@ function probeLiveMcpRuntime(cliJsPath: string): { ok: boolean; toolCount: numbe
 
 /**
  * Sandboxed live smoke verifier (`harness verify-live`):
- * 1. Verifies the live Skill-Manager runtime MCP server (`initialize` + `tools/list` + `product_status`) in an isolated temp home.
+ * 1. Verifies the live Harness Buddy runtime MCP server (`initialize` + `tools/list` + `product_status`) in an isolated temp home.
  * 2. Detects installed local harness CLIs (`claude`, `gemini`, `codex`, `opencode`, `cursor`, `goose`, `pi`, `agy`) and checks versions cleanly.
  * 3. Optionally records live verification evidence when `recordEvidence: true`.
  */

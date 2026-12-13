@@ -27,9 +27,14 @@ test('grouped help and version work with an unsupported registry', () => {
     assert.match(JSON.parse(jsonHelp.stdout), /immutable package versions/);
     const doctor = run('doctor', '--json');
     assert.equal(doctor.status, 1);
-    const diagnosed = JSON.parse(doctor.stdout);
+    assert.ok(doctor.stdout.trim(), `doctor emitted no JSON; signal=${doctor.signal ?? 'none'} stderr=${doctor.stderr}`);
+    let diagnosed: { findings: { problem: string; modifiesState: boolean }[] };
+    try { diagnosed = JSON.parse(doctor.stdout); }
+    catch { assert.fail(`doctor returned invalid JSON: ${JSON.stringify(doctor.stdout)} stderr=${doctor.stderr}`); }
     assert.equal(diagnosed.findings.find((item: { problem: string }) => item.problem.includes('Registry schema'))?.modifiesState, false);
-    const preview = JSON.parse(run('setup', '--guided', '--core-only').stdout);
+    const previewResult = run('setup', '--guided', '--core-only');
+    assert.equal(previewResult.status, 0, `${previewResult.stderr}\n${previewResult.stdout}`);
+    const preview = JSON.parse(previewResult.stdout);
     const apply = run('setup', '--guided', '--core-only', '--apply', '--plan-id', preview.planId);
     assert.notEqual(apply.status, 0);
     assert.equal(readFileSync(join(home, 'registry.json'), 'utf8'), '{"version":999,"skills":[]}');
@@ -291,7 +296,7 @@ test('guided setup reports a Codex MCP failure after completed steps and support
     assert.equal(first.status, 1, `${first.stdout}\n${first.stderr}`);
     const failure = JSON.parse(first.stdout);
     assert.deepEqual(failure.completed, ['initialize data home', 'connect Codex gateway']);
-    assert.deepEqual(failure.incomplete, ['configure Codex MCP']);
+    assert.deepEqual(failure.incomplete, ['configure Codex MCP', 'publish trusted native gateway skills']);
     assert.equal(failure.failedOperation, 'configure Codex MCP');
     assert.equal(failure.trustChanges, 0);
     assert.equal(existsSync(join(codexHome, 'AGENTS.md')), true);
@@ -302,7 +307,7 @@ test('guided setup reports a Codex MCP failure after completed steps and support
     assert.equal(retry.status, 0, retry.stderr);
     const result = JSON.parse(retry.stdout);
     assert.equal(result.applied, true);
-    assert.deepEqual(result.completed, ['initialize data home', 'connect Codex gateway', 'configure Codex MCP']);
+    assert.deepEqual(result.completed, ['initialize data home', 'connect Codex gateway', 'configure Codex MCP', 'publish trusted native gateway skills']);
     assert.equal(result.trustChanges, 0);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });

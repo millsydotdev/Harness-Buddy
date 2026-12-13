@@ -114,7 +114,7 @@ test('Phase 4: Local Web Control Center binds loopback-only, enforces token auth
     assert.equal(htmlRes.status, 200);
     assert.ok(htmlRes.headers.get('content-security-policy'));
     const html = await htmlRes.text();
-    assert.match(html, /Skill-Manager Companion Control Center/);
+    assert.match(html, /Harness Buddy Companion Control Center/);
 
     // Authenticated overview, library, governance APIs
     const authHeaders = { 'x-companion-token': ui.token, 'content-type': 'application/json' };

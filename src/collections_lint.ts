@@ -194,7 +194,7 @@ const spdxPattern = /^[A-Za-z0-9.-]+(?:\s+(?:OR|AND|WITH)\s+[A-Za-z0-9.-]+)*$/;
 const rawSecretLint = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{24,}|AKIA[0-9A-Z]{16})\b/;
 
 /**
- * Standalone static linter for Agent Skill packages (`skill-manager lint <dir>`).
+ * Standalone static linter for Agent Skill packages (`harness-buddy lint <dir>`).
  * Validates manifest frontmatter, SPDX license metadata, broken relative Markdown links,
  * raw secret leaks, executable files, and estimated instruction token budget.
  */
@@ -294,7 +294,7 @@ export function lintSkillDirectory(dirPath: string): {
   };
   walk(physicalRoot);
   if (executableFiles.length) {
-    warnings.push(`Package includes ${executableFiles.length} script/executable resource(s); remember Skill-Manager never executes imported scripts.`);
+    warnings.push(`Package includes ${executableFiles.length} script/executable resource(s); remember Harness Buddy never executes imported scripts.`);
   }
 
   return {

@@ -336,7 +336,7 @@ test('migrate command rejects unsupported directions with usage', () => {
   assert.equal(result.status, 1);
   assert.equal(JSON.parse(result.stdout).schemaVersion, 1);
   assert.equal(JSON.parse(result.stdout).error.code, 'INVALID_INPUT');
-  assert.match(JSON.parse(result.stdout).error.message, /Usage: skill-manager migrate in/);
+  assert.match(JSON.parse(result.stdout).error.message, /Usage: harness-buddy migrate in/);
 });
 
 test('migrate imports from configured roots and exports with a reversible transaction', () => {
@@ -1489,7 +1489,7 @@ test('retrieval guidance mentions only tools in its supplied capability subset',
   assert.doesNotMatch(empty, /skill_resolve|skill_search|skill_load|sessionId/);
   const managed = retrievalWorkflow(runtimeToolNames);
   assert.match(managed, /Native-first skill workflow/);
-  assert.match(managed, /does not require a Skill-Manager receipt/);
+  assert.match(managed, /does not require a Harness Buddy receipt/);
   assert.match(managed, /Follow explicit paging through complete=true/);
   assert.match(managed, /optional transfer diagnostics/);
 });
@@ -1499,7 +1499,7 @@ test('bundled Skill-Manager skill and SDK example use native-first retrieval wit
   for (const name of ['skill_session_start', 'skill_session_require', 'skill_session_status', 'skill_load_v1', 'skill_read_resource']) assert.match(instructions, new RegExp(name));
   assert.match(instructions, /skill-manager resource/);
   assert.match(instructions, /dependencies resolve/);
-  assert.match(instructions, /Native discovery and activation need no Skill-Manager receipt/);
+  assert.match(instructions, /Native discovery and activation need no Harness Buddy receipt/);
   assert.match(instructions, /Receipts are optional transfer diagnostics/);
   assert.match(instructions, /--logical-id/);
   assert.match(instructions, /never execute imported scripts/i);
@@ -3308,7 +3308,7 @@ test('Codex consolidation preserves native skills and plugin and project routes'
   let plan = codexConsolidationPlan(native, '/project', home);
   assert.equal(plan[0]?.action, 'keep');
   assert.match(plan[0]?.reason ?? '', /preserved/);
-  assert.equal(plan[1]?.reason, 'The Skill-Manager gateway is always kept.');
+  assert.equal(plan[1]?.reason, 'The Harness Buddy gateway is always kept.');
   assert.equal(plan[2]?.action, 'keep');
   assert.equal(plan[3]?.action, 'keep');
   writeFileSync(join(source, 'SKILL.md'), '---\nname: managed-copy\ndescription: Changed native copy.\n---\n');
@@ -3403,7 +3403,7 @@ test('Codex MCP setup is preflighted and disconnect removes only the exact manag
     assert.throws(() => connectCodexMcp());
     assert.deepEqual(JSON.parse(readFileSync(state, 'utf8')), []);
     delete process.env.CODEX_FAIL_ADD;
-    writeFileSync(state, JSON.stringify([{name:'skill-manager',enabled:true,transport:{type:'stdio',command:process.execPath,args:[runtimeLaunchDescriptor().entryPoint,'mcp','serve'],env:runtimeLaunchDescriptor().env}}]));
+    writeFileSync(state, JSON.stringify([{name:'skill-manager',enabled:true,transport:{type:'stdio',command:process.execPath,args:[runtimeLaunchDescriptor().entryPoint,'mcp','serve'],env:{SKILL_MANAGER_HOME: runtimeLaunchDescriptor().env.SKILL_MANAGER_HOME}}}]));
     assert.equal(connectCodexMcp().alreadyConfigured, true);
     writeFileSync(state, '[]');
     assert.equal(connectCodexMcp().alreadyConfigured, false);
@@ -3432,7 +3432,7 @@ test('runtime launch descriptor resolves symlinks and preserves paths with space
   const launch = runtimeLaunchDescriptor(link, home);
   assert.equal(launch.entryPoint, realpathSync(target));
   assert.equal(launch.node, process.execPath);
-  assert.deepEqual(launch.env, { SKILL_MANAGER_HOME: resolve(home) });
+  assert.deepEqual(launch.env, { HARNESS_BUDDY_HOME: resolve(home), SKILL_MANAGER_HOME: resolve(home) });
   assert.equal(launch.mode, 'runtime');
   assert.ok(launch.version && launch.buildId);
 });
@@ -3669,7 +3669,7 @@ test('hook telemetry stores hashes and actual delivered IDs without retaining pr
   legacyDb.prepare('INSERT INTO hook_activity VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(1, '2026-01-01T00:00:00.000Z', legacySession, JSON.stringify([{ id: skill.id, sha256: skill.sha256 }]), JSON.stringify([skill.id]), '[]', 10, 1, null, null);
   legacyDb.close();
   assert.deepEqual(lastHookActivityForSession(legacySession, home)?.delivered, [{ id: skill.id, mode: 'instructions' }]);
-  const { result, activity } = runPromptHook('Draft a checklist for accessible settings panels with keyboard navigation.', 'secret-session-id', home);
+  const { result, activity } = runPromptHook('Draft a checklist for accessible settings panels with keyboard navigation.', 'secret-session-id', home, 'codex');
   assert.deepEqual(result?.delivered, [{ id: skill.id, mode: 'instructions' }]);
   assert.equal(activity.selected[0]?.sha256, skill.sha256);
   assert.equal(activity.sessionHash?.includes('secret-session-id'), false);
@@ -3687,7 +3687,7 @@ test('hook telemetry stores hashes and actual delivered IDs without retaining pr
 
 test('dynamic Codex turns can skip duplicate prompt-hook injection', () => {
   const home = join(temp(), 'dynamic-hook-data');
-  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'hook', 'prompt'], {
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'hook', 'prompt', '--harness', 'codex'], {
     input: JSON.stringify({ prompt: 'Implement a secure account recovery feature with tests and review.' }),
     encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home, SKILL_MANAGER_SKIP_PROMPT_HOOK: '1' }
   });
@@ -3726,7 +3726,7 @@ test('concurrent prompt-hook processes all deliver and record telemetry safely',
   trustSkill(skill.id, home);
   const prompt = JSON.stringify({ prompt: 'Design an API schema with pagination, response codes, and stable versioning.', session_id: 'parallel-session' });
   const outputs = await Promise.all(Array.from({ length: 4 }, () => new Promise<string>((resolve, reject) => {
-    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'hook', 'prompt'], { env: { ...process.env, SKILL_MANAGER_HOME: home } });
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'hook', 'prompt', '--harness', 'codex'], { env: { ...process.env, SKILL_MANAGER_HOME: home } });
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
@@ -3746,9 +3746,9 @@ test('short follow-ups reload the most recently delivered trusted skill for that
   const home = join(temp(), 'followup-data');
   const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
   trustSkill(skill.id, home);
-  const first = runPromptHook('Add pytest coverage for parser edge cases using fixtures and parametrized tests.', 'followup-session', home);
+  const first = runPromptHook('Add pytest coverage for parser edge cases using fixtures and parametrized tests.', 'followup-session', home, 'codex');
   assert.deepEqual(first.result?.delivered.map(item => item.id), [skill.id]);
-  const followup = runPromptHook('Continue', 'followup-session', home);
+  const followup = runPromptHook('Continue', 'followup-session', home, 'codex');
   assert.deepEqual(followup.result?.delivered.map(item => item.id), [skill.id]);
   assert.match(followup.result?.context ?? '', /python-testing/);
 });
@@ -3836,7 +3836,7 @@ test('hook CLI surfaces an actionable warning when registry data is incompatible
   const home = join(temp(), 'broken-home');
   mkdirSync(home, { recursive: true });
   writeFileSync(join(home, 'registry.json'), '{not-json');
-  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'hook', 'prompt'], {
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'hook', 'prompt', '--harness', 'codex'], {
     encoding: 'utf8', input: JSON.stringify({ prompt: 'Implement a secure password reset workflow.' }),
     env: { ...process.env, SKILL_MANAGER_HOME: home }
   });
@@ -3849,7 +3849,7 @@ test('hook CLI surfaces missing or corrupt search index failures', () => {
     const home = join(temp(), state);
     mkdirSync(home, { recursive: true });
     if (state === 'corrupt') writeFileSync(join(home, 'index.sqlite'), 'not a sqlite database');
-    const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'hook', 'prompt'], {
+    const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'hook', 'prompt', '--harness', 'codex'], {
       encoding: 'utf8', input: JSON.stringify({ prompt: 'Implement a secure password reset workflow.' }),
       env: { ...process.env, SKILL_MANAGER_HOME: home }
     });
@@ -3865,7 +3865,7 @@ test('hook CLI fails open when a trusted package changed after approval', () => 
   const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
   trustSkill(skill.id, home);
   writeFileSync(join(home, 'library', skill.id, skill.name, 'SKILL.md'), 'tampered instructions');
-  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'hook', 'prompt'], {
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'hook', 'prompt', '--harness', 'codex'], {
     encoding: 'utf8', input: JSON.stringify({ prompt: 'Fix parser bugs in this workflow.' }),
     env: { ...process.env, SKILL_MANAGER_HOME: home }
   });
@@ -4007,13 +4007,13 @@ test('sync retry detects commits left unpublished after a failed push', () => {
 test('sync refuses a push URL that differs from the verified private repository', () => {
   const checkout = temp();
   execFileSync('git', ['init', checkout]);
-  execFileSync('git', ['-C', checkout, 'remote', 'add', 'origin', 'https://github.com/millsydotdev/Skill-Manager.git']);
-  execFileSync('git', ['-C', checkout, 'remote', 'set-url', '--push', 'origin', 'https://github.com/public/Skill-Manager.git']);
-  assert.equal(pushDestinationsMatch(checkout, 'millsydotdev/Skill-Manager'), false);
-  execFileSync('git', ['-C', checkout, 'remote', 'set-url', '--push', 'origin', 'https://notgithub.com/millsydotdev/Skill-Manager.git']);
-  assert.equal(pushDestinationsMatch(checkout, 'millsydotdev/Skill-Manager'), false);
-  execFileSync('git', ['-C', checkout, 'remote', 'set-url', '--push', 'origin', 'git@github.com:millsydotdev/Skill-Manager.git']);
-  assert.equal(pushDestinationsMatch(checkout, 'millsydotdev/Skill-Manager'), true);
+  execFileSync('git', ['-C', checkout, 'remote', 'add', 'origin', 'https://github.com/millsydotdev/Harness-Buddy.git']);
+  execFileSync('git', ['-C', checkout, 'remote', 'set-url', '--push', 'origin', 'https://github.com/public/Harness-Buddy.git']);
+  assert.equal(pushDestinationsMatch(checkout, 'millsydotdev/Harness-Buddy'), false);
+  execFileSync('git', ['-C', checkout, 'remote', 'set-url', '--push', 'origin', 'https://notgithub.com/millsydotdev/Harness-Buddy.git']);
+  assert.equal(pushDestinationsMatch(checkout, 'millsydotdev/Harness-Buddy'), false);
+  execFileSync('git', ['-C', checkout, 'remote', 'set-url', '--push', 'origin', 'git@github.com:millsydotdev/Harness-Buddy.git']);
+  assert.equal(pushDestinationsMatch(checkout, 'millsydotdev/Harness-Buddy'), true);
 });
 
 test('prompt hook setup preserves existing harness settings and is idempotent', () => {

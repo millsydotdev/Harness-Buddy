@@ -53,7 +53,7 @@ function readBounded(file: string, maximum: number, expected?: { dev: number; in
 function rootsForScan(cwd = process.cwd()): { path: string; harness: string }[] {
   const home = process.env.HOME ?? '.';
   const candidates: [string, string][] = [
-    [join(home, '.agents/skills'), 'Codex / shared Agent Skills'],
+    [join(home, '.agents/skills'), 'Shared Agent Skills'],
     [join(home, '.codex/skills'), 'Codex'],
     [join(home, '.claude/skills'), 'Claude Code'],
     [join(home, '.gemini/skills'), 'Gemini CLI'],
@@ -76,7 +76,7 @@ function rootsForScan(cwd = process.cwd()): { path: string; harness: string }[] 
     [join(home, '.claude/plugins'), 'Claude plugins'],
     [join(home, '.gemini/extensions'), 'Gemini extensions']
   ] as const;
-  for (const extra of (process.env.SKILL_MANAGER_SKILL_ROOTS ?? '').split(delimiter).filter(Boolean)) candidates.push([resolve(extra), 'Configured skill root']);
+  for (const extra of (process.env.HARNESS_BUDDY_SKILL_ROOTS ?? process.env.SKILL_MANAGER_SKILL_ROOTS ?? '').split(delimiter).filter(Boolean)) candidates.push([resolve(extra), 'Configured skill root']);
   for (const skill of readRegistry().skills) for (const source of skill.sources) if (source.rootPath) candidates.push([source.rootPath, source.harness]);
   return [...new Map(candidates.map(([path, harness]) => [resolve(path), { path: resolve(path), harness }])).values()];
 }
@@ -281,7 +281,7 @@ export function scanSkills(cwd = process.cwd(), rootOverrides?: { path: string; 
   const roots: { path: string; harness: string; provenance?: PackageProvenance }[] = rootOverrides ?? rootsForScan(cwd);
   const exclusionFile = join(dataHome(), 'excluded-roots.txt');
   const savedExclusions = existsSync(exclusionFile) ? readFileSync(exclusionFile, 'utf8').split(/\r?\n/).map(path => path.trim()).filter(Boolean) : [];
-  const exclusions = [...new Set([...excludedPaths, ...savedExclusions, ...(process.env.SKILL_MANAGER_EXCLUDED_ROOTS ?? '').split(delimiter).filter(Boolean)].map(path => {
+  const exclusions = [...new Set([...excludedPaths, ...savedExclusions, ...(process.env.HARNESS_BUDDY_EXCLUDED_ROOTS ?? process.env.SKILL_MANAGER_EXCLUDED_ROOTS ?? '').split(delimiter).filter(Boolean)].map(path => {
     const absolute = resolve(path);
     try { return realpathSync(absolute); } catch { return absolute; }
   }))];

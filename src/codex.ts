@@ -80,7 +80,7 @@ export function codexSandboxOptions(mode: string = 'read-only'): { sandboxMode: 
 async function loadCodexSdk(): Promise<typeof import('@openai/codex-sdk')> {
   try { return await import('@openai/codex-sdk'); }
   catch (error) {
-    if (error instanceof Error && (error as NodeJS.ErrnoException).code === 'ERR_MODULE_NOT_FOUND') throw new Error('This operation requires @openai/codex-sdk. Install it explicitly alongside Skill-Manager with `npm install --global @openai/codex-sdk@^0.172.0`; core and Codex App Server operations do not require it.');
+    if (error instanceof Error && (error as NodeJS.ErrnoException).code === 'ERR_MODULE_NOT_FOUND') throw new Error('This operation requires @openai/codex-sdk. Install it explicitly alongside Harness Buddy with `npm install --global @openai/codex-sdk@^0.172.0`; core and Codex App Server operations do not require it.');
     throw error;
   }
 }
@@ -145,7 +145,7 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
     waiters.add(waiter);
   });
   try {
-    await call('initialize', { clientInfo: { name: 'skill-manager', title: 'Skill Manager', version: PRODUCT_VERSION }, capabilities: { experimentalApi: true } });
+    await call('initialize', { clientInfo: { name: 'skill-manager', title: 'Harness Buddy', version: PRODUCT_VERSION }, capabilities: { experimentalApi: true } });
     send({ method: 'initialized' });
     return await action(call, child, waitNotification);
   } finally {
@@ -175,7 +175,7 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
     };
     try {
       const definition = dynamicToolDefinitions.find(item => item.name === tool);
-      if (!definition) throw new Error(`Unsupported Skill-Manager dynamic tool: ${tool}`);
+      if (!definition) throw new Error(`Unsupported Harness Buddy dynamic tool: ${tool}`);
       const argumentError = validateToolArguments(params.arguments === undefined ? {} : params.arguments, definition.inputSchema as Record<string, unknown>);
       if (argumentError) throw new Error(`Invalid tool arguments: ${argumentError}.`);
       toolBudget?.beginCall();
@@ -252,7 +252,7 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
         delivery = value.delivery;
         return respond(value.text, () => { if (typeof args.sessionId === 'string') retrieval.recordDelivery(args.sessionId, args, value.delivery); });
       }
-      throw new Error(`Unsupported Skill-Manager dynamic tool: ${tool}`);
+      throw new Error(`Unsupported Harness Buddy dynamic tool: ${tool}`);
     } catch (error) {
       const code = error instanceof RetrievalError ? error.code : 'CAPABILITY_UNAVAILABLE';
       const message = (error instanceof Error ? error.message : 'Skill retrieval failed.').replaceAll(dataHome(), '<private-data-home>');

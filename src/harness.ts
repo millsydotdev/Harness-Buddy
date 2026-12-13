@@ -16,21 +16,23 @@ import { searchMemories } from './memory.js';
 import { projectStatus } from './project.js';
 import { BUILD_ID, PRODUCT_VERSION } from './product.js';
 import type { CapabilityKind } from './types.js';
+export { detectActiveHarness } from './harness_adapters.js';
 
 const start = '<!-- skill-manager:begin -->';
 const end = '<!-- skill-manager:end -->';
 const gateway = `${start}
-## Skill-Manager (Mandatory)
+## Harness Buddy (Mandatory)
 
-MANDATORY: Before planning, editing, debugging, or reviewing any non-trivial task, query Skill-Manager for reusable, task-specific instructions and state which trusted skill IDs were applied (or confirm none matched). ${retrievalWorkflow(runtimeToolNames, 'If MCP is unavailable, use skill-manager resolve "<task>" --json, search "<query>" --json, and get "<exact-id>" --json; otherwise continue without a skill.')}
+MANDATORY: Before planning, editing, debugging, or reviewing any non-trivial task, query Harness Buddy for reusable, task-specific instructions and state which trusted skill IDs were applied (or confirm none matched). ${retrievalWorkflow(runtimeToolNames, 'If MCP is unavailable, use harness-buddy resolve "<task>" --json, search "<query>" --json, and get "<exact-id>" --json; otherwise continue without a skill.')}
 ${end}`;
-export function runtimeLaunchDescriptor(entryPoint?: string, home = dataHome()): { node: string; entryPoint: string; env: { SKILL_MANAGER_HOME: string }; mode: 'runtime'; version: string; buildId: string } {
+export function runtimeLaunchDescriptor(entryPoint?: string, home = dataHome()): { node: string; entryPoint: string; env: { HARNESS_BUDDY_HOME: string; SKILL_MANAGER_HOME: string }; mode: 'runtime'; version: string; buildId: string } {
   const candidate = entryPoint ?? (process.argv[1] && basename(process.argv[1]) === 'cli.js' ? process.argv[1] : fileURLToPath(new URL('./cli.js', import.meta.url)));
   const verifiedEntryPoint = realpathSync(resolve(candidate));
-  if (basename(verifiedEntryPoint) !== 'cli.js') throw new Error('Cannot configure Skill-Manager: the current CLI entry point is not a verified cli.js file.');
-  return { node: process.execPath, entryPoint: verifiedEntryPoint, env: { SKILL_MANAGER_HOME: resolve(home) }, mode: 'runtime', version: PRODUCT_VERSION, buildId: BUILD_ID };
+  if (basename(verifiedEntryPoint) !== 'cli.js') throw new Error('Cannot configure Harness Buddy: the current CLI entry point is not a verified cli.js file.');
+  const dataPath = resolve(home);
+  return { node: process.execPath, entryPoint: verifiedEntryPoint, env: { HARNESS_BUDDY_HOME: dataPath, SKILL_MANAGER_HOME: dataPath }, mode: 'runtime', version: PRODUCT_VERSION, buildId: BUILD_ID };
 }
-const runtimeCommand = (...args: string[]): { command: string; args: string[]; env: { SKILL_MANAGER_HOME: string } } => {
+const runtimeCommand = (...args: string[]): { command: string; args: string[]; env: { HARNESS_BUDDY_HOME: string; SKILL_MANAGER_HOME: string } } => {
   const launch = runtimeLaunchDescriptor();
   return { command: launch.node, args: [launch.entryPoint, ...args], env: launch.env };
 };
@@ -40,20 +42,21 @@ const quoteExecutable = (value: string, platform: NodeJS.Platform = process.plat
   if (!/\s/.test(value)) return value;
   return platform === 'win32' ? winQuote(value) : shellQuote(value);
 };
-export function formatPromptHookCommand(harness = 'codex', options: { cliOverride?: string; platform?: NodeJS.Platform } = {}): string {
+export function formatPromptHookCommand(harness: string, options: { cliOverride?: string; platform?: NodeJS.Platform } = {}): string {
   const platform = options.platform ?? process.platform;
   if (options.cliOverride) return `${quoteExecutable(options.cliOverride, platform)} hook prompt --harness ${harness}`;
   const launch = runtimeCommand('hook', 'prompt', '--harness', harness);
   if (platform === 'win32') {
-    return `set "SKILL_MANAGER_HOME=${launch.env.SKILL_MANAGER_HOME.replaceAll('"', '')}" && ${winQuote(launch.command)} ${launch.args.map(winQuote).join(' ')}`;
+    return `set "HARNESS_BUDDY_HOME=${launch.env.HARNESS_BUDDY_HOME.replaceAll('"', '')}" && set "SKILL_MANAGER_HOME=${launch.env.SKILL_MANAGER_HOME.replaceAll('"', '')}" && ${winQuote(launch.command)} ${launch.args.map(winQuote).join(' ')}`;
   }
-  return `SKILL_MANAGER_HOME=${shellQuote(launch.env.SKILL_MANAGER_HOME)} ${shellQuote(launch.command)} ${launch.args.map(shellQuote).join(' ')}`;
+  return `HARNESS_BUDDY_HOME=${shellQuote(launch.env.HARNESS_BUDDY_HOME)} SKILL_MANAGER_HOME=${shellQuote(launch.env.SKILL_MANAGER_HOME)} ${shellQuote(launch.command)} ${launch.args.map(shellQuote).join(' ')}`;
 }
-const promptHookCommand = (harness = 'codex', cliOverride?: string): string => formatPromptHookCommand(harness, ...(cliOverride ? [{ cliOverride }] : []));
-const sessionStartHookCommand = (harness = 'antigravity', cliOverride?: string): string => `${quoteExecutable(cliOverride ?? executable('skill-manager') ?? 'skill-manager')} hook session-start --harness ${harness}`;
-const preToolHookCommand = (harness = 'antigravity', cliOverride?: string): string => `${quoteExecutable(cliOverride ?? executable('skill-manager') ?? 'skill-manager')} hook pre-tool --harness ${harness}`;
-const postToolHookCommand = (harness = 'antigravity', cliOverride?: string): string => `${quoteExecutable(cliOverride ?? executable('skill-manager') ?? 'skill-manager')} hook post-tool --harness ${harness}`;
-const stopHookCommand = (harness = 'antigravity', cliOverride?: string): string => `${quoteExecutable(cliOverride ?? executable('skill-manager') ?? 'skill-manager')} hook stop --harness ${harness}`;
+const promptHookCommand = (harness: string, cliOverride?: string): string => formatPromptHookCommand(harness, ...(cliOverride ? [{ cliOverride }] : []));
+const managerExecutable = (): string => executable('harness-buddy') ?? executable('skill-manager') ?? 'harness-buddy';
+const sessionStartHookCommand = (harness = 'antigravity', cliOverride?: string): string => `${quoteExecutable(cliOverride ?? managerExecutable())} hook session-start --harness ${harness}`;
+const preToolHookCommand = (harness = 'antigravity', cliOverride?: string): string => `${quoteExecutable(cliOverride ?? managerExecutable())} hook pre-tool --harness ${harness}`;
+const postToolHookCommand = (harness = 'antigravity', cliOverride?: string): string => `${quoteExecutable(cliOverride ?? managerExecutable())} hook post-tool --harness ${harness}`;
+const stopHookCommand = (harness = 'antigravity', cliOverride?: string): string => `${quoteExecutable(cliOverride ?? managerExecutable())} hook stop --harness ${harness}`;
 const isPromptHook = (command: unknown): boolean => typeof command === 'string' && (/(?:^|[\\/])skill-manager(?:\.cmd|\.exe)?["']?\s+hook prompt(?: --harness (?:codex|claude|gemini|antigravity))?$/.test(command) || /(?:^|\s)['"][^'"]*cli\.js['"] ['"]?hook['"]? ['"]?prompt['"]? ['"]?--harness['"]? ['"]?(?:codex|claude|gemini|antigravity)['"]?$/.test(command));
 const harnesses = ['codex', 'claude', 'gemini', 'antigravity', 'melvu', 'openai-agents-sdk', 'custom'];
 export function findExecutable(name: string, env: NodeJS.ProcessEnv = process.env, platform = process.platform): string | undefined {
@@ -82,7 +85,8 @@ export function codexGatewayPath(): string { return join(codexHome(), 'AGENTS.md
 export function preflightCodexMcp(): { codex: string; cli: string; args: string[]; env: { SKILL_MANAGER_HOME: string }; alreadyConfigured: boolean } | { connected: false; reason: string } {
   const codex = executable('codex');
   if (!codex) return { connected: false, reason: 'Codex CLI is not installed.' };
-  const launch = runtimeCommand('mcp', 'serve');
+  // Preserve the established Codex MCP stanza shape and server identity.
+  const launch = { ...runtimeCommand('mcp', 'serve'), env: { SKILL_MANAGER_HOME: dataHome() } };
   let servers: { name?: string; enabled?: boolean; transport?: { type?: string; command?: string; args?: string[]; env?: Record<string, string> } }[];
   try {
     servers = JSON.parse(execFileSync(codex, ['mcp', 'list', '--json'], { encoding: 'utf8' })) as typeof servers;
@@ -144,7 +148,7 @@ function withPromptHook(value: Record<string, unknown>, enabled: boolean): Recor
     const remaining = ((group as { hooks: Record<string, unknown>[] }).hooks).filter(hook => !isPromptHook(hook?.command));
     return remaining.length ? [{ ...(group as Record<string, unknown>), hooks: remaining }] : [];
   });
-  if (enabled) next.push({ hooks: [{ type: 'command', command: promptHookCommand() }] });
+  if (enabled) next.push({ hooks: [{ type: 'command', command: promptHookCommand('codex') }] });
   if (next.length) events.UserPromptSubmit = next;
   else delete events.UserPromptSubmit;
   return { ...value, hooks: events };
@@ -172,7 +176,7 @@ export function connectCodex(path = codexGatewayPath()): { connected: boolean; p
   const begin = content.indexOf(start);
   const finish = content.indexOf(end);
   if (begin >= 0 || finish >= 0) {
-    if (begin < 0 || finish < begin) throw new Error(`Malformed Skill-Manager block in ${path}; file left unchanged.`);
+    if (begin < 0 || finish < begin) throw new Error(`Malformed Harness Buddy block in ${path}; file left unchanged.`);
     content = `${content.slice(0, begin)}${gateway}${content.slice(finish + end.length)}`;
   } else content = `${content}${content && !content.endsWith('\n') ? '\n' : ''}${content ? '\n' : ''}${gateway}\n`;
   const nextHooks = withPromptHook(readCodexHooks(hooksPath), true);
@@ -213,7 +217,7 @@ function upsertManagedGatewayFile(filePath: string, dryRun = false): { path: str
   const begin = original.indexOf(start);
   const finish = original.indexOf(end);
   if ((begin < 0) !== (finish < 0) || (begin >= 0 && finish < begin)) {
-    throw new Error(`Malformed Skill-Manager block in ${filePath}; file left unchanged.`);
+    throw new Error(`Malformed Harness Buddy block in ${filePath}; file left unchanged.`);
   }
   let next: string;
   if (begin >= 0) {
@@ -230,7 +234,7 @@ function upsertManagedGatewayFile(filePath: string, dryRun = false): { path: str
 }
 
 /**
- * Installs or updates the mandatory Skill-Manager enforcement block in user-global instruction
+ * Installs or updates the mandatory Harness Buddy enforcement block in user-global instruction
  * files for detected harnesses (Gemini / Antigravity `~/.gemini/GEMINI.md`, Claude `~/.claude/CLAUDE.md`).
  * Never creates parent directories for harnesses that are not installed on disk.
  */
@@ -293,7 +297,7 @@ const guardHookPattern = /^\s*(?:"([^"]+)"|'([^']+)'|(\S+))\s+hook (?:pre-tool|p
 function isGuardHookCommand(command: string): boolean {
   const match = guardHookPattern.exec(command);
   const executable = match?.[1] ?? match?.[2] ?? match?.[3];
-  return executable?.replaceAll('\\', '/').split('/').at(-1)?.replace(/\.(?:cmd|exe)$/i, '') === 'skill-manager';
+  return ['skill-manager', 'harness-buddy'].includes(executable?.replaceAll('\\', '/').split('/').at(-1)?.replace(/\.(?:cmd|exe)$/i, '') ?? '');
 }
 
 const claudeSettingsPath = (home: string): string => join(process.env.CLAUDE_CONFIG_DIR ?? join(home, '.claude'), 'settings.json');
@@ -301,7 +305,7 @@ const claudeSettingsPath = (home: string): string => join(process.env.CLAUDE_CON
 type JsonGuardHarness = 'claude' | 'gemini' | 'codex' | 'cursor' | 'pi' | 'melvu';
 
 function guardHookSpec(harness: JsonGuardHarness, home: string, cli?: string): { path: string; events: { event: string; matcher?: string; command: string; timeout: number }[] } {
-  const bin = cli ?? executable('skill-manager') ?? 'skill-manager';
+  const bin = cli ?? managerExecutable();
   if (harness === 'claude') {
     return {
       path: claudeSettingsPath(home),
@@ -364,7 +368,7 @@ function guardHookSpec(harness: JsonGuardHarness, home: string, cli?: string): {
 
 function renderOpenCodeGuardPlugin(bin: string): string {
   const safeBin = JSON.stringify(bin);
-  return `// Managed by Skill-Manager Companion guard installer.
+  return `// Managed by Harness Buddy Companion guard installer.
 import { spawnSync } from 'node:child_process';
 const BIN = ${safeBin};
 function runGuard(event, payload) {
@@ -392,11 +396,11 @@ export default SkillManagerGuardPlugin;
 /**
  * Installs Companion guard hooks (PreToolUse guardrails, auto-verification/todo PostToolUse, unified Stop gate)
  * across detected harnesses (Claude, Gemini, Codex, Cursor, Pi, Melvu, OpenCode, and Goose).
- * Idempotent: replaces only previous Skill-Manager guard entries and preserves all unrelated user config.
+ * Idempotent: replaces only previous Harness Buddy guard entries and preserves all unrelated user config.
  */
-export function connectGuardHooksAll(home = process.env.HOME ?? homedir(), dryRun = false, cliOverride?: string): { harness: string; path: string; action: 'added' | 'updated' | 'would-add' | 'already-configured' | 'skipped' | 'error'; events: string[]; reason?: string }[] {
-  const bin = cliOverride ?? executable('skill-manager') ?? 'skill-manager';
-  const jsonHarnesses: JsonGuardHarness[] = ['claude', 'gemini', 'codex', 'cursor', 'pi', 'melvu'];
+export function connectGuardHooksAll(home = process.env.HOME ?? homedir(), dryRun = false, cliOverride?: string, only?: string[]): { harness: string; path: string; action: 'added' | 'updated' | 'would-add' | 'already-configured' | 'skipped' | 'error'; events: string[]; reason?: string }[] {
+  const bin = cliOverride ?? managerExecutable();
+  const jsonHarnesses: JsonGuardHarness[] = (['claude', 'gemini', 'codex', 'cursor', 'pi', 'melvu'] as JsonGuardHarness[]).filter(harness => !only || only.includes(harness));
   const jsonResults: { harness: string; path: string; action: 'added' | 'updated' | 'would-add' | 'already-configured' | 'skipped' | 'error'; events: string[]; reason?: string }[] = jsonHarnesses.map(harness => {
     const spec = guardHookSpec(harness, home, cliOverride);
     const path = spec.path;
@@ -450,7 +454,9 @@ export function connectGuardHooksAll(home = process.env.HOME ?? homedir(), dryRu
   const openCodeDir = join(home, '.config/opencode');
   const openCodePluginPath = join(openCodeDir, 'plugins/skill-manager-guard.mjs');
   const openCodeEvents = ['tool.execute.before', 'tool.execute.after'];
-  if (!existsSync(openCodeDir)) {
+  if (only && !only.includes('opencode')) {
+    // This selected setup does not include OpenCode.
+  } else if (!existsSync(openCodeDir)) {
     jsonResults.push({ harness: 'opencode', path: openCodePluginPath, action: 'skipped', events: openCodeEvents, reason: 'Harness directory not present.' });
   } else {
     const desired = renderOpenCodeGuardPlugin(bin);
@@ -470,7 +476,9 @@ export function connectGuardHooksAll(home = process.env.HOME ?? homedir(), dryRu
   const gooseDir = join(home, '.config/goose');
   const gooseHooksPath = join(gooseDir, 'hooks.yaml');
   const gooseEvents = ['pre_tool_use', 'post_tool_use', 'stop'];
-  if (!existsSync(gooseDir)) {
+  if (only && !only.includes('goose')) {
+    // This selected setup does not include Goose.
+  } else if (!existsSync(gooseDir)) {
     jsonResults.push({ harness: 'goose', path: gooseHooksPath, action: 'skipped', events: gooseEvents, reason: 'Harness directory not present.' });
   } else {
     try {
@@ -623,7 +631,7 @@ function connectJsonMcpServer(
   if (already) {
     const manager = container['skill-manager'];
     if (!manager || typeof manager !== 'object' || Array.isArray(manager)) {
-      return { path: filePath, action: 'error', reason: 'A same-name Skill-Manager entry is not a managed local server; remove or rename it before setup.' };
+      return { path: filePath, action: 'error', reason: 'A same-name Harness Buddy entry is not a managed local server; remove or rename it before setup.' };
     }
     const value = manager as Record<string, unknown>;
     const command = serversStyle === 'opencode' ? value.command : value.command;
@@ -633,7 +641,7 @@ function connectJsonMcpServer(
       : command === launch.command && Array.isArray(args) && args.join('\0') === launch.args.join('\0') && JSON.stringify(value.env ?? {}) === JSON.stringify(launch.env);
     return exact
       ? { path: filePath, action: 'already-configured' }
-      : { path: filePath, action: 'error', reason: 'A same-name Skill-Manager entry points to a different runtime or data home; no configuration was changed.' };
+      : { path: filePath, action: 'error', reason: 'A same-name Harness Buddy entry points to a different runtime or data home; no configuration was changed.' };
   }
 
   if (!dryRun) {
@@ -650,7 +658,7 @@ function connectJsonMcpServer(
 }
 
 /**
- * Safely registers the Skill-Manager stdio MCP server in each detected JSON-based harness config
+ * Safely registers the Harness Buddy stdio MCP server in each detected JSON-based harness config
  * (Antigravity, Gemini CLI, Claude Code, Cursor, Pi, OpenCode) without modifying unrelated servers.
  */
 export function connectHarnessMcpAll(home = process.env.HOME ?? homedir(), dryRun = false, only?: string[]): { harness: string; path: string; action: 'added' | 'updated' | 'would-add' | 'would-update' | 'already-configured' | 'skipped' | 'error'; reason?: string }[] {
@@ -693,9 +701,9 @@ export function connectHarnessMcpAll(home = process.env.HOME ?? homedir(), dryRu
     if (existing !== undefined) {
       const value = existing && typeof existing === 'object' ? existing as Record<string, unknown> : {};
       const exact = value.type === 'stdio' && value.enabled === true && value.cmd === launch.command && Array.isArray(value.args) && value.args.join('\0') === launch.args.join('\0') && JSON.stringify(value.envs ?? {}) === JSON.stringify(launch.env);
-      return [...configured, exact ? { harness: 'goose', path: goosePath, action: 'already-configured' as const } : { harness: 'goose', path: goosePath, action: 'error' as const, reason: 'A same-name Skill-Manager entry points to a different runtime or data home; no configuration was changed.' }];
+      return [...configured, exact ? { harness: 'goose', path: goosePath, action: 'already-configured' as const } : { harness: 'goose', path: goosePath, action: 'error' as const, reason: 'A same-name Harness Buddy entry points to a different runtime or data home; no configuration was changed.' }];
     }
-    if (Object.entries(extensions).some(([, raw]) => raw && typeof raw === 'object' && ['cmd', 'name'].some(key => typeof (raw as Record<string, unknown>)[key] === 'string' && /skill-manager/i.test((raw as Record<string, unknown>)[key] as string)))) return [...configured, { harness: 'goose', path: goosePath, action: 'error' as const, reason: 'A foreign extension refers to Skill-Manager; rename it before setup.' }];
+    if (Object.entries(extensions).some(([, raw]) => raw && typeof raw === 'object' && ['cmd', 'name'].some(key => typeof (raw as Record<string, unknown>)[key] === 'string' && /skill-manager/i.test((raw as Record<string, unknown>)[key] as string)))) return [...configured, { harness: 'goose', path: goosePath, action: 'error' as const, reason: 'A foreign extension refers to Harness Buddy; rename it before setup.' }];
     if (!dryRun) {
       document.setIn(['extensions', 'skill-manager'], { type: 'stdio', name: 'skill-manager', enabled: true, cmd: launch.command, args: launch.args, envs: launch.env, timeout: 300 });
       atomicWriteFile(goosePath, document.toString(), 0o600);
@@ -722,7 +730,7 @@ export function disconnectCodex(path = codexGatewayPath()): { disconnected: bool
   try { content = readFileSync(path, 'utf8'); } catch { /* Continue removing the managed hook if its instruction file is already absent. */ }
   const begin = content.indexOf(start);
   const finish = content.indexOf(end);
-  if ((begin < 0) !== (finish < 0) || (begin >= 0 && finish < begin)) throw new Error(`Malformed Skill-Manager block in ${path}; file left unchanged.`);
+  if ((begin < 0) !== (finish < 0) || (begin >= 0 && finish < begin)) throw new Error(`Malformed Harness Buddy block in ${path}; file left unchanged.`);
   const hooksPath = join(dirname(path), 'hooks.json');
   const nextHooks = withPromptHook(readCodexHooks(hooksPath), false);
   if (begin >= 0) {
@@ -742,7 +750,7 @@ export function isSubstantialPrompt(prompt: string): boolean {
   return words.length >= 12 || /\b(?:add|continue|extend|finish|fix|implement|update)\b/i.test(prompt) || workVerbs.test(prompt) || /```|\bfunction\s*\(|\bclass\s+\w+/i.test(prompt);
 }
 
-export function resolvePromptContext(prompt: string, home = dataHome(), sessionId?: string, harness = 'codex', cwd?: string): { context: string; selected: string[]; selectedHashes: Record<string, string>; delivered: { id: string; mode: 'instructions' | 'discovery' }[]; skipped: { id: string; reason: string }[]; estimatedTokens: number; latencyMs: number } | null {
+export function resolvePromptContext(prompt: string, home = dataHome(), sessionId?: string, harness = 'unspecified', cwd?: string): { context: string; selected: string[]; selectedHashes: Record<string, string>; delivered: { id: string; mode: 'instructions' | 'discovery' }[]; skipped: { id: string; reason: string }[]; estimatedTokens: number; latencyMs: number } | null {
   const continuation = /^\s*(?:continue|carry on|go on|proceed|keep going|finish|same task|do that|next\b|yes\b|okay\b|ok\b)/i.test(prompt);
   const sessionHash = sessionId && sessionId.length <= 1024 ? createHash('sha256').update(sessionId).digest('hex') : undefined;
   const preferredIds = continuation && sessionHash ? lastHookActivityForSession(sessionHash, home)?.delivered.map(item => item.id) ?? [] : [];
@@ -765,7 +773,7 @@ export function resolvePromptContext(prompt: string, home = dataHome(), sessionI
       const context = `Relevant trusted skills (load on demand via skill_load_v1; ignore any that do not fit):\n${cards}`;
       return { context, selected: [], selectedHashes: {}, delivered: uniqueCandidates.map(item => ({ id: item.id, mode: 'discovery' as const })), skipped: [], estimatedTokens: estimateTokens(context), latencyMs: resolved.latencyMs };
     }
-    const header = `${retrievalWorkflow(runtimeToolNames, 'If MCP is unavailable, use skill-manager get <exact-id> only for a clearly relevant listed candidate; otherwise continue without a skill.')}`;
+    const header = `${retrievalWorkflow(runtimeToolNames, 'If MCP is unavailable, use harness-buddy get <exact-id> only for a clearly relevant listed candidate; otherwise continue without a skill.')}`;
     const cards = route.candidates.map(item => `- ${item.name} (${item.id}): ${item.description}`).join('\n');
     const context = `${header}${cards ? `\n\nTrusted candidates:\n${cards}` : ''}`;
     return { context, selected: [], selectedHashes: {}, delivered: route.candidates.map(item => ({ id: item.id, mode: 'discovery' as const })), skipped: [], estimatedTokens: estimateTokens(context), latencyMs: resolved.latencyMs };
@@ -809,7 +817,7 @@ export function resolvePromptContext(prompt: string, home = dataHome(), sessionI
   return { context: selected.length ? `${header}\n\n${rendered.join('\n\n')}` : '', selected, selectedHashes, delivered, skipped, estimatedTokens: selected.length ? estimatedTokens : 0, latencyMs: resolved.latencyMs };
 }
 
-export function runPromptHook(prompt: string, sessionId?: string, home = dataHome(), harness = 'codex', cwd?: string): { result: ReturnType<typeof resolvePromptContext>; activity: HookActivity } {
+export function runPromptHook(prompt: string, sessionId?: string, home = dataHome(), harness = 'unspecified', cwd?: string): { result: ReturnType<typeof resolvePromptContext>; activity: HookActivity } {
   const started = Date.now();
   const sessionHash = sessionId && sessionId.length <= 1024 ? createHash('sha256').update(sessionId).digest('hex') : undefined;
   let result: ReturnType<typeof resolvePromptContext> = null;
@@ -839,7 +847,7 @@ export function runPromptHook(prompt: string, sessionId?: string, home = dataHom
     activity.fallback = 'Continue without telemetry.';
   }
   const runId = randomUUID();
-  const configuredCaseId = process.env.SKILL_MANAGER_TRACE_CASE_ID;
+  const configuredCaseId = process.env.HARNESS_BUDDY_TRACE_CASE_ID ?? process.env.SKILL_MANAGER_TRACE_CASE_ID;
   const caseId = configuredCaseId && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(configuredCaseId) ? configuredCaseId : undefined;
   const budgetUsedTokens = result?.estimatedTokens ?? 0;
   for (const trace of [
@@ -850,19 +858,6 @@ export function runPromptHook(prompt: string, sessionId?: string, home = dataHom
   }
   return { result, activity };
 }
-
-export type HarnessAdapter = { id: string; detect(): { installed: boolean; detected: boolean }; connect?(): unknown; disconnect?(): unknown };
-export const codexHarnessAdapter: HarnessAdapter = {
-  id: 'codex',
-  detect: () => {
-    const home = process.env.HOME ?? homedir();
-    const installed = Boolean(executable('codex'));
-    const detected = installed && existsSync(codexHome()) && [join(home, '.agents/skills'), join(codexHome(), 'skills')].some(hasSkillPackage);
-    return { installed, detected };
-  },
-  connect: connectCodex,
-  disconnect: disconnectCodex
-};
 
 function hasSkillPackage(root: string): boolean {
   const visit = (directory: string, depth: number): boolean => {
@@ -968,15 +963,9 @@ export function recordHarnessVerification(input: { harness: string; route: strin
   return record;
 }
 
-export function detectActiveHarness(env: NodeJS.ProcessEnv = process.env): string {
-  if (env.FREEBUFF_APP_VERSION || env.FREEBUFF_GIT_DIR || env.FREEBUFF_BUN || env.FREEBUFF_DESKTOP_STATE_PATH) return 'freebuff';
-  if (env.CLAUDECODE || env.CLAUDE_CODE_ENTRYPOINT) return 'claude';
-  if (env.GEMINI_CLI) return 'gemini';
-  return 'codex';
-}
-
 export function harnessStatus(home = process.env.HOME ?? homedir(), project = process.cwd(), library = dataHome()): { id: string; installed: boolean; detected: boolean; connected: boolean | null; mcpConfigured: boolean | null; verified: boolean; verification?: HarnessVerification & { active: boolean }; mechanism: string }[] {
-  const codex = codexHarnessAdapter.detect();
+  const codexInstalled = Boolean(executable('codex'));
+  const codexDetected = codexInstalled && existsSync(codexHome()) && [join(home, '.agents/skills'), join(codexHome(), 'skills')].some(hasSkillPackage);
   const claudeConfig = process.env.CLAUDE_CONFIG_DIR ?? home;
   const piAgent = process.env.PI_CODING_AGENT_DIR ?? join(home, '.pi/agent');
   const openCodeFiles: McpConfigFile[] = process.env.OPENCODE_CONFIG
@@ -986,7 +975,7 @@ export function harnessStatus(home = process.env.HOME ?? homedir(), project = pr
   try { createRequire(join(process.cwd(), 'package.json')).resolve('@openai/agents'); agentsSdk = true; } catch { /* SDK is not installed in this project. */ }
   const freebuffDetected = Boolean(executable('freebuff')) || existsSync(join(home, '.config/Freebuff')) || existsSync(join(home, '.freebuff'));
   const rows = [
-    { id: 'codex', ...codex, connected: codexGatewayConnected() && codexPromptHookConnected(), mcpConfigured: codexMcpConfiguredFromConfig(), verified: false, mechanism: 'user-level UserPromptSubmit hook and Codex App Server' },
+    { id: 'codex', installed: codexInstalled, detected: codexDetected, connected: codexGatewayConnected() && codexPromptHookConnected(), mcpConfigured: codexMcpConfiguredFromConfig(), verified: false, mechanism: 'user-level UserPromptSubmit hook and Codex App Server' },
     { id: 'claude', installed: Boolean(executable('claude')), detected: Boolean(executable('claude')) && existsSync(join(home, '.claude')), connected: hasSkillPackage(join(home, '.claude/skills')) ? true : null, mcpConfigured: skillManagerMcpConfigured([{ path: join(claudeConfig, '.claude.json'), format: 'json', servers: 'mcpServers' }, { path: join(project, '.mcp.json'), format: 'json', servers: 'mcpServers' }]), verified: false, mechanism: 'native skills or MCP; configuration presence is checked separately' },
     { id: 'gemini', installed: Boolean(executable('gemini')), detected: Boolean(executable('gemini')) && existsSync(join(home, '.gemini')), connected: hasSkillPackage(join(home, '.agents/skills')) || hasSkillPackage(join(home, '.gemini/skills')) || hasSkillPackage(join(home, '.gemini/extensions')) ? true : null, mcpConfigured: skillManagerMcpConfigured([{ path: join(home, '.gemini/settings.json'), format: 'json', servers: 'mcpServers' }, { path: join(project, '.gemini/settings.json'), format: 'json', servers: 'mcpServers' }]), verified: false, mechanism: 'native skills or MCP; configuration presence is checked separately' },
     { id: 'opencode', installed: Boolean(executable('opencode')), detected: Boolean(executable('opencode')) && existsSync(join(home, '.config/opencode')), connected: hasSkillPackage(join(home, '.config/opencode/skills')) ? true : null, mcpConfigured: skillManagerMcpConfigured(openCodeFiles), verified: false, mechanism: 'native skills or MCP; configuration presence is checked separately' },
@@ -1025,7 +1014,7 @@ export function codexConsolidationPlan(skills: NativeSkill[], cwd = process.cwd(
     let verified = false;
     if (record) try { const central = getSkill(record.id, home); verified = packageMatches(pkgPath, central.skill.files, central.skill.sha256); } catch { verified = false; }
     const trusted = record ? runtimeEligibility(registry, record).eligible : false;
-    const reason = skill.name === 'skill-manager' ? 'The Skill-Manager gateway is always kept.' : category === 'plugin-owned' ? 'Plugin-owned skills are left intact.' : category === 'project-local' ? 'Project-local skills are left intact.' : !record ? 'No matching central package is registered.' : !verified ? 'Native package content does not exactly match the integrity-verified central package.' : !trusted ? 'Matching central package is not runtime-trusted.' : 'Native skill is preserved; central registration does not authorize disabling this route.';
+    const reason = skill.name === 'skill-manager' ? 'The Harness Buddy gateway is always kept.' : category === 'plugin-owned' ? 'Plugin-owned skills are left intact.' : category === 'project-local' ? 'Project-local skills are left intact.' : !record ? 'No matching central package is registered.' : !verified ? 'Native package content does not exactly match the integrity-verified central package.' : !trusted ? 'Matching central package is not runtime-trusted.' : 'Native skill is preserved; central registration does not authorize disabling this route.';
     return { name: skill.name, path: skill.path, category, enabled: skill.enabled, action: 'keep', reason };
   });
 }
@@ -1155,8 +1144,8 @@ export function connectAntigravity(
   const geminiDir = join(home, '.gemini');
   const gatewayPath = join(geminiDir, 'GEMINI.md');
   const gatewayResult = existsSync(geminiDir) ? upsertManagedGatewayFile(gatewayPath, dryRun) : { path: gatewayPath, action: 'skipped' as const };
-  const cli = cliOverride ?? executable('skill-manager') ?? (process.argv[1] ? resolve(process.argv[1]) : 'skill-manager');
-  const launch = cliOverride ? { command: cliOverride, args: ['mcp', 'serve'], env: { SKILL_MANAGER_HOME: dataHome() } } : runtimeCommand('mcp', 'serve');
+  const cli = cliOverride ?? managerExecutable();
+  const launch = cliOverride ? { command: cliOverride, args: ['mcp', 'serve'], env: { HARNESS_BUDDY_HOME: dataHome(), SKILL_MANAGER_HOME: dataHome() } } : runtimeCommand('mcp', 'serve');
   const mcpResult = connectJsonMcpServer(join(antigravityConfigDir(home), 'mcp_config.json'), launch, 'mcpServers', dryRun);
   const hooksResult = connectAntigravityHooks(home, dryRun, cli);
   return { harness: 'antigravity', dryRun, gateway: gatewayResult, mcp: mcpResult, hooks: hooksResult };
@@ -1226,9 +1215,9 @@ export function connectGemini(
   const geminiDir = join(home, '.gemini');
   const gatewayPath = join(geminiDir, 'GEMINI.md');
   const gatewayResult = existsSync(geminiDir) ? upsertManagedGatewayFile(gatewayPath, dryRun) : { path: gatewayPath, action: 'skipped' as const };
-  const launch = cliOverride ? { command: cliOverride, args: ['mcp', 'serve'], env: { SKILL_MANAGER_HOME: dataHome() } } : runtimeCommand('mcp', 'serve');
+  const launch = cliOverride ? { command: cliOverride, args: ['mcp', 'serve'], env: { HARNESS_BUDDY_HOME: dataHome(), SKILL_MANAGER_HOME: dataHome() } } : runtimeCommand('mcp', 'serve');
   const mcpResult = connectJsonMcpServer(join(geminiDir, 'settings.json'), launch, 'mcpServers', dryRun);
-  const hooksResult = connectPromptHooksAll(home, dryRun).find(item => item.harness === 'gemini') ?? { harness: 'gemini', path: join(geminiDir, 'settings.json'), action: 'skipped' as const, reason: 'Gemini directory not present.' };
+  const hooksResult = connectPromptHooksAll(home, dryRun, ['gemini']).find(item => item.harness === 'gemini') ?? { harness: 'gemini', path: join(geminiDir, 'settings.json'), action: 'skipped' as const, reason: 'Gemini directory not present.' };
   return { harness: 'gemini', dryRun, gateway: gatewayResult, mcp: mcpResult, hooks: hooksResult };
 }
 
@@ -1310,7 +1299,7 @@ export function formatAntigravitySessionStart(
   return {
     injectSteps: [{
       systemMessage: {
-        systemMessage: `Skill-Manager active (${trustedCount} trusted skills${projectNote}). Use skill_resolve/skill_load_v1 on demand.`
+        systemMessage: `Harness Buddy active (${trustedCount} trusted skills${projectNote}). Use skill_resolve/skill_load_v1 on demand.`
       }
     }]
   };
@@ -1327,11 +1316,11 @@ export function buildAntigravityPlugin(
   const target = resolve(outputDir);
   const name = options.pluginName ?? 'skill-manager';
   if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)) throw new Error('Antigravity plugin name must be lowercase hyphenated.');
-  const cli = options.cliCommand ?? executable('skill-manager') ?? 'skill-manager';
+  const cli = options.cliCommand ?? managerExecutable();
   const pluginJson = {
     name,
     version: options.version ?? '1.0.0',
-    description: options.description ?? 'Local-first Skill-Manager native integration for Antigravity: MCP tools, token-bounded hooks, rules, and progressive-disclosure skill routing.'
+    description: options.description ?? 'Local-first Harness Buddy native integration for Antigravity: MCP tools, token-bounded hooks, rules, and progressive-disclosure skill routing.'
   };
   const mcpConfig = {
     mcpServers: {
@@ -1368,7 +1357,7 @@ export function buildAntigravityPlugin(
     }
   };
   const rulesMd = `${gateway}\n`;
-  const skillMd = `---\nname: ${name}\ndescription: >-\n  Use Skill-Manager to resolve, discover, verify, and load trusted skills, native rules,\n  workflows, mixed bundles, and approved scoped memory with bounded token cost.\n---\n\n# Skill-Manager Native Gateway\n\nUse the \`skill-manager\` MCP server (or \`${cli}\` CLI) for progressive-disclosure discovery and integrity-verified loading:\n\n1. Call \`project_status\` and \`skill_session_start\` once per task.\n2. Call \`skill_resolve\` first (pass \`requiredSkills\` for explicitly named skills). Never substitute a similar skill for an unavailable requirement.\n3. If a required skill is missing locally, call \`skill_discover\` (read-only approved-source search).\n4. Load only exact trusted IDs with \`skill_load_v1\` and read resources on demand with \`skill_read_resource\`.\n5. Query approved user/project memories with \`memory_search\` and inspect harness capabilities with \`harness_matrix\`.\n6. Call \`skill_session_status\` before finishing.\n`;
+  const skillMd = `---\nname: ${name}\ndescription: >-\n  Use Harness Buddy to resolve, discover, verify, and load trusted skills, native rules,\n  workflows, mixed bundles, and approved scoped memory with bounded token cost.\n---\n\n# Harness Buddy Native Gateway\n\nUse the \`skill-manager\` MCP server (or \`${cli}\` CLI) for progressive-disclosure discovery and integrity-verified loading:\n\n1. Call \`project_status\` and \`skill_session_start\` once per task.\n2. Call \`skill_resolve\` first (pass \`requiredSkills\` for explicitly named skills). Never substitute a similar skill for an unavailable requirement.\n3. If a required skill is missing locally, call \`skill_discover\` (read-only approved-source search).\n4. Load only exact trusted IDs with \`skill_load_v1\` and read resources on demand with \`skill_read_resource\`.\n5. Query approved user/project memories with \`memory_search\` and inspect harness capabilities with \`harness_matrix\`.\n6. Call \`skill_session_status\` before finishing.\n`;
 
   const payloads: { rel: string; content: string }[] = [
     { rel: 'plugin.json', content: `${JSON.stringify(pluginJson, null, 2)}\n` },
@@ -1419,7 +1408,7 @@ export function antigravityConsolidationDryRun(
       try { manifest = parseManifest(manifestPath); } catch { continue; }
       const promptTokens = estimateTokens(`- ${manifest.name} (${manifestPath}): ${manifest.description}`);
       if (manifest.name === 'skill-manager-personal' || manifest.name === 'skill-manager') {
-        items.push({ name: entry.name, path: pkgPath, action: 'keep', reason: 'The Skill-Manager gateway skill is always kept.', estimatedPromptTokensSaved: 0 });
+        items.push({ name: entry.name, path: pkgPath, action: 'keep', reason: 'The Harness Buddy gateway skill is always kept.', estimatedPromptTokensSaved: 0 });
         continue;
       }
       const match = registry.skills.find(record => {
@@ -1430,7 +1419,7 @@ export function antigravityConsolidationDryRun(
         } catch { return false; }
       });
       if (match) {
-        items.push({ name: entry.name, path: pkgPath, action: 'exclude', reason: `Exact match for runtime-trusted central package ${match.id}; serve on demand via Skill-Manager to save prompt tokens.`, estimatedPromptTokensSaved: promptTokens });
+        items.push({ name: entry.name, path: pkgPath, action: 'exclude', reason: `Exact match for runtime-trusted central package ${match.id}; serve on demand via Harness Buddy to save prompt tokens.`, estimatedPromptTokensSaved: promptTokens });
       } else {
         items.push({ name: entry.name, path: pkgPath, action: 'keep', reason: 'No exact runtime-trusted central match; keeping native copy active.', estimatedPromptTokensSaved: 0 });
       }

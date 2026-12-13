@@ -254,7 +254,7 @@ function validTrustPreferences(policy: TrustPolicy): boolean {
   return policy.preferredPacks === undefined || (!!policy.preferredPacks && typeof policy.preferredPacks === 'object' && !Array.isArray(policy.preferredPacks) && Object.entries(policy.preferredPacks).every(([name, ids]) => /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) && Array.isArray(ids) && ids.every(validId)));
 }
 
-export const dataHome = (): string => process.env.SKILL_MANAGER_HOME ?? join(process.env.HOME ?? '.', '.local', 'share', 'skill-manager');
+export const dataHome = (): string => process.env.HARNESS_BUDDY_HOME ?? process.env.SKILL_MANAGER_HOME ?? join(process.env.HOME ?? '.', '.local', 'share', 'skill-manager');
 
 export function estimateTokens(text: string): number {
   // shortcut: UTF-8/code-point ratio is approximate, use a host tokenizer if one is later made available locally.
@@ -302,7 +302,7 @@ export function readRegistryReadOnly(home = dataHome()): Registry {
 
 export function readRegistry(home = dataHome()): Registry {
   const registryPath = join(home, 'registry.json');
-  const unsupportedSchema = (): Error => new RetrievalError('UNSUPPORTED_SCHEMA', 'Unsupported skill registry version. Run `skill-manager compatibility --json` and upgrade Skill-Manager before accessing this registry; stored data was not changed.');
+  const unsupportedSchema = (): Error => new RetrievalError('UNSUPPORTED_SCHEMA', 'Unsupported skill registry version. Run `harness-buddy compatibility --json` and upgrade Harness Buddy before accessing this registry; stored data was not changed.');
   const assertVersion = (serialized: string | null | undefined): void => {
     if (serialized == null) return;
     try {
@@ -587,7 +587,7 @@ function syncIndexIfStale(home: string): void {
       if (registrySignature(home) !== signature) { db.exec('ROLLBACK;'); throw new Error('Registry changed during index refresh; retry the search.'); }
       const state = updateIndexMetadata(db, registry, signature, home);
       if (state.updated !== state.indexed || state.indexed > registry.skills.length) { db.exec('ROLLBACK;'); needsRebuild = true; }
-      else if (state.indexed !== registry.skills.length) { db.exec('ROLLBACK;'); throw new Error('Search index is incomplete; run `skill-manager index rebuild`.'); }
+      else if (state.indexed !== registry.skills.length) { db.exec('ROLLBACK;'); throw new Error('Search index is incomplete; run `harness-buddy index rebuild`.'); }
       else {
         if (registrySignature(home) !== signature) { db.exec('ROLLBACK;'); throw new Error('Registry changed during index refresh; retry the search.'); }
         db.exec('COMMIT;');
@@ -597,7 +597,7 @@ function syncIndexIfStale(home: string): void {
     if (!needsRebuild) {
       const expected = Number((db.prepare("SELECT value FROM index_state WHERE key = 'registry_count'").get() as { value: string } | undefined)?.value ?? '-1');
       const indexed = Number((db.prepare('SELECT count(*) AS count FROM skills').get() as { count: number }).count);
-      if (indexed !== expected) throw new Error('Search index is incomplete; run `skill-manager index rebuild`.');
+      if (indexed !== expected) throw new Error('Search index is incomplete; run `harness-buddy index rebuild`.');
     }
   } catch (error) {
     try { db.exec('ROLLBACK;'); } catch { /* No transaction may be active. */ }

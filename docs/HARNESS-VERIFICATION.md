@@ -6,9 +6,9 @@ Keep route availability and actual skill delivery as separate checks. `harness l
 
 Run `npm test`. The suite checks MCP tool behavior and verifies native skill copy and rollback for Codex, Claude Code, Gemini CLI, OpenCode, Antigravity, Melvu, Pi, and Cursor in temporary directories. These checks do not start the harness applications.
 
-Run `skill-manager harness list --json` to inspect the current machine. `connected: true` means a native skill route or managed Codex gateway was found. `mcpConfigured: true` means a Skill-Manager server entry exists in one of the inspected client config files; it does not establish that the server starts or that the harness used it. `false` applies only to those inspected files, and system-wide configs may exist outside the inspected set. The inspected clients and paths are listed in [the harness plan](PHASE6-HARNESSES.md). `connected: null` means a route has not been confirmed. `verified: true` is reserved for an observed session that loaded a trusted skill.
+Run `harness-buddy harness list --json` to inspect the current machine. `connected: true` means a native skill route or managed Codex gateway was found. `mcpConfigured: true` means a Harness Buddy server entry exists in one of the inspected client config files; it does not establish that the server starts or that the harness used it. `false` applies only to those inspected files, and system-wide configs may exist outside the inspected set. The inspected clients and paths are listed in [the harness plan](PHASE6-HARNESSES.md). `connected: null` means a route has not been confirmed. `verified: true` is reserved for an observed session that loaded a trusted skill.
 
-For Codex, run `skill-manager codex doctor --json` to check SDK/App Server availability and native skill-list errors. This checks the App Server protocol and discovery response, not model-driven skill selection.
+For Codex, run `harness-buddy codex doctor --json` to check SDK/App Server availability and native skill-list errors. This checks the App Server protocol and discovery response, not model-driven skill selection.
 
 ## Live acceptance procedure
 
@@ -26,7 +26,7 @@ For each harness:
 After steps 1–4 succeed, record the operator-observed result so `harness list` can distinguish it from route detection:
 
 ```sh
-skill-manager harness record-verification codex \
+harness-buddy harness record-verification codex \
   --route native-skills --version 0.158.0 \
   --skill-id live-verification-probe--ef0f1d70ebc4b7ba \
   --sha256 ef0f1d70ebc4b7ba531b804b8906c4db9e3406ec2f19ed777a9cf6f0a3ec98de \

@@ -391,7 +391,7 @@ function resolveSkillsInternal(task: string, options: ResolveOptions = {}, candi
   if (!task.trim()) throw new Error('Task description cannot be empty.');
   const started = performance.now();
   const home = options.home ?? dataHome();
-  const harness = options.harness ?? 'codex';
+  const harness = options.harness?.trim() || 'unspecified';
   if (options.budget !== undefined && (!Number.isSafeInteger(options.budget) || options.budget < 1)) throw new Error('Context budget must be a positive integer.');
   if (options.maxCandidates !== undefined && (!Number.isSafeInteger(options.maxCandidates) || options.maxCandidates < 1)) throw new Error('Candidate limit must be a positive integer.');
   const budget = options.budget ?? 6000;
@@ -505,7 +505,8 @@ function resolveSkillsInternal(task: string, options: ResolveOptions = {}, candi
       const preferred = hit.preferred && relevance > 0;
       const packMember = packIds.has(skill.id) && relevance > 0;
       const stackBonus = workspaceOverlap && relevance > 0 ? 8 : 0;
-      const score = relevance + stackBonus + (continued ? 100 : 0) + (preferred || packMember ? 20 : 0) + 3 + (relevance > 0 && skill.sources.some(source => source.harness.toLowerCase().includes(harness.toLowerCase())) ? 2 : 0);
+      const harnessMatch = harness !== 'unspecified' && relevance > 0 && skill.sources.some(source => source.harness.toLowerCase().includes(harness.toLowerCase()));
+      const score = relevance + stackBonus + (continued ? 100 : 0) + (preferred || packMember ? 20 : 0) + 3 + (harnessMatch ? 2 : 0);
       const reasons = [...(exact ? ['Exact skill name match.'] : []), ...(overlapName.length ? [`Name matches: ${overlapName.join(', ')}.`] : []), ...(overlapDescription.length ? [`Description matches: ${overlapDescription.join(', ')}.`] : []), ...(overlapTags.length ? [`Routing tags match: ${overlapTags.join(', ')}.`] : []), ...(overlapText.length ? [`Package text matches: ${overlapText.join(', ')}.`] : []), ...(workspaceOverlap && relevance > 0 ? ['Matches active workspace stack.'] : []), ...(continued ? ['Carried forward from the active session for a short follow-up.'] : []), ...(preferred ? ['Preferred skill or pack member.'] : []), ...(packMember ? [`Relevant member of pack ${options.pack}.`] : [])];
       const enoughEvidence = exact || overlapName.length > 0 || overlapDescription.length > 0 || overlapTags.length > 0 || (terms.length < 20 && overlapText.length >= 3) || preferredIds.has(skill.id);
       return { skill, score, relevance, reasons, enoughEvidence };

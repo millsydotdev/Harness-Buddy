@@ -28,7 +28,7 @@ test('project init preserves AGENTS.md, supports dry-run, and updates idempotent
   assert.equal(configured.split('<!-- skill-manager:begin -->').length - 1, 1);
   assert.match(configured, /skill_resolve/);
   assert.match(configured, /native discovery and activation tools first/);
-  assert.match(configured, /native loading does not require a Skill-Manager receipt/);
+  assert.match(configured, /native loading does not require a Harness Buddy receipt/);
   assert.match(configured, /skill_load_v1/);
   assert.match(configured, /current assistant completes the user’s task in this chat/);
   assert.match(configured, /delegation and agent dispatch are disabled/);
@@ -134,7 +134,7 @@ test('project init initializes the shared library on first use and dry-run leave
   assert.ok(mcpReply.result.tools.some(tool => tool.name === 'skill_create'));
   assert.ok(mcpReply.result.tools.some(tool => tool.name === 'skill_review'));
   assert.equal(JSON.parse(readFileSync(join(home, 'registry.json'), 'utf8')).version, 4);
-  assert.match(readFileSync(join(root, 'AGENTS.md'), 'utf8'), /Skill-Manager/);
+  assert.match(readFileSync(join(root, 'AGENTS.md'), 'utf8'), /Harness Buddy/);
   const rerun = JSON.parse(run('--all').stdout);
   assert.equal(rerun.action, 'unchanged');
   if (codexMcp.connected) assert.equal(rerun.codexMcp.alreadyConfigured, true);
