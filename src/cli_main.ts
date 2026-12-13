@@ -37,6 +37,7 @@ import { RetrievalError, SkillRetrievalService } from './retrieval_service.js';
 import { applySavedNativeCataloguePlan, planNativeCatalogue, readNativeCatalogue, saveNativeCataloguePlan, writeNativeCatalogue } from './native_catalogue.js';
 import { skillGapReport, skillImportPlan, skillInventoryReport, watchSkillInventory } from './skill_inventory.js';
 import { handleShortcutCommand } from './shortcuts.js';
+import { inspectProjectConfiguration } from './project_inventory.js';
 
 const args = process.argv.slice(2);
 const json = args.includes('--json');
@@ -161,7 +162,7 @@ Review and permissions
   review report [--details] | review <content-id> --trust|--approve|--quarantine
 
 Harness integrations
-  harness status | harness detect | harness adapters | harness matrix
+  harness status | harness detect | harness adapters | harness matrix | harness inventory [--project PATH]
   harness connect <name> | harness disconnect <name>
   mcp serve [--admin]
 
@@ -186,7 +187,7 @@ function contextualHelp(group: string, action?: string): string {
     watch: `Watch — poll known skill roots in the foreground\n\n  watch [--interval-ms N] [--json]\n\nDefault interval is 30000 ms; minimum is 1000 ms. Stop with Ctrl-C.`,
     packages: `Packages — list and manage immutable package versions\n\n  packages list [--offset N --limit N] [--json]\n  packages show <logical-id> | versions <logical-id> | status <logical-id>\n  packages select|deselect|pin|unpin|archive|unarchive|uninstall|rollback <logical-id> [content-id] --dry-run|--apply --plan-id ID\n  packages outdated --source ID|--all | update <logical-id> --source ID --candidate ID --dry-run\n\nMutations require a preview and exact plan ID. Unambiguous display names are accepted only by read commands.`,
     sources: `Sources — manage explicitly approved package sources\n\n  sources list | add <source> | show <source-id> | search <query>\n  sources refresh|versions|revoke <source-id> | install <source-id> <candidate-id>\n  sources relocate <source-id> <new-location> [--apply --plan-id ID]\n\nSource discovery is read-only; installation uses exact candidate identities.`,
-    harness: `Harness — inspect or explicitly configure integrations\n\n  harness status | detect | list | adapters | matrix\n  harness connect <name> | disconnect <name>\n  harness consolidate codex --dry-run|--apply\n\nDiagnostics do not start external model processes. Setup does not connect detected harnesses unless selected.`,
+    harness: `Harness — inspect or explicitly configure integrations\n\n  harness status | detect | list | adapters | matrix\n  harness inventory [--project PATH]\n  harness connect <name> | disconnect <name>\n  harness consolidate codex --dry-run|--apply\n\nInventory is project-scoped and read-only. It reports known configuration paths and names without reading file contents. Diagnostics do not start external model processes. Setup does not connect detected harnesses unless selected.`,
     import: `Import — import packages from known skill roots\n\n  import --all\n  import --candidate <name--hash> --dry-run\n  import --candidate <name--hash> --apply --plan-id <id>\n\nCandidate plans bind the exact package hash and registry revision. Imports remain untrusted.`,
     setup: `Setup — guided, preview-first onboarding\n\n  setup --guided [--core-only] [--library PATH ...] [--harness <name>] [--project PATH]\n  setup --guided --apply [same selections]\n  setup --guided --preview-only\n\nThe legacy 'init' command configures only a uniquely detected active harness; without one it initializes the shared library only.`,
     init: `Init — initialize the shared library and optionally configure harnesses\n\n  init [--project [PATH]] [--harness <name>] [--all] [--dry-run]\n\nWithout a uniquely detected or explicitly selected harness, init configures no harness. Use --harness to select one, or --all to preview/configure all enabled native adapters. --project also updates project guidance.`,
@@ -1254,6 +1255,10 @@ async function main(): Promise<void> {
     }
     case 'harness': {
       const [action, target] = rest;
+      if (action === 'inventory') {
+        output(inspectProjectConfiguration(flagValue('--project', process.cwd())));
+        return;
+      }
       if (action === 'record-verification') {
         output(recordHarnessVerification({ harness: target ?? '', route: flagValue('--route', ''), version: flagValue('--version', ''), skillId: flagValue('--skill-id', ''), sha256: flagValue('--sha256', ''), observed: rest.includes('--observed'), permissionsVerified: rest.includes('--permissions-verified') }, home));
         return;

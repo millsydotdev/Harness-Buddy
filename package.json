@@ -67,6 +67,7 @@
     "dist/pack_catalog.js",
     "dist/packs.js",
     "dist/product.js",
+    "dist/project_inventory.js",
     "dist/project.js",
     "dist/remote.js",
     "dist/retrieval_errors.js",
