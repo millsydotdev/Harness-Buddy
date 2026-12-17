@@ -6,7 +6,7 @@ import test from 'node:test';
 import { findExecutable } from './harness.js';
 
 test('portable executable lookup handles PATH entries and filenames containing spaces', () => {
-  const root = mkdtempSync(join(tmpdir(), 'skill manager path '));
+  const root = mkdtempSync(join(tmpdir(), 'harness buddy path '));
   try {
     const bin = join(root, 'bin with spaces');
     mkdirSync(bin);

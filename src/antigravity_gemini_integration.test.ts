@@ -36,7 +36,7 @@ import { assertNoRawSecrets, redactSecretsInText } from './native_config.js';
 import { importSkills, scanSkills, trustSkill } from './skills.js';
 import { estimateTokens } from './store.js';
 
-function temp(prefix = 'skill-manager-agy-'): string {
+function temp(prefix = 'harness-buddy-agy-'): string {
   return mkdtempSync(join(tmpdir(), prefix));
 }
 
@@ -46,7 +46,7 @@ test('Rank 4: supported-harness capability matrix declares support, floors, veri
     const fakeHome = join(base, 'home');
     const library = join(base, 'library');
     mkdirSync(join(fakeHome, '.gemini/config'), { recursive: true });
-    writeFileSync(join(fakeHome, '.gemini/config/mcp_config.json'), JSON.stringify({ mcpServers: { 'skill-manager': { command: 'skill-manager', args: ['mcp', 'serve'] } } }));
+    writeFileSync(join(fakeHome, '.gemini/config/mcp_config.json'), JSON.stringify({ mcpServers: { 'harness-buddy': { command: 'harness-buddy', args: ['mcp', 'serve'] } } }));
 
     const matrix = harnessCapabilityMatrix(fakeHome, base, library);
     assert.equal(matrix.schemaVersion, 1);
@@ -93,7 +93,7 @@ test('Rank 4: supported-harness capability matrix declares support, floors, veri
         JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
         JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'harness_matrix', arguments: {} } })
       ].join('\n') + '\n',
-      env: { ...process.env, SKILL_MANAGER_HOME: library }
+      env: { ...process.env, HARNESS_BUDDY_HOME: library }
     });
     assert.equal(mcp.status, 0, mcp.stderr);
     const reply = JSON.parse(mcp.stdout.trim().split('\n').at(-1)!) as { result: { isError: boolean; content: { text: string }[] } };
@@ -120,24 +120,24 @@ test('Antigravity native connect, hooks, token budget guard, consolidation, and 
     writeFileSync(join(fakeHome, '.gemini/config/hooks.json'), JSON.stringify({ 'custom-linter': { Stop: [{ type: 'command', command: './lint.sh' }] } }, null, 2));
 
     // 1. Preview (dry-run) does not modify disk.
-    const preview = connectAntigravity(fakeHome, true, '/usr/local/bin/skill-manager');
+    const preview = connectAntigravity(fakeHome, true, '/usr/local/bin/harness-buddy');
     assert.equal(preview.dryRun, true);
     assert.equal(preview.hooks.action, 'would-add');
     assert.equal(antigravityPromptHookConnected(fakeHome), false);
 
     // 2. Apply wires GEMINI.md, mcp_config.json, and hooks.json while preserving unrelated entries.
-    const applied = connectAntigravity(fakeHome, false, '/usr/local/bin/skill-manager');
+    const applied = connectAntigravity(fakeHome, false, '/usr/local/bin/harness-buddy');
     assert.equal(applied.hooks.action, 'added');
     assert.equal(antigravityPromptHookConnected(fakeHome), true);
     const mcpAfter = JSON.parse(readFileSync(join(fakeHome, '.gemini/config/mcp_config.json'), 'utf8')) as { mcpServers: Record<string, unknown> };
     assert.ok(mcpAfter.mcpServers['existing-srv']);
-    assert.ok(mcpAfter.mcpServers['skill-manager']);
+    assert.ok(mcpAfter.mcpServers['harness-buddy']);
     const hooksAfter = JSON.parse(readFileSync(join(fakeHome, '.gemini/config/hooks.json'), 'utf8')) as Record<string, unknown>;
     assert.ok(hooksAfter['custom-linter']);
-    assert.ok(hooksAfter['skill-manager']);
+    assert.ok(hooksAfter['harness-buddy']);
 
     // Idempotent second run reports already-configured.
-    const second = connectAntigravity(fakeHome, false, '/usr/local/bin/skill-manager');
+    const second = connectAntigravity(fakeHome, false, '/usr/local/bin/harness-buddy');
     assert.equal(second.hooks.action, 'already-configured');
     assert.equal(second.mcp.action, 'already-configured');
 
@@ -205,24 +205,24 @@ test('Antigravity native connect, hooks, token budget guard, consolidation, and 
     restoreAntigravityConsolidation(consApplied.transaction, library);
     assert.equal(existsSync(join(fakeHome, '.gemini/config/skills.json')), false);
 
-    // 5. Disconnect removes only Skill-Manager entries, preserving unrelated hooks & MCP servers.
+    // 5. Disconnect removes only Harness Buddy entries, preserving unrelated hooks & MCP servers.
     disconnectAntigravity(fakeHome);
     assert.equal(antigravityPromptHookConnected(fakeHome), false);
     const hooksFinal = JSON.parse(readFileSync(join(fakeHome, '.gemini/config/hooks.json'), 'utf8')) as Record<string, unknown>;
     assert.ok(hooksFinal['custom-linter']);
     const mcpFinal = JSON.parse(readFileSync(join(fakeHome, '.gemini/config/mcp_config.json'), 'utf8')) as { mcpServers: Record<string, unknown> };
     assert.ok(mcpFinal.mcpServers['existing-srv']);
-    assert.equal(mcpFinal.mcpServers['skill-manager'], undefined);
+    assert.equal(mcpFinal.mcpServers['harness-buddy'], undefined);
 
     // 6. Native Antigravity plugin generator produces a valid plugin (verified with `agy plugin validate --strict` if installed).
     const pluginOut = join(base, 'generated-plugin');
-    const built = buildAntigravityPlugin(pluginOut, { cliCommand: '/usr/local/bin/skill-manager' });
-    assert.equal(built.name, 'skill-manager');
+    const built = buildAntigravityPlugin(pluginOut, { cliCommand: '/usr/local/bin/harness-buddy' });
+    assert.equal(built.name, 'harness-buddy');
     assert.ok(existsSync(join(pluginOut, 'plugin.json')));
     assert.ok(existsSync(join(pluginOut, 'hooks.json')));
     assert.ok(existsSync(join(pluginOut, 'mcp_config.json')));
     assert.ok(existsSync(join(pluginOut, 'rules/AGENTS.md')));
-    assert.ok(existsSync(join(pluginOut, 'skills/skill-manager/SKILL.md')));
+    assert.ok(existsSync(join(pluginOut, 'skills/harness-buddy/SKILL.md')));
 
     const agyBin = findExecutable('agy');
     if (agyBin) {
@@ -312,7 +312,7 @@ test('Rank 4 & 6: Antigravity and Gemini native rules, workflows, hooks, MCPs, p
 
     // Antigravity plugin wire + discover + enable/disable + rollback.
     const plugSrc = join(base, 'plug-src');
-    buildAntigravityPlugin(plugSrc, { pluginName: 'demo-companion', cliCommand: 'skill-manager' });
+    buildAntigravityPlugin(plugSrc, { pluginName: 'demo-companion', cliCommand: 'harness-buddy' });
     const plugCap = importCapability('plugin', plugSrc, { home: library, name: 'demo-companion', description: 'Demo Antigravity plugin.' });
     trustCapability(plugCap.id, library);
     approveCapabilityActivation(plugCap.id, library);
@@ -329,14 +329,14 @@ test('Rank 4 & 6: Antigravity and Gemini native rules, workflows, hooks, MCPs, p
 
     // Gemini CLI connect preview & apply preserves unrelated settings.json keys.
     writeFileSync(join(fakeHome, '.gemini/settings.json'), JSON.stringify({ theme: 'ocean', mcpServers: { prior: { command: 'true' } } }, null, 2));
-    const gemDry = connectGemini(fakeHome, true, '/usr/local/bin/skill-manager');
+    const gemDry = connectGemini(fakeHome, true, '/usr/local/bin/harness-buddy');
     assert.equal(gemDry.hooks.action, 'would-add');
-    const gemApplied = connectGemini(fakeHome, false, '/usr/local/bin/skill-manager');
+    const gemApplied = connectGemini(fakeHome, false, '/usr/local/bin/harness-buddy');
     assert.equal(gemApplied.hooks.action, 'added');
     const gemSettings = JSON.parse(readFileSync(join(fakeHome, '.gemini/settings.json'), 'utf8')) as { theme: string; mcpServers: Record<string, unknown> };
     assert.equal(gemSettings.theme, 'ocean');
     assert.ok(gemSettings.mcpServers.prior);
-    assert.ok(gemSettings.mcpServers['skill-manager']);
+    assert.ok(gemSettings.mcpServers['harness-buddy']);
   } finally {
     rmSync(base, { recursive: true, force: true });
   }

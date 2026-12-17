@@ -23,7 +23,7 @@ Sessions are process-local: active sessions expire after 30 minutes, at most 32 
 
 ## CLI compatibility
 
-`skill-manager get <content-id> [--logical-id <logical-id>] --json` and `skill-manager resource <content-id> <relative-path> [--logical-id <logical-id>] --json` use the same trust, lifecycle, permission, and integrity broker as MCP. Explicit logical scope must be eligible. Legacy content-only access remains compatible when at least one current relationship for that immutable content is eligible; it does not bind the operation to a planned root. CLI `dependencies resolve` uses the shared plan service and follows all bounded pages within that process before printing its complete command result.
+`harness-buddy get <content-id> [--logical-id <logical-id>] --json` and `harness-buddy resource <content-id> <relative-path> [--logical-id <logical-id>] --json` use the same trust, lifecycle, permission, and integrity broker as MCP. Explicit logical scope must be eligible. Legacy content-only access remains compatible when at least one current relationship for that immutable content is eligible; it does not bind the operation to a planned root. CLI `dependencies resolve` uses the shared plan service and follows all bounded pages within that process before printing its complete command result.
 
 ## Errors
 

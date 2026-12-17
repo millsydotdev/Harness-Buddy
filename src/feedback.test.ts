@@ -21,7 +21,7 @@ test('answer feedback checks required and forbidden phrases without returning th
 });
 
 test('owner feedback persists only case, outcome, and answer-check results', () => {
-  const home = mkdtempSync(join(tmpdir(), 'skill-manager-feedback-'));
+  const home = mkdtempSync(join(tmpdir(), 'harness-buddy-feedback-'));
   try {
     const saved = recordSkillFeedback({
       caseId: 'review-01', runId: '123e4567-e89b-12d3-a456-426614174000', harness: 'claude',
@@ -36,7 +36,7 @@ test('owner feedback persists only case, outcome, and answer-check results', () 
 });
 
 test('owner feedback rejects malformed case IDs and criterion counts', () => {
-  const home = mkdtempSync(join(tmpdir(), 'skill-manager-feedback-'));
+  const home = mkdtempSync(join(tmpdir(), 'harness-buddy-feedback-'));
   try {
     assert.throws(() => recordSkillFeedback({ caseId: '../private', harness: 'codex', outcome: 'pass', answerCheckStatus: 'not-evaluated', failedMustContainCount: 0, matchedMustNotContainCount: 0 }, home), /Invalid skill feedback/);
     assert.throws(() => recordSkillFeedback({ caseId: 'valid-01', harness: 'codex', outcome: 'pass', answerCheckStatus: 'fail', failedMustContainCount: 11, matchedMustNotContainCount: 0 }, home), /Invalid skill feedback/);
@@ -44,7 +44,7 @@ test('owner feedback rejects malformed case IDs and criterion counts', () => {
 });
 
 test('MCP records explicit owner feedback without retaining answer text or criteria', () => {
-  const home = mkdtempSync(join(tmpdir(), 'skill-manager-feedback-mcp-'));
+  const home = mkdtempSync(join(tmpdir(), 'harness-buddy-feedback-mcp-'));
   try {
     const messages = [
       { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', clientInfo: { name: 'claude-code' } } },
@@ -52,7 +52,7 @@ test('MCP records explicit owner feedback without retaining answer text or crite
       { jsonrpc: '2.0', id: 2, method: 'tools/list' },
       { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'skill_feedback', arguments: { caseId: 'review-case-01', outcome: 'fail', answer: 'Sensitive answer that must not persist.', answerChecks: { mustContain: ['absent'], mustNotContain: ['Sensitive'] } } } }
     ];
-    const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], { encoding: 'utf8', input: `${messages.map(message => JSON.stringify(message)).join('\n')}\n`, env: { ...process.env, SKILL_MANAGER_HOME: home } });
+    const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], { encoding: 'utf8', input: `${messages.map(message => JSON.stringify(message)).join('\n')}\n`, env: { ...process.env, HARNESS_BUDDY_HOME: home } });
     assert.equal(result.status, 0, result.stderr);
     const replies = result.stdout.trim().split('\n').map(line => JSON.parse(line) as { id?: number; result?: { tools?: { name: string }[]; content?: { text: string }[] } });
     assert.ok(replies.find(reply => reply.id === 2)?.result?.tools?.some(tool => tool.name === 'skill_feedback'));
@@ -63,10 +63,10 @@ test('MCP records explicit owner feedback without retaining answer text or crite
     assert.ok(!JSON.stringify(feedback).includes('Sensitive'));
     const traces = recentSkillToolTraces(10, home);
     assert.ok(!JSON.stringify(traces).includes('Sensitive answer'));
-    const listed = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'feedback', 'list', '--json'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home } });
+    const listed = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'feedback', 'list', '--json'], { encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOME: home } });
     assert.equal(listed.status, 0, listed.stderr);
     assert.equal(JSON.parse(listed.stdout)[0].caseId, 'review-case-01');
-    const deleted = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'feedback', 'delete', feedback!.id, '--json'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home } });
+    const deleted = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'feedback', 'delete', feedback!.id, '--json'], { encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOME: home } });
     assert.equal(deleted.status, 0, deleted.stderr);
     assert.deepEqual(JSON.parse(deleted.stdout), { deleted: true });
   } finally { rmSync(home, { recursive: true, force: true }); }

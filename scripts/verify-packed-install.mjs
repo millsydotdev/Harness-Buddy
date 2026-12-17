@@ -7,15 +7,15 @@ import { createInterface } from 'node:readline';
 import { createHash } from 'node:crypto';
 
 const root = process.cwd();
-const temp = realpathSync(mkdtempSync(join(tmpdir(), 'skill-manager-packed-')));
+const temp = realpathSync(mkdtempSync(join(tmpdir(), 'harness-buddy-packed-')));
 const npmCli = process.env.npm_execpath;
 assert.ok(npmCli, 'run this verifier with npm run');
 const inheritedEnv = { ...process.env };
 for (const key of Object.keys(inheritedEnv)) if (/^npm_config_/i.test(key) || /(?:API_KEY|TOKEN|SECRET|CREDENTIAL)/i.test(key)) delete inheritedEnv[key];
-const env = { ...inheritedEnv, HOME: temp, USERPROFILE: temp, SKILL_MANAGER_HOME: join(temp, 'data'), SKILL_MANAGER_SKILL_ROOTS: join(temp, 'empty-skills'), OPENAI_API_KEY: '', CODEX_API_KEY: '', CODEX_HOME: join(temp, 'no-codex'), PATH: join(temp, 'empty-path'), npm_config_userconfig: join(temp, 'npmrc'), npm_config_globalconfig: join(temp, 'global-npmrc') };
+const env = { ...inheritedEnv, HOME: temp, USERPROFILE: temp, HARNESS_BUDDY_HOME: join(temp, 'data'), HARNESS_BUDDY_SKILL_ROOTS: join(temp, 'empty-skills'), OPENAI_API_KEY: '', CODEX_API_KEY: '', CODEX_HOME: join(temp, 'no-codex'), PATH: join(temp, 'empty-path'), npm_config_userconfig: join(temp, 'npmrc'), npm_config_globalconfig: join(temp, 'global-npmrc') };
 mkdirSync(env.PATH);
-mkdirSync(env.SKILL_MANAGER_SKILL_ROOTS);
-mkdirSync(env.SKILL_MANAGER_HOME, { recursive: true });
+mkdirSync(env.HARNESS_BUDDY_SKILL_ROOTS);
+mkdirSync(env.HARNESS_BUDDY_HOME, { recursive: true });
 writeFileSync(env.npm_config_userconfig, '');
 writeFileSync(env.npm_config_globalconfig, '');
 const run = (args, options = {}) => {
@@ -39,8 +39,7 @@ try {
   assert.equal(serialized.includes('@openai/codex-sdk'), false, 'core install unexpectedly contains the optional SDK');
   const cli = join(prefix, 'node_modules', 'harness-buddy', 'dist', 'cli.js');
   assert.ok(existsSync(join(prefix, 'node_modules', '.bin', process.platform === 'win32' ? 'harness-buddy.cmd' : 'harness-buddy')));
-  assert.ok(existsSync(join(prefix, 'node_modules', '.bin', process.platform === 'win32' ? 'skill-manager.cmd' : 'skill-manager')), 'legacy command alias is missing');
-  assert.ok(existsSync(join(prefix, 'node_modules', 'harness-buddy', 'skills', 'skill-manager', 'SKILL.md')), 'packed runtime is missing its compatibility gateway skill');
+  assert.ok(existsSync(join(prefix, 'node_modules', 'harness-buddy', 'skills', 'harness-buddy', 'SKILL.md')), 'packed runtime is missing the Harness Buddy skill');
   const tuiRenderer = join(prefix, 'node_modules', 'harness-buddy', 'dist', 'tui', 'renderer.js');
   assert.ok(existsSync(join(prefix, 'node_modules', 'harness-buddy', 'dist', 'tui', 'discovery.js')), 'packed TUI is missing its discovery module');
   const tuiImport = spawnSync(process.execPath, [tuiRenderer], { encoding: 'utf8', env });
@@ -56,7 +55,7 @@ try {
   assert.equal(versionJson.status, 0, versionJson.stderr);
   const packedVersion = JSON.parse(versionJson.stdout);
   assert.equal(typeof packedVersion.buildId, 'string');
-  for (const commandName of ['harness-buddy', 'skill-manager']) {
+  for (const commandName of ['harness-buddy']) {
     const commandPath = join(prefix, 'node_modules', '.bin', process.platform === 'win32' ? `${commandName}.cmd` : commandName);
     const command = process.platform === 'win32' ? process.execPath : commandPath;
     const args = process.platform === 'win32' ? [cli, '--version', '--json'] : ['--version', '--json'];
@@ -77,7 +76,7 @@ try {
   const codexDiagnostic = spawnSync(process.execPath, [cli, 'codex', 'doctor', '--json'], { encoding: 'utf8', env, timeout: 30_000 });
   assert.equal(codexDiagnostic.status, 0, codexDiagnostic.stderr);
   assert.equal(JSON.parse(codexDiagnostic.stdout).sdk.available, false);
-  const imported = spawnSync(process.execPath, ['--input-type=module', '-e', "import * as core from 'harness-buddy'; if (!core.runMcpServer || !core.resolveSkills || !core.resolveDependencyPlan) process.exit(2); core.resolveSkills('portable package smoke'); core.resolveDependencyPlan([{contentId:'missing--0000000000000000'}], process.env.SKILL_MANAGER_HOME); console.log(core.PRODUCT_VERSION)"], { cwd: prefix, encoding: 'utf8', env });
+  const imported = spawnSync(process.execPath, ['--input-type=module', '-e', "import * as core from 'harness-buddy'; if (!core.runMcpServer || !core.resolveSkills || !core.resolveDependencyPlan) process.exit(2); core.resolveSkills('portable package smoke'); core.resolveDependencyPlan([{contentId:'missing--0000000000000000'}], process.env.HARNESS_BUDDY_HOME); console.log(core.PRODUCT_VERSION)"], { cwd: prefix, encoding: 'utf8', env });
   assert.equal(imported.status, 0, imported.stderr);
   const compatibility = spawnSync(process.execPath, [cli, 'compatibility', '--json'], { encoding: 'utf8', env });
   assert.equal(compatibility.status, 0, compatibility.stderr);
@@ -108,7 +107,7 @@ try {
     assert.equal(status.cliServerBuildMismatch, true);
   }
   const coreOnlyHome = join(temp, 'core-only-data');
-  const coreOnlyEnv = { ...env, SKILL_MANAGER_HOME: coreOnlyHome };
+  const coreOnlyEnv = { ...env, HARNESS_BUDDY_HOME: coreOnlyHome };
   const coreOnlyPreview = spawnSync(process.execPath, [cli, 'setup', '--guided', '--core-only'], { encoding: 'utf8', env: coreOnlyEnv });
   assert.equal(coreOnlyPreview.status, 0, coreOnlyPreview.stderr);
   const coreOnlyPlan = JSON.parse(coreOnlyPreview.stdout);
@@ -116,7 +115,7 @@ try {
   assert.equal(coreOnlyApply.status, 0, coreOnlyApply.stderr);
   assert.equal(JSON.parse(coreOnlyApply.stdout).applied, true);
   const guidedHome = join(temp, 'guided-data');
-  const guidedEnv = { ...env, SKILL_MANAGER_HOME: guidedHome };
+  const guidedEnv = { ...env, HARNESS_BUDDY_HOME: guidedHome };
   const library = join(temp, 'library-root');
   const dependencyNames = Array.from({ length: 6 }, (_, index) => `portable-dep${index + 1}`);
   mkdirSync(join(library, 'portable-smoke', 'references'), { recursive: true });
@@ -311,7 +310,7 @@ try {
     if (mcp.exitCode === null) mcp.kill('SIGTERM');
   }
   const alternativesHome = join(temp, 'alternatives-data');
-  const alternativesEnv = { ...env, SKILL_MANAGER_HOME: alternativesHome };
+  const alternativesEnv = { ...env, HARNESS_BUDDY_HOME: alternativesHome };
   const alternativeIds = [];
   for (const [namespace, instruction] of [['source-alpha', 'Use alpha-specific guidance.'], ['source-beta', 'Use beta-specific guidance.']]) {
     const sourceRoot = join(temp, namespace);
@@ -386,7 +385,7 @@ process.stdin.setEncoding('utf8').on('data', chunk => {
   managedRetrievalWorkflow.packedCodexDynamicHandler = true;
   managedRetrievalWorkflow.receiptFreeCodexDynamicRead = true;
   const largeHome = join(temp, 'large-plan-data');
-  const largeEnv = { ...env, SKILL_MANAGER_HOME: largeHome };
+  const largeEnv = { ...env, HARNESS_BUDDY_HOME: largeHome };
   const largeLibrary = join(temp, 'large-plan-library');
   const largeDependencyNames = Array.from({ length: 36 }, (_, index) => `large-dependency-${String(index + 1).padStart(2, '0')}`);
   mkdirSync(join(largeLibrary, 'large-root'), { recursive: true });
@@ -465,7 +464,7 @@ process.stdin.setEncoding('utf8').on('data', chunk => {
   const conflict = spawnSync(process.execPath, [cli, 'dependencies', 'resolve', conflictId, '--json'], { encoding: 'utf8', env: guidedEnv });
   assert.equal(JSON.parse(conflict.stdout).status, 'conflict');
   const updateHome = join(temp, 'update-data');
-  const updateEnv = { ...env, SKILL_MANAGER_HOME: updateHome };
+  const updateEnv = { ...env, HARNESS_BUDDY_HOME: updateHome };
   const updateSource = join(temp, 'update-source', 'update-demo');
   mkdirSync(updateSource, { recursive: true });
   const skillFile = join(updateSource, 'SKILL.md');
@@ -572,7 +571,7 @@ process.stdin.setEncoding('utf8').on('data', chunk => {
   const status = spawnSync(process.execPath, [cli, 'status', '--json'], { encoding: 'utf8', env: guidedEnv });
   assert.equal(JSON.parse(status.stdout).contentCount, 34);
   timings.diagnosticsMs = Date.now() - timingStart;
-  const registryPath = join(env.SKILL_MANAGER_HOME, 'registry.json');
+  const registryPath = join(env.HARNESS_BUDDY_HOME, 'registry.json');
   const unsupported = '{"version":99,"skills":[]}\n';
   writeFileSync(registryPath, unsupported);
   const failedRead = spawnSync(process.execPath, [cli, 'search', 'smoke', '--json'], { encoding: 'utf8', env });
@@ -589,17 +588,17 @@ process.stdin.setEncoding('utf8').on('data', chunk => {
   assert.equal(failedMcp.status, 0, failedMcp.stderr);
   assert.equal(JSON.parse(failedMcp.stdout.trim().split(/\r?\n/).at(-1)).result.structuredContent.error.code, 'UNSUPPORTED_SCHEMA');
   assert.equal(readFileSync(registryPath, 'utf8'), unsupported, 'MCP changed unsupported schema');
-  const sourcePath = join(env.SKILL_MANAGER_HOME, 'approved-sources.json');
+  const sourcePath = join(env.HARNESS_BUDDY_HOME, 'approved-sources.json');
   const unsupportedSource = '{"version":99,"sources":[]}\n';
   writeFileSync(sourcePath, unsupportedSource);
   const sourceCompatibility = spawnSync(process.execPath, [cli, 'compatibility', '--json'], { encoding: 'utf8', env });
   assert.equal(JSON.parse(sourceCompatibility.stdout).sourceRegistryState, 'unsupported-newer');
   const pendingJournal = '{"state":"committing"}\n';
-  writeFileSync(join(env.SKILL_MANAGER_HOME, 'registry-transaction.json'), pendingJournal);
+  writeFileSync(join(env.HARNESS_BUDDY_HOME, 'registry-transaction.json'), pendingJournal);
   const recoveryDoctor = spawnSync(process.execPath, [cli, 'doctor', '--json'], { encoding: 'utf8', env });
   assert.equal(JSON.parse(recoveryDoctor.stdout).recoveryRequired, true);
   assert.equal(JSON.parse(recoveryDoctor.stdout).findings.some(item => item.problem.includes('transaction journal') && item.modifiesState), true);
-  assert.equal(readFileSync(join(env.SKILL_MANAGER_HOME, 'registry-transaction.json'), 'utf8'), pendingJournal);
+  assert.equal(readFileSync(join(env.HARNESS_BUDDY_HOME, 'registry-transaction.json'), 'utf8'), pendingJournal);
   const failedSourceRead = spawnSync(process.execPath, [cli, 'sources', 'list', '--json'], { encoding: 'utf8', env });
   assert.equal(failedSourceRead.status, 1);
   assert.equal(JSON.parse(failedSourceRead.stdout).error.code, 'UNSUPPORTED_SCHEMA');

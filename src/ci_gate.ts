@@ -182,8 +182,8 @@ export function runCiGovernanceGate(options: {
   };
 }
 
-const HOOK_BEGIN = '# skill-manager-ci-gate:begin';
-const HOOK_END = '# skill-manager-ci-gate:end';
+const HOOK_BEGIN = '# harness-buddy-ci-gate:begin';
+const HOOK_END = '# harness-buddy-ci-gate:end';
 
 /**
  * Installs a non-destructive pre-commit hook block inside `.git/hooks/pre-commit`.

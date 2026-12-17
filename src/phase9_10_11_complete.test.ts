@@ -33,7 +33,7 @@ test('Phase 9: Windows Credential Manager keyring URI, ci-gate, pre-commit hook,
   try {
     // 1. Windows keyring URI resolution via pluggable exec
     let winCmd = '';
-    const winSecret = resolveSecretReference('secret://keyring/skill-manager/api', {
+    const winSecret = resolveSecretReference('secret://keyring/harness-buddy/api', {
       platform: 'win32',
       exec: (cmd, args) => { winCmd = `${cmd} ${args[0]}`; return 'win-dpapi-secret'; }
     });

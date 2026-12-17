@@ -2,14 +2,14 @@
 
 ## Product boundary
 
-Skill-Manager owns package identity, trust, selection, deterministic discovery, permission checks, native publication and transfer telemetry. The harness owns reasoning, activation decisions and task execution. The core does not require a model, embeddings, cloud account or AI SDK.
+Harness Buddy owns package identity, trust, selection, deterministic discovery, permission checks, native publication and transfer telemetry. The harness owns reasoning, activation decisions and task execution. The core does not require a model, embeddings, cloud account or AI SDK.
 
 | Mechanism | Meaning | Evidence currently exposed |
 | --- | --- | --- |
 | Native skill directory | Standards-compatible `skill-name/SKILL.md` plus permitted relative resources in a harness discovery root | A published file tree is not evidence the harness indexed it |
 | Native activation | Harness chooses or explicitly loads a native skill | Record only when the client exposes an observable event |
 | External provider | Harness-documented API that supplies skills dynamically | No provider API is assumed by this milestone |
-| Native filesystem | Harness reads package files after discovery | Independent copies cannot be revoked by Skill-Manager |
+| Native filesystem | Harness reads package files after discovery | Independent copies cannot be revoked by Harness Buddy |
 | Prompt hook | Optional context recommendation at prompt submission | Advisory delivery only; not a native activation record |
 | Pre/post/completion hook | Harness lifecycle event | Adapter inventory must document the specific supported events |
 | MCP | Managed search and permission-checked instruction/resource retrieval | Receipts are optional diagnostics; reads remain authorized per call |

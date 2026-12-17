@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { approveMemory, listMemories, proposeMemory, rejectMemory, searchMemories } from './memory.js';
 
-const temp = (): string => mkdtempSync(join(tmpdir(), 'skill-manager-memory-'));
+const temp = (): string => mkdtempSync(join(tmpdir(), 'harness-buddy-memory-'));
 
 test('memory proposals remain private until approval and approved memories respect scope', () => {
   const home = temp(); const projectA = join(temp(), 'a'); const projectB = join(temp(), 'b');
@@ -31,7 +31,7 @@ test('rejected proposals are removed and secret-like memory is refused', () => {
 });
 
 test('memory CLI proposes, approves, searches, and deletes local entries', () => {
-  const home = temp(); const env = { ...process.env, SKILL_MANAGER_HOME: home };
+  const home = temp(); const env = { ...process.env, HARNESS_BUDDY_HOME: home };
   const run = (...args: string[]) => spawnSync(process.execPath, ['dist/cli.js', ...args, '--json'], { encoding: 'utf8', env });
   const proposed = run('memory', 'propose', 'Writing preference', '--body', 'Prefers concise output.');
   assert.equal(proposed.status, 0, proposed.stderr);

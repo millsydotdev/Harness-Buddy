@@ -72,7 +72,7 @@ export function setHarnessAdapterEnabled(id: string, enabled: boolean): void {
 }
 
 function environmentDisabled(env: NodeJS.ProcessEnv): Set<string> {
-  return new Set((env.HARNESS_BUDDY_DISABLED_ADAPTERS ?? env.SKILL_MANAGER_DISABLED_ADAPTERS ?? '').split(',').map(value => value.trim()).filter(Boolean));
+  return new Set((env.HARNESS_BUDDY_DISABLED_ADAPTERS ?? '').split(',').map(value => value.trim()).filter(Boolean));
 }
 
 export function harnessAdapterEnabled(id: string, env: NodeJS.ProcessEnv = process.env): boolean {

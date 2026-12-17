@@ -95,7 +95,7 @@ async function mcpSessionCall(home: string, cwd: string, toolName: string, toolA
   return new Promise((res, rej) => {
     const child = spawn(process.execPath, [cliPath, 'mcp', 'serve'], {
       cwd,
-      env: { ...process.env, SKILL_MANAGER_HOME: home },
+      env: { ...process.env, HARNESS_BUDDY_HOME: home },
       stdio: ['pipe', 'pipe', 'pipe']
     });
     let out = '';
@@ -466,7 +466,7 @@ function runHook(home: string, hook: string, harness: string, payload: Record<st
     cwd,
     input: JSON.stringify(payload),
     encoding: 'utf8',
-    env: { ...process.env, SKILL_MANAGER_HOME: home, SKILL_MANAGER_SKIP_PROMPT_HOOK: '' }
+    env: { ...process.env, HARNESS_BUDDY_HOME: home, HARNESS_BUDDY_SKIP_PROMPT_HOOK: '' }
   }).trim();
 }
 
@@ -486,11 +486,11 @@ test('Guard hooks install into Claude and Gemini idempotently, preserve user hoo
     writeFileSync(join(user, '.claude/settings.json'), JSON.stringify({ model: 'x', hooks: { PreToolUse: [userHook, lookalikeHook] } }));
     writeFileSync(join(user, '.gemini/settings.json'), JSON.stringify({ theme: 'dark' }));
 
-    const dry = connectGuardHooksAll(user, true, '/opt/sm/skill-manager').filter(r => r.harness === 'claude' || r.harness === 'gemini');
+    const dry = connectGuardHooksAll(user, true, '/opt/sm/harness-buddy').filter(r => r.harness === 'claude' || r.harness === 'gemini');
     assert.deepEqual(dry.map(r => r.action), ['would-add', 'would-add']);
     assert.equal(JSON.parse(readFileSync(join(user, '.gemini/settings.json'), 'utf8')).hooks, undefined);
 
-    const first = connectGuardHooksAll(user, false, '/opt/sm/skill-manager').filter(r => r.harness === 'claude' || r.harness === 'gemini');
+    const first = connectGuardHooksAll(user, false, '/opt/sm/harness-buddy').filter(r => r.harness === 'claude' || r.harness === 'gemini');
     assert.deepEqual(first.map(r => r.action), ['added', 'added']);
     const claude = JSON.parse(readFileSync(join(user, '.claude/settings.json'), 'utf8')) as { model: string; hooks: Record<string, { matcher?: string; hooks: { command: string }[] }[]> };
     assert.equal(claude.model, 'x');
@@ -503,7 +503,7 @@ test('Guard hooks install into Claude and Gemini idempotently, preserve user hoo
     assert.equal(gemini.theme, 'dark');
     assert.ok(gemini.hooks.BeforeTool && gemini.hooks.AfterTool);
 
-    assert.deepEqual(connectGuardHooksAll(user, false, '/opt/sm/skill-manager').filter(r => r.harness === 'claude' || r.harness === 'gemini').map(r => r.action), ['already-configured', 'already-configured']);
+    assert.deepEqual(connectGuardHooksAll(user, false, '/opt/sm/harness-buddy').filter(r => r.harness === 'claude' || r.harness === 'gemini').map(r => r.action), ['already-configured', 'already-configured']);
     assert.equal(existsSync(join(user, 'settings.json')), false);
 
     // Real CLI enforcement with each harness payload shape
@@ -564,11 +564,11 @@ test('goal run records real exit status against HEAD, handles failure and timeou
     assert.equal(missing.passed, false);
     assert.match(String(missing.summary), /could not start/);
 
-    const cli = execFileSync(process.execPath, [cliPath, 'goal', 'run', 'ui-visual', '--project', project, '--', process.execPath, '-e', 'process.exit(0)'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home } });
+    const cli = execFileSync(process.execPath, [cliPath, 'goal', 'run', 'ui-visual', '--project', project, '--', process.execPath, '-e', 'process.exit(0)'], { encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOME: home } });
     assert.equal((JSON.parse(cli) as { passed: boolean }).passed, true);
     assert.equal(checkGoalAndVerificationGate(project, home).allowed, true);
 
-    assert.throws(() => execFileSync(process.execPath, [cliPath, 'goal', 'run', 'ui-visual', '--project', project, '--', process.execPath, '-e', 'process.exit(2)'], { encoding: 'utf8', stdio: 'pipe', env: { ...process.env, SKILL_MANAGER_HOME: home } }), /./);
+    assert.throws(() => execFileSync(process.execPath, [cliPath, 'goal', 'run', 'ui-visual', '--project', project, '--', process.execPath, '-e', 'process.exit(2)'], { encoding: 'utf8', stdio: 'pipe', env: { ...process.env, HARNESS_BUDDY_HOME: home } }), /./);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

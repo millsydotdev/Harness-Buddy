@@ -1,6 +1,6 @@
 # Native catalogue
 
-Project selections are stored in `.skill-manager/native-catalogue.json`. The file contains only exact logical package IDs, optional exact content IDs and an owner-declared `required` flag; it contains no source paths or machine-specific registry data.
+Project selections are stored in `.harness-buddy/native-catalogue.json`. The file contains only exact logical package IDs, optional exact content IDs and an owner-declared `required` flag; it contains no source paths or machine-specific registry data.
 
 ```json
 {

@@ -159,6 +159,48 @@ test('wide dashboard sizes panels to their content and lists every represented r
   assert.match(snapshot, /prompt hook · hook · ok/);
 });
 
+test('home panels share the available width and keep one column and row gap', () => {
+  const model = {
+    ...fixture,
+    harnesses: Array.from({ length: 9 }, (_, index) => ({ ...fixture.harnesses[index % 2]!, id: `Tool ${index}` }))
+  };
+  for (const [columns, rows] of [[78, 16], [96, 22], [119, 29], [120, 29], [160, 42]] as const) {
+    const snapshot = renderToString(createElement(HomeDashboard, {
+      model, columns, rows, mode: columns < 96 ? 'compact' : 'wide', unicode: true
+    }), { columns });
+    const lines = snapshot.split('\n');
+    const tops = lines.filter(line => line.startsWith('╭'));
+    const bottoms = lines.filter(line => line.startsWith('╰'));
+    assert.equal(tops.length, 2);
+    assert.equal(bottoms.length, 2);
+    for (const line of [...tops, ...bottoms]) {
+      assert.equal(line.length, columns);
+      assert.equal(line.split(' ').length, 2);
+    }
+    const firstBottom = lines.findIndex(line => line.startsWith('╰'));
+    assert.equal(lines[firstBottom + 1], '');
+    assert.ok(lines[firstBottom + 2]?.startsWith('╭'));
+    assert.match(snapshot, /Needs your attention/);
+    assert.match(snapshot, /Recent activity/);
+    assert.doesNotMatch(snapshot, /3 Library · t Type/);
+  }
+});
+
+test('home shell keeps shortcuts close to the panels without repeating navigation', () => {
+  const dimensions = { columns: process.stdout.columns, rows: process.stdout.rows };
+  try {
+    Object.assign(process.stdout, { columns: 120, rows: 34 });
+    const snapshot = renderToString(createElement(TuiApp, { model: fixture }), { columns: 120 });
+    const lines = snapshot.split('\n');
+    const lastPanel = lines.findLastIndex(line => /^\s*[╰+]([─-]+)/u.test(line));
+    const footer = lines.findIndex(line => line.includes('Move') && line.includes('Inspect'));
+    assert.ok(lastPanel >= 0 && footer > lastPanel && footer - lastPanel <= 2, snapshot);
+    assert.doesNotMatch(snapshot, /3 Library · t Type/);
+  } finally {
+    Object.assign(process.stdout, dimensions);
+  }
+});
+
 test('Ink preserves wide Unicode resources in character-cell output', () => {
   const snapshot = renderToString(createElement(SelectableResourceList, {
     title: 'Resources',

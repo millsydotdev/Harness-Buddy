@@ -5,11 +5,11 @@ Update discovery reuses the approved source scanner and immutable package identi
 ## Exact candidate plan
 
 ```sh
-skill-manager packages update <logical-id> --source <source-id> --candidate <content-id> --dry-run
-skill-manager packages update <logical-id> --source <source-id> --candidate <content-id> --apply --plan-id <plan-id>
-skill-manager packages update-plan <plan-id>
-skill-manager packages update-diff --plan-id <plan-id> [--offset N --limit N]
-skill-manager packages diff <old-content-id> <new-content-id>
+harness-buddy packages update <logical-id> --source <source-id> --candidate <content-id> --dry-run
+harness-buddy packages update <logical-id> --source <source-id> --candidate <content-id> --apply --plan-id <plan-id>
+harness-buddy packages update-plan <plan-id>
+harness-buddy packages update-diff --plan-id <plan-id> [--offset N --limit N]
+harness-buddy packages diff <old-content-id> <new-content-id>
 ```
 
 The preview requires a complete source scan and writes a private durable plan (maximum 100 active, seven-day lifetime). It records source generation/config revision, exact candidate SHA-256, declared version, Git revision or npm integrity when available, logical package identity, registry revision, installed content IDs, and current selection/pin. Inspecting a plan works in a fresh process. Apply reacquires and verifies the exact candidate, then rechecks authorization and registry revision at publication under the source-state lock before using the journaled package writer. Each package provenance record committed by apply carries the exact plan ID. If the process stops after package commit but before plan-state recording, restart reconciliation marks only that plan applied; another operation that installed matching bytes cannot do so. A source revoke/relocation or registry change makes the plan stale. It does not select or pin the new version and does not transfer runtime trust, resource permissions, quarantine state, or backup approval. Existing selection, pin, and trust records remain bound to their prior content hashes.

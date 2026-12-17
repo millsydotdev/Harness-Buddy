@@ -7,8 +7,7 @@
     ".": "./dist/core.js"
   },
   "bin": {
-    "harness-buddy": "dist/cli.js",
-    "skill-manager": "dist/cli.js"
+    "harness-buddy": "dist/cli.js"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/write-build-info.mjs",
@@ -26,6 +25,7 @@
     "dist/build-info.json",
     "dist/archive.js",
     "dist/benchmark_ab.js",
+    "dist/capability_routing.js",
     "dist/blueprints.js",
     "dist/bundles.js",
     "dist/capabilities.js",

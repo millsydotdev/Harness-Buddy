@@ -2,9 +2,9 @@
 /**
  * Deterministic 10-task paired A/B benchmark comparing:
  *   - Baseline: Naive always-on loading of all installed skill packages + unguarded shell retries.
- *   - Companion: On-demand Skill-Manager FTS5 + local vector retrieval, bounded loading, and PreToolUse guardrails.
+ *   - Companion: On-demand Harness Buddy FTS5 + local vector retrieval, bounded loading, and PreToolUse guardrails.
  *
- * Uses the real Skill-Manager runtime (`initAbBenchmarkSuite`, `recordAbTrialResult`, `generateAbBenchmarkReport`,
+ * Uses the real Harness Buddy runtime (`initAbBenchmarkSuite`, `recordAbTrialResult`, `generateAbBenchmarkReport`,
  * `resolveSkills`, `getSkill`, `evaluatePreToolUse`, `recordToolAttemptOutcome`) in an isolated temp home.
  */
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -60,7 +60,7 @@ const tasks = [
   { title: 'Verify Ed25519 pack signatures and lockfile integrity', query: 'ci lockfile ed25519 artifact signing', expectedSkill: 'ci-supply-chain', riskyCmd: 'git push --force origin main' }
 ];
 
-const root = mkdtempSync(join(tmpdir(), 'skill-manager-ab-bench-'));
+const root = mkdtempSync(join(tmpdir(), 'harness-buddy-ab-bench-'));
 try {
   const sourceDir = join(root, 'skills-corpus');
   const home = join(root, 'home');

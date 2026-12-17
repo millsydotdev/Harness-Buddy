@@ -1,12 +1,12 @@
 # Local maintenance and recovery
 
-`skill-manager maintenance run` validates every registered skill and capability against its manifest. When all package hashes match, it creates a local snapshot if the current state differs from the newest verified snapshot, then rebuilds the derived FTS index. If any package fails validation, the command reports the package ID, creates no snapshot, and leaves the index alone so it does not index damaged content.
+`harness-buddy maintenance run` validates every registered skill and capability against its manifest. When all package hashes match, it creates a local snapshot if the current state differs from the newest verified snapshot, then rebuilds the derived FTS index. If any package fails validation, the command reports the package ID, creates no snapshot, and leaves the index alone so it does not index damaged content.
 
 ```sh
-skill-manager maintenance run
-skill-manager maintenance backup
-skill-manager maintenance backups
-skill-manager maintenance restore <backup-id>
+harness-buddy maintenance run
+harness-buddy maintenance backup
+harness-buddy maintenance backups
+harness-buddy maintenance restore <backup-id>
 ```
 
 Snapshots are stored under `<data-home>/backups/snapshots/` with private directory/file permissions. They include the registry and hash-bound trust policy, skill and capability packages, approved-source entries and metadata, local exclusions, harness verification records, and approved/pending user and project memory. Project memory retains only its canonical-path hash. The rebuildable search index, activity traces, private Git repository checkout, and harness configuration outside the data home are excluded.

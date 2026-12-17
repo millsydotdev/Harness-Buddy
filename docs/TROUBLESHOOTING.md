@@ -9,13 +9,13 @@ Run these read-only checks in the same shell that launches the harness:
 ```sh
 command -v harness-buddy
 harness-buddy doctor --installations --json
-harness-buddy doctor --skill-manager-mcp --json
+harness-buddy doctor --harness-buddy-mcp --json
 harness-buddy --version --json
 harness-buddy compatibility --json
 harness-buddy doctor --json
 ```
 
-On macOS/Linux, list duplicate PATH candidates with `type -a harness-buddy` and `type -a skill-manager`; on Windows use `where.exe harness-buddy` and `where.exe skill-manager`. The opt-in installation report lists PATH candidates without executing them. `doctor --skill-manager-mcp` reads the legacy manager entry from the known Codex config file; configuration presence does not prove that an MCP process is running. Compare the configured executable's `--version --json`, `compatibility --json`, and `doctor --json`, then restart the harness and query MCP `product_status` to verify the running process build ID.
+On macOS/Linux, list duplicate PATH candidates with `type -a harness-buddy` and `type -a harness-buddy`; on Windows use `where.exe harness-buddy` and `where.exe harness-buddy`. The opt-in installation report lists PATH candidates without executing them. `doctor --harness-buddy-mcp` reads the legacy manager entry from the known Codex config file; configuration presence does not prove that an MCP process is running. Compare the configured executable's `--version --json`, `compatibility --json`, and `doctor --json`, then restart the harness and query MCP `product_status` to verify the running process build ID.
 
 These commands do not identify every external process already running or inspect arbitrary harness configuration. If the CLI sees an incompatible schema, stop writers and preserve the data home unchanged. Capture the sanitized reports and have the owner choose a compatible executable. Never downgrade a registry or restore a backup in place to make a mismatch disappear.
 
@@ -43,4 +43,4 @@ The compatibility probe is bounded and read-only. It identifies missing, malform
 
 ## Safe upgrade rehearsal
 
-Build or obtain a package tarball, install it into an isolated npm prefix, and set `SKILL_MANAGER_HOME` to a new synthetic directory. Run `--version`, `help`, `doctor`, core-only setup preview/apply, package listing, and runtime/admin MCP checks there. Do not point the rehearsal at the owner's private data home or rewrite harness configuration.
+Build or obtain a package tarball, install it into an isolated npm prefix, and set `HARNESS_BUDDY_HOME` to a new synthetic directory. Run `--version`, `help`, `doctor`, core-only setup preview/apply, package listing, and runtime/admin MCP checks there. Do not point the rehearsal at the owner's private data home or rewrite harness configuration.

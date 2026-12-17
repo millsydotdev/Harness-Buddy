@@ -3,7 +3,7 @@
 Run the included starter set or an owner-labeled query set against the current runtime-trusted library:
 
 ```sh
-skill-manager eval ./resolver-eval.json --top 5
+harness-buddy eval ./resolver-eval.json --top 5
 ```
 
 Each JSON case has a task and one expected skill, an array of relevant skill names, or `null` when no skill should be selected:
@@ -27,17 +27,17 @@ On 3 December 2026, the current user-labeled set returned top-1 on 5 of 7 positi
 
 ## Observed skill use
 
-The tool trace is a harness-neutral record of MCP calls and Codex dynamic-tool and prompt-hook calls. It stores no task text, queries, instructions, resource contents, or tool output. It records case/run IDs, harness and tool names, skill IDs, relative resource paths read, success, and the current Skill-Manager context-budget totals. Records stay in the private data home and are capped at 5,000 entries. Existing clients can keep using `skill_load` for plain-text instructions; new clients should use `skill_load_v1` for the versioned JSON contract.
+The tool trace is a harness-neutral record of MCP calls and Codex dynamic-tool and prompt-hook calls. It stores no task text, queries, instructions, resource contents, or tool output. It records case/run IDs, harness and tool names, skill IDs, relative resource paths read, success, and the current Harness Buddy context-budget totals. Records stay in the private data home and are capped at 5,000 entries. Existing clients can keep using `skill_load` for plain-text instructions; new clients should use `skill_load_v1` for the versioned JSON contract.
 
 Label a single run with a short opaque case ID, export traces, then evaluate them:
 
 ```sh
-skill-manager codex run --dynamic-tools --case-id review-codex-01 "Review the change for security issues"
-skill-manager activity tools 200 > tool-traces.json
-skill-manager eval-use skill-use-cases.json tool-traces.json
+harness-buddy codex run --dynamic-tools --case-id review-codex-01 "Review the change for security issues"
+harness-buddy activity tools 200 > tool-traces.json
+harness-buddy eval-use skill-use-cases.json tool-traces.json
 ```
 
-For a different MCP-connected harness, set `SKILL_MANAGER_TRACE_CASE_ID` on its Skill-Manager MCP server process before starting the run. Use an isolated MCP process/connection and a unique case ID for each benchmark run. The same evaluator consumes both sources. For integrations that execute harnesses in code, `runSkillUseEvaluation(cases, run)` accepts a callback that receives `{ caseId, task }` and returns `{ answer, traces }`. Implement that callback for any harness; keep answers in memory and return only its summary. The generic runner runs cases sequentially and does not store answer text.
+For a different MCP-connected harness, set `HARNESS_BUDDY_TRACE_CASE_ID` on its Harness Buddy MCP server process before starting the run. Use an isolated MCP process/connection and a unique case ID for each benchmark run. The same evaluator consumes both sources. For integrations that execute harnesses in code, `runSkillUseEvaluation(cases, run)` accepts a callback that receives `{ caseId, task }` and returns `{ answer, traces }`. Implement that callback for any harness; keep answers in memory and return only its summary. The generic runner runs cases sequentially and does not store answer text.
 
 Each case has a unique `caseId`, the task to run, expected skill names, and optional supporting-resource reads:
 
@@ -66,16 +66,16 @@ The programmatic runner's phrase checks are string matches, not semantic correct
 
 Do not use the repository's synthetic starter set as a complete answer-quality benchmark. Replace or supplement it with real, privacy-reviewed tasks and criteria before drawing conclusions about user-facing quality.
 
-`skill-manager activity tools [limit]` exports up to 2,000 trace entries; add `--case-id <id>` to filter. The trace database retains the newest 5,000 tool calls. Tool-trace logging is local and best-effort; a write failure does not block the harness call.
+`harness-buddy activity tools [limit]` exports up to 2,000 trace entries; add `--case-id <id>` to filter. The trace database retains the newest 5,000 tool calls. Tool-trace logging is local and best-effort; a write failure does not block the harness call.
 
-After a user explicitly labels a case as pass or fail, an MCP host can call `skill_feedback` with the case ID, outcome, optional answer, and optional literal phrase checks. The answer and check wording are evaluated in memory and discarded; local feedback stores only IDs, harness, outcome, check status, failure counts, and timestamp. Inspect or remove records with `skill-manager feedback list [limit]` and `skill-manager feedback delete <id>`. Feedback remains local and is included in local maintenance backups; it is not part of portable sync.
+After a user explicitly labels a case as pass or fail, an MCP host can call `skill_feedback` with the case ID, outcome, optional answer, and optional literal phrase checks. The answer and check wording are evaluated in memory and discarded; local feedback stores only IDs, harness, outcome, check status, failure counts, and timestamp. Inspect or remove records with `harness-buddy feedback list [limit]` and `harness-buddy feedback delete <id>`. Feedback remains local and is included in local maintenance backups; it is not part of portable sync.
 
 ## Update recommendations
 
 ```sh
-skill-manager updates ./skills
-skill-manager updates https://gitlab.com/group/project/-/tree/main/skills/example
-skill-manager updates npm:@scope/package@1.2.3 --apply
+harness-buddy updates ./skills
+harness-buddy updates https://gitlab.com/group/project/-/tree/main/skills/example
+harness-buddy updates npm:@scope/package@1.2.3 --apply
 ```
 
 By default the command compares source packages by skill name and content hash without changing the library. `--apply` imports only changed versions; new names remain available through `install`. Existing versions are retained, and each imported content hash starts untrusted with no inherited permissions, so it needs its own review and approval.

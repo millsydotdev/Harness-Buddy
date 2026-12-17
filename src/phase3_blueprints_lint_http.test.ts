@@ -114,7 +114,7 @@ test('Phase 3: Managed rule blocks, Cursor .mdc, Goose YAML recipes, shell compl
   // 1. Native format renderers
   const merged1 = mergeManagedRuleBlock('# Existing AGENTS\nKeep this.', 'code-style', 'Always write tests.');
   assert.match(merged1, /Keep this\./);
-  assert.match(merged1, /<!-- skill-manager-rule:code-style:begin -->/);
+  assert.match(merged1, /<!-- harness-buddy-rule:code-style:begin -->/);
   const merged2 = mergeManagedRuleBlock(merged1, 'code-style', 'Updated rule text.');
   assert.match(merged2, /Updated rule text\./);
   assert.doesNotMatch(merged2, /Always write tests\./);
@@ -129,10 +129,8 @@ test('Phase 3: Managed rule blocks, Cursor .mdc, Goose YAML recipes, shell compl
 
   // 2. Shell completions
   assert.match(generateShellCompletion('bash'), /complete -F _harness_buddy_completions harness-buddy/);
-  assert.match(generateShellCompletion('bash'), /complete -F _harness_buddy_completions skill-manager/);
-  assert.match(generateShellCompletion('zsh'), /#compdef harness-buddy skill-manager/);
+  assert.match(generateShellCompletion('zsh'), /#compdef harness-buddy\n/);
   assert.match(generateShellCompletion('fish'), /complete -c harness-buddy/);
-  assert.match(generateShellCompletion('fish'), /complete -c skill-manager/);
 
   // 3. Loopback-only HTTP MCP server refuses non-loopback, enforces Bearer auth, serves tools/list & tools/call
   const root = mkdtempSync(join(tmpdir(), 'sm-http-'));

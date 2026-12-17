@@ -75,7 +75,7 @@ function rootsForScan(cwd = process.cwd()): { path: string; harness: string }[] 
     [join(home, '.claude/plugins'), 'Claude plugins'],
     [join(home, '.gemini/extensions'), 'Gemini extensions']
   ] as const;
-  for (const extra of (process.env.HARNESS_BUDDY_SKILL_ROOTS ?? process.env.SKILL_MANAGER_SKILL_ROOTS ?? '').split(delimiter).filter(Boolean)) candidates.push([resolve(extra), 'Configured skill root']);
+  for (const extra of (process.env.HARNESS_BUDDY_SKILL_ROOTS ?? '').split(delimiter).filter(Boolean)) candidates.push([resolve(extra), 'Configured skill root']);
   for (const skill of readRegistry().skills) for (const source of skill.sources) if (source.rootPath) candidates.push([source.rootPath, source.harness]);
   return [...new Map(candidates.map(([path, harness]) => [resolve(path), { path: resolve(path), harness }])).values()];
 }
@@ -245,7 +245,7 @@ function temporaryBytes(root: string, limit: number): number {
 function boundedGit(args: string[], temporaryRoot: string, timeoutMs: number): Promise<void> {
   const maxBytes = 25_000_000;
   return new Promise((resolvePromise, rejectPromise) => {
-    const gitConfig = join(tmpdir(), `skill-manager-git-${randomUUID()}.config`);
+    const gitConfig = join(tmpdir(), `harness-buddy-git-${randomUUID()}.config`);
     writeFileSync(gitConfig, '', { mode: 0o600, flag: 'w' });
     const child = spawn('git', args, { stdio: 'ignore', env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: gitConfig } });
     let settled = false;
@@ -280,7 +280,7 @@ export function scanSkills(cwd = process.cwd(), rootOverrides?: { path: string; 
   const roots: { path: string; harness: string; provenance?: PackageProvenance }[] = rootOverrides ?? rootsForScan(cwd);
   const exclusionFile = join(dataHome(), 'excluded-roots.txt');
   const savedExclusions = existsSync(exclusionFile) ? readFileSync(exclusionFile, 'utf8').split(/\r?\n/).map(path => path.trim()).filter(Boolean) : [];
-  const exclusions = [...new Set([...excludedPaths, ...savedExclusions, ...(process.env.HARNESS_BUDDY_EXCLUDED_ROOTS ?? process.env.SKILL_MANAGER_EXCLUDED_ROOTS ?? '').split(delimiter).filter(Boolean)].map(path => {
+  const exclusions = [...new Set([...excludedPaths, ...savedExclusions, ...(process.env.HARNESS_BUDDY_EXCLUDED_ROOTS ?? '').split(delimiter).filter(Boolean)].map(path => {
     const absolute = resolve(path);
     try { return realpathSync(absolute); } catch { return absolute; }
   }))];
@@ -307,7 +307,7 @@ export function scanSkills(cwd = process.cwd(), rootOverrides?: { path: string; 
         errors.push(message);
         if (message.includes('Aggregate scan byte limit')) incompleteReasons.push(message);
       }
-      if (details.name === 'skill-manager') return;
+      if (details.name === 'harness-buddy') return;
       let packageInfo = { files: [] as SkillFile[], secret: false };
       try { packageInfo = packageFiles(skillDir, PACKAGE_LIMITS.totalBytes, scanReadBudget); }
       catch (error) {
@@ -672,7 +672,7 @@ async function withScannedSource<T>(source: string, consume: (scan: ScanResult) 
   let provenance: PackageProvenance | undefined;
   try {
     if (source.startsWith('npm:')) {
-      temporary = mkdtempSync(join(tmpdir(), 'skill-manager-'));
+      temporary = mkdtempSync(join(tmpdir(), 'harness-buddy-'));
       const { archive, integrity } = await fetchNpmArchiveWithIntegrity(source, transport);
       root = join(temporary, 'package');
       unpackSkillArchive(archive, root);
@@ -680,7 +680,7 @@ async function withScannedSource<T>(source: string, consume: (scan: ScanResult) 
       const spec = source.slice(4); const separator = spec.lastIndexOf('@');
       provenance = { sourceType: 'npm', canonicalSource: `npm:${spec.slice(0, separator).toLowerCase()}`, declaredVersion: spec.slice(separator + 1), npmIntegrity: integrity, contentHash: '', acquiredAt: new Date().toISOString(), verification: 'npm-integrity' };
     } else if (/^https:\/\//i.test(source) && /\.(?:tgz|tar|tar\.gz|zip)(?:[?#].*)?$/i.test(source)) {
-      temporary = mkdtempSync(join(tmpdir(), 'skill-manager-'));
+      temporary = mkdtempSync(join(tmpdir(), 'harness-buddy-'));
       const archive = await fetchPublicHttps(source, undefined, transport);
       root = join(temporary, 'archive');
       unpackSkillArchive(archive, root);
@@ -694,12 +694,12 @@ async function withScannedSource<T>(source: string, consume: (scan: ScanResult) 
       }
       const parsed = parseGitSource(source);
       if (!parsed) throw new Error('Remote install accepts Git URLs or GitHub/GitLab repository and tree URLs.');
-      temporary = mkdtempSync(join(tmpdir(), 'skill-manager-'));
+      temporary = mkdtempSync(join(tmpdir(), 'harness-buddy-'));
       const branch = parsed.branch;
       const packagePath = parsed.path;
       if (packagePath?.split('/').some(part => !part || part === '.' || part === '..')) throw new Error('Remote skill subdirectory is not a safe relative path.');
       const sparse = Boolean(packagePath);
-      const repositorySource = process.env.SKILL_MANAGER_TESTING === '1' && process.env.SKILL_MANAGER_TEST_GIT_REMOTE ? process.env.SKILL_MANAGER_TEST_GIT_REMOTE : parsed.repository;
+      const repositorySource = process.env.HARNESS_BUDDY_TESTING === '1' && process.env.HARNESS_BUDDY_TEST_GIT_REMOTE ? process.env.HARNESS_BUDDY_TEST_GIT_REMOTE : parsed.repository;
       if (exactGitRevision) {
         if (!/^[a-f0-9]{40,64}$/i.test(exactGitRevision)) throw new Error('Planned Git revision is invalid.');
         await boundedGit(['init', temporary], temporary, 30_000);
@@ -724,7 +724,7 @@ async function withScannedSource<T>(source: string, consume: (scan: ScanResult) 
       const archiveStat = statSync(root);
       if (!archiveStat.isFile() || archiveStat.size > 25_000_000) throw new Error('Archive source must be a regular file no larger than 25 MB.');
       const bytes = readFileSync(root);
-      temporary = mkdtempSync(join(tmpdir(), 'skill-manager-'));
+      temporary = mkdtempSync(join(tmpdir(), 'harness-buddy-'));
       root = join(temporary, 'archive');
       unpackSkillArchive(bytes, root);
       harness = 'Local archive';

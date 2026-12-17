@@ -5,25 +5,25 @@ Registry v3 preserves the existing skill records and adds hash-bound records for
 ## CLI
 
 ```sh
-skill-manager capability list
-skill-manager capability search "code review"
-skill-manager capability import tool ./lookup --name lookup --description "Look up approved local records"
-skill-manager capability trust tool--lookup--<hash>
-skill-manager capability approve-activation tool--lookup--<hash>
-skill-manager capability approve-sync tool--lookup--<hash>
-skill-manager capability wire tool--lookup--<hash> opencode
-skill-manager migrate out codex <skill-id> --dry-run
-skill-manager migrate out codex <skill-id> --apply
-skill-manager migrate restore <transaction-id>
-skill-manager capability restore <transaction-id>
-skill-manager plugin discover claude
-skill-manager plugin marketplace list
-skill-manager plugin list
-skill-manager plugin review <plugin-id>
-skill-manager plugin install <plugin-id> gemini
-skill-manager plugin enable <plugin-id> gemini
-skill-manager plugin disable <plugin-id> claude
-skill-manager plugin rollback <transaction-id>
+harness-buddy capability list
+harness-buddy capability search "code review"
+harness-buddy capability import tool ./lookup --name lookup --description "Look up approved local records"
+harness-buddy capability trust tool--lookup--<hash>
+harness-buddy capability approve-activation tool--lookup--<hash>
+harness-buddy capability approve-sync tool--lookup--<hash>
+harness-buddy capability wire tool--lookup--<hash> opencode
+harness-buddy migrate out codex <skill-id> --dry-run
+harness-buddy migrate out codex <skill-id> --apply
+harness-buddy migrate restore <transaction-id>
+harness-buddy capability restore <transaction-id>
+harness-buddy plugin discover claude
+harness-buddy plugin marketplace list
+harness-buddy plugin list
+harness-buddy plugin review <plugin-id>
+harness-buddy plugin install <plugin-id> gemini
+harness-buddy plugin enable <plugin-id> gemini
+harness-buddy plugin disable <plugin-id> claude
+harness-buddy plugin rollback <transaction-id>
 ```
 
 Imports reject credential-like paths and common literal secrets. New records start untrusted. Native wiring requires exact-hash runtime trust plus a separate activation approval; existing Agent Skills use their runtime trust and executable-resource policy. Wiring creates a private rollback snapshot. Restore refuses if a wired file changed after activation.
@@ -32,7 +32,7 @@ Imports reject credential-like paths and common literal secrets. New records sta
 
 Agent Skill directory wiring is available for Codex, Claude Code, Gemini CLI, OpenCode, Antigravity, Goose, and Pi; Cursor skill wiring remains preview-only. Other capability support is reported by exact kind and scope. In particular, Codex rules are preview-only because generic Markdown rules cannot be translated safely to `AGENTS.md` or `.rules`; Codex global custom prompts are partial and deprecated, while project prompt/workflow mappings are preview-only. Gemini CLI rules are preview-only because its guidance uses `GEMINI.md` and policy TOML. OpenCode has no standalone rules directory, so rule wiring is unsupported. Gemini CLI command files use Markdown; Goose recipes use YAML and are not treated as generic Markdown workflows. Fixture coverage alone is labeled `preview-only`.
 
-The `harness matrix` includes `capabilityEvidence` for each kind (`official-contract`, `adapter-fixture`, or `no-adapter`) and a separate `componentHostVerification` state. A harness being installed, configured, or generally verified does not verify each component type; component-level host verification remains `unobserved` until recorded separately. The existing `harness connect|disconnect codex` commands continue to manage Skill-Manager's own Codex gateway and prompt hook.
+The `harness matrix` includes `capabilityEvidence` for each kind (`official-contract`, `adapter-fixture`, or `no-adapter`) and a separate `componentHostVerification` state. A harness being installed, configured, or generally verified does not verify each component type; component-level host verification remains `unobserved` until recorded separately. The existing `harness connect|disconnect codex` commands continue to manage Harness Buddy's own Codex gateway and prompt hook.
 
 Capabilities can be approved for private sync separately from runtime trust with `capability approve-sync <id>`. The portable manifest includes only package metadata and hashes; local provenance and machine paths remain private. `plugin discover claude` reads marketplace-available listings from Claude Code, while `plugin marketplace list` lists configured Claude marketplaces. Adding, removing, or publishing marketplaces is outside this manager flow. Plugin removal uses the wiring rollback transaction.
 
@@ -45,15 +45,15 @@ The MCP server exposes `project_status` and dry-run-first `project_register` for
 Memories are stored separately in `memory.sqlite` under the private data home and are never included in portable sync. The MCP server accepts concise user- or project-scoped proposals, which remain pending until approved from the CLI. Search returns approved entries only. Project scope is isolated by a hash of the canonical project directory; the raw directory path is not stored in memory records. Raw prompts are not an input field; callers should submit short summaries, never transcripts or credentials.
 
 ```sh
-skill-manager memory proposals
-skill-manager memory approve <proposal-id>
-skill-manager memory reject <proposal-id>
-skill-manager memory list --scope project --project .
-skill-manager memory search "format preference" --scope project --project .
-skill-manager memory delete <memory-id>
+harness-buddy memory proposals
+harness-buddy memory approve <proposal-id>
+harness-buddy memory reject <proposal-id>
+harness-buddy memory list --scope project --project .
+harness-buddy memory search "format preference" --scope project --project .
+harness-buddy memory delete <memory-id>
 ```
 
-Wiring only copies approved files into harness discovery locations. `init` and `harness connect --all` preserve existing Claude/Gemini prompt hooks while adding Skill-Manager's bounded local context hook; `init --dry-run` previews these changes. Skill-Manager does not execute imported scripts or launch MCP servers. The harness controls their later execution. Do not treat a catalog entry as safe merely because it was imported or statically inspected.
+Wiring only copies approved files into harness discovery locations. `init` and `harness connect --all` preserve existing Claude/Gemini prompt hooks while adding Harness Buddy's bounded local context hook; `init --dry-run` previews these changes. Harness Buddy does not execute imported scripts or launch MCP servers. The harness controls their later execution. Do not treat a catalog entry as safe merely because it was imported or statically inspected.
 ## Phase 6B runtime surface
 
 `mcp serve` runs the runtime allowlist by default. `mcp serve --admin` explicitly exposes administrative tools. Receipt sessions cap concurrent live sessions, age, reads, and calls; status returns pages of at most 20 reads and can report no reads, partial, complete, closed, or expired state. Local scan/import reports are private by default and can be disabled with `--no-report` or redirected with `--report-output <directory>`. See [Resource Limits](RESOURCE-LIMITS.md) for package ceilings and [Phase 6B](PHASE-6B.md) for gaps.

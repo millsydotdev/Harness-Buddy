@@ -2,7 +2,7 @@
 
 Installation and usability evidence is tracked in [Phase 6UX.1.1](PHASE-6UX.1.1.md) and [Phase 6UX.2](PHASE-6UX.2.md). Grouped help, redirected JSON compatibility, runtime build identity, bounded descriptor-based diagnostics, preview-first project setup, partial-failure retry, packed update/review/select/rollback, symlink identity diagnostics, and complete interactive IDs have synthetic fixtures. Synthetic timings are maintainer-run and do not represent novice onboarding or production performance. Owner-runtime changes remain behind explicit approval.
 
-This is the quality gate for Skill-Manager's wider product goal. It records evidence without scoring the product or treating synthetic coverage as proof of real harness or user behavior. Performance targets below are proposals until measured on declared hardware.
+This is the quality gate for Harness Buddy's wider product goal. It records evidence without scoring the product or treating synthetic coverage as proof of real harness or user behavior. Performance targets below are proposals until measured on declared hardware.
 
 Native export fixtures, actual-client discovery, activation, complete transfer and task outcomes are separate gates. A packed directory fixture does not certify client discovery. Only complete observed managed transfers count as delivery; recommendation, partial transfer and an assistant claim do not count as verified application.
 

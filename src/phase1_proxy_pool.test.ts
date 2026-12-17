@@ -90,7 +90,7 @@ async function mcpCall(home: string, cwd: string, toolName: string, toolArgs: Re
   return new Promise((res, rej) => {
     const child = spawn(process.execPath, [cliPath, 'mcp', 'serve'], {
       cwd,
-      env: { ...process.env, SKILL_MANAGER_HOME: home },
+      env: { ...process.env, HARNESS_BUDDY_HOME: home },
       stdio: ['pipe', 'pipe', 'pipe']
     });
     let out = '';

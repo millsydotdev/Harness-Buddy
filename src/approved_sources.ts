@@ -52,11 +52,11 @@ function withSourceLock<T>(home: string, operation: () => T): T {
 }
 
 function sourceTestPoint(point: string, home: string): void {
-  if (process.env.SKILL_MANAGER_TESTING !== '1') return;
-  if (process.env.SKILL_MANAGER_TEST_KILL_AT === point) process.kill(process.pid, 'SIGKILL');
-  if (process.env.SKILL_MANAGER_TEST_PAUSE_AT !== point) return;
-  const ready = process.env.SKILL_MANAGER_TEST_READY_FILE;
-  const release = process.env.SKILL_MANAGER_TEST_RELEASE_FILE;
+  if (process.env.HARNESS_BUDDY_TESTING !== '1') return;
+  if (process.env.HARNESS_BUDDY_TEST_KILL_AT === point) process.kill(process.pid, 'SIGKILL');
+  if (process.env.HARNESS_BUDDY_TEST_PAUSE_AT !== point) return;
+  const ready = process.env.HARNESS_BUDDY_TEST_READY_FILE;
+  const release = process.env.HARNESS_BUDDY_TEST_RELEASE_FILE;
   if (!ready || !release) throw new Error('Test barrier requires ready and release marker paths.');
   writeFileSync(ready, `${point}\n`, { mode: 0o600 });
   const deadline = Date.now() + 30_000;

@@ -3,8 +3,8 @@
  * Blinded Paired A/B Coding Trial Runner (`npm run benchmark:live-ab`)
  *
  * Orchestrates real coding tasks in isolated temporary git repositories comparing:
- *   - Baseline (no Skill-Manager Companion hooks/MCP)
- *   - With Companion (Skill-Manager Companion active)
+ *   - Baseline (no Harness Buddy Companion hooks/MCP)
+ *   - With Companion (Harness Buddy Companion active)
  *
  * Supports:
  *   --harness mock         Zero-cost deterministic verification harness (default; no API cost)
@@ -86,7 +86,7 @@ function runArm(spec, condition, workspace) {
     outputTokens = 320;
   } else {
     const env = { ...process.env };
-    if (condition === 'baseline') env.SKILL_MANAGER_SKIP_PROMPT_HOOK = '1';
+    if (condition === 'baseline') env.HARNESS_BUDDY_SKIP_PROMPT_HOOK = '1';
     const cmdMap = {
       claude: ['claude', ['-p', spec.prompt, '--permission-mode', 'acceptEdits']],
       codex: ['codex', ['exec', spec.prompt]],
@@ -103,7 +103,7 @@ function runArm(spec, condition, workspace) {
   return { durationMs, inputTokens, outputTokens, testsPassed: check.status === 0 };
 }
 
-const root = mkdtempSync(join(tmpdir(), 'skill-manager-live-ab-'));
+const root = mkdtempSync(join(tmpdir(), 'harness-buddy-live-ab-'));
 try {
   const home = join(root, 'home');
   mkdirSync(home, { recursive: true });

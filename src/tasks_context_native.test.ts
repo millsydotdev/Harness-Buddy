@@ -23,7 +23,7 @@ import {
   updateTask
 } from './tasks.js';
 
-function temp(prefix = 'skill-manager-full-native-'): string {
+function temp(prefix = 'harness-buddy-full-native-'): string {
   return mkdtempSync(join(tmpdir(), prefix));
 }
 
@@ -37,8 +37,8 @@ test('Codex TOML and Goose YAML third-party MCP wiring preserves existing config
     mkdirSync(join(fakeHome, '.config/goose'), { recursive: true });
     mkdirSync(mcpSrc, { recursive: true });
 
-    const origToml = 'model = "gpt-5"\n\n[mcp_servers."skill-manager"]\ncommand = "skill-manager"\nargs = ["mcp", "serve"]\n';
-    const origYaml = 'GOOSE_PROVIDER: openai\nextensions:\n  skill-manager:\n    type: stdio\n    cmd: skill-manager\n';
+    const origToml = 'model = "gpt-5"\n\n[mcp_servers."harness-buddy"]\ncommand = "harness-buddy"\nargs = ["mcp", "serve"]\n';
+    const origYaml = 'GOOSE_PROVIDER: openai\nextensions:\n  harness-buddy:\n    type: stdio\n    cmd: harness-buddy\n';
     writeFileSync(join(fakeHome, '.codex/config.toml'), origToml);
     writeFileSync(join(fakeHome, '.config/goose/config.yaml'), origYaml);
     writeFileSync(join(mcpSrc, 'mcp.json'), JSON.stringify({
@@ -188,7 +188,7 @@ test('Native todo/task tool hooks sync across harnesses, enforce Stop gate witho
         JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'context_search', arguments: { query: 'SQLite WAL' } } }),
         JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'context_handoff', arguments: {} } })
       ].join('\n') + '\n',
-      env: { ...process.env, SKILL_MANAGER_HOME: home }
+      env: { ...process.env, HARNESS_BUDDY_HOME: home }
     });
     assert.equal(mcp.status, 0, mcp.stderr);
     const replies = mcp.stdout.trim().split('\n').map(l => JSON.parse(l) as { id?: number; result?: { isError?: boolean; content?: { text: string }[] } });

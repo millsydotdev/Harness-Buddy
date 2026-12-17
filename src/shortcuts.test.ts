@@ -29,12 +29,28 @@ test('installs an optional POSIX hb launcher that forwards arguments and preserv
   const result = installHbShortcut(environment);
   assert.equal(result.status, 'installed');
   assert.equal(inspectHbShortcut(environment).installed, true);
+  const defaultInvocation = spawnSync(join(bin, 'hb'), [], { cwd: project, encoding: 'utf8' });
+  assert.equal(defaultInvocation.status, 0, defaultInvocation.stderr);
+  assert.deepEqual(JSON.parse(defaultInvocation.stdout), { args: ['tui'], cwd: project });
   const invoked = spawnSync(join(bin, 'hb'), ['tui', '--snapshot', 'two words'], { cwd: project, encoding: 'utf8' });
   assert.equal(invoked.status, 0, invoked.stderr);
   assert.deepEqual(JSON.parse(invoked.stdout), { args: ['tui', '--snapshot', 'two words'], cwd: project });
   assert.equal(installHbShortcut(environment).status, 'already-installed');
   assert.equal(removeHbShortcut(environment).status, 'removed');
   assert.equal(existsSync(join(bin, 'hb')), false);
+});
+
+test('updates an owned legacy launcher to open the TUI by default', () => {
+  const { environment, bin } = fixture();
+  installHbShortcut(environment);
+  const shortcut = join(bin, 'hb');
+  const current = readFileSync(shortcut, 'utf8');
+  writeFileSync(shortcut, current.replace('if [ "$#" -eq 0 ]; then set -- tui; fi\n', ''));
+  assert.equal(installHbShortcut(environment).status, 'updated');
+  assert.equal(installHbShortcut(environment).status, 'already-installed');
+  const invoked = spawnSync(shortcut, [], { encoding: 'utf8' });
+  assert.equal(invoked.status, 0, invoked.stderr);
+  assert.deepEqual(JSON.parse(invoked.stdout).args, ['tui']);
 });
 
 test('macOS uses the same removable POSIX launcher', () => {
@@ -69,7 +85,10 @@ test('creates Windows command and PowerShell forwarders without changing the she
   const cmd = readFileSync(join(bin, 'hb.cmd'), 'utf8');
   const ps1 = readFileSync(join(bin, 'hb.ps1'), 'utf8');
   assert.match(cmd, /harness-buddy-owned-shortcut-v1/);
+  assert.match(cmd, /if "%~1"=="" goto tui/);
+  assert.match(cmd, /harness-buddy\.cmd" tui/);
   assert.match(cmd, /harness-buddy\.cmd.*%\*/);
+  assert.match(ps1, /\$args\.Count -eq 0.*harness-buddy\.cmd" tui/);
   assert.match(ps1, /harness-buddy\.cmd.*@args/);
   assert.match(ps1, /\r\n/);
   assert.equal(inspectHbShortcut(environment).installed, true);

@@ -8,6 +8,7 @@ import { detectActiveHarness } from './harness.js';
 import { harnessAdapterEnabled, listHarnessAdapters, registerHarnessAdapter, setHarnessAdapterEnabled, unregisterHarnessAdapter } from './harness_adapters.js';
 import { harnessCapabilityMatrix } from './harness.js';
 import { resolveSkills } from './resolver.js';
+import { readRegistry, writeRegistry } from './store.js';
 
 const temp = (): string => mkdtempSync(join(tmpdir(), 'harness-independent-'));
 
@@ -53,7 +54,9 @@ test('removing the Codex adapter does not prevent shared core discovery', () => 
   assert.equal(removed, true);
   try {
     assert.equal(harnessAdapterEnabled('codex'), false);
-    assert.equal(resolveSkills('local package discovery').harness, 'unspecified');
+    const home = temp();
+    writeRegistry(readRegistry(home), home);
+    assert.equal(resolveSkills('local package discovery', { home }).harness, 'unspecified');
   } finally {
     registerHarnessAdapter({ id: 'codex', integration: 'native', capabilities: ['skills', 'mcp', 'hooks', 'native-config'] });
   }
@@ -78,7 +81,7 @@ test('init without an active or explicit harness initializes shared data without
   const result = spawnSync(process.execPath, [cli, 'init', '--json'], {
     cwd: root,
     encoding: 'utf8',
-    env: { ...process.env, HOME: home, PATH: emptyPath, CODEX_HOME: codexHome, HARNESS_BUDDY_HOME: dataHome, SKILL_MANAGER_HOME: undefined }
+    env: { ...process.env, HOME: home, PATH: emptyPath, CODEX_HOME: codexHome, HARNESS_BUDDY_HOME: dataHome }
   });
   assert.equal(result.status, 0, result.stderr);
   const output = JSON.parse(result.stdout) as { activeHarness: string | null; initialized: boolean; libraryInitialized: boolean };
@@ -89,29 +92,21 @@ test('init without an active or explicit harness initializes shared data without
   assert.equal(existsSync(codexHome), false);
 });
 
-test('the renamed home variable takes precedence while the old storage path remains the default', async () => {
-  const { dataHome } = await import('./store.js');
-  assert.equal(dataHome(), process.env.HARNESS_BUDDY_HOME ?? process.env.SKILL_MANAGER_HOME ?? join(process.env.HOME ?? '.', '.local', 'share', 'skill-manager'));
-});
-
-test('HARNESS_BUDDY_HOME takes precedence over the legacy home variable', () => {
+test('the configured home is used for the library', () => {
   const root = temp();
   const current = join(root, 'new-home');
-  const legacy = join(root, 'old-home');
   const cli = join(process.cwd(), 'dist/cli.js');
   const result = spawnSync(process.execPath, [cli, 'init', '--json'], {
-    cwd: root,
-    encoding: 'utf8',
-    env: { ...process.env, HOME: join(root, 'user'), PATH: '', HARNESS_BUDDY_HOME: current, SKILL_MANAGER_HOME: legacy }
+    cwd: root, encoding: 'utf8',
+    env: { ...process.env, HOME: join(root, 'user'), PATH: '', HARNESS_BUDDY_HOME: current }
   });
   assert.equal(result.status, 0, result.stderr);
   assert.equal(existsSync(join(current, 'registry.json')), true);
-  assert.equal(existsSync(legacy), false);
 });
 
 test('Codex hooks reject omitted harness instead of silently choosing Codex', () => {
   const result = spawnSync(process.execPath, [join(process.cwd(), 'dist/cli.js'), 'hook', 'pre-tool'], {
-    input: '{}\n', encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOOK_DEBUG: '1' }
+    input: '{}\n', encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOOK_DEBUG: '1' }
   });
   assert.equal(result.status, 1);
   assert.match(result.stderr, /explicit --harness/);
@@ -125,7 +120,7 @@ test('guided setup configures only explicitly selected native adapters', () => {
   mkdirSync(join(home, '.claude'), { recursive: true });
   mkdirSync(join(home, '.agents'), { recursive: true });
   const cli = join(process.cwd(), 'dist/cli.js');
-  const env = { ...process.env, HOME: home, CODEX_HOME: codexHome, SKILL_MANAGER_HOME: dataHome };
+  const env = { ...process.env, HOME: home, CODEX_HOME: codexHome, HARNESS_BUDDY_HOME: dataHome };
   const args = [cli, 'setup', '--guided', '--harness', 'claude', '--harness', 'freebuff'];
   const preview = spawnSync(process.execPath, args, { encoding: 'utf8', env });
   assert.equal(preview.status, 0, preview.stderr);
@@ -139,7 +134,7 @@ test('guided setup configures only explicitly selected native adapters', () => {
   assert.equal(existsSync(join(home, '.gemini/settings.json')), false);
   assert.equal(existsSync(join(home, '.claude.json')), true);
   assert.equal(existsSync(join(home, '.agents/mcp.json')), true);
-  assert.equal(readFileSync(join(home, '.agents/mcp.json'), 'utf8').includes('skill-manager'), true);
+  assert.equal(readFileSync(join(home, '.agents/mcp.json'), 'utf8').includes('harness-buddy'), true);
 });
 
 test('guided setup describes MCP-only clients without fabricating native setup', () => {
@@ -149,7 +144,7 @@ test('guided setup describes MCP-only clients without fabricating native setup',
     const result = spawnSync(process.execPath, [cli, 'setup', '--guided', '--harness', harness], {
       cwd: root,
       encoding: 'utf8',
-      env: { ...process.env, HOME: join(root, 'user'), HARNESS_BUDDY_HOME: join(root, 'data'), SKILL_MANAGER_HOME: undefined }
+      env: { ...process.env, HOME: join(root, 'user'), HARNESS_BUDDY_HOME: join(root, 'data') }
     });
     assert.equal(result.status, 0, result.stderr);
     const plan = JSON.parse(result.stdout) as { harnesses: string[]; harnessChecks: Record<string, { integration: string; automaticClientConfiguration: boolean; capabilities: Record<string, string> }> };
@@ -167,7 +162,7 @@ test('disabling Codex leaves core CLI operations available and blocks only its a
   const codexHome = join(root, 'codex');
   const dataHome = join(root, 'data');
   const cli = join(process.cwd(), 'dist/cli.js');
-  const env = { ...process.env, HOME: home, CODEX_HOME: codexHome, SKILL_MANAGER_HOME: dataHome, HARNESS_BUDDY_DISABLED_ADAPTERS: 'codex', PATH: '' };
+  const env = { ...process.env, HOME: home, CODEX_HOME: codexHome, HARNESS_BUDDY_HOME: dataHome, HARNESS_BUDDY_DISABLED_ADAPTERS: 'codex', PATH: '' };
   const init = spawnSync(process.execPath, [cli, 'init', '--json'], { encoding: 'utf8', env });
   assert.equal(init.status, 0, init.stderr);
   assert.equal(existsSync(join(dataHome, 'registry.json')), true);

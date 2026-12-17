@@ -9,7 +9,7 @@ import { importSkills, scanSkills, setPreferredSkill, trustSkill } from './skill
 import { readRegistry, writeRegistry } from './store.js';
 
 const roots: string[] = [];
-const temp = (): string => { const path = mkdtempSync(join(tmpdir(), 'skill-manager-purge-')); roots.push(path); return path; };
+const temp = (): string => { const path = mkdtempSync(join(tmpdir(), 'harness-buddy-purge-')); roots.push(path); return path; };
 afterEach(() => { for (const path of roots.splice(0)) rmSync(path, { recursive: true, force: true }); });
 
 function addSkill(root: string, folder: string, name: string, body: string): void {
@@ -38,7 +38,7 @@ test('untrusted purge preview is hash-bound and CLI apply removes corrupt packag
   assert.deepEqual(initial.blockers, []);
   assert.equal(initial.packages[0]?.integrity, 'invalid');
 
-  const run = (...args: string[]) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', ...args, '--json'], { encoding: 'utf8', env: { ...process.env, HOME: cliHome, SKILL_MANAGER_HOME: home } });
+  const run = (...args: string[]) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', ...args, '--json'], { encoding: 'utf8', env: { ...process.env, HOME: cliHome, HARNESS_BUDDY_HOME: home } });
   const preview = run('packages', 'purge-untrusted', '--dry-run');
   assert.equal(preview.status, 0, preview.stderr);
   const previewResult = JSON.parse(preview.stdout);
@@ -95,8 +95,8 @@ test('real child termination during corrupt untrusted purge recovers the committ
   const plan = planUntrustedRemoval(home);
   assert.equal(plan.packages[0]?.integrity, 'invalid');
   const lifecycleUrl = JSON.stringify(new URL('./lifecycle.js', import.meta.url).href);
-  const code = `import {applyUntrustedRemoval} from ${lifecycleUrl}; applyUntrustedRemoval(${JSON.stringify(plan.planId)},process.env.SKILL_MANAGER_HOME);`;
-  const killed = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_FAULT: 'after-original-moved', SKILL_MANAGER_TEST_FAULT_MODE: 'kill' } });
+  const code = `import {applyUntrustedRemoval} from ${lifecycleUrl}; applyUntrustedRemoval(${JSON.stringify(plan.planId)},process.env.HARNESS_BUDDY_HOME);`;
+  const killed = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOME: home, HARNESS_BUDDY_TESTING: '1', HARNESS_BUDDY_TEST_FAULT: 'after-original-moved', HARNESS_BUDDY_TEST_FAULT_MODE: 'kill' } });
   assert.equal(killed.signal, 'SIGKILL');
   const recovered = readRegistry(home);
   assert.equal(recovered.skills.some(item => item.id === record.id), false);

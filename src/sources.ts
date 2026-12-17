@@ -40,7 +40,7 @@ function requestBytes(url: URL, addresses: string[], maxBytes: number): Promise<
     else callback(null, rows[0]!.address, rows[0]!.family);
   } });
   return new Promise((resolve, reject) => {
-    const req = request(url, { agent, headers: { 'user-agent': 'skill-manager/0.1' } }, response => {
+    const req = request(url, { agent, headers: { 'user-agent': 'harness-buddy/0.1' } }, response => {
       const status = response.statusCode ?? 0;
       const location = response.headers.location;
       if ([301, 302, 303, 307, 308].includes(status)) { response.resume(); resolve({ status, location }); return; }
@@ -66,7 +66,7 @@ function requestBytes(url: URL, addresses: string[], maxBytes: number): Promise<
 }
 
 export async function fetchPublicHttps(urlText: string, maxBytes = maxArchiveBytes, transport: HttpsTransport = { lookup: lookupDns, request: requestBytes }): Promise<Buffer> {
-  if ((transport.lookup !== lookupDns || transport.request !== requestBytes) && process.env.SKILL_MANAGER_TESTING !== '1') throw new Error('Custom HTTPS transports are available only to isolated tests.');
+  if ((transport.lookup !== lookupDns || transport.request !== requestBytes) && process.env.HARNESS_BUDDY_TESTING !== '1') throw new Error('Custom HTTPS transports are available only to isolated tests.');
   let url: URL;
   try { url = new URL(urlText); } catch { throw new Error('Invalid remote source URL.'); }
   for (let redirects = 0; redirects <= 4; redirects++) {

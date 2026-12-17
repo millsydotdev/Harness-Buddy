@@ -25,7 +25,7 @@ import { approveInstalledPack, installOnlinePack, listInstalledPacks, normalizeP
 import { trustSkill } from './skills.js';
 import type { HttpsTransport } from './sources.js';
 
-function temp(prefix = 'skill-manager-companion-full-'): string {
+function temp(prefix = 'harness-buddy-companion-full-'): string {
   return mkdtempSync(join(tmpdir(), prefix));
 }
 
@@ -60,8 +60,8 @@ function makeTarGz(entries: { name: string; content: string }[]): Buffer {
 
 test('Online pack download, preview, digest enforcement, and untrusted central import across mixed kinds', async () => {
   const base = temp();
-  const prevTesting = process.env.SKILL_MANAGER_TESTING;
-  process.env.SKILL_MANAGER_TESTING = '1';
+  const prevTesting = process.env.HARNESS_BUDDY_TESTING;
+  process.env.HARNESS_BUDDY_TESTING = '1';
   try {
     const home = join(base, 'home');
     const archive = makeTarGz([
@@ -115,8 +115,8 @@ test('Online pack download, preview, digest enforcement, and untrusted central i
     };
     await assert.rejects(() => previewOnlinePack('https://packs.example.com/bad.tar.gz', { transport: badTransport }), /secret reference/);
   } finally {
-    if (prevTesting === undefined) delete process.env.SKILL_MANAGER_TESTING;
-    else process.env.SKILL_MANAGER_TESTING = prevTesting;
+    if (prevTesting === undefined) delete process.env.HARNESS_BUDDY_TESTING;
+    else process.env.HARNESS_BUDDY_TESTING = prevTesting;
     rmSync(base, { recursive: true, force: true });
   }
 });
@@ -211,7 +211,7 @@ test('Companion project sync uses documented native contracts, prevents prompt o
         JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'capability_load', arguments: { id: ruleId } } }),
         JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'pack_list', arguments: {} } })
       ].join('\n') + '\n',
-      env: { ...process.env, SKILL_MANAGER_HOME: home }
+      env: { ...process.env, HARNESS_BUDDY_HOME: home }
     });
     assert.equal(mcp.status, 0, mcp.stderr);
     const replies = mcp.stdout.trim().split('\n').map(l => JSON.parse(l) as { id?: number; result?: { isError?: boolean; content?: { text: string }[] } });

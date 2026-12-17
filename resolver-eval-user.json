@@ -30,7 +30,7 @@
   {
     "task": "Inspect an imported skill package for risky instructions without granting runtime trust or sync approval.",
     "expected": [
-      "skill-manager-personal"
+      "harness-buddy"
     ]
   },
   {

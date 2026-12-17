@@ -10,7 +10,7 @@ const sizes = process.argv.slice(2).length ? process.argv.slice(2).map(Number) :
 if (sizes.some(size => !Number.isSafeInteger(size) || size < 1 || size > 1_000_000)) throw new Error('Catalogue sizes must be integers from 1 to 1,000,000.');
 
 function measure(size) {
-  const home = mkdtempSync(join(tmpdir(), 'skill-manager-benchmark-'));
+  const home = mkdtempSync(join(tmpdir(), 'harness-buddy-benchmark-'));
   const db = new DatabaseSync(join(home, 'index.sqlite'));
   try {
     db.exec('PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; CREATE TABLE skills (id TEXT PRIMARY KEY, name TEXT NOT NULL, runtime_trusted INTEGER NOT NULL); CREATE VIRTUAL TABLE skill_search USING fts5(id UNINDEXED, name, description, body); INSERT INTO skill_search(skill_search, rank) VALUES (\'rank\', \'bm25(0,4,2,1)\');');

@@ -20,7 +20,7 @@ const descriptions = {
   'api-helper': ['api-helper', 'Integrate REST APIs, configure clients and handle HTTP retries, timeouts and response errors.'],
   'visual-api-helper': ['api-helper', 'Design visual API documentation and examples for product integrations.']
 };
-const root = mkdtempSync(join(tmpdir(), 'skill-manager-discovery-benchmark-'));
+const root = mkdtempSync(join(tmpdir(), 'harness-buddy-discovery-benchmark-'));
 const source = join(root, 'source');
 mkdirSync(source);
 try {

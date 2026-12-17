@@ -506,8 +506,8 @@ export function toggleCodexTomlPlugin(existingToml: string, pluginName: string, 
 export function mergeManagedRuleBlock(existingText: string, ruleName: string, ruleMarkdown: string): string {
   if (!/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(ruleName)) throw new Error(`Invalid rule name: ${ruleName}`);
   assertNoRawSecrets(ruleMarkdown, `rule.${ruleName}`);
-  const begin = `<!-- skill-manager-rule:${ruleName}:begin -->`;
-  const end = `<!-- skill-manager-rule:${ruleName}:end -->`;
+  const begin = `<!-- harness-buddy-rule:${ruleName}:begin -->`;
+  const end = `<!-- harness-buddy-rule:${ruleName}:end -->`;
   const block = `${begin}\n${ruleMarkdown.trim()}\n${end}`;
   const startIdx = existingText.indexOf(begin);
   const endIdx = existingText.indexOf(end);

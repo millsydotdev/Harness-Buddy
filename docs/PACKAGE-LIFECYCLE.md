@@ -18,7 +18,7 @@ Runtime eligibility is centralized and checks quarantine, current hash-bound tru
 
 Content IDs identify bytes, not logical packages. Existing exact-ID calls remain content-addressed: when a content record has several logical relationships, an unscoped exact-ID call is eligible if at least one relationship permits that content. A caller that selected a particular logical package can pass its optional `logicalId` to exact load/resource and session receipt operations; that scoped call fails if that identity excluded the version. Resolver and dependency selection continue to work with the immutable content ID and current relationship eligibility. A deselected alias does not disable a separately selected alias that shares the same content.
 
-This controls only Skill-Manager managed paths. A native skill copy already published to another harness can remain usable until separately removed; this manager does not rewrite harness configuration as a side effect of selection or archive. A same-user process with direct filesystem access can bypass the manager's interface. Approved-source relocation and exact-candidate update import are separate source operations; importing an update does not change selection, pins, or trust. See [Package Updates](PACKAGE-UPDATES.md).
+This controls only Harness Buddy managed paths. A native skill copy already published to another harness can remain usable until separately removed; this manager does not rewrite harness configuration as a side effect of selection or archive. A same-user process with direct filesystem access can bypass the manager's interface. Approved-source relocation and exact-candidate update import are separate source operations; importing an update does not change selection, pins, or trust. See [Package Updates](PACKAGE-UPDATES.md).
 
 ## Plan and apply
 
@@ -33,19 +33,19 @@ Rollback changes selection only. It requires a currently selected version and a 
 Mutations default to preview. Apply always needs the exact ID returned by the preview:
 
 ```sh
-skill-manager packages list --offset 0 --limit 50
-skill-manager packages versions <logical-id> --offset 0 --limit 50
-skill-manager packages status <logical-id>
-skill-manager packages history <logical-id> --offset 0 --limit 50
-skill-manager packages diff <old-content-id> <new-content-id> --offset 0 --limit 20
-skill-manager packages select <logical-id> <content-id> --dry-run
-skill-manager packages select <logical-id> <content-id> --apply --plan-id <plan-id>
-skill-manager packages pin <logical-id> <content-id> --dry-run
-skill-manager packages unpin <logical-id> --dry-run
-skill-manager packages archive <logical-id> <content-id> --dry-run
-skill-manager packages unarchive <logical-id> <content-id> --dry-run
-skill-manager packages deselect <logical-id> --dry-run
-skill-manager packages rollback|uninstall <logical-id> <content-id> --dry-run
+harness-buddy packages list --offset 0 --limit 50
+harness-buddy packages versions <logical-id> --offset 0 --limit 50
+harness-buddy packages status <logical-id>
+harness-buddy packages history <logical-id> --offset 0 --limit 50
+harness-buddy packages diff <old-content-id> <new-content-id> --offset 0 --limit 20
+harness-buddy packages select <logical-id> <content-id> --dry-run
+harness-buddy packages select <logical-id> <content-id> --apply --plan-id <plan-id>
+harness-buddy packages pin <logical-id> <content-id> --dry-run
+harness-buddy packages unpin <logical-id> --dry-run
+harness-buddy packages archive <logical-id> <content-id> --dry-run
+harness-buddy packages unarchive <logical-id> <content-id> --dry-run
+harness-buddy packages deselect <logical-id> --dry-run
+harness-buddy packages rollback|uninstall <logical-id> <content-id> --dry-run
 ```
 
 The apply form uses the same operation and target with `--apply --plan-id <plan-id>`. Listing and inspection commands return `total`, `offset`, `limit`, `nextOffset`, and `truncated`; defaults and caps remain bounded. Package diff is read-only and bounded to 100 files per page, five text diffs, and small UTF-8 text resources. It reports hashes, sizes, classifications, metadata/provenance summaries, and trust differences, redacts sensitive path segments, and never returns unrestricted binary content. It never executes package files.

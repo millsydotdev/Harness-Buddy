@@ -60,8 +60,8 @@ async def main() -> None:
     parser.parse_args()
 
     async with MCPServerStdio(
-        name="Skill-Manager",
-        params={"command": "skill-manager", "args": ["mcp", "serve"]},
+        name="Harness Buddy",
+        params={"command": "harness-buddy", "args": ["mcp", "serve"]},
         tool_filter=create_static_tool_filter(allowed_tool_names=ALLOWED_TOOLS),
     ) as server:
         tools = await server.list_tools()

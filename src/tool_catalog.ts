@@ -64,7 +64,7 @@ export const runtimeToolNames = [
   'harness_status', 'harness_matrix', 'bundle_status',
   'companion_status', 'pack_list', 'project_status', 'product_status'
 ] as const;
-export const dynamicToolNames = ['skill_search', 'skill_resolve', 'dependency_resolve', 'skill_load', 'skill_load_v1', 'skill_read_resource', 'skill_activity', 'project_status', 'skill_session_start', 'skill_session_require', 'skill_session_status', 'skill_session_close'] as const;
+export const dynamicToolNames = ['skill_search', 'skill_resolve', 'dependency_resolve', 'skill_load', 'skill_load_v1', 'skill_read_resource', 'skill_activity', 'project_status', 'skill_session_start', 'skill_session_require', 'skill_session_status', 'skill_session_close', 'capability_resolve', 'capability_load'] as const;
 export const adminToolNames = tools.map(tool => tool.name);
 export const dynamicToolDefinitions = tools.filter(tool => (dynamicToolNames as readonly string[]).includes(tool.name));
 export function availableToolNames(mode: 'runtime' | 'admin'): string[] {

@@ -29,7 +29,7 @@ New unpublished implementation now present in the branch adds project status/reg
 | 9 | Lexical thresholds can exclude relevant candidates | Confirmed product limitation | Deterministic relevance gates are explainable but can false-negative; owner-labeled evaluation coverage is limited. |
 | 10 | Five-skill cap can truncate dependency closure | Confirmed | Resolver clamps the candidate/closure count at five; it lacks an explicit incomplete-closure result and byte/count policy. |
 | 11 | Preferences are not project/profile scoped | Confirmed | Preferred skill/pack policy is user-global. New project status IDs and managed guidance do not create project-scoped resolver policy. |
-| 12 | Sync defaults to the project owner's private repository | Resolved for missing configuration | `src/remote.ts` now requires `SKILL_MANAGER_GITHUB_REPOSITORY`; configured destinations still undergo canonical identity and private-visibility checks. |
+| 12 | Sync defaults to the project owner's private repository | Resolved for missing configuration | `src/remote.ts` now requires `HARNESS_BUDDY_GITHUB_REPOSITORY`; configured destinations still undergo canonical identity and private-visibility checks. |
 | 13 | Executable/path behavior may limit portability | Partially confirmed | `node:path` is broadly used, but executable/mode and native configuration behavior vary. CI currently covers Ubuntu and one Node version only. |
 | 14 | Evaluation coverage may not represent the current catalogue | Unverified | `src/evaluation.ts` has owner-labeled fixtures, but corpus breadth and representativeness are not established. No private corpus was copied into this audit. |
 | 15 | Codex-specific dependency is coupled to core install | Confirmed packaging gap | `package.json` requires `@openai/codex-sdk` even for core/MCP-only use. Adapter code is separated in `src/codex.ts`, but installation is not optional. |
@@ -46,7 +46,7 @@ New unpublished implementation now present in the branch adds project status/reg
 - MCP runtime mode exposes an explicit read-only allowlist; direct calls to hidden administrative tools are rejected. Administrative tools remain available only through explicit `--admin`. Activity traces record tool names, IDs, paths, budgets, and outcomes but not prompt or skill contents.
 - Codex dynamic tools receive the same session/page contract and current-chat rule. No live Codex App Server session was run as part of this audit.
 - Capability import, support reporting, and wiring reject new agent/subagent operations. This preserves the manager as infrastructure while leaving other external harness integration paths intact.
-- The Codex MCP test now uses an explicit temporary `skill-manager` fixture executable instead of searching the host PATH for a globally installed package. Existing other subprocess tests use the current Node executable, temporary harness fixtures, or Git fixture repositories; no second global Skill-Manager lookup was found.
+- The Codex MCP test now uses an explicit temporary `harness-buddy` fixture executable instead of searching the host PATH for a globally installed package. Existing other subprocess tests use the current Node executable, temporary harness fixtures, or Git fixture repositories; no second global Harness Buddy lookup was found.
 - The OpenAI Agents SDK agent example is retained as an optional external client and updated to pass receipt session IDs. The separate `--check` script is the no-model protocol/discovery smoke test.
 - Package allowlisting now excludes generated `docs/INVENTORY.md` and `docs/MIGRATION.md` from npm tarballs. Their contents were not inspected; the packaging rule is the privacy protection, and the tracked repository files remain untouched.
 
@@ -58,7 +58,7 @@ The additional session feature introduces no authority escalation: it is process
 
 ## Validation record
 
-The original failing GitHub run [47403721384](https://github.com/millsydotdev/Skill-Manager/actions/runs/47403721384) failed after 139 of 140 tests passed because the test ran `which skill-manager`. The fixture was corrected without weakening assertions. Local suite result: 146 tests passed. `npm audit --audit-level=high` reported 0 vulnerabilities. `npm pack --dry-run --json` included the new runtime modules and both OpenAI SDK examples, excluded both generated runtime reports, and contained 58 entries. Build, clean install/worktree, explicit MCP protocol smoke, and isolated packaged-install outcomes are recorded in [Phase 6A.1](PHASE-6A.1.md) after the final clean-checkout run.
+The original failing GitHub run [47403721384](https://github.com/millsydotdev/Harness Buddy/actions/runs/47403721384) failed after 139 of 140 tests passed because the test ran `which harness-buddy`. The fixture was corrected without weakening assertions. Local suite result: 146 tests passed. `npm audit --audit-level=high` reported 0 vulnerabilities. `npm pack --dry-run --json` included the new runtime modules and both OpenAI SDK examples, excluded both generated runtime reports, and contained 58 entries. Build, clean install/worktree, explicit MCP protocol smoke, and isolated packaged-install outcomes are recorded in [Phase 6A.1](PHASE-6A.1.md) after the final clean-checkout run.
 
 ## Priorities
 

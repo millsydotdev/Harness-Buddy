@@ -101,7 +101,7 @@ function compactSkillResolution(value: SkillResolution): string {
 }
 
 
-if (!isMainThread && workerData?.skillManagerMcpPoolWorker) {
+if (!isMainThread && workerData?.harnessBuddyMcpPoolWorker) {
   parentPort?.on('message', (data: { jobId: number; params: Record<string, unknown>; home: string; runId: string; harness: string; mode: 'runtime' | 'admin' }) => {
     void callTool(data.params, data.home, data.runId, data.harness, data.mode).then(
       value => parentPort?.postMessage({ jobId: data.jobId, value }),
@@ -128,7 +128,7 @@ export async function dispatchMcpRequest(
   if (request.method === 'initialize') {
     const requested = params.protocolVersion;
     const protocolVersion = typeof requested === 'string' && legacyVersions.includes(requested) ? requested : legacyVersions[0];
-    return { jsonrpc: '2.0', id, result: { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'skill-manager', version: PRODUCT_VERSION }, instructions: mode === 'admin' ? instructions : runtimeInstructions } };
+    return { jsonrpc: '2.0', id, result: { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'harness-buddy', version: PRODUCT_VERSION }, instructions: mode === 'admin' ? instructions : runtimeInstructions } };
   }
   if (request.method === 'tools/list') {
     return { jsonrpc: '2.0', id, result: { tools: mode === 'admin' ? tools : tools.filter(t => runtimeTools.has(t.name)) } };
@@ -167,14 +167,14 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
   let initialized = false;
   let harness = 'mcp';
   const traceRunId = randomUUID();
-  const configuredCaseId = process.env.HARNESS_BUDDY_TRACE_CASE_ID ?? process.env.SKILL_MANAGER_TRACE_CASE_ID;
+  const configuredCaseId = process.env.HARNESS_BUDDY_TRACE_CASE_ID;
   const traceCaseId = configuredCaseId && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(configuredCaseId) ? configuredCaseId : undefined;
   const active = new Map<string, Worker>();
   const idleWorkers: Worker[] = [];
   const maxIdleWorkers = 4;
   let nextWorkerJobId = 1;
   const spawnPoolWorker = (): Worker => {
-    const w = new Worker(new URL(import.meta.url), { workerData: { skillManagerMcpPoolWorker: true } });
+    const w = new Worker(new URL(import.meta.url), { workerData: { harnessBuddyMcpPoolWorker: true } });
     w.unref();
     return w;
   };
@@ -290,7 +290,7 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
       } else if (modern && (!metadata?.['io.modelcontextprotocol/clientCapabilities'] || typeof metadata['io.modelcontextprotocol/clientCapabilities'] !== 'object' || Array.isArray(metadata['io.modelcontextprotocol/clientCapabilities']))) {
         process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: request.id, error: { code: -32602, message: 'Modern MCP requests require client capabilities metadata.' } })}\n`);
       } else if (request.method === 'server/discover' && modern) {
-        respond({ resultType: 'complete', supportedVersions: [modernVersion], capabilities: { tools: {} }, _meta: { 'io.modelcontextprotocol/serverInfo': { name: 'skill-manager', version: PRODUCT_VERSION } }, instructions: mode === 'admin' ? instructions : runtimeInstructions, ttlMs: 0, cacheScope: 'private' });
+        respond({ resultType: 'complete', supportedVersions: [modernVersion], capabilities: { tools: {} }, _meta: { 'io.modelcontextprotocol/serverInfo': { name: 'harness-buddy', version: PRODUCT_VERSION } }, instructions: mode === 'admin' ? instructions : runtimeInstructions, ttlMs: 0, cacheScope: 'private' });
       }
       else if (request.method === 'initialize') {
         const requested = request.params?.protocolVersion;
@@ -306,7 +306,7 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
         }
         initialized = true;
         if (idleWorkers.length === 0) idleWorkers.push(spawnPoolWorker());
-        respond({ protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'skill-manager', version: PRODUCT_VERSION }, instructions: mode === 'admin' ? instructions : runtimeInstructions });
+        respond({ protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'harness-buddy', version: PRODUCT_VERSION }, instructions: mode === 'admin' ? instructions : runtimeInstructions });
       } else if (request.method === 'ping') respond({});
       else if (!initialized && !modern) process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: request.id, error: { code: -32002, message: 'Server not initialized.' } })}\n`);
       else if (request.method === 'tools/list') {

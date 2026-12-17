@@ -1,6 +1,6 @@
 # Package identity, versions, and provenance
 
-Skill-Manager keeps the existing immutable skill ID (`<name>--<first-16-sha256>`) as the retrieval and trust key. Registry v4 adds a manager-owned `packageVersions` overlay; it does not edit `SKILL.md`, rename library folders, or replace content IDs.
+Harness Buddy keeps the existing immutable skill ID (`<name>--<first-16-sha256>`) as the retrieval and trust key. Registry v4 adds a manager-owned `packageVersions` overlay; it does not edit `SKILL.md`, rename library folders, or replace content IDs.
 
 ## Identity and version records
 
@@ -18,13 +18,13 @@ Provenance and identity metadata never grants trust. Runtime trust, resource per
 
 ## Migration and commands
 
-Registry v1, v2, and v3 migrate deterministically to v4 with the same skill IDs, package hashes, source records, capability records, trust policy, and exact trust/sync hashes. Legacy entries become unknown/unversioned records; no SemVer or publisher is invented. The established read path persists the upgrade through the journaled registry transaction. `skill-manager packages migrate --dry-run` previews counts and hash-bound trust preservation; `--apply` performs that same transaction explicitly. Legacy v2/v3 runtime rollback snapshots are normalized before comparison; a changed registry still blocks rollback.
+Registry v1, v2, and v3 migrate deterministically to v4 with the same skill IDs, package hashes, source records, capability records, trust policy, and exact trust/sync hashes. Legacy entries become unknown/unversioned records; no SemVer or publisher is invented. The established read path persists the upgrade through the journaled registry transaction. `harness-buddy packages migrate --dry-run` previews counts and hash-bound trust preservation; `--apply` performs that same transaction explicitly. Legacy v2/v3 runtime rollback snapshots are normalized before comparison; a changed registry still blocks rollback.
 
-- `skill-manager packages list|show|versions|provenance <id> [--offset N --limit N]` use bounded pages with total and continuation metadata.
-- `skill-manager packages status|history <logical-id> [--offset N --limit N]` inspect lifecycle state and bounded events.
-- `skill-manager packages diff <old-content-id> <new-content-id> [--offset N --limit N]` shows bounded, hash-verified comparison data.
-- `skill-manager packages select|deselect|pin|unpin|archive|unarchive|uninstall|rollback ... --dry-run|--apply --plan-id <id>` preview and apply lifecycle changes.
-- `skill-manager packages migrate --dry-run|--apply [--json]` previews or applies the schema migration.
+- `harness-buddy packages list|show|versions|provenance <id> [--offset N --limit N]` use bounded pages with total and continuation metadata.
+- `harness-buddy packages status|history <logical-id> [--offset N --limit N]` inspect lifecycle state and bounded events.
+- `harness-buddy packages diff <old-content-id> <new-content-id> [--offset N --limit N]` shows bounded, hash-verified comparison data.
+- `harness-buddy packages select|deselect|pin|unpin|archive|unarchive|uninstall|rollback ... --dry-run|--apply --plan-id <id>` preview and apply lifecycle changes.
+- `harness-buddy packages migrate --dry-run|--apply [--json]` previews or applies the schema migration.
 
 Display-name lookups are not used by these commands. An ambiguous display name is reported with exact logical-ID alternatives. The CLI does not load package contents to list metadata.
 

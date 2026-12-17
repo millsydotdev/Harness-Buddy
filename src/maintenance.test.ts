@@ -11,7 +11,7 @@ import { importSkills, scanSkills, trustSkill, quarantineSkill } from './skills.
 import { readRegistry } from './store.js';
 
 const temporary: string[] = [];
-const temp = (): string => { const path = mkdtempSync(join(tmpdir(), 'skill-manager-maintenance-')); temporary.push(path); return path; };
+const temp = (): string => { const path = mkdtempSync(join(tmpdir(), 'harness-buddy-maintenance-')); temporary.push(path); return path; };
 afterEach(() => { for (const path of temporary.splice(0)) rmSync(path, { recursive: true, force: true }); });
 
 test('local backup verifies while unsafe in-place restore fails closed without changing live state', () => {
@@ -61,7 +61,7 @@ test('maintenance CLI snapshots and verifies backups while in-place restore fail
   writeFileSync(join(packageDir, 'SKILL.md'), '---\nname: quickstart\ndescription: Set up a project.\n---\n\nCheck configuration.\n');
   const home = join(root, 'library');
   const skill = importSkills(scanSkills(skills, [{ path: skills, harness: 'fixture' }]), home).skills[0]!;
-  const run = (...args: string[]) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', ...args, '--json'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home } });
+  const run = (...args: string[]) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', ...args, '--json'], { encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOME: home } });
   const maintenance = run('maintenance', 'run');
   assert.equal(maintenance.status, 0, maintenance.stderr);
   const report = JSON.parse(maintenance.stdout) as { backup: { id: string }; validation: { valid: number }; index: { rebuilt: boolean } };

@@ -1,4 +1,4 @@
-"""Example external OpenAI Agents SDK host for Skill-Manager's local MCP server."""
+"""Example external OpenAI Agents SDK host for Harness Buddy's local MCP server."""
 
 import asyncio
 import argparse
@@ -61,8 +61,8 @@ async def main() -> None:
     args = parser.parse_args()
 
     async with MCPServerStdio(
-        name="Skill-Manager",
-        params={"command": "skill-manager", "args": ["mcp", "serve"]},
+        name="Harness Buddy",
+        params={"command": "harness-buddy", "args": ["mcp", "serve"]},
         tool_filter=create_static_tool_filter(allowed_tool_names=ALLOWED_TOOLS),
     ) as server:
         if args.check:
@@ -70,7 +70,7 @@ async def main() -> None:
             print(json.dumps({"tools": sorted(tool.name for tool in tools)}))
             return
         agent = Agent(
-            name="Skill-Manager user harness",
+            name="Harness Buddy user harness",
             instructions=(
                 "Use this managed library only when native skill discovery is unavailable or "
                 "insufficient. Discover relevant candidates with skill_resolve, compare exact "

@@ -4,4 +4,4 @@ Optional, deterministic adapter-side helper for the workflow review's source-to-
 
 Run `node check-handoff.mjs example.json`. Exit 0: every required proof has a passing record on the candidate SHA. Exit 1: work remains (e.g., missing, blocked, or stale proof). Exit 2: invalid or ambiguous contract. Run unit tests with `node --test check-handoff.test.mjs`. A report intentionally omits commands, paths and free text from its output. Keep actual evidence local and redacted.
 
-Skill-Manager guidance applied: `handoff--a71d7a72b05d4f27`.
+Harness Buddy guidance applied: `handoff--a71d7a72b05d4f27`.

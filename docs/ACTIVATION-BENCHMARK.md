@@ -6,7 +6,7 @@ The replay used the same 20 ordinary prompts as Phase 2. A is the saved Phase 2 
 
 - **A — Original configuration:** 20 saved `codex exec` sessions with the original native catalog.
 - **B — Reduced catalog plus gateway:** 20 ordinary `codex exec` sessions in a temporary `HOME` and `CODEX_HOME`, with eight synthetic native skills and the supported `UserPromptSubmit` hook. The hook's own test command was run with hook-trust bypass only in this disposable configuration; sandbox mode stayed read-only.
-- **C — SDK-managed:** 20 `skill-manager codex run` sessions using deterministic pre-turn resolution from the same eight trusted fixtures.
+- **C — SDK-managed:** 20 `harness-buddy codex run` sessions using deterministic pre-turn resolution from the same eight trusted fixtures.
 
 All three conditions completed 20/20 turns and returned non-empty responses. B and C stayed read-only. I inspected the responses for relevance but did not assign a formal task-quality score. Workspace-write mode is available with on-request approvals, but the replay did not exercise file edits.
 

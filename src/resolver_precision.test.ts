@@ -8,7 +8,7 @@ import { dedupeDuplicateSkillGroups } from './lifecycle.js';
 import { resolveSkills } from './resolver.js';
 import { importSkills, scanSkills, trustSkill } from './skills.js';
 
-const tempDir = (): string => mkdtempSync(join(tmpdir(), 'skill-manager-precision-'));
+const tempDir = (): string => mkdtempSync(join(tmpdir(), 'harness-buddy-precision-'));
 
 function seedSkill(root: string, folder: string, name: string, description: string, body = 'Follow best practices.'): void {
   const dir = join(root, folder);

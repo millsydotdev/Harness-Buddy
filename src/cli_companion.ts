@@ -662,7 +662,7 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
     }
     case 'state': {
       const [action] = rest;
-      const envName = flagValue('--passphrase-env', 'SKILL_MANAGER_STATE_PASSPHRASE');
+      const envName = flagValue('--passphrase-env', 'HARNESS_BUDDY_STATE_PASSPHRASE');
       const passphrase = process.env[envName] ?? '';
       if (!passphrase) throw new Error(`Set passphrase in environment variable ${envName} (avoid passing passphrases as CLI arguments).`);
       if (action === 'export') {

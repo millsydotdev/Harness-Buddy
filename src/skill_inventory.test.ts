@@ -81,9 +81,9 @@ test('gap report lists development areas and existing library candidates without
 });
 
 test('watch reports a new finding once and exits cleanly when aborted', async () => {
-  const oldHome = process.env.SKILL_MANAGER_HOME;
+  const oldHome = process.env.HARNESS_BUDDY_HOME;
   const home = temp();
-  process.env.SKILL_MANAGER_HOME = home;
+  process.env.HARNESS_BUDDY_HOME = home;
   writeRegistry(emptyRegistry(), home);
   rebuildIndex(home);
   let current = scan([]);
@@ -99,8 +99,8 @@ test('watch reports a new finding once and exits cleanly when aborted', async ()
   } finally {
     clearTimeout(add);
     clearTimeout(stop);
-    if (oldHome === undefined) delete process.env.SKILL_MANAGER_HOME;
-    else process.env.SKILL_MANAGER_HOME = oldHome;
+    if (oldHome === undefined) delete process.env.HARNESS_BUDDY_HOME;
+    else process.env.HARNESS_BUDDY_HOME = oldHome;
   }
   assert.equal(calls, 1);
 });
@@ -117,7 +117,7 @@ test('CLI candidate import rejects stale content and imports exact content witho
   const manifest = '---\nname: new-skill\ndescription: A test package.\n---\n\nInstructions.\n';
   const manifestPath = join(skillDir, 'SKILL.md');
   writeFileSync(manifestPath, manifest);
-  const env = { ...process.env, HOME: home, USERPROFILE: home, SKILL_MANAGER_HOME: data, SKILL_MANAGER_SKILL_ROOTS: join(root, 'skills') };
+  const env = { ...process.env, HOME: home, USERPROFILE: home, HARNESS_BUDDY_HOME: data, HARNESS_BUDDY_SKILL_ROOTS: join(root, 'skills') };
   const cli = join(process.cwd(), 'dist/cli.js');
   const run = (args: string[]) => {
     const result = spawnSync(process.execPath, [cli, ...args], { cwd, env, encoding: 'utf8' });

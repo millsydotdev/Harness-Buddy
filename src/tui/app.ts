@@ -530,6 +530,7 @@ export function TuiApp(props: TuiAppProps): ReturnType<typeof h> {
   });
 
   const listRows = Math.max(1, rows - (mode === 'minimal' ? 5 : 8));
+  const homeRows = Math.max(1, rows - (mode === 'minimal' ? 4 : 5) - (state.notice ? 1 : 0));
   const inspectorColumns = Math.max(30, Math.floor(Math.max(1, columns - 2) * 0.38));
   const summary = model ? state.route === 'discover'
     ? `${model.discoverySources.length} collections${model.packCatalogs.length ? ` · ${model.packCatalogs.length} verified packs` : ''}${state.discoveryQuery ? ` · ${discoverySearchedSources} searched` : ''}`
@@ -545,7 +546,7 @@ export function TuiApp(props: TuiAppProps): ReturnType<typeof h> {
     !model || model.error
       ? h(Box, { flexGrow: 1, height: listRows, marginTop: 1, justifyContent: 'center', alignItems: 'center' }, model?.error ? h(ErrorState) : h(LoadingState))
       : state.route === 'home'
-        ? h(HomeDashboard, { model, columns: Math.max(1, columns - 2), rows: listRows, mode, unicode: capabilities.unicode })
+        ? h(HomeDashboard, { model, columns: Math.max(1, columns - 2), rows: homeRows, mode, unicode: capabilities.unicode })
       : h(Box, { flexDirection: mode === 'wide' ? 'row' : 'column', flexGrow: 1, height: listRows, marginTop: 1, overflow: 'hidden' },
       mode === 'wide' || state.focus !== 'inspector'
         ? h(SelectableResourceList, {
@@ -571,8 +572,11 @@ export function TuiApp(props: TuiAppProps): ReturnType<typeof h> {
       mode === 'wide' || state.focus === 'inspector'
           ? h(Box, { width: mode === 'wide' ? inspectorColumns : '100%', flexShrink: 0, marginLeft: mode === 'wide' ? 1 : 0 }, h(ContextualInspector, { title: state.contextHarness === 'all' ? 'Details' : `Details · ${harnessDisplayName(state.contextHarness) ?? state.contextHarness}`, item: current, focused: state.focus === 'inspector', advanced: state.inspectorAdvanced, unicode: capabilities.unicode, columns: inspectorColumns, rows: listRows, offset: state.inspectorOffset }))
           : null),
-    h(Box, { height: 1, marginTop: mode === 'minimal' ? 0 : 1 }, h(Notification, { message: state.notice })),
-    h(ShortcutFooter, { columns: Math.max(1, columns - 2), mode, unicode: capabilities.unicode, focus: state.focus, route: state.route, ...(state.notice ? { notice: state.notice } : {}) }),
+    state.route !== 'home' || state.notice
+      ? h(Box, { height: 1, marginTop: mode === 'minimal' ? 0 : 1 }, h(Notification, { message: state.notice }))
+      : null,
+    h(Box, { marginTop: state.route === 'home' && !state.notice ? 1 : 0 },
+      h(ShortcutFooter, { columns: Math.max(1, columns - 2), mode, unicode: capabilities.unicode, focus: state.focus, route: state.route, ...(state.notice ? { notice: state.notice } : {}) })),
     state.overlay ? h(DialogContents, { overlay: state.overlay, query: state.query, results: searchResults, selected: state.paletteSelection, columns, rows, unicode: capabilities.unicode }) : null,
     managementOpen ? h(ManagementDialog, {
       title: 'Contextual management',

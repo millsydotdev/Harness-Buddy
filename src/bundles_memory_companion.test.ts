@@ -18,7 +18,7 @@ import {
   setMemoryEnabled
 } from './memory.js';
 
-function temp(prefix = 'skill-manager-companion-'): string {
+function temp(prefix = 'harness-buddy-companion-'): string {
   return mkdtempSync(join(tmpdir(), prefix));
 }
 
@@ -256,7 +256,7 @@ test('Rank 8: opt-in scoped context and memory enforces isolation, consent, prov
         JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
         JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'memory_search', arguments: { query: 'strict tsc', scope: 'project' } } })
       ].join('\n') + '\n',
-      env: { ...process.env, SKILL_MANAGER_HOME: home }
+      env: { ...process.env, HARNESS_BUDDY_HOME: home }
     });
     assert.equal(mcp.status, 0, mcp.stderr);
     const mcpReply = JSON.parse(mcp.stdout.trim().split('\n').at(-1)!) as { result: { isError: boolean; content: { text: string }[] } };

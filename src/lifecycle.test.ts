@@ -9,7 +9,7 @@ import { readRegistry, searchIndex, writeRegistry } from './store.js';
 import { applyPackageLifecycle, diffPackageVersions, packageLifecycleStatus, planPackageLifecycle, type LifecycleIntent } from './lifecycle.js';
 
 const roots: string[] = [];
-const temp = (): string => { const path = mkdtempSync(join(tmpdir(), 'skill-manager-lifecycle-')); roots.push(path); return path; };
+const temp = (): string => { const path = mkdtempSync(join(tmpdir(), 'harness-buddy-lifecycle-')); roots.push(path); return path; };
 afterEach(() => { for (const path of roots.splice(0)) rmSync(path, { recursive: true, force: true }); });
 
 function addSkill(root: string, folder: string, name: string, body: string, resources: Record<string, string> = {}): void {
@@ -195,7 +195,7 @@ test('dependency lock CLI resolves only integrity-checked runtime-eligible packa
   const dependentLogicalId = readRegistry(home).packageVersions.find(row => row.contentId === dependent.id)!.logicalId;
   trustSkill(target.id, home);
   trustSkill(dependent.id, home);
-  const result = spawnSync(process.execPath, ['dist/cli.js', 'dependencies', 'resolve', dependentLogicalId, '--json'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home } });
+  const result = spawnSync(process.execPath, ['dist/cli.js', 'dependencies', 'resolve', dependentLogicalId, '--json'], { encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOME: home } });
   assert.equal(result.status, 0, result.stderr);
   const lock = JSON.parse(result.stdout) as { status: string; packages: { contentId: string }[] };
   assert.equal(lock.status, 'resolved');
@@ -273,7 +273,7 @@ test('CLI package inspection paginates and MCP keeps package diff out of runtime
   importRoot(root, home);
   const registry = readRegistry(home), logical = registry.packageVersions[0]!.logicalId;
   commit(home, { operation: 'select', logicalId: logical, contentId: registry.skills[0]!.id });
-  const run = (...args: string[]) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', ...args, '--json'], { encoding: 'utf8', env: { ...process.env, HOME: harnessHome, SKILL_MANAGER_HOME: home } });
+  const run = (...args: string[]) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', ...args, '--json'], { encoding: 'utf8', env: { ...process.env, HOME: harnessHome, HARNESS_BUDDY_HOME: home } });
   const first = run('packages', 'versions', logical, '--limit', '1');
   assert.equal(first.status, 0, first.stderr);
   const firstPage = JSON.parse(first.stdout);
@@ -285,7 +285,7 @@ test('CLI package inspection paginates and MCP keeps package diff out of runtime
   assert.ok(Number.isSafeInteger(JSON.parse(historyPage.stdout).total));
   const input = [{ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }, { jsonrpc: '2.0', method: 'notifications/initialized' }, { jsonrpc: '2.0', id: 2, method: 'tools/list' }, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'package_diff', arguments: { oldContentId: registry.skills[0]!.id, newContentId: registry.skills[1]!.id } } }].map(message => JSON.stringify(message)).join('\n') + '\n';
   for (const [mode, admin] of [['runtime', false], ['admin', true]]) {
-    const server = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', ...(admin ? ['--admin'] : [])], { encoding: 'utf8', input, env: { ...process.env, HOME: harnessHome, SKILL_MANAGER_HOME: home } });
+    const server = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', ...(admin ? ['--admin'] : [])], { encoding: 'utf8', input, env: { ...process.env, HOME: harnessHome, HARNESS_BUDDY_HOME: home } });
     assert.equal(server.status, 0, server.stderr);
     const messages = server.stdout.trim().split('\n').map(message => JSON.parse(message));
     const listed = messages.find(message => message.id === 2).result.tools.map((tool: { name: string }) => tool.name);
@@ -301,8 +301,8 @@ test('real child termination during last-reference uninstall recovers the packag
   const registry = readRegistry(home), skill = registry.skills[0]!, logicalId = registry.packageVersions[0]!.logicalId;
   const intent: LifecycleIntent = { operation: 'uninstall', logicalId, contentId: skill.id };
   const plan = planPackageLifecycle(intent, home);
-  const code = `import {applyPackageLifecycle} from ${JSON.stringify(new URL('./lifecycle.js', import.meta.url).href)}; applyPackageLifecycle(${JSON.stringify(intent)},${JSON.stringify(plan.planId)},process.env.SKILL_MANAGER_HOME);`;
-  const killed = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_FAULT: 'after-original-moved', SKILL_MANAGER_TEST_FAULT_MODE: 'kill' } });
+  const code = `import {applyPackageLifecycle} from ${JSON.stringify(new URL('./lifecycle.js', import.meta.url).href)}; applyPackageLifecycle(${JSON.stringify(intent)},${JSON.stringify(plan.planId)},process.env.HARNESS_BUDDY_HOME);`;
+  const killed = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOME: home, HARNESS_BUDDY_TESTING: '1', HARNESS_BUDDY_TEST_FAULT: 'after-original-moved', HARNESS_BUDDY_TEST_FAULT_MODE: 'kill' } });
   assert.equal(killed.signal, 'SIGKILL');
   const recovered = readRegistry(home);
   assert.equal(recovered.skills.some(item => item.id === skill.id), false);
@@ -321,9 +321,9 @@ test('competing child-process trust and selection changes preserve both state or
   const lifecycleUrl = JSON.stringify(new URL('./lifecycle.js', import.meta.url).href);
   const skillsUrl = JSON.stringify(new URL('./skills.js', import.meta.url).href);
   const children = [
-    { code: `import {applyPackageLifecycle} from ${lifecycleUrl}; try { applyPackageLifecycle(${JSON.stringify(intent)},${JSON.stringify(plan.planId)},process.env.SKILL_MANAGER_HOME); process.exit(0); } catch (error) { process.stderr.write(String(error)); process.exit(2); }` },
-    { code: `import {quarantineSkill} from ${skillsUrl}; try { quarantineSkill(${JSON.stringify(record.id)},process.env.SKILL_MANAGER_HOME); process.exit(0); } catch (error) { process.stderr.write(String(error)); process.exit(2); }` }
-  ].map(({ code }) => spawn(process.execPath, ['--input-type=module', '-e', code], { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, SKILL_MANAGER_HOME: home } }));
+    { code: `import {applyPackageLifecycle} from ${lifecycleUrl}; try { applyPackageLifecycle(${JSON.stringify(intent)},${JSON.stringify(plan.planId)},process.env.HARNESS_BUDDY_HOME); process.exit(0); } catch (error) { process.stderr.write(String(error)); process.exit(2); }` },
+    { code: `import {quarantineSkill} from ${skillsUrl}; try { quarantineSkill(${JSON.stringify(record.id)},process.env.HARNESS_BUDDY_HOME); process.exit(0); } catch (error) { process.stderr.write(String(error)); process.exit(2); }` }
+  ].map(({ code }) => spawn(process.execPath, ['--input-type=module', '-e', code], { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, HARNESS_BUDDY_HOME: home } }));
   const results = await Promise.all(children.map(child => new Promise<{ code: number | null; signal: NodeJS.Signals | null; stderr: string }>(resolve => {
     let stderr = '';
     child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr += chunk; });

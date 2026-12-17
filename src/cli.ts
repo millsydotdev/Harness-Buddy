@@ -17,7 +17,7 @@ function fastFlagValue(args: string[], name: string, fallback: string): string {
 const supportedHookHarnesses = new Set(['codex', 'claude', 'gemini', 'antigravity', 'opencode', 'cursor', 'pi', 'goose']);
 
 async function runFastHook(sub: 'pre-tool' | 'post-tool' | 'stop'): Promise<void> {
-  if (process.env.SKILL_MANAGER_SKIP_PROMPT_HOOK === '1') return;
+  if (process.env.HARNESS_BUDDY_SKIP_PROMPT_HOOK === '1') return;
   const harness = fastFlagValue(argv, '--harness', '');
   if (!supportedHookHarnesses.has(harness)) {
     throw new Error(harness ? 'Unsupported prompt hook harness.' : 'Prompt hooks require an explicit --harness value.');
@@ -53,7 +53,7 @@ async function runFastHook(sub: 'pre-tool' | 'post-tool' | 'stop'): Promise<void
       return;
     }
   } catch (error) {
-    if (process.env.SKILL_MANAGER_HOOK_DEBUG) console.error(error);
+    if (process.env.HARNESS_BUDDY_HOOK_DEBUG) console.error(error);
     else if (sub === 'pre-tool' && harness === 'antigravity') console.log(JSON.stringify({ decision: 'allow' }));
     else if (sub === 'pre-tool' && harness === 'cursor') console.log(JSON.stringify({ permission: 'allow' }));
     else if (sub === 'stop' && harness === 'antigravity') console.log(JSON.stringify({ decision: 'allow' }));

@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { delimiter, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 
@@ -84,6 +84,15 @@ function installedFiles(directory: string, platform: Platform): string[] {
   return platform === 'win32' ? [join(directory, 'hb.cmd'), join(directory, 'hb.ps1')] : [join(directory, 'hb')];
 }
 
+function launcherContents(canonical: string, platform: Platform): string[] {
+  if (platform !== 'win32') return [`#!/bin/sh\n# ${ownedMarker}\nif [ "$#" -eq 0 ]; then set -- tui; fi\nexec ${shellQuote(realpathSync(canonical))} "$@"\n`];
+  const newline = String.fromCharCode(13, 10);
+  return [
+    [`@rem ${ownedMarker}`, '@if "%~1"=="" goto tui', '@call "%~dp0harness-buddy.cmd" %*', '@exit /b %errorlevel%', ':tui', '@call "%~dp0harness-buddy.cmd" tui', '@exit /b %errorlevel%', ''].join(newline),
+    [`# ${ownedMarker}`, String.raw`if ($args.Count -eq 0) { & "$PSScriptRoot\harness-buddy.cmd" tui } else { & "$PSScriptRoot\harness-buddy.cmd" @args }`, 'exit $LASTEXITCODE', ''].join(newline)
+  ];
+}
+
 export function inspectHbShortcut(environment: ShortcutEnvironment = {}): { installed: boolean; command?: string; conflicts: string[] } {
   const platform = platformOf(environment.platform);
   const pathValue = environment.path ?? process.env.PATH ?? '';
@@ -100,36 +109,41 @@ export function inspectHbShortcut(environment: ShortcutEnvironment = {}): { inst
   return { installed: Boolean(canonical && owned.length && !unowned.length), ...(owned[0] ? { command: owned[0] } : {}), conflicts };
 }
 
-export function installHbShortcut(environment: ShortcutEnvironment = {}): { status: 'installed' | 'already-installed'; path: string } {
+export function installHbShortcut(environment: ShortcutEnvironment = {}): { status: 'installed' | 'updated' | 'already-installed'; path: string } {
   const platform = platformOf(environment.platform);
   const pathValue = environment.path ?? process.env.PATH ?? '';
   const canonical = environment.canonicalPath ?? findCommands('harness-buddy', pathValue, platform)[0];
   if (!canonical) throw new Error('Cannot install hb: harness-buddy must be available on PATH.');
   const directory = resolve(canonical, '..');
   const targetFiles = installedFiles(directory, platform);
+  const contents = launcherContents(canonical, platform);
   const inspection = inspectHbShortcut({ ...environment, platform, path: pathValue, canonicalPath: canonical });
   const preexisting = targetFiles.filter(file => existsSync(file));
-  if (preexisting.length && preexisting.every(file => ownedShortcut(file, canonical, platform)) && inspection.installed) {
-    return { status: 'already-installed', path: preexisting[0]! };
-  }
   if (inspection.conflicts.length) throw new Error(`Cannot install hb safely:\n${inspection.conflicts.map(conflict => `- ${conflict}`).join('\n')}`);
-  if (preexisting.length) throw new Error(`Cannot install hb: refusing to overwrite ${preexisting.join(', ')}.`);
+  if (preexisting.some(file => !lstatSync(file).isFile() || !ownedShortcut(file, canonical, platform))) {
+    throw new Error(`Cannot install hb: refusing to overwrite ${preexisting.join(', ')}.`);
+  }
+  if (preexisting.length) {
+    const unchanged = targetFiles.every((file, index) => existsSync(file) && readFileSync(file, 'utf8') === contents[index]);
+    if (unchanged) return { status: 'already-installed', path: targetFiles[0]! };
+    for (const [index, file] of targetFiles.entries()) {
+      writeFileSync(file, contents[index]!, { flag: preexisting.includes(file) ? 'w' : 'wx', mode: 0o755 });
+    }
+    return { status: 'updated', path: targetFiles[0]! };
+  }
   if (platform !== 'win32' && existsSync(join(directory, 'hb'))) throw new Error(`Cannot install hb: refusing to overwrite ${join(directory, 'hb')}.`);
   mkdirSync(directory, { recursive: true });
   if (platform !== 'win32') {
     const shortcut = join(directory, 'hb');
-    writeFileSync(shortcut, `#!/bin/sh
-# ${ownedMarker}
-exec ${shellQuote(realpathSync(canonical))} "$@"
-`, { flag: 'wx', mode: 0o755 });
+    writeFileSync(shortcut, contents[0]!, { flag: 'wx', mode: 0o755 });
     chmodSync(shortcut, 0o755);
     return { status: 'installed', path: shortcut };
   }
   const cmd = join(directory, 'hb.cmd');
   const ps1 = join(directory, 'hb.ps1');
   try {
-    writeFileSync(cmd, [`@rem ${ownedMarker}`, '@call "%~dp0harness-buddy.cmd" %*', ''].join(String.fromCharCode(13, 10)), { flag: 'wx' });
-    writeFileSync(ps1, [`# ${ownedMarker}`, String.raw`& "$PSScriptRoot\harness-buddy.cmd" @args`, 'exit $LASTEXITCODE', ''].join(String.fromCharCode(13, 10)), { flag: 'wx' });
+    writeFileSync(cmd, contents[0]!, { flag: 'wx' });
+    writeFileSync(ps1, contents[1]!, { flag: 'wx' });
   } catch (error) {
     for (const file of [cmd, ps1]) if (existsSync(file) && ownedShortcut(file, canonical, platform)) unlinkSync(file);
     throw error;

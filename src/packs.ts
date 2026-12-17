@@ -130,7 +130,7 @@ async function withStagedPack<T>(
   try {
     if (source.startsWith('npm:')) {
       const { archive, integrity } = await fetchNpmArchiveWithIntegrity(source, transport);
-      tempRoot = mkdtempSync(join(tmpdir(), 'skill-manager-pack-'));
+      tempRoot = mkdtempSync(join(tmpdir(), 'harness-buddy-pack-'));
       const extractDir = join(tempRoot, 'extract');
       mkdirSync(extractDir, { recursive: true, mode: 0o700 });
       unpackSkillArchive(archive, extractDir);
@@ -141,7 +141,7 @@ async function withStagedPack<T>(
     }
     if (/^https:\/\//i.test(source) && /\.(?:tgz|tar\.gz|zip)(?:[?#].*)?$/i.test(source)) {
       const archive = await fetchPublicHttps(source, undefined, transport);
-      tempRoot = mkdtempSync(join(tmpdir(), 'skill-manager-pack-'));
+      tempRoot = mkdtempSync(join(tmpdir(), 'harness-buddy-pack-'));
       const extractDir = join(tempRoot, 'extract');
       mkdirSync(extractDir, { recursive: true, mode: 0o700 });
       unpackSkillArchive(archive, extractDir);
@@ -152,7 +152,7 @@ async function withStagedPack<T>(
     }
     const git = parseGitSource(source);
     if (git) {
-      tempRoot = mkdtempSync(join(tmpdir(), 'skill-manager-pack-'));
+      tempRoot = mkdtempSync(join(tmpdir(), 'harness-buddy-pack-'));
       const repoDir = join(tempRoot, 'repo');
       const args = ['clone', '--depth', '1', '--config', 'core.symlinks=false', '--config', 'core.hooksPath=/dev/null', ...(git.branch ? ['--branch', git.branch] : []), git.repository, repoDir];
       execFileSync('git', args, { stdio: 'ignore', timeout: 30_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
@@ -168,7 +168,7 @@ async function withStagedPack<T>(
     const stat = lstatSync(localPath);
     if (stat.isSymbolicLink()) throw new Error('Pack source cannot be a symbolic link.');
     if (stat.isFile() && /\.(?:tgz|tar\.gz|zip)$/i.test(localPath)) {
-      tempRoot = mkdtempSync(join(tmpdir(), 'skill-manager-pack-'));
+      tempRoot = mkdtempSync(join(tmpdir(), 'harness-buddy-pack-'));
       const extractDir = join(tempRoot, 'extract');
       mkdirSync(extractDir, { recursive: true, mode: 0o700 });
       unpackSkillArchive(readFileSync(localPath), extractDir);
@@ -446,7 +446,7 @@ export async function installOnlinePack(
     if (options.expectedDigest && options.expectedDigest !== digest) {
       throw new Error(`Online pack digest changed after preview (expected ${options.expectedDigest}, got ${digest}).`);
     }
-    const stagedImportRoot = mkdtempSync(join(tmpdir(), 'skill-manager-pack-import-'));
+    const stagedImportRoot = mkdtempSync(join(tmpdir(), 'harness-buddy-pack-import-'));
     try {
       const installedComponents: InstalledPackRecord['components'] = [];
       const skippedAgents: string[] = [];

@@ -9,7 +9,7 @@ import { readRegistry, registryRevision } from './store.js';
 
 export type NativeCatalogue = { version: 1; packages: { logicalId: string; contentId?: string; required: boolean }[] };
 export type SkillPolicyMode = 'native-only' | 'guided' | 'enforced' | 'strict';
-const cataloguePath = (project: string): string => join(resolve(project), '.skill-manager', 'native-catalogue.json');
+const cataloguePath = (project: string): string => join(resolve(project), '.harness-buddy', 'native-catalogue.json');
 const publicationPlansPath = (home: string): string => join(home, 'native-catalogue-plans');
 const catalogueHash = (catalogue: NativeCatalogue): string => createHash('sha256').update(JSON.stringify({ version: catalogue.version, packages: [...catalogue.packages].sort((a, b) => a.logicalId.localeCompare(b.logicalId)) })).digest('hex');
 
@@ -70,7 +70,7 @@ export function writeNativeCatalogue(project: string, value: NativeCatalogue): s
   const current = readNativeCatalogue(project);
   const next = { version: 1 as const, packages: [...value.packages].sort((a, b) => a.logicalId.localeCompare(b.logicalId)) };
   if (current.version !== 1 || next.packages.length > 500 || next.packages.some(item => !/^pkg--[a-f0-9]{32}$/.test(item.logicalId) || (item.contentId !== undefined && !/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(item.contentId)) || typeof item.required !== 'boolean') || new Set(next.packages.map(item => item.logicalId)).size !== next.packages.length) throw new Error('Invalid native catalogue selection.');
-  if (existsSync(directory) && (lstatSync(directory).isSymbolicLink() || !lstatSync(directory).isDirectory())) throw new Error('Refusing to write a native catalogue through a non-directory or symlinked .skill-manager path.');
+  if (existsSync(directory) && (lstatSync(directory).isSymbolicLink() || !lstatSync(directory).isDirectory())) throw new Error('Refusing to write a native catalogue through a non-directory or symlinked .harness-buddy path.');
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   if (existsSync(path) && (lstatSync(path).isSymbolicLink() || !lstatSync(path).isFile())) throw new Error('Refusing to replace a non-regular native catalogue.');
   const temp = `${path}.${randomUUID()}.tmp`;

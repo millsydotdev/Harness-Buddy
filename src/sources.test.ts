@@ -28,8 +28,8 @@ test('npm catalogue validates package identity and returns stable releases befor
 });
 
 test('mocked npm catalogue and exact acquisition retain production HTTPS and identity validation', async () => {
-  const original = process.env.SKILL_MANAGER_TESTING;
-  process.env.SKILL_MANAGER_TESTING = '1';
+  const original = process.env.HARNESS_BUDDY_TESTING;
+  process.env.HARNESS_BUDDY_TESTING = '1';
   const archive = Buffer.from('synthetic npm tarball bytes');
   const integrity = `sha512-${createHash('sha512').update(archive).digest('base64')}`;
   const name = '@scope/demo';
@@ -67,14 +67,14 @@ test('mocked npm catalogue and exact acquisition retain production HTTPS and ide
     const tampered: HttpsTransport = { ...archiveTransport, request: async url => ({ status: 200, location: undefined, bytes: url.pathname.endsWith('.tgz') ? Buffer.from('tampered') : Buffer.from(JSON.stringify(metadata)) }) };
     await assert.rejects(fetchNpmArchiveWithIntegrity('npm:@scope/demo@1.2.3', tampered), /integrity check/);
   } finally {
-    if (original === undefined) delete process.env.SKILL_MANAGER_TESTING;
-    else process.env.SKILL_MANAGER_TESTING = original;
+    if (original === undefined) delete process.env.HARNESS_BUDDY_TESTING;
+    else process.env.HARNESS_BUDDY_TESTING = original;
   }
 });
 
 test('unscoped npm acquisition rejects oversized metadata, invalid URLs, redirects, and transport failures', async () => {
-  const original = process.env.SKILL_MANAGER_TESTING;
-  process.env.SKILL_MANAGER_TESTING = '1';
+  const original = process.env.HARNESS_BUDDY_TESTING;
+  process.env.HARNESS_BUDDY_TESTING = '1';
   const name = 'plain-demo'; const version = '2.3.4'; const archive = Buffer.from('unscoped archive');
   const integrity = `sha512-${createHash('sha512').update(archive).digest('base64')}`;
   const transport: HttpsTransport = {
@@ -94,7 +94,7 @@ test('unscoped npm acquisition rejects oversized metadata, invalid URLs, redirec
     const failed: HttpsTransport = { ...transport, request: async () => { throw new Error('fixture network failure'); } };
     await assert.rejects(fetchNpmCatalogue(name, failed), /fixture network failure/);
   } finally {
-    if (original === undefined) delete process.env.SKILL_MANAGER_TESTING;
-    else process.env.SKILL_MANAGER_TESTING = original;
+    if (original === undefined) delete process.env.HARNESS_BUDDY_TESTING;
+    else process.env.HARNESS_BUDDY_TESTING = original;
   }
 });

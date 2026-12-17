@@ -15,13 +15,13 @@ const publishingHomes = new Set<string>();
 export type PackageOperation = { kind: 'add'; staged: string; target: string } | { kind: 'replace'; staged: string; target: string; rollback: string } | { kind: 'remove'; target: string; rollback: string; allowUntrustedCorrupt?: true };
 
 function transactionFault(point: string): void {
-  if (process.env.SKILL_MANAGER_TESTING !== '1') return;
-  if (process.env.SKILL_MANAGER_TEST_PAUSE_AT === point) {
-    const delay = Number(process.env.SKILL_MANAGER_TEST_DELAY_MS ?? 0);
+  if (process.env.HARNESS_BUDDY_TESTING !== '1') return;
+  if (process.env.HARNESS_BUDDY_TEST_PAUSE_AT === point) {
+    const delay = Number(process.env.HARNESS_BUDDY_TEST_DELAY_MS ?? 0);
     if (Number.isSafeInteger(delay) && delay > 0 && delay <= 5_000) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
   }
-  if (process.env.SKILL_MANAGER_TEST_FAULT !== point) return;
-  if (process.env.SKILL_MANAGER_TEST_FAULT_MODE === 'kill') process.kill(process.pid, 'SIGKILL');
+  if (process.env.HARNESS_BUDDY_TEST_FAULT !== point) return;
+  if (process.env.HARNESS_BUDDY_TEST_FAULT_MODE === 'kill') process.kill(process.pid, 'SIGKILL');
   throw new Error(`Injected transaction fault at ${point}.`);
 }
 
@@ -254,7 +254,7 @@ function validTrustPreferences(policy: TrustPolicy): boolean {
   return policy.preferredPacks === undefined || (!!policy.preferredPacks && typeof policy.preferredPacks === 'object' && !Array.isArray(policy.preferredPacks) && Object.entries(policy.preferredPacks).every(([name, ids]) => /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) && Array.isArray(ids) && ids.every(validId)));
 }
 
-export const dataHome = (): string => process.env.HARNESS_BUDDY_HOME ?? process.env.SKILL_MANAGER_HOME ?? join(process.env.HOME ?? '.', '.local', 'share', 'skill-manager');
+export const dataHome = (): string => process.env.HARNESS_BUDDY_HOME ?? join(process.env.HOME ?? '.', '.local', 'share', 'harness-buddy');
 
 export function estimateTokens(text: string): number {
   // shortcut: UTF-8/code-point ratio is approximate, use a host tokenizer if one is later made available locally.

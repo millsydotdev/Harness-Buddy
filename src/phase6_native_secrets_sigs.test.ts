@@ -52,13 +52,13 @@ test('Phase 6: native renderers wire Cursor .mdc/skills, Codex AGENTS.md, Gemini
     const codexWire = wireCapability(ruleCap.id, 'codex', hostHome, home);
     const agentsMd = readFileSync(join(hostHome, '.codex/AGENTS.md'), 'utf8');
     assert.match(agentsMd, /Keep my prose/);
-    assert.match(agentsMd, /skill-manager-rule:strict-ts:begin/);
+    assert.match(agentsMd, /harness-buddy-rule:strict-ts:begin/);
 
     // 3. Gemini managed-block rule
     mkdirSync(join(hostHome, '.gemini'), { recursive: true });
     writeFileSync(join(hostHome, '.gemini/GEMINI.md'), '# Existing Gemini Notes\n');
     const geminiWire = wireCapability(ruleCap.id, 'gemini', hostHome, home);
-    assert.match(readFileSync(join(hostHome, '.gemini/GEMINI.md'), 'utf8'), /skill-manager-rule:strict-ts:begin/);
+    assert.match(readFileSync(join(hostHome, '.gemini/GEMINI.md'), 'utf8'), /harness-buddy-rule:strict-ts:begin/);
 
     // 4. Goose YAML recipe
     const gooseWire = wireCapability(wfCap.id, 'goose', hostHome, home);
@@ -119,20 +119,20 @@ test('Phase 6: guard hooks install idempotently and cleanly uninstall across all
     delete process.env.CLAUDE_CONFIG_DIR;
     delete process.env.PI_CODING_AGENT_DIR;
     try {
-      const first = connectGuardHooksAll(hostHome, false, 'skill-manager');
+      const first = connectGuardHooksAll(hostHome, false, 'harness-buddy');
       assert.equal(first.length, 7);
       for (const r of first) {
         assert.equal(r.action, 'added', `expected added for ${r.harness}, got ${r.action} (${r.reason ?? ''})`);
       }
 
       // Second run is strictly idempotent.
-      const second = connectGuardHooksAll(hostHome, false, 'skill-manager');
+      const second = connectGuardHooksAll(hostHome, false, 'harness-buddy');
       for (const r of second) {
         assert.equal(r.action, 'already-configured', `expected already-configured for ${r.harness}`);
       }
 
       // OpenCode guard plugin and Goose YAML hooks exist.
-      assert.ok(existsSync(join(hostHome, '.config/opencode/plugins/skill-manager-guard.mjs')));
+      assert.ok(existsSync(join(hostHome, '.config/opencode/plugins/harness-buddy-guard.mjs')));
       assert.ok(existsSync(join(hostHome, '.config/goose/hooks.yaml')));
 
       // Clean uninstall removes all Companion guard hooks across all 7 harnesses.
@@ -140,7 +140,7 @@ test('Phase 6: guard hooks install idempotently and cleanly uninstall across all
       for (const r of removed) {
         assert.ok(r.removed >= 1, `expected removed >= 1 for ${r.harness}`);
       }
-      assert.equal(existsSync(join(hostHome, '.config/opencode/plugins/skill-manager-guard.mjs')), false);
+      assert.equal(existsSync(join(hostHome, '.config/opencode/plugins/harness-buddy-guard.mjs')), false);
     } finally {
       if (prevClaude !== undefined) process.env.CLAUDE_CONFIG_DIR = prevClaude;
       if (prevPi !== undefined) process.env.PI_CODING_AGENT_DIR = prevPi;
@@ -161,8 +161,8 @@ test('Phase 6: OS Keyring, 1Password, Vault, and env secret:// URIs parse and re
     throw new Error(`Unexpected command ${cmd}`);
   };
 
-  assert.deepEqual(parseSecretReference('secret://keyring/skill-manager/github'), {
-    provider: 'keyring', service: 'skill-manager', account: 'github'
+  assert.deepEqual(parseSecretReference('secret://keyring/harness-buddy/github'), {
+    provider: 'keyring', service: 'harness-buddy', account: 'github'
   });
   assert.throws(() => parseSecretReference('secret://keyring/bad;shell/acc'), /secret:\/\/keyring/);
 

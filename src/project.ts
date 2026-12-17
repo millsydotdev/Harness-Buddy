@@ -3,8 +3,8 @@ import { chmodSync, lstatSync, readFileSync, realpathSync, renameSync, unlinkSyn
 import { join, resolve } from 'node:path';
 import { retrievalWorkflow, runtimeToolNames } from './guidance.js';
 
-const start = '<!-- skill-manager:begin -->';
-const end = '<!-- skill-manager:end -->';
+const start = '<!-- harness-buddy:begin -->';
+const end = '<!-- harness-buddy:end -->';
 const block = [
   start,
   '## Harness Buddy',

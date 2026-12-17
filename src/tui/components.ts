@@ -402,10 +402,11 @@ export function HomeDashboard(props: { model: TuiDashboardModel; columns: number
       h(Text, { color: theme.subtle, wrap: 'truncate' }, props.model.harnesses.slice(0, 2).map(row => harnessDisplayName(row.id) ?? row.id).join(' · ')),
       h(Text, { color: theme.subtle, wrap: 'truncate' }, `${props.model.resources.length.toLocaleString()} resources in your library`));
   }
-  const width = Math.max(1, Math.floor((props.columns - 3) / 2));
-  const height = Math.max(4, Math.floor((props.rows - 3) / 2));
-  const toolCapacity = Math.max(2, height - 2);
-  const visibleTools = props.model.harnesses.slice(0, toolCapacity - 1);
+  const leftWidth = Math.max(1, Math.floor((props.columns - 1) / 2));
+  const rightWidth = Math.max(1, props.columns - 1 - leftWidth);
+  const panelRows = Math.max(0, props.rows - 3);
+  const topCapacity = Math.max(1, panelRows - 9);
+  const visibleTools = props.model.harnesses.slice(0, props.model.harnesses.length > topCapacity ? Math.max(0, topCapacity - 1) : topCapacity);
   const tools = visibleTools.length < props.model.harnesses.length
     ? [...visibleTools, { id: `more-${visibleTools.length}`, remaining: props.model.harnesses.length - visibleTools.length }]
     : visibleTools;
@@ -413,9 +414,9 @@ export function HomeDashboard(props: { model: TuiDashboardModel; columns: number
   const reviewCount = props.model.resources.filter(resource => resource.trust === 'Needs review').length;
   const setupCount = props.model.harnesses.filter(row => row.detected && row.connected === false).length;
   const latest = [...props.model.audits, ...props.model.replay]
-    .sort((left, right) => right.timestamp.localeCompare(left.timestamp)).slice(0, Math.min(3, height - 2));
-  const panel = (title: string, trailing: string, children: ReactElement[], key: string): ReactElement => h(Box, {
-    key, width, height: children.length + 3, flexDirection: 'column', backgroundColor: theme.surface,
+    .sort((left, right) => right.timestamp.localeCompare(left.timestamp)).slice(0, 3);
+  const panel = (title: string, trailing: string, children: ReactElement[], width: number, height: number): ReactElement => h(Box, {
+    width, height, flexShrink: 0, flexDirection: 'column', backgroundColor: theme.surface,
     borderStyle: props.unicode ? 'round' : 'classic', borderColor: theme.border,
     paddingX: 1, overflow: 'hidden'
   }, h(Box, { height: 1, flexDirection: 'row', justifyContent: 'space-between' },
@@ -428,9 +429,11 @@ export function HomeDashboard(props: { model: TuiDashboardModel; columns: number
         h(Box, { flexGrow: 1, flexShrink: 1, overflow: 'hidden' }, h(Text, { color: theme.text, wrap: 'truncate' }, harnessDisplayName(row.id) ?? row.id)),
         h(Box, { flexShrink: 0 }, h(Text, { color: row.verified ? theme.success : row.connected === false ? theme.warning : theme.muted, wrap: 'truncate' }, harnessStatusLabel(row)))))
     : [h(Text, { key: 'none', color: theme.muted, wrap: 'truncate' }, 'No supported AI tools found yet.')];
-  const resourceLines = kinds.map(row => h(Box, { key: row.kind, width: '100%', height: 1, flexDirection: 'row', justifyContent: 'space-between' },
+  const visibleKinds = kinds.slice(0, kinds.length > topCapacity ? Math.max(0, topCapacity - 1) : topCapacity);
+  const resourceLines: ReactElement[] = visibleKinds.map(row => h(Box, { key: row.kind, width: '100%', height: 1, flexDirection: 'row', justifyContent: 'space-between' },
     h(Box, { flexGrow: 1, flexShrink: 1, overflow: 'hidden' }, h(Text, { color: theme.muted, wrap: 'truncate' }, resourceKindLabel(row.kind, true))),
     h(Box, { flexShrink: 0 }, h(Text, { color: theme.text, bold: true }, row.count.toLocaleString()))));
+  if (visibleKinds.length < kinds.length) resourceLines.push(h(Text, { key: 'more-kinds', color: theme.muted, wrap: 'truncate' }, `${kinds.length - visibleKinds.length} more resource types`));
   const reviewLines: ReactElement[] = [
     h(Text, { key: 'review', color: reviewCount ? theme.warning : theme.success, wrap: 'truncate' }, reviewCount ? `${reviewCount.toLocaleString()} items need review` : 'Your library is up to date'),
     h(Text, { key: 'setup', color: setupCount ? theme.warning : theme.muted, wrap: 'truncate' }, setupCount ? `${setupCount} AI tools need setup` : `${props.model.harnesses.filter(row => row.verified).length} tools verified`),
@@ -439,19 +442,24 @@ export function HomeDashboard(props: { model: TuiDashboardModel; columns: number
   const activityLines: ReactElement[] = latest.map((event, index) => h(Box, { key: `${event.id}-${index}`, height: 1 },
     h(Text, { color: theme.muted, wrap: 'truncate' }, `${activityLabel(event.title)} · ${event.source} · ${event.outcome}`)));
   if (!activityLines.length) activityLines.push(h(Text, { key: 'empty', color: theme.muted, wrap: 'truncate' }, 'Your recent changes will appear here.'));
-  const content = [
-    panel('Your AI tools', String(props.model.harnesses.length), toolLines, 'tools'),
-    panel('Your resources', props.model.resources.length.toLocaleString(), resourceLines.length ? resourceLines : [h(Text, { key: 'empty', color: theme.muted }, 'Your resources will appear here.')], 'resources'),
-    panel('Needs your attention', reviewCount || setupCount ? String(reviewCount + setupCount) : '✓', reviewLines, 'attention'),
-    panel('Recent activity', '', activityLines, 'activity')
-  ];
+  if (!resourceLines.length) resourceLines.push(h(Text, { key: 'empty', color: theme.muted, wrap: 'truncate' }, 'Your resources will appear here.'));
+  const topHeight = Math.max(toolLines.length, resourceLines.length) + 3;
+  const bottomHeight = Math.max(reviewLines.length, activityLines.length) + 3;
+  const spare = Math.max(0, panelRows - topHeight - bottomHeight);
+  const extra = Math.min(spare, 10);
+  const topSize = topHeight + Math.ceil(extra / 2);
+  const bottomSize = bottomHeight + Math.floor(extra / 2);
+  const panelRow = (left: ReactElement, right: ReactElement): ReactElement => h(Box, { width: props.columns, flexDirection: 'row', columnGap: 1, flexShrink: 0 }, left, right);
   return h(Box, { flexDirection: 'column', width: Math.max(1, props.columns), height: Math.max(1, props.rows), overflow: 'hidden' },
     h(Box, { height: 1, flexDirection: 'row', justifyContent: 'space-between', marginBottom: 1 },
       h(Text, { color: theme.text, bold: true }, 'Your AI workspace'),
       h(Text, { color: theme.subtle, wrap: 'truncate' }, `${props.model.harnesses.length} tools · ${props.model.resources.length.toLocaleString()} resources`)),
-    h(Box, { flexDirection: 'row', flexWrap: 'wrap', columnGap: 1, rowGap: 1, overflow: 'hidden' }, ...content),
-    h(Box, { flexGrow: 1 }),
-    props.columns >= 72 ? h(Text, { color: theme.accent, wrap: 'truncate' }, `${props.unicode ? '›' : '>'} 2 AI tools     3 Library · t Type     4 Discover    ·    Ctrl+P More`) : null);
+    panelRow(
+      panel('Your AI tools', String(props.model.harnesses.length), toolLines, leftWidth, topSize),
+      panel('Your resources', props.model.resources.length.toLocaleString(), resourceLines, rightWidth, topSize)),
+    h(Box, { marginTop: 1 }, panelRow(
+      panel('Needs your attention', reviewCount || setupCount ? String(reviewCount + setupCount) : '✓', reviewLines, leftWidth, bottomSize),
+      panel('Recent activity', '', activityLines, rightWidth, bottomSize))));
 }
 
 export function FloatingDialog(props: { title: string; hint: string; columns: number; rows: number; children: ReactElement[]; unicode: boolean }): ReactElement {

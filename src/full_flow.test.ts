@@ -13,7 +13,7 @@ import { readTrustedSkillResource, loadTrustedSkill, setSkillPermission, trustSk
 
 const temporary: string[] = [];
 const temp = (): string => {
-  const path = mkdtempSync(join(tmpdir(), 'skill-manager-full-flow-'));
+  const path = mkdtempSync(join(tmpdir(), 'harness-buddy-full-flow-'));
   temporary.push(path);
   return path;
 };

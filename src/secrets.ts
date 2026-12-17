@@ -107,7 +107,7 @@ export function resolveSecretReference(
       const target = `${parsed.service}:${parsed.account}`.replace(/'/g, "''");
       const psScript = [
         "$sig = '[DllImport(\"advapi32.dll\", SetLastError=true, CharSet=CharSet.Unicode)] public static extern bool CredRead(string target, int type, int reservedFlag, out IntPtr credentialPtr); [DllImport(\"advapi32.dll\")] public static extern void CredFree(IntPtr cred); [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] public struct CREDENTIAL { public int Flags; public int Type; public string TargetName; public string Comment; public long LastWritten; public int CredentialBlobSize; public IntPtr CredentialBlob; public int Persist; public int AttributeCount; public IntPtr Attributes; public string TargetAlias; public string UserName; }';",
-        "$t = Add-Type -MemberDefinition $sig -Name WinCred -Namespace SkillManager -PassThru;",
+        "$t = Add-Type -MemberDefinition $sig -Name WinCred -Namespace HarnessBuddy -PassThru;",
         `$ptr = [IntPtr]::Zero; if (-not $t::CredRead('${target}', 1, 0, [ref]$ptr)) { throw 'Credential not found'; }`,
         "try { $c = [Runtime.InteropServices.Marshal]::PtrToStructure($ptr, [Type]($t.GetNestedType('CREDENTIAL'))); if ($c.CredentialBlob -eq [IntPtr]::Zero -or $c.CredentialBlobSize -le 0) { '' } else { [Runtime.InteropServices.Marshal]::PtrToStringUni($c.CredentialBlob, [int]($c.CredentialBlobSize / 2)) } } finally { $t::CredFree($ptr) }"
       ].join(' ');
@@ -161,7 +161,7 @@ export function listSecretBackends(platform = process.platform): {
   const keyringBin = platform === 'darwin' ? 'security' : platform === 'linux' ? 'secret-tool' : platform === 'win32' ? 'powershell.exe' : null;
   return [
     { provider: 'env', command: null, available: true, uriExample: 'secret://env/MY_API_KEY' },
-    { provider: 'keyring', command: keyringBin, available: Boolean(keyringBin && findExecutable(keyringBin)), uriExample: 'secret://keyring/skill-manager/github-token' },
+    { provider: 'keyring', command: keyringBin, available: Boolean(keyringBin && findExecutable(keyringBin)), uriExample: 'secret://keyring/harness-buddy/github-token' },
     { provider: 'op', command: 'op', available: Boolean(findExecutable('op')), uriExample: 'secret://op/Personal/GitHub/token' },
     { provider: 'vault', command: 'vault', available: Boolean(findExecutable('vault')), uriExample: 'secret://vault/secret/app#api_key' }
   ];

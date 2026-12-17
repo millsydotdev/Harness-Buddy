@@ -1,7 +1,12 @@
 node_modules/
 dist/
-.skill-manager/
-/.agents/
+.harness-buddy/
+/.agents/*
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/harness-buddy/
+/.agents/skills/harness-buddy/*
+!/.agents/skills/harness-buddy/SKILL.md
 library/skills/
 *.sqlite*
 *.tgz

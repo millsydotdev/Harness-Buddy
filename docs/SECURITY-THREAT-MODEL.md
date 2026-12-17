@@ -10,7 +10,7 @@ Native copies are independent files in harness discovery roots. Publication veri
 
 ## Scope and trust boundaries
 
-Skill-Manager is local-first package infrastructure. The primary assets are the private package library, registry and trust policy, project/harness configuration, credentials used for source access, and the integrity of data returned to consuming harnesses.
+Harness Buddy is local-first package infrastructure. The primary assets are the private package library, registry and trust policy, project/harness configuration, credentials used for source access, and the integrity of data returned to consuming harnesses.
 
 | Boundary | Untrusted input or actor | Protected asset | Existing control | Remaining risk |
 | --- | --- | --- | --- | --- |

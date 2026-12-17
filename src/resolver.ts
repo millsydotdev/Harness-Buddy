@@ -481,7 +481,7 @@ function resolveSkillsInternal(task: string, options: ResolveOptions = {}, candi
     const escaped = phrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     return new RegExp(`(?<![a-z0-9-])${escaped}(?![a-z0-9-])`, 'i').test(taskLower);
   };
-  const scored = [...candidateHits.values()].filter(hit => hit.skill.name !== 'skill-manager')
+  const scored = [...candidateHits.values()].filter(hit => hit.skill.name !== 'harness-buddy')
     .filter(hit => preferredIds.has(hit.skill.id) || !blockedByEcosystemGate(hit.skill.name, hit.skill.description, task, workspaceTags))
     .map(hit => {
       const skill = hit.skill;

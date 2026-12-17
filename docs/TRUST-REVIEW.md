@@ -4,7 +4,7 @@ The registry separates package integrity, local runtime trust, quarantine and Gi
 
 ## Static review
 
-`skill-manager review report` analyzes package text without running imported scripts. It reports credential-like material, prompt-injection phrases, sensitive local paths, destructive commands, dependency manifests, license signals, project-specific origin, executable resources, provenance class and local-runtime eligibility. Ordinary documentation URLs and code examples do not by themselves raise security findings.
+`harness-buddy review report` analyzes package text without running imported scripts. It reports credential-like material, prompt-injection phrases, sensitive local paths, destructive commands, dependency manifests, license signals, project-specific origin, executable resources, provenance class and local-runtime eligibility. Ordinary documentation URLs and code examples do not by themselves raise security findings.
 
 Review groups count each package once. They recommend work but do not grant trust. Group runtime trust is limited to eligible, non-high-risk packages; group sync approval requires a permissive license and known provenance. Unknown or restrictive licenses stay out of batch sync approval. Individual approvals remain explicit and hash-bound.
 

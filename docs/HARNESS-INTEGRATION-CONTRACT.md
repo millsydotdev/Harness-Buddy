@@ -21,6 +21,12 @@ Harness adapters are optional clients of Harness Buddy's local infrastructure. T
 5. **Audit only when needed:** receipts report transfer coverage for observed managed reads. They do not prove the harness understood or followed a skill.
 6. **Administer:** import, create, approve, quarantine, wire, restore, or sync only through a distinct user-approved administrative action.
 
+## Rules and workflows
+
+For nontrivial tasks, use `capability_resolve` with the task topic and the `rule` or `workflow` kind. Load relevant exact IDs with `capability_load` and apply the guidance alongside native instructions. Loading a definition never activates a server, hook, plugin, or command.
+
+The prompt hook also delivers a small number of relevant, hash-verified rules and workflows within its context budget. Larger packages are offered by ID for explicit loading. Native instruction gateways provide the same lookup guidance to harnesses without a prompt hook. Existing sessions may need to restart to read updated instructions and reconnect MCP. A configured gateway alone cannot prove that a harness followed the guidance.
+
 The current session receipt implementation is in-memory and is lost when the server restarts. Its status is diagnostic evidence, not an authorization token. An empty session reports `no-reads` and `allReadsComplete: false`; current authorization is rechecked for recorded reads and resource paths are omitted when access is revoked or package identity changed. Duplicate or out-of-order page records and assembled-checksum mismatches fail the read instead of completing a receipt. Receipts prove server-side checksum-verified coverage, not harness receipt, understanding, application, or execution.
 
 ## Contract requirements

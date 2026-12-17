@@ -41,7 +41,7 @@ function probeLiveMcpRuntime(cliJsPath: string): { ok: boolean; toolCount: numbe
       encoding: 'utf8',
       input: `${messages.map(m => JSON.stringify(m)).join('\n')}\n`,
       timeout: 10_000,
-      env: { ...process.env, SKILL_MANAGER_HOME: scratchHome }
+      env: { ...process.env, HARNESS_BUDDY_HOME: scratchHome }
     });
     if (res.status !== 0) {
       return { ok: false, toolCount: 0, buildId: null, detail: (res.stderr || `exit ${res.status}`).trim().slice(0, 200) };

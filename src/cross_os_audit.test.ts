@@ -9,7 +9,7 @@ import { connectGuardHooksAll, connectPromptHooksAll, disconnectGuardHooksAll, f
 import { listSecretBackends, resolveSecretReference } from './secrets.js';
 import { evaluatePreToolUse, formatPreToolHookOutput } from './security_guard.js';
 
-const tempDir = (): string => mkdtempSync(join(tmpdir(), 'skill-manager-cross-os-'));
+const tempDir = (): string => mkdtempSync(join(tmpdir(), 'harness-buddy-cross-os-'));
 
 test('Cross-OS & Multi-Harness: Cursor flat hooks + permission contract, Claude seconds timeout, Windows cmd.exe quoting, and OS keyrings', () => {
   const root = tempDir();
@@ -30,7 +30,7 @@ test('Cross-OS & Multi-Harness: Cursor flat hooks + permission contract, Claude 
       }
     }, null, 2));
 
-    const installed = connectGuardHooksAll(fakeHome, false, '/usr/local/bin/skill-manager');
+    const installed = connectGuardHooksAll(fakeHome, false, '/usr/local/bin/harness-buddy');
     const cursorRes = installed.find(r => r.harness === 'cursor');
     assert.equal(cursorRes?.action, 'added');
 
@@ -44,7 +44,7 @@ test('Cross-OS & Multi-Harness: Cursor flat hooks + permission contract, Claude 
     assert.equal(cursorJson.hooks.beforeShellExecution?.[0]?.hooks, undefined);
 
     // Idempotent second install and clean uninstall
-    const second = connectGuardHooksAll(fakeHome, false, '/usr/local/bin/skill-manager');
+    const second = connectGuardHooksAll(fakeHome, false, '/usr/local/bin/harness-buddy');
     assert.equal(second.find(r => r.harness === 'cursor')?.action, 'already-configured');
     const removed = disconnectGuardHooksAll(fakeHome);
     assert.equal(removed.find(r => r.harness === 'cursor')?.removed, 3);
@@ -75,10 +75,10 @@ test('Cross-OS & Multi-Harness: Cursor flat hooks + permission contract, Claude 
     }
 
     // Windows cmd.exe quoting vs POSIX quoting
-    const winCmd = formatPromptHookCommand('claude', { cliOverride: 'C:\\Program Files\\nodejs\\skill-manager.cmd', platform: 'win32' });
-    assert.equal(winCmd, '"C:\\Program Files\\nodejs\\skill-manager.cmd" hook prompt --harness claude');
+    const winCmd = formatPromptHookCommand('claude', { cliOverride: 'C:\\Program Files\\nodejs\\harness-buddy.cmd', platform: 'win32' });
+    assert.equal(winCmd, '"C:\\Program Files\\nodejs\\harness-buddy.cmd" hook prompt --harness claude');
     const winDefaultCmd = formatPromptHookCommand('claude', { platform: 'win32' });
-    assert.match(winDefaultCmd, /^set "HARNESS_BUDDY_HOME=.*?" && set "SKILL_MANAGER_HOME=.*?" && "/);
+    assert.match(winDefaultCmd, /^set "HARNESS_BUDDY_HOME=.*?" && "/);
 
     // Windows backslash sensitive-file path detection
     const winSshWrite = evaluatePreToolUse('claude', {
@@ -91,15 +91,15 @@ test('Cross-OS & Multi-Harness: Cursor flat hooks + permission contract, Claude 
 
     // macOS Keychain & Windows Credential Manager command formation
     let macArgs: string[] = [];
-    const macVal = resolveSecretReference('secret://keyring/skill-manager/api-token', {
+    const macVal = resolveSecretReference('secret://keyring/harness-buddy/api-token', {
       platform: 'darwin',
       exec: (bin, args) => { assert.equal(bin, 'security'); macArgs = args; return 'mac-secret'; }
     });
     assert.equal(macVal, 'mac-secret');
-    assert.deepEqual(macArgs, ['find-generic-password', '-s', 'skill-manager', '-a', 'api-token', '-w']);
+    assert.deepEqual(macArgs, ['find-generic-password', '-s', 'harness-buddy', '-a', 'api-token', '-w']);
 
     let winPsScript = '';
-    const winVal = resolveSecretReference('secret://keyring/skill-manager/api-token', {
+    const winVal = resolveSecretReference('secret://keyring/harness-buddy/api-token', {
       platform: 'win32',
       exec: (bin, args) => { assert.equal(bin, 'powershell.exe'); winPsScript = args.join(' '); return 'win-secret'; }
     });
@@ -120,7 +120,7 @@ test('MCP Warm Worker Pool serves sequential tool calls cleanly and handles shut
     mkdirSync(data, { recursive: true });
     const child = spawn(process.execPath, ['dist/cli.js', 'mcp', 'serve'], {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, SKILL_MANAGER_HOME: data }
+      env: { ...process.env, HARNESS_BUDDY_HOME: data }
     });
     const rl = createInterface({ input: child.stdout });
     const pending = new Map<number, (msg: Record<string, unknown>) => void>();

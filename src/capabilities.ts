@@ -88,12 +88,17 @@ export function importCapability(kind: CapabilityKind, source: string, options: 
   return record;
 }
 
-export function inspectCapability(id: string, home = dataHome()): { capability: CapabilityRecord; path: string } {
+function readVerifiedCapability(id: string, home: string): { capability: CapabilityRecord; path: string; contents: Map<string, Buffer> } {
   const capability = readRegistry(home).capabilities.find(item => item.id === id);
   if (!capability) throw new Error(`Unknown capability id: ${id}`);
   const path = join(home, 'library', 'capabilities', id, capability.name);
   const actual = packageFiles(path);
   if (actual.sha256 !== capability.sha256 || JSON.stringify(actual.files) !== JSON.stringify(capability.files)) throw new Error(`Capability package integrity check failed: ${id}`);
+  return { capability, path, contents: actual.contents };
+}
+
+export function inspectCapability(id: string, home = dataHome()): { capability: CapabilityRecord; path: string } {
+  const { capability, path } = readVerifiedCapability(id, home);
   return { capability, path };
 }
 
@@ -716,13 +721,13 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
 }
 
 export function loadTrustedCapability(id: string, home = dataHome(), allowDeclarativeAgents = false): { id: string; kind: CapabilityKind; name: string; description: string; sha256: string; files: { path: string; content: string; size: number }[] } {
-  const { capability, path: packageRoot } = inspectCapability(id, home);
+  const { capability, contents } = readVerifiedCapability(id, home);
   if ((capability.kind === 'agent' || capability.kind === 'subagent') && !allowDeclarativeAgents) throw new Error('Agent and subagent capabilities are disabled; delegation is not supported.');
   if (capability.runtimeTrust !== 'trusted' || capability.trustHash !== capability.sha256) {
     throw new Error(`Capability is not runtime-trusted for exact hash: ${id}`);
   }
   const files = capability.files.map(file => {
-    const raw = readFileSync(join(packageRoot, file.path), 'utf8');
+    const raw = contents.get(file.path)!.toString('utf8');
     return { path: file.path, content: redactSecretsInText(raw), size: file.size };
   });
   return { id: capability.id, kind: capability.kind, name: capability.name, description: capability.description, sha256: capability.sha256, files };

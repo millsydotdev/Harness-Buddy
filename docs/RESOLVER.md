@@ -3,9 +3,9 @@
 ## Interface
 
 ```sh
-skill-manager resolve "task description" --json
-skill-manager resolve "task description" --harness codex --budget 6000
-skill-manager resolve "Plan a PostgreSQL schema migration" --pack database-change --json
+harness-buddy resolve "task description" --json
+harness-buddy resolve "task description" --harness codex --budget 6000
+harness-buddy resolve "Plan a PostgreSQL schema migration" --pack database-change --json
 ```
 
 The output lists package IDs, scores, match reasons, estimated instruction tokens, dependencies and supporting resource paths. Resolution may return no skills. Selection is capped at five packages.
@@ -23,11 +23,11 @@ metadata:
   conflicts: [legacy-migration-guide]
 ```
 
-Tags provide extra retrieval evidence. Stages label selected skills in the delivered context and group them in resolver output. Conflicts prevent incompatible skills from being selected together. These fields are optional; existing skills remain unchanged. Create a local pack from trusted skill IDs with `skill-manager prefer pack database-change --add <id>...`, then resolve a task with `--pack database-change`.
+Tags provide extra retrieval evidence. Stages label selected skills in the delivered context and group them in resolver output. Conflicts prevent incompatible skills from being selected together. These fields are optional; existing skills remain unchanged. Create a local pack from trusted skill IDs with `harness-buddy prefer pack database-change --add <id>...`, then resolve a task with `--pack database-change`.
 
 Same-name variants are reduced to the best ranked package. Declared dependencies may be package IDs or names. Cycles are rejected, and a candidate is rolled back if its dependency closure exceeds either the token budget or five-package limit.
 
-Only packages with runtime trust set to `trusted`, an exact matching trust hash, and current package integrity can be selected. Untrusted and quarantined packages are omitted. The Skill-Manager gateway package is excluded from its own results. Runtime context cost includes full rendered instructions and resource-path metadata. The Codex hook fits whole instructions incrementally and uses an integrity-verified discovery path for an oversized skill only when supporting-resource access is allowed; otherwise it records a skip.
+Only packages with runtime trust set to `trusted`, an exact matching trust hash, and current package integrity can be selected. Untrusted and quarantined packages are omitted. The Harness Buddy gateway package is excluded from its own results. Runtime context cost includes full rendered instructions and resource-path metadata. The Codex hook fits whole instructions incrementally and uses an integrity-verified discovery path for an oversized skill only when supporting-resource access is allowed; otherwise it records a skip.
 
 ## Limits and measurements
 

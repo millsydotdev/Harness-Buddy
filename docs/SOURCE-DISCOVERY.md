@@ -3,11 +3,11 @@
 The `sources` command stores a personal allowlist in `approved-sources.json` under the private data home. Approving a source records it locally; it does not fetch or import packages.
 
 ```sh
-skill-manager sources approve ./my-skills
-skill-manager sources approve https://github.com/example/skills/tree/main/skills
-skill-manager sources approve npm:@scope/skill-pack@1.2.3
-skill-manager sources list
-skill-manager sources revoke source--<id>
+harness-buddy sources approve ./my-skills
+harness-buddy sources approve https://github.com/example/skills/tree/main/skills
+harness-buddy sources approve npm:@scope/skill-pack@1.2.3
+harness-buddy sources list
+harness-buddy sources revoke source--<id>
 ```
 
 The harness can call MCP `source_search` to scan only those approved locations. Search uses package names and descriptions, returns candidate hashes, and never returns local source paths. `source_install` takes a source ID and exact candidate ID, rescans the source, and imports only that candidate if its content hash still matches. The imported package remains runtime-untrusted; trust and sync approval are not granted by source approval or import.

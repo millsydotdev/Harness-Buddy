@@ -6,9 +6,9 @@ import { delimiter, join } from 'node:path';
 import test from 'node:test';
 
 function fixture() {
-  const home = mkdtempSync(join(tmpdir(), 'skill-manager-cli-ux-'));
+  const home = mkdtempSync(join(tmpdir(), 'harness-buddy-cli-ux-'));
   const cli = join(process.cwd(), 'dist/cli.js');
-  const runWithEnv = (extra: NodeJS.ProcessEnv, ...args: string[]) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', cli, ...args], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home, ...extra } });
+  const runWithEnv = (extra: NodeJS.ProcessEnv, ...args: string[]) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', cli, ...args], { encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOME: home, ...extra } });
   return { home, run: (...args: string[]) => runWithEnv({}, ...args), runWithEnv };
 }
 
@@ -73,7 +73,7 @@ test('opt-in installation diagnostics report duplicate PATH entries without runn
     mkdirSync(first);
     mkdirSync(second);
     for (const directory of [first, second]) {
-      const candidate = join(directory, 'skill-manager');
+      const candidate = join(directory, 'harness-buddy');
       writeFileSync(candidate, '#!/bin/sh\nexit 99\n');
       chmodSync(candidate, 0o755);
     }
@@ -88,11 +88,11 @@ test('opt-in installation diagnostics report duplicate PATH entries without runn
       const linkedB = join(home, 'linked-b');
       const alias = join(home, 'linked-alias');
       for (const directory of [linkedA, linkedB, alias]) mkdirSync(directory);
-      symlinkSync(join(first, 'skill-manager'), join(linkedA, 'skill-manager'));
-      symlinkSync(join(second, 'skill-manager'), join(linkedB, 'skill-manager'));
-      symlinkSync(join(first, 'skill-manager'), join(alias, 'skill-manager'));
+      symlinkSync(join(first, 'harness-buddy'), join(linkedA, 'harness-buddy'));
+      symlinkSync(join(second, 'harness-buddy'), join(linkedB, 'harness-buddy'));
+      symlinkSync(join(first, 'harness-buddy'), join(alias, 'harness-buddy'));
       const linkedReport = JSON.parse(runWithEnv({ PATH: [linkedA, linkedB, alias].join(delimiter) }, 'doctor', '--installations', '--json').stdout).installations;
-      assert.deepEqual(linkedReport.pathCandidates, [realpathSync(join(first, 'skill-manager')), realpathSync(join(second, 'skill-manager'))]);
+      assert.deepEqual(linkedReport.pathCandidates, [realpathSync(join(first, 'harness-buddy')), realpathSync(join(second, 'harness-buddy'))]);
       assert.equal(linkedReport.duplicateCount, 1);
     }
   } finally { rmSync(home, { recursive: true, force: true }); }
@@ -115,7 +115,7 @@ test('interactive summaries respect a narrow terminal and NO_COLOR', t => {
       writeFileSync(join(library, name, 'SKILL.md'), `---\nname: ${name}\ndescription: ${description}\n---\n\nSynthetic content ${index}.\n`);
     }
     const cli = join(process.cwd(), 'dist/cli.js');
-    const env = { ...process.env, SKILL_MANAGER_HOME: home };
+    const env = { ...process.env, HARNESS_BUDDY_HOME: home };
     const preview = spawnSync(process.execPath, [cli, 'setup', '--guided', '--library', library], { encoding: 'utf8', env });
     const plan = JSON.parse(preview.stdout);
     const apply = spawnSync(process.execPath, [cli, 'setup', '--guided', '--library', library, '--apply', '--plan-id', plan.planId], { encoding: 'utf8', env });
@@ -140,7 +140,7 @@ test('interactive summaries respect a narrow terminal and NO_COLOR', t => {
       'pid, master = pty.fork()',
       'if pid == 0:',
       '    env = os.environ.copy()',
-      '    env["SKILL_MANAGER_HOME"] = sys.argv[3]',
+      '    env["HARNESS_BUDDY_HOME"] = sys.argv[3]',
       '    env["NO_COLOR"] = "1"',
       '    os.execve(sys.argv[1], [sys.argv[1], "--disable-warning=ExperimentalWarning", sys.argv[2], *sys.argv[4:]], env)',
       'fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, int(os.environ.get("PTY_COLUMNS", "42")), 0, 0))',
@@ -208,7 +208,7 @@ test('redirected status and guided setup preview are machine-readable and read-o
   const { home, run } = fixture();
   try {
     const statusHome = join(home, 'status-data');
-    const status = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', join(process.cwd(), 'dist/cli.js'), 'status'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: statusHome } });
+    const status = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', join(process.cwd(), 'dist/cli.js'), 'status'], { encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOME: statusHome } });
     assert.equal(status.status, 0, status.stderr);
     assert.equal(JSON.parse(status.stdout).contentCount, 0);
     assert.equal(existsSync(statusHome), false, 'status created the data home');
@@ -252,7 +252,7 @@ test('guided project setup preserves other instructions, is idempotent, and reje
     assert.equal(apply.status, 0, apply.stderr);
     const configured = readFileSync(agents, 'utf8');
     assert.ok(configured.startsWith(original));
-    assert.equal(configured.split('<!-- skill-manager:begin -->').length - 1, 1);
+    assert.equal(configured.split('<!-- harness-buddy:begin -->').length - 1, 1);
     const repeatPreview = JSON.parse(runWithEnv(env, 'setup', '--guided', '--project', project).stdout);
     assert.equal(repeatPreview.project.action, 'unchanged');
     const repeatApply = JSON.parse(runWithEnv(env, 'setup', '--guided', '--project', project, '--apply', '--plan-id', repeatPreview.planId).stdout);
@@ -296,7 +296,7 @@ test('guided setup reports a Codex MCP failure after completed steps and support
     assert.equal(first.status, 1, `${first.stdout}\n${first.stderr}`);
     const failure = JSON.parse(first.stdout);
     assert.deepEqual(failure.completed, ['initialize data home', 'connect Codex gateway']);
-    assert.deepEqual(failure.incomplete, ['configure Codex MCP', 'publish trusted native gateway skills']);
+    assert.deepEqual(failure.incomplete, ['configure Codex MCP', 'install native Harness Buddy skills']);
     assert.equal(failure.failedOperation, 'configure Codex MCP');
     assert.equal(failure.trustChanges, 0);
     assert.equal(existsSync(join(codexHome, 'AGENTS.md')), true);
@@ -307,22 +307,22 @@ test('guided setup reports a Codex MCP failure after completed steps and support
     assert.equal(retry.status, 0, retry.stderr);
     const result = JSON.parse(retry.stdout);
     assert.equal(result.applied, true);
-    assert.deepEqual(result.completed, ['initialize data home', 'connect Codex gateway', 'configure Codex MCP', 'publish trusted native gateway skills']);
+    assert.deepEqual(result.completed, ['initialize data home', 'connect Codex gateway', 'configure Codex MCP', 'install native Harness Buddy skills']);
     assert.equal(result.trustChanges, 0);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-test('doctor integration diagnostics expose only the Skill-Manager Codex MCP stanza', () => {
+test('doctor integration diagnostics expose only the Harness Buddy Codex MCP stanza', () => {
   const { home, runWithEnv } = fixture();
   try {
     const codexHome = join(home, 'diagnostic-codex');
     mkdirSync(codexHome);
-    writeFileSync(join(codexHome, 'config.toml'), '[mcp_servers.other]\ncommand = "private-tool"\n\n[mcp_servers.skill-manager]\ncommand = "/opt/skill-manager"\nargs = ["mcp", "serve", "--token", "do-not-show"]\n\n[mcp_servers.skill-manager.env]\nAPI_KEY = "do-not-show-either"\n');
-    const result = runWithEnv({ CODEX_HOME: codexHome }, 'doctor', '--skill-manager-mcp', '--json');
+    writeFileSync(join(codexHome, 'config.toml'), '[mcp_servers.other]\ncommand = "private-tool"\n\n[mcp_servers.harness-buddy]\ncommand = "/opt/harness-buddy"\nargs = ["mcp", "serve", "--token", "do-not-show"]\n\n[mcp_servers.harness-buddy.env]\nAPI_KEY = "do-not-show-either"\n');
+    const result = runWithEnv({ CODEX_HOME: codexHome }, 'doctor', '--harness-buddy-mcp', '--json');
     assert.equal(result.status, 0, result.stderr);
     const report = JSON.parse(result.stdout);
-    assert.deepEqual(report.skillManagerMcp.args, ['mcp', 'serve', '[redacted]', '[redacted]']);
-    assert.equal(report.skillManagerMcp.command, '/opt/skill-manager');
+    assert.deepEqual(report.harnessBuddyMcp.args, ['mcp', 'serve', '[redacted]', '[redacted]']);
+    assert.equal(report.harnessBuddyMcp.command, '/opt/harness-buddy');
     assert.doesNotMatch(result.stdout, /private-tool|do-not-show|API_KEY/);
     assert.match(report.liveConnectivity, /not checked/);
     assert.equal('integrations' in report, false);

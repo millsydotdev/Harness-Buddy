@@ -2,7 +2,7 @@
 
 **Current overall rating: 8.5/10.** This rates the implementation and the evidence collected on this machine. Setup, unit coverage, packaging, local source import, complete MCP skill authoring, and several client handshakes are verified. Full live delivery and resource-permission behavior are not verified across every harness, so the project is not yet a 10.
 
-The npm package installs `harness-buddy` and the backwards-compatible `skill-manager` command. An optional `hb` shortcut can be installed with `harness-buddy shortcut install` and removed with `harness-buddy shortcut remove`. The installer checks PATH commands and recognized shell profiles first, refuses conflicts, and does not change the user's PATH or shell configuration. See the [CLI user guide](CLI-USER-GUIDE.md#optional-hb-shortcut) for platform details.
+The npm package installs `harness-buddy` and the backwards-compatible `harness-buddy` command. An optional `hb` shortcut can be installed with `harness-buddy shortcut install` and removed with `harness-buddy shortcut remove`. The installer checks PATH commands and recognized shell profiles first, refuses conflicts, and does not change the user's PATH or shell configuration. See the [CLI user guide](CLI-USER-GUIDE.md#optional-hb-shortcut) for platform details.
 
 | Area | Rating | Evidence and remaining work |
 |---|---:|---|

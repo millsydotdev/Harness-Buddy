@@ -8,7 +8,7 @@ import { gzipSync } from 'node:zlib';
 import { unpackSkillArchive, verifyNpmIntegrity } from './archive.js';
 
 const roots: string[] = [];
-const temp = (): string => { const path = mkdtempSync(join(tmpdir(), 'skill-manager-archive-test-')); roots.push(path); return path; };
+const temp = (): string => { const path = mkdtempSync(join(tmpdir(), 'harness-buddy-archive-test-')); roots.push(path); return path; };
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
 function crc32(bytes: Buffer): number {

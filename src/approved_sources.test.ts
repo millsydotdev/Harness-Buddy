@@ -15,7 +15,7 @@ import type { HttpsTransport } from './sources.js';
 
 const temporaryDirectories: string[] = [];
 const temp = (): string => {
-  const path = realpathSync(mkdtempSync(join(tmpdir(), 'skill-manager-approved-source-test-')));
+  const path = realpathSync(mkdtempSync(join(tmpdir(), 'harness-buddy-approved-source-test-')));
   temporaryDirectories.push(path);
   return path;
 };
@@ -109,7 +109,7 @@ test('missing-skill discovery returns exact-hash review metadata without install
   assert.equal(readRegistry(home).skills.length, 0);
   assert.equal(JSON.stringify(result).includes(source), false);
 
-  const cli = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'discover', 'impeccable', '--query', 'impeccable visual design polish', '--json'], { encoding: 'utf8', env: { ...process.env, HOME: cliHome, SKILL_MANAGER_HOME: home } });
+  const cli = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'discover', 'impeccable', '--query', 'impeccable visual design polish', '--json'], { encoding: 'utf8', env: { ...process.env, HOME: cliHome, HARNESS_BUDDY_HOME: home } });
   assert.equal(cli.status, 0, cli.stderr);
   assert.equal(JSON.parse(cli.stdout).status, 'similar-candidates-only');
 
@@ -119,7 +119,7 @@ test('missing-skill discovery returns exact-hash review metadata without install
     { jsonrpc: '2.0', id: 2, method: 'tools/list' },
     { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'skill_discover', arguments: { requiredSkill: 'impeccable', query: 'impeccable visual design polish' } } }
   ].map(message => JSON.stringify(message)).join('\n') + '\n';
-  const mcp = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], { encoding: 'utf8', input: messages, env: { ...process.env, HOME: cliHome, SKILL_MANAGER_HOME: home } });
+  const mcp = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], { encoding: 'utf8', input: messages, env: { ...process.env, HOME: cliHome, HARNESS_BUDDY_HOME: home } });
   assert.equal(mcp.status, 0, mcp.stderr);
   const responses = mcp.stdout.trim().split('\n').map(line => JSON.parse(line));
   assert.ok(responses.find(item => item.id === 2).result.tools.some((tool: { name: string }) => tool.name === 'skill_discover'));
@@ -141,7 +141,7 @@ test('independent CLI processes preserve concurrent source registrations', async
     const home = join(temp(), `library-${repetition}`);
     const sources = [temp(), temp()];
     const add = (path: string) => new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
-      const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'sources', 'add', path, '--json'], { env: { ...process.env, SKILL_MANAGER_HOME: home }, stdio: ['ignore', 'pipe', 'pipe'] });
+      const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'sources', 'add', path, '--json'], { env: { ...process.env, HARNESS_BUDDY_HOME: home }, stdio: ['ignore', 'pipe', 'pipe'] });
       let stdout = ''; let stderr = '';
       child.stdout.setEncoding('utf8').on('data', chunk => stdout += chunk);
       child.stderr.setEncoding('utf8').on('data', chunk => stderr += chunk);
@@ -162,8 +162,8 @@ test('source registry interruption before atomic rename leaves the previous auth
   const home = join(temp(), 'library');
   const sourcePath = temp(); makeSkill(sourcePath, 'atomic-source', 'Atomic source fixture.', 'Safe instructions.');
   const moduleUrl = pathToFileURL(join(process.cwd(), 'dist/approved_sources.js')).href;
-  const child = await runChild(`const { approveSource } = await import(${JSON.stringify(moduleUrl)}); approveSource(process.env.FIXTURE_SOURCE, process.env.SKILL_MANAGER_HOME);`, {
-    SKILL_MANAGER_HOME: home, FIXTURE_SOURCE: sourcePath, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_KILL_AT: 'source-registry-before-rename'
+  const child = await runChild(`const { approveSource } = await import(${JSON.stringify(moduleUrl)}); approveSource(process.env.FIXTURE_SOURCE, process.env.HARNESS_BUDDY_HOME);`, {
+    HARNESS_BUDDY_HOME: home, FIXTURE_SOURCE: sourcePath, HARNESS_BUDDY_TESTING: '1', HARNESS_BUDDY_TEST_KILL_AT: 'source-registry-before-rename'
   });
   assert.notEqual(child.code, 0);
   assert.deepEqual(approvedSources(home), []);
@@ -178,8 +178,8 @@ test('relocation and revocation interruptions preserve the last complete source 
   const home = join(temp(), 'library'); const source = approveSource(original, home);
   const relocation = await planSourceRelocation(source.id, moved, home);
   await new Promise<void>((resolve, reject) => {
-    const child = spawn(process.execPath, ['--input-type=module', '-e', `const { applySourceRelocation } = await import(${JSON.stringify(pathToFileURL(join(process.cwd(), 'dist/approved_sources.js')).href)}); await applySourceRelocation(process.env.FIXTURE_SOURCE_ID, process.env.FIXTURE_DESTINATION, process.env.FIXTURE_PLAN, process.env.SKILL_MANAGER_HOME);`], {
-      env: { ...process.env, SKILL_MANAGER_HOME: home, FIXTURE_SOURCE_ID: source.id, FIXTURE_DESTINATION: moved, FIXTURE_PLAN: relocation.planId, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_KILL_AT: 'source-relocation-before-rename' },
+    const child = spawn(process.execPath, ['--input-type=module', '-e', `const { applySourceRelocation } = await import(${JSON.stringify(pathToFileURL(join(process.cwd(), 'dist/approved_sources.js')).href)}); await applySourceRelocation(process.env.FIXTURE_SOURCE_ID, process.env.FIXTURE_DESTINATION, process.env.FIXTURE_PLAN, process.env.HARNESS_BUDDY_HOME);`], {
+      env: { ...process.env, HARNESS_BUDDY_HOME: home, FIXTURE_SOURCE_ID: source.id, FIXTURE_DESTINATION: moved, FIXTURE_PLAN: relocation.planId, HARNESS_BUDDY_TESTING: '1', HARNESS_BUDDY_TEST_KILL_AT: 'source-relocation-before-rename' },
       stdio: 'ignore'
     });
     child.once('error', reject); child.once('close', () => resolve());
@@ -189,8 +189,8 @@ test('relocation and revocation interruptions preserve the last complete source 
 
   const readySource = temp(); makeSkill(readySource, 'revoke-cache', 'Cache invalidation crash fixture.', 'Safe instructions.');
   const second = approveSource(readySource, home); await searchApprovedSources('cache invalidation', { home });
-  const killed = await runChild(`const { revokeSource } = await import(${JSON.stringify(pathToFileURL(join(process.cwd(), 'dist/approved_sources.js')).href)}); revokeSource(process.env.FIXTURE_SOURCE_ID, process.env.SKILL_MANAGER_HOME);`, {
-    SKILL_MANAGER_HOME: home, FIXTURE_SOURCE_ID: second.id, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_KILL_AT: 'source-index-before-rename'
+  const killed = await runChild(`const { revokeSource } = await import(${JSON.stringify(pathToFileURL(join(process.cwd(), 'dist/approved_sources.js')).href)}); revokeSource(process.env.FIXTURE_SOURCE_ID, process.env.HARNESS_BUDDY_HOME);`, {
+    HARNESS_BUDDY_HOME: home, FIXTURE_SOURCE_ID: second.id, HARNESS_BUDDY_TESTING: '1', HARNESS_BUDDY_TEST_KILL_AT: 'source-index-before-rename'
   });
   assert.notEqual(killed.code, 0);
   assert.equal(approvedSources(home).some(item => item.id === second.id), false);
@@ -204,8 +204,8 @@ test('revocation winning the deterministic admin-install race prevents package p
   const candidateId = (await searchApprovedSources('Fixture for revocation race', { home })).candidates[0]!.id;
   const ready = join(temp(), 'ready'); const release = join(temp(), 'release');
   const moduleUrl = pathToFileURL(join(process.cwd(), 'dist/approved_sources.js')).href;
-  const childPromise = runChild(`const { installApprovedSkill } = await import(${JSON.stringify(moduleUrl)}); await installApprovedSkill(process.env.FIXTURE_SOURCE_ID, process.env.FIXTURE_CANDIDATE, process.env.SKILL_MANAGER_HOME);`, {
-    SKILL_MANAGER_HOME: home, FIXTURE_SOURCE_ID: source.id, FIXTURE_CANDIDATE: candidateId, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_PAUSE_AT: 'admin-install-before-package-publication', SKILL_MANAGER_TEST_READY_FILE: ready, SKILL_MANAGER_TEST_RELEASE_FILE: release
+  const childPromise = runChild(`const { installApprovedSkill } = await import(${JSON.stringify(moduleUrl)}); await installApprovedSkill(process.env.FIXTURE_SOURCE_ID, process.env.FIXTURE_CANDIDATE, process.env.HARNESS_BUDDY_HOME);`, {
+    HARNESS_BUDDY_HOME: home, FIXTURE_SOURCE_ID: source.id, FIXTURE_CANDIDATE: candidateId, HARNESS_BUDDY_TESTING: '1', HARNESS_BUDDY_TEST_PAUSE_AT: 'admin-install-before-package-publication', HARNESS_BUDDY_TEST_READY_FILE: ready, HARNESS_BUDDY_TEST_RELEASE_FILE: release
   });
   await waitForMarker(ready);
   assert.equal(revokeSource(source.id, home), true);
@@ -227,8 +227,8 @@ test('revocation winning the deterministic update-plan race prevents package pub
   const plan = await planApprovedUpdate(source.id, candidateId, home);
   const ready = join(temp(), 'ready'); const release = join(temp(), 'release');
   const moduleUrl = pathToFileURL(join(process.cwd(), 'dist/approved_sources.js')).href;
-  const childPromise = runChild(`const { applyApprovedUpdate } = await import(${JSON.stringify(moduleUrl)}); await applyApprovedUpdate(process.env.FIXTURE_SOURCE_ID, process.env.FIXTURE_CANDIDATE, process.env.FIXTURE_PLAN_ID, process.env.SKILL_MANAGER_HOME);`, {
-    SKILL_MANAGER_HOME: home, FIXTURE_SOURCE_ID: source.id, FIXTURE_CANDIDATE: candidateId, FIXTURE_PLAN_ID: plan.planId, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_PAUSE_AT: 'update-plan-before-package-publication', SKILL_MANAGER_TEST_READY_FILE: ready, SKILL_MANAGER_TEST_RELEASE_FILE: release
+  const childPromise = runChild(`const { applyApprovedUpdate } = await import(${JSON.stringify(moduleUrl)}); await applyApprovedUpdate(process.env.FIXTURE_SOURCE_ID, process.env.FIXTURE_CANDIDATE, process.env.FIXTURE_PLAN_ID, process.env.HARNESS_BUDDY_HOME);`, {
+    HARNESS_BUDDY_HOME: home, FIXTURE_SOURCE_ID: source.id, FIXTURE_CANDIDATE: candidateId, FIXTURE_PLAN_ID: plan.planId, HARNESS_BUDDY_TESTING: '1', HARNESS_BUDDY_TEST_PAUSE_AT: 'update-plan-before-package-publication', HARNESS_BUDDY_TEST_READY_FILE: ready, HARNESS_BUDDY_TEST_RELEASE_FILE: release
   });
   await waitForMarker(ready);
   assert.equal(revokeSource(source.id, home), true);
@@ -249,11 +249,11 @@ test('restart reconciles a package commit interrupted before its update plan rec
   const candidateId = (await searchApprovedSources('Fixture for update recovery', { home })).candidates[0]!.id;
   const plan = await planApprovedUpdate(source.id, candidateId, home);
   const moduleUrl = pathToFileURL(join(process.cwd(), 'dist/approved_sources.js')).href;
-  const applyCode = `const { applyApprovedUpdate } = await import(${JSON.stringify(moduleUrl)}); await applyApprovedUpdate(process.env.FIXTURE_SOURCE_ID, process.env.FIXTURE_CANDIDATE, process.env.FIXTURE_PLAN_ID, process.env.SKILL_MANAGER_HOME);`;
+  const applyCode = `const { applyApprovedUpdate } = await import(${JSON.stringify(moduleUrl)}); await applyApprovedUpdate(process.env.FIXTURE_SOURCE_ID, process.env.FIXTURE_CANDIDATE, process.env.FIXTURE_PLAN_ID, process.env.HARNESS_BUDDY_HOME);`;
   const childEnv = {
-    SKILL_MANAGER_HOME: home, FIXTURE_SOURCE_ID: source.id, FIXTURE_CANDIDATE: candidateId, FIXTURE_PLAN_ID: plan.planId, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_KILL_AT: 'update-plan-after-package-publication'
+    HARNESS_BUDDY_HOME: home, FIXTURE_SOURCE_ID: source.id, FIXTURE_CANDIDATE: candidateId, FIXTURE_PLAN_ID: plan.planId, HARNESS_BUDDY_TESTING: '1', HARNESS_BUDDY_TEST_KILL_AT: 'update-plan-after-package-publication'
   };
-  const staged = await runChild(applyCode, { ...childEnv, SKILL_MANAGER_TEST_KILL_AT: 'update-plan-before-package-publication' });
+  const staged = await runChild(applyCode, { ...childEnv, HARNESS_BUDDY_TEST_KILL_AT: 'update-plan-before-package-publication' });
   assert.notEqual(staged.code, 0);
   assert.equal(readRegistry(home).packageVersions.some(item => item.contentId === candidateId), false);
   assert.equal(inspectApprovedUpdatePlan(plan.planId, home).state, 'prepared');
@@ -271,8 +271,8 @@ test('interrupted durable plan-file publication leaves no partial prepared plan'
   const home = join(temp(), 'library'); const source = approveSource(sourcePath, home);
   const candidateId = (await searchApprovedSources('update plan file crash', { home })).candidates[0]!.id;
   const moduleUrl = pathToFileURL(join(process.cwd(), 'dist/approved_sources.js')).href;
-  const child = await runChild(`const { planApprovedUpdate } = await import(${JSON.stringify(moduleUrl)}); await planApprovedUpdate(process.env.FIXTURE_SOURCE_ID, process.env.FIXTURE_CANDIDATE, process.env.SKILL_MANAGER_HOME);`, {
-    SKILL_MANAGER_HOME: home, FIXTURE_SOURCE_ID: source.id, FIXTURE_CANDIDATE: candidateId, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_KILL_AT: 'update-plan-before-rename'
+  const child = await runChild(`const { planApprovedUpdate } = await import(${JSON.stringify(moduleUrl)}); await planApprovedUpdate(process.env.FIXTURE_SOURCE_ID, process.env.FIXTURE_CANDIDATE, process.env.HARNESS_BUDDY_HOME);`, {
+    HARNESS_BUDDY_HOME: home, FIXTURE_SOURCE_ID: source.id, FIXTURE_CANDIDATE: candidateId, HARNESS_BUDDY_TESTING: '1', HARNESS_BUDDY_TEST_KILL_AT: 'update-plan-before-rename'
   });
   assert.notEqual(child.code, 0);
   assert.equal(existsSync(join(home, 'package-update-plans.json')), false);
@@ -293,8 +293,8 @@ test('revocation in another process rejects a refresh paused before cache public
   const home = join(temp(), 'library'); const source = approveSource(sourcePath, home);
   const ready = join(temp(), 'ready'); const release = join(temp(), 'release');
   const moduleUrl = pathToFileURL(join(process.cwd(), 'dist/approved_sources.js')).href;
-  const childPromise = runChild(`const { refreshApprovedSource } = await import(${JSON.stringify(moduleUrl)}); await refreshApprovedSource(process.env.FIXTURE_SOURCE_ID, process.env.SKILL_MANAGER_HOME);`, {
-    SKILL_MANAGER_HOME: home, FIXTURE_SOURCE_ID: source.id, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_PAUSE_AT: 'source-refresh-before-cache-publication', SKILL_MANAGER_TEST_READY_FILE: ready, SKILL_MANAGER_TEST_RELEASE_FILE: release
+  const childPromise = runChild(`const { refreshApprovedSource } = await import(${JSON.stringify(moduleUrl)}); await refreshApprovedSource(process.env.FIXTURE_SOURCE_ID, process.env.HARNESS_BUDDY_HOME);`, {
+    HARNESS_BUDDY_HOME: home, FIXTURE_SOURCE_ID: source.id, HARNESS_BUDDY_TESTING: '1', HARNESS_BUDDY_TEST_PAUSE_AT: 'source-refresh-before-cache-publication', HARNESS_BUDDY_TEST_READY_FILE: ready, HARNESS_BUDDY_TEST_RELEASE_FILE: release
   });
   await waitForMarker(ready);
   assert.equal(revokeSource(source.id, home), true);
@@ -310,8 +310,8 @@ test('an older process refresh cannot overwrite a newer source cache publication
   const home = join(temp(), 'library'); const source = approveSource(sourcePath, home);
   const ready = join(temp(), 'ready'); const release = join(temp(), 'release');
   const moduleUrl = pathToFileURL(join(process.cwd(), 'dist/approved_sources.js')).href;
-  const childPromise = runChild(`const { refreshApprovedSource } = await import(${JSON.stringify(moduleUrl)}); await refreshApprovedSource(process.env.FIXTURE_SOURCE_ID, process.env.SKILL_MANAGER_HOME);`, {
-    SKILL_MANAGER_HOME: home, FIXTURE_SOURCE_ID: source.id, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_PAUSE_AT: 'source-refresh-before-cache-publication', SKILL_MANAGER_TEST_READY_FILE: ready, SKILL_MANAGER_TEST_RELEASE_FILE: release
+  const childPromise = runChild(`const { refreshApprovedSource } = await import(${JSON.stringify(moduleUrl)}); await refreshApprovedSource(process.env.FIXTURE_SOURCE_ID, process.env.HARNESS_BUDDY_HOME);`, {
+    HARNESS_BUDDY_HOME: home, FIXTURE_SOURCE_ID: source.id, HARNESS_BUDDY_TESTING: '1', HARNESS_BUDDY_TEST_PAUSE_AT: 'source-refresh-before-cache-publication', HARNESS_BUDDY_TEST_READY_FILE: ready, HARNESS_BUDDY_TEST_RELEASE_FILE: release
   });
   await waitForMarker(ready);
   const newer = await refreshApprovedSource(source.id, home);
@@ -331,8 +331,8 @@ test('source configuration changes discard a process refresh before cache public
   const home = join(temp(), 'library'); const source = approveSource(original, home);
   const ready = join(temp(), 'ready'); const release = join(temp(), 'release');
   const moduleUrl = pathToFileURL(join(process.cwd(), 'dist/approved_sources.js')).href;
-  const childPromise = runChild(`const { refreshApprovedSource } = await import(${JSON.stringify(moduleUrl)}); await refreshApprovedSource(process.env.FIXTURE_SOURCE_ID, process.env.SKILL_MANAGER_HOME);`, {
-    SKILL_MANAGER_HOME: home, FIXTURE_SOURCE_ID: source.id, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_PAUSE_AT: 'source-refresh-before-cache-publication', SKILL_MANAGER_TEST_READY_FILE: ready, SKILL_MANAGER_TEST_RELEASE_FILE: release
+  const childPromise = runChild(`const { refreshApprovedSource } = await import(${JSON.stringify(moduleUrl)}); await refreshApprovedSource(process.env.FIXTURE_SOURCE_ID, process.env.HARNESS_BUDDY_HOME);`, {
+    HARNESS_BUDDY_HOME: home, FIXTURE_SOURCE_ID: source.id, HARNESS_BUDDY_TESTING: '1', HARNESS_BUDDY_TEST_PAUSE_AT: 'source-refresh-before-cache-publication', HARNESS_BUDDY_TEST_READY_FILE: ready, HARNESS_BUDDY_TEST_RELEASE_FILE: release
   });
   await waitForMarker(ready);
   const plan = await planSourceRelocation(source.id, destination, home);
@@ -380,7 +380,7 @@ test('planned candidate diff is read-only, exact, bounded, and path-private', as
   assert.equal(page.nextOffset, 3);
   assert.equal(JSON.stringify(diff).includes(sourcePath), false);
   assert.deepEqual(readRegistry(home), before);
-  const restartedDiff = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'packages', 'update-diff', '--plan-id', plan.planId, '--json'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home } });
+  const restartedDiff = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'packages', 'update-diff', '--plan-id', plan.planId, '--json'], { encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOME: home } });
   assert.equal(restartedDiff.status, 0, restartedDiff.stderr);
   assert.equal(JSON.parse(restartedDiff.stdout).candidateId, candidate.id);
   assert.deepEqual(readRegistry(home), before);
@@ -482,8 +482,8 @@ test('relocation rejects a destination registered after preview and re-registrat
   const plan = await planSourceRelocation(source.id, destination, home);
   const ready = join(temp(), 'ready'); const release = join(temp(), 'release');
   const moduleUrl = pathToFileURL(join(process.cwd(), 'dist/approved_sources.js')).href;
-  const childPromise = runChild(`const { applySourceRelocation } = await import(${JSON.stringify(moduleUrl)}); await applySourceRelocation(process.env.FIXTURE_SOURCE_ID, process.env.FIXTURE_DESTINATION, process.env.FIXTURE_PLAN, process.env.SKILL_MANAGER_HOME);`, {
-    SKILL_MANAGER_HOME: home, FIXTURE_SOURCE_ID: source.id, FIXTURE_DESTINATION: destination, FIXTURE_PLAN: plan.planId, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_PAUSE_AT: 'source-relocation-before-publication', SKILL_MANAGER_TEST_READY_FILE: ready, SKILL_MANAGER_TEST_RELEASE_FILE: release
+  const childPromise = runChild(`const { applySourceRelocation } = await import(${JSON.stringify(moduleUrl)}); await applySourceRelocation(process.env.FIXTURE_SOURCE_ID, process.env.FIXTURE_DESTINATION, process.env.FIXTURE_PLAN, process.env.HARNESS_BUDDY_HOME);`, {
+    HARNESS_BUDDY_HOME: home, FIXTURE_SOURCE_ID: source.id, FIXTURE_DESTINATION: destination, FIXTURE_PLAN: plan.planId, HARNESS_BUDDY_TESTING: '1', HARNESS_BUDDY_TEST_PAUSE_AT: 'source-relocation-before-publication', HARNESS_BUDDY_TEST_READY_FILE: ready, HARNESS_BUDDY_TEST_RELEASE_FILE: release
   });
   await waitForMarker(ready);
   const destinationSource = approveSource(destination, home);
@@ -504,8 +504,8 @@ test('two competing relocation processes commit only the first source configurat
   const firstPlan = await planSourceRelocation(source.id, firstDestination, home);
   const secondPlan = await planSourceRelocation(source.id, secondDestination, home);
   const moduleUrl = pathToFileURL(join(process.cwd(), 'dist/approved_sources.js')).href;
-  const launch = (destination: string, planId: string, ready: string, release: string) => runChild(`const { applySourceRelocation } = await import(${JSON.stringify(moduleUrl)}); await applySourceRelocation(process.env.FIXTURE_SOURCE_ID, process.env.FIXTURE_DESTINATION, process.env.FIXTURE_PLAN, process.env.SKILL_MANAGER_HOME);`, {
-    SKILL_MANAGER_HOME: home, FIXTURE_SOURCE_ID: source.id, FIXTURE_DESTINATION: destination, FIXTURE_PLAN: planId, SKILL_MANAGER_TESTING: '1', SKILL_MANAGER_TEST_PAUSE_AT: 'source-relocation-before-publication', SKILL_MANAGER_TEST_READY_FILE: ready, SKILL_MANAGER_TEST_RELEASE_FILE: release
+  const launch = (destination: string, planId: string, ready: string, release: string) => runChild(`const { applySourceRelocation } = await import(${JSON.stringify(moduleUrl)}); await applySourceRelocation(process.env.FIXTURE_SOURCE_ID, process.env.FIXTURE_DESTINATION, process.env.FIXTURE_PLAN, process.env.HARNESS_BUDDY_HOME);`, {
+    HARNESS_BUDDY_HOME: home, FIXTURE_SOURCE_ID: source.id, FIXTURE_DESTINATION: destination, FIXTURE_PLAN: planId, HARNESS_BUDDY_TESTING: '1', HARNESS_BUDDY_TEST_PAUSE_AT: 'source-relocation-before-publication', HARNESS_BUDDY_TEST_READY_FILE: ready, HARNESS_BUDDY_TEST_RELEASE_FILE: release
   });
   const readyOne = join(temp(), 'ready-one'); const releaseOne = join(temp(), 'release-one');
   const readyTwo = join(temp(), 'ready-two'); const releaseTwo = join(temp(), 'release-two');
@@ -549,7 +549,7 @@ test('approved update plans bind exact candidate and registry state without sele
   await assert.rejects(applyApprovedUpdate(source.id, secondCandidate.id, stalePlan.planId, home, stalePlan.logicalId), /stale/);
   const plan = await planApprovedUpdate(source.id, secondCandidate.id, home);
   assert.equal(inspectApprovedUpdatePlan(plan.planId, home).state, 'prepared');
-  const restarted = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'packages', 'update-plan', plan.planId, '--json'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home } });
+  const restarted = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'packages', 'update-plan', plan.planId, '--json'], { encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOME: home } });
   assert.equal(restarted.status, 0, restarted.stderr);
   assert.equal(JSON.parse(restarted.stdout).state, 'prepared');
   const updated = await applyApprovedUpdate(source.id, secondCandidate.id, plan.planId, home, plan.logicalId);
@@ -686,7 +686,7 @@ test('all-source report is bounded, paginated, and keeps tracked npm catalogue-o
   assert.match(second.sources[0]?.reason ?? '', /exact version/);
   assert.equal(second.nextOffset, null);
   await assert.rejects(outdatedApprovedSources({ home, limit: 21 }), /paging/);
-  const cli = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'packages', 'outdated', '--all', '--limit', '1', '--json'], { encoding: 'utf8', env: { ...process.env, SKILL_MANAGER_HOME: home } });
+  const cli = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'packages', 'outdated', '--all', '--limit', '1', '--json'], { encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOME: home } });
   assert.equal(cli.status, 0, cli.stderr);
   assert.equal(JSON.parse(cli.stdout).sources.length, 1);
 });
@@ -712,7 +712,7 @@ test('MCP exposes approved-source search and exact-candidate import without sour
   const call = (name: string, args: Record<string, unknown>) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], {
     encoding: 'utf8',
     input: `${JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18'}})}\n${JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})}\n${JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/call',params:{name,arguments:args}})}\n`,
-    env: { ...process.env, SKILL_MANAGER_HOME: home }
+    env: { ...process.env, HARNESS_BUDDY_HOME: home }
   });
   const search = call('source_search', { query: 'review release package' });
   assert.equal(search.status, 0, search.stderr);
@@ -731,7 +731,7 @@ test('MCP runtime hides administration tools and rejects direct admin dispatch',
   const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve'], {
     encoding: 'utf8',
     input: `${JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18'}})}\n${JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})}\n${JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/list'})}\n${JSON.stringify({jsonrpc:'2.0',id:3,method:'tools/call',params:{name:'source_install',arguments:{}}})}\n${JSON.stringify({jsonrpc:'2.0',id:4,method:'tools/call',params:{name:'dependency_resolve',arguments:{roots:[{logicalId:'pkg--00000000000000000000000000000001'}]}}})}\n`,
-    env: { ...process.env, SKILL_MANAGER_HOME: home }
+    env: { ...process.env, HARNESS_BUDDY_HOME: home }
   });
   assert.equal(result.status, 0, result.stderr);
   const replies = result.stdout.trim().split('\n').map(line => JSON.parse(line) as { id?: number; result?: { tools?: { name: string }[]; content?: { text: string }[]; isError?: boolean } });
@@ -748,8 +748,8 @@ test('MCP runtime hides administration tools and rejects direct admin dispatch',
 });
 
 test('exact mocked npm acquisition applies through a durable plan without changing selection, pin, or trust', async () => {
-  const originalTesting = process.env.SKILL_MANAGER_TESTING;
-  process.env.SKILL_MANAGER_TESTING = '1';
+  const originalTesting = process.env.HARNESS_BUDDY_TESTING;
+  process.env.HARNESS_BUDDY_TESTING = '1';
   const name = '@scope/demo-skill';
   const archiveFor = (version: string) => tarSkill(`---\nname: npm-demo\ndescription: Mocked npm skill.\n---\n\nInstructions ${version}.\n`);
   const conflictingArchive = tarSkill('---\nname: npm-demo\ndescription: Mocked npm skill.\n---\n\nDifferent bytes for the same declared version.\n');
@@ -800,14 +800,14 @@ test('exact mocked npm acquisition applies through a durable plan without changi
     assert.equal(registry.packageLifecycle?.packages[logicalId]?.selectedContentId, installed.id);
     assert.equal(registry.packageLifecycle?.packages[logicalId]?.pinnedContentId, installed.id);
   } finally {
-    if (originalTesting === undefined) delete process.env.SKILL_MANAGER_TESTING;
-    else process.env.SKILL_MANAGER_TESTING = originalTesting;
+    if (originalTesting === undefined) delete process.env.HARNESS_BUDDY_TESTING;
+    else process.env.HARNESS_BUDDY_TESTING = originalTesting;
   }
 });
 
 test('Git update plans retrieve the recorded commit after the tracked branch advances', async () => {
-  const originalTesting = process.env.SKILL_MANAGER_TESTING; const originalRemote = process.env.SKILL_MANAGER_TEST_GIT_REMOTE;
-  process.env.SKILL_MANAGER_TESTING = '1';
+  const originalTesting = process.env.HARNESS_BUDDY_TESTING; const originalRemote = process.env.HARNESS_BUDDY_TEST_GIT_REMOTE;
+  process.env.HARNESS_BUDDY_TESTING = '1';
   const root = temp(); const bare = join(root, 'remote.git'); const working = join(root, 'working');
   const git = (...args: string[]) => {
     const result = spawnSync('git', args, { encoding: 'utf8' });
@@ -824,7 +824,7 @@ test('Git update plans retrieve the recorded commit after the tracked branch adv
     const write = (instructions: string) => writeFileSync(file, `---\nname: git-demo\ndescription: Git source fixture.\n---\n\n${instructions}\n`);
     write('Version one.'); git('-C', working, 'add', '.'); git('-C', working, 'commit', '-m', 'v1');
     git('-C', working, 'remote', 'add', 'origin', bare); git('-C', working, 'push', '-u', 'origin', 'main'); git('--git-dir', bare, 'symbolic-ref', 'HEAD', 'refs/heads/main');
-    process.env.SKILL_MANAGER_TEST_GIT_REMOTE = bare;
+    process.env.HARNESS_BUDDY_TEST_GIT_REMOTE = bare;
     const home = join(temp(), 'git-library'); const source = approveSource('https://github.com/example/synthetic.git', home);
     const first = (await searchApprovedSources('Git source fixture', { home })).candidates[0]!;
     await installApprovedSkill(source.id, first.id, home);
@@ -845,7 +845,7 @@ test('Git update plans retrieve the recorded commit after the tracked branch adv
     assert.equal(installed.sourceRevision, plannedRevision);
     assert.equal(installed.provenance.some(item => item.sourceRevision === plannedRevision), true);
   } finally {
-    if (originalTesting === undefined) delete process.env.SKILL_MANAGER_TESTING; else process.env.SKILL_MANAGER_TESTING = originalTesting;
-    if (originalRemote === undefined) delete process.env.SKILL_MANAGER_TEST_GIT_REMOTE; else process.env.SKILL_MANAGER_TEST_GIT_REMOTE = originalRemote;
+    if (originalTesting === undefined) delete process.env.HARNESS_BUDDY_TESTING; else process.env.HARNESS_BUDDY_TESTING = originalTesting;
+    if (originalRemote === undefined) delete process.env.HARNESS_BUDDY_TEST_GIT_REMOTE; else process.env.HARNESS_BUDDY_TEST_GIT_REMOTE = originalRemote;
   }
 });

@@ -8,7 +8,7 @@ import { PRODUCT_VERSION } from './product.js';
 import { readRegistry } from './store.js';
 
 test('compatibility reports schema, migration and server mismatch without changing registry bytes', () => {
-  const home = mkdtempSync(join(tmpdir(), 'skill-manager-compat-'));
+  const home = mkdtempSync(join(tmpdir(), 'harness-buddy-compat-'));
   try {
     const registry = join(home, 'registry.json');
     const original = '{"version":1,"skills":[]}\n';
@@ -30,7 +30,7 @@ test('compatibility reports schema, migration and server mismatch without changi
 });
 
 test('an unsupported schema inside a pending transaction is diagnosed and left for a compatible reader', () => {
-  const home = mkdtempSync(join(tmpdir(), 'skill-manager-journal-compat-'));
+  const home = mkdtempSync(join(tmpdir(), 'harness-buddy-journal-compat-'));
   try {
     const journal = JSON.stringify({ id: 'transaction-12345678-1234-1234-1234-123456789abc', expectedRevision: null, state: 'committing', before: null, after: JSON.stringify({ version: 99, skills: [] }), operations: [] });
     writeFileSync(join(home, 'registry-transaction.json'), journal);
@@ -45,7 +45,7 @@ test('an unsupported schema inside a pending transaction is diagnosed and left f
 });
 
 test('compatibility distinguishes unsupported and corrupt registry data', () => {
-  const home = mkdtempSync(join(tmpdir(), 'skill-manager-compat-'));
+  const home = mkdtempSync(join(tmpdir(), 'harness-buddy-compat-'));
   try {
     const path = join(home, 'registry.json');
     writeFileSync(path, '{"version":99,"skills":[]}');
@@ -63,8 +63,8 @@ test('compatibility distinguishes unsupported and corrupt registry data', () => 
 });
 
 test('compatibility rejects oversized and linked metadata without following it', () => {
-  const home = mkdtempSync(join(tmpdir(), 'skill-manager-compat-bounds-'));
-  const outside = mkdtempSync(join(tmpdir(), 'skill-manager-compat-outside-'));
+  const home = mkdtempSync(join(tmpdir(), 'harness-buddy-compat-bounds-'));
+  const outside = mkdtempSync(join(tmpdir(), 'harness-buddy-compat-outside-'));
   try {
     const oversized = join(home, 'registry.json');
     writeFileSync(oversized, '');
@@ -82,7 +82,7 @@ test('compatibility rejects oversized and linked metadata without following it',
 });
 
 test('compatibility reports malformed journal structure without treating its payload as a pending registry', () => {
-  const home = mkdtempSync(join(tmpdir(), 'skill-manager-journal-shape-'));
+  const home = mkdtempSync(join(tmpdir(), 'harness-buddy-journal-shape-'));
   try {
     const path = join(home, 'registry-transaction.json');
     writeFileSync(path, JSON.stringify({ after: JSON.stringify({ version: 99, skills: [] }) }));

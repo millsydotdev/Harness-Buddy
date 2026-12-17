@@ -11,7 +11,7 @@ import { SkillSessions } from './skill_sessions.js';
 import { importSkills, installSource, previewSource, quarantineSkill, scanSkills, trustSkill, trustedSkill } from './skills.js';
 import { readRegistry } from './store.js';
 
-function temp(prefix = 'skill-manager-identity-'): string {
+function temp(prefix = 'harness-buddy-identity-'): string {
   return mkdtempSync(join(tmpdir(), prefix));
 }
 

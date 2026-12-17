@@ -1,4 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { loadTrustedCapability, resolveTrustedCapabilities } from './capabilities.js';
+import type { CapabilityKind } from './types.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { ApprovalMode, SandboxMode } from '@openai/codex-sdk';
 import { resolveSkills, uniqueResolveCandidates } from './resolver.js';
@@ -86,7 +88,7 @@ async function loadCodexSdk(): Promise<typeof import('@openai/codex-sdk')> {
 }
 
 async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: ChildProcessWithoutNullStreams, waitNotification: WaitNotification) => Promise<T>, signal?: AbortSignal, toolLimits?: ToolLimits): Promise<T> {
-  const child = spawn(process.env.CODEX_CLI_PATH ?? 'codex', ['app-server', '--stdio'], { cwd, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, SKILL_MANAGER_SKIP_PROMPT_HOOK: '1' } });
+  const child = spawn(process.env.CODEX_CLI_PATH ?? 'codex', ['app-server', '--stdio'], { cwd, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, HARNESS_BUDDY_SKIP_PROMPT_HOOK: '1' } });
   let buffer = '';
   let stderr = '';
   let nextId = 1;
@@ -145,7 +147,7 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
     waiters.add(waiter);
   });
   try {
-    await call('initialize', { clientInfo: { name: 'skill-manager', title: 'Harness Buddy', version: PRODUCT_VERSION }, capabilities: { experimentalApi: true } });
+    await call('initialize', { clientInfo: { name: 'harness-buddy', title: 'Harness Buddy', version: PRODUCT_VERSION }, capabilities: { experimentalApi: true } });
     send({ method: 'initialized' });
     return await action(call, child, waitNotification);
   } finally {
@@ -179,6 +181,13 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
       const argumentError = validateToolArguments(params.arguments === undefined ? {} : params.arguments, definition.inputSchema as Record<string, unknown>);
       if (argumentError) throw new Error(`Invalid tool arguments: ${argumentError}.`);
       toolBudget?.beginCall();
+      if (tool === 'capability_resolve') {
+        const kind = typeof args.kind === 'string' ? args.kind as CapabilityKind : undefined;
+        return respond(JSON.stringify({ results: resolveTrustedCapabilities(query, { ...(kind ? { kind } : {}), ...(typeof args.limit === 'number' ? { limit: args.limit } : {}) }) }));
+      }
+      if (tool === 'capability_load') {
+        return respond(JSON.stringify(loadTrustedCapability(String(args.id))));
+      }
       if (tool === 'skill_search') {
         if (typeof args.query === 'string' && args.queries === undefined) return respond(JSON.stringify(retrieval.search(query, 20)));
         if (args.query === undefined && Array.isArray(args.queries)) return respond(JSON.stringify(retrieval.searchBatch(args.queries)));

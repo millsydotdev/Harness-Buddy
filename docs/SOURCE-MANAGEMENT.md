@@ -11,15 +11,15 @@ Source IDs are derived from the original normalized registration and remain fixe
 ## Commands
 
 ```sh
-skill-manager sources list
-skill-manager sources add <local-directory|local-archive|npm-spec|public-https-source>
-skill-manager sources show <source-id>
-skill-manager sources relocate <source-id> <new-location> --dry-run
-skill-manager sources relocate <source-id> <new-location> --apply --plan-id <plan-id>
-skill-manager sources refresh <source-id>
-skill-manager packages outdated --all [--offset N --limit N]
-skill-manager sources versions <source-id> [--include-prerelease]
-skill-manager sources revoke <source-id>
+harness-buddy sources list
+harness-buddy sources add <local-directory|local-archive|npm-spec|public-https-source>
+harness-buddy sources show <source-id>
+harness-buddy sources relocate <source-id> <new-location> --dry-run
+harness-buddy sources relocate <source-id> <new-location> --apply --plan-id <plan-id>
+harness-buddy sources refresh <source-id>
+harness-buddy packages outdated --all [--offset N --limit N]
+harness-buddy sources versions <source-id> [--include-prerelease]
+harness-buddy sources revoke <source-id>
 ```
 
 The existing `approve` command remains an alias for `add`. Source registration is capped at 20. Local directory and archive locations must exist and cannot themselves be symlinks; local archives are limited to 25 MB. Remote Git sources remain public GitHub/GitLab HTTPS. Existing `npm:<name>@<version>` registrations remain exact; users opt into catalogue discovery with `npm-track:<name>`. Catalogue results are metadata only, dist-tags are mutable, and exact acquisition is SHA-512 verified. No publisher identity is asserted.
@@ -34,6 +34,6 @@ Source JSON/index updates use private temporary files, `fsync`, atomic rename, a
 
 Refresh is user-initiated. The private metadata index retains at most 1,000 candidates per source and expires after 15 minutes for source search. Explicit refresh reports attempted/successful/failed times, source config revision, completeness, count, and whether retained candidates are stale. A failed or incomplete refresh is not evidence that no update exists. Per-source update reports distinguish scan completeness, index completeness, index-cap truncation, and page truncation. `packages outdated --all` pages over the bounded set of at most 20 approved sources and returns an explicit outcome for every source in that page. Tracked npm sources are labelled `catalogue-only`; they require an exact version choice before planning. Cached metadata is never proof that upstream bytes remain available and never grants trust.
 
-`skill-manager discover <skill-name|content-id> [--query <text>]` and the read-only MCP `skill_discover` tool first verify the exact requirement against the trusted local registry. A verified local match returns immediately without scanning sources. Otherwise discovery refreshes only the already-approved sources, searches them for candidates, and returns exact hashes, source labels/types, validation findings, and any declared version/integrity metadata. Undeclared publisher, license, compatibility, dependency, and conflict data is explicitly marked unknown; a source scan is not a security or compatibility approval. Stale candidates from failed or incomplete sources are withheld. Discovery never imports, trusts, selects, or activates content. `sources install` or `source_install` is a separate explicit import action; imported bytes remain runtime-untrusted and exact-hash approval remains separate.
+`harness-buddy discover <skill-name|content-id> [--query <text>]` and the read-only MCP `skill_discover` tool first verify the exact requirement against the trusted local registry. A verified local match returns immediately without scanning sources. Otherwise discovery refreshes only the already-approved sources, searches them for candidates, and returns exact hashes, source labels/types, validation findings, and any declared version/integrity metadata. Undeclared publisher, license, compatibility, dependency, and conflict data is explicitly marked unknown; a source scan is not a security or compatibility approval. Stale candidates from failed or incomplete sources are withheld. Discovery never imports, trusts, selects, or activates content. `sources install` or `source_install` is a separate explicit import action; imported bytes remain runtime-untrusted and exact-hash approval remains separate.
 
 The current source scanner and transport enforce package/archive bounds. Pagination beyond the 1,000-candidate index cap, resumable scans, and background refresh are not implemented.

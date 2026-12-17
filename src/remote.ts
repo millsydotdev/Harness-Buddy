@@ -10,11 +10,11 @@ import type { CapabilityKind, CapabilityRecord, PackageVersionRecord, SkillRecor
 import { legacyPackageVersions, mergePackageVersion, logicalPackageId, canonicalSource, validPackageProvenance, normalizeSemVer } from './packages.js';
 
 const repository = (): string => {
-  const configured = process.env.HARNESS_BUDDY_GITHUB_REPOSITORY ?? process.env.SKILL_MANAGER_GITHUB_REPOSITORY;
-  if (!configured) throw new Error('Set SKILL_MANAGER_GITHUB_REPOSITORY to the private canonical library before using sync.');
+  const configured = process.env.HARNESS_BUDDY_GITHUB_REPOSITORY;
+  if (!configured) throw new Error('Set HARNESS_BUDDY_GITHUB_REPOSITORY to the private canonical library before using sync.');
   return configured;
 };
-const repositoryBranch = (): string => process.env.HARNESS_BUDDY_GITHUB_BRANCH ?? process.env.SKILL_MANAGER_GITHUB_BRANCH ?? 'skill-library';
+const repositoryBranch = (): string => process.env.HARNESS_BUDDY_GITHUB_BRANCH ?? 'skill-library';
 function verifyRepository(): { name: string; url: string; visibility: string; defaultBranch: string } {
   const name = repository();
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(name)) throw new Error('Invalid configured GitHub repository.');
@@ -45,7 +45,7 @@ function verifyPushDestinations(root: string, remote: ReturnType<typeof verifyRe
 }
 
 function repositoryRoot(remote: ReturnType<typeof verifyRepository>): string {
-  const configured = process.env.HARNESS_BUDDY_REPOSITORY_PATH ?? process.env.SKILL_MANAGER_REPOSITORY_PATH;
+  const configured = process.env.HARNESS_BUDDY_REPOSITORY_PATH;
   const target = configured ?? join(dataHome(), 'repository');
   if (existsSync(target)) {
     const root = realpathSync(execFileSync('git', ['-C', target, 'rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim());
@@ -221,9 +221,9 @@ export function restoreEncryptedStateFromSync(repoRoot: string, passphrase: stri
 export function syncPush(options: SyncOptions = {}): { repository: string; branch: string; synced: number; files: number; pushed: boolean; stateSynced?: boolean } {
   const remote = verifyRepository();
   const packages = approvedPackages();
-  const passphrase = options.passphrase ?? process.env.HARNESS_BUDDY_SYNC_PASSPHRASE ?? process.env.SKILL_MANAGER_SYNC_PASSPHRASE;
+  const passphrase = options.passphrase ?? process.env.HARNESS_BUDDY_SYNC_PASSPHRASE;
   if (options.includeState && (!passphrase || passphrase.length < 8)) {
-    throw new Error('Encrypted state sync requires --passphrase (or SKILL_MANAGER_SYNC_PASSPHRASE) of at least 8 characters.');
+    throw new Error('Encrypted state sync requires --passphrase (or HARNESS_BUDDY_SYNC_PASSPHRASE) of at least 8 characters.');
   }
   if (!packages.length && !options.includeState) return { repository: remote.name, branch: repositoryBranch(), synced: 0, files: 0, pushed: false };
   const root = repositoryRoot(remote);
@@ -379,9 +379,9 @@ export function syncPull(options: SyncOptions = {}): { repository: string; resto
   const restored = restorePortablePackages(manifest.packages, root, dataHome());
   let stateRestored: boolean | undefined;
   if (options.includeState) {
-    const passphrase = options.passphrase ?? process.env.HARNESS_BUDDY_SYNC_PASSPHRASE ?? process.env.SKILL_MANAGER_SYNC_PASSPHRASE;
+    const passphrase = options.passphrase ?? process.env.HARNESS_BUDDY_SYNC_PASSPHRASE;
     if (!passphrase || passphrase.length < 8) {
-      throw new Error('Encrypted state pull requires --passphrase (or SKILL_MANAGER_SYNC_PASSPHRASE) of at least 8 characters.');
+      throw new Error('Encrypted state pull requires --passphrase (or HARNESS_BUDDY_SYNC_PASSPHRASE) of at least 8 characters.');
     }
     stateRestored = restoreEncryptedStateFromSync(root, passphrase, dataHome()).restored;
   }

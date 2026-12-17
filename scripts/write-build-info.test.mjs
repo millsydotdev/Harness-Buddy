@@ -6,11 +6,11 @@ import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 
 test('build identity tracks shipped runtime and production dependencies, not compiled tests', () => {
-  const root = mkdtempSync(join(tmpdir(), 'skill-manager-build-id-'));
+  const root = mkdtempSync(join(tmpdir(), 'harness-buddy-build-id-'));
   try {
     mkdirSync(join(root, 'dist'));
-    writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'skill-manager', version: '1.0.0', type: 'module', files: ['dist/cli.js', 'dist/build-info.json'], dependencies: { semver: '^7' }, devDependencies: { typescript: '^7' } }));
-    writeFileSync(join(root, 'package-lock.json'), JSON.stringify({ packages: { '': { name: 'skill-manager' }, 'node_modules/semver': { version: '7.8.0', resolved: 'https://example.test/semver.tgz', integrity: 'sha512-runtime', dev: false }, 'node_modules/typescript': { version: '7.0.0', dev: true } } }));
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'harness-buddy', version: '1.0.0', type: 'module', files: ['dist/cli.js', 'dist/build-info.json'], dependencies: { semver: '^7' }, devDependencies: { typescript: '^7' } }));
+    writeFileSync(join(root, 'package-lock.json'), JSON.stringify({ packages: { '': { name: 'harness-buddy' }, 'node_modules/semver': { version: '7.8.0', resolved: 'https://example.test/semver.tgz', integrity: 'sha512-runtime', dev: false }, 'node_modules/typescript': { version: '7.0.0', dev: true } } }));
     writeFileSync(join(root, 'dist/cli.js'), 'console.log("runtime");');
     const script = new URL('./write-build-info.mjs', import.meta.url);
     const build = () => {

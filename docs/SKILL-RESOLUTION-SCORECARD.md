@@ -16,7 +16,7 @@ Measure selection and loading only against pinned local fixtures. No live skill 
 | Determinism and pins | 100 repeated runs over each fixed case yield identical ordered IDs, statuses, and reasons. Explicit user pins remain selected when eligible and are never silently replaced by aliases or a newer version. | Replay hash and pin/version fixtures. |
 | Load and recovery | Exact loads, dependency closure, supporting-resource authorization, stale plan rejection, and interrupted operations retain current safety and recovery guarantees. All relevant regression tests pass. | CLI/MCP and transaction tests in the isolated worktree/data home. |
 | Cost and latency | At the same fixture size and machine, report warm median/p95 resolver latency and estimated context tokens. Candidate changes must not increase median latency or selected-context tokens by more than 10% without a measured relevance improvement and an explicit trade-off. | Reproducible benchmark with baseline/candidate raw observations. |
-| Practical coding utility | At least 3 matched benign tasks from pinned snapshots; same harness/model/reasoning (Luna High if supported), prompt, context and limits; Skill Manager enabled vs control. Blindly score held-out tests and reviewer defects, time, and usage. | Local-only paired runner/results. Utility remains “unproven” until completed; no adoption-based score. |
+| Practical coding utility | At least 3 matched benign tasks from pinned snapshots; same harness/model/reasoning (Luna High if supported), prompt, context and limits; Harness Buddy enabled vs control. Blindly score held-out tests and reviewer defects, time, and usage. | Local-only paired runner/results. Utility remains “unproven” until completed; no adoption-based score. |
 
 ## Overall rating rule
 
@@ -75,4 +75,4 @@ The synthetic timing sample is noisy and small; the ranges overlap, so this does
 
 ### Current integration candidate
 
-At candidate `392c991e9b8aa38a5b1f3d7b920a399af7671602` plus its reviewed local changes, `npm test` passed 268/268 on the declared Node 24.15.0 runtime, `npm run test:package` verified the packed `skill-manager@0.1.0` install without the Codex SDK, `npm audit` found no vulnerabilities, and the supplied handoff verifier passed 7/7. These gates validate implementation and packaging; they do not replace held-out relevance labels, live host observations, or the deferred paired coding-utility trials.
+At candidate `392c991e9b8aa38a5b1f3d7b920a399af7671602` plus its reviewed local changes, `npm test` passed 268/268 on the declared Node 24.15.0 runtime, `npm run test:package` verified the packed `harness-buddy@0.1.0` install without the Codex SDK, `npm audit` found no vulnerabilities, and the supplied handoff verifier passed 7/7. These gates validate implementation and packaging; they do not replace held-out relevance labels, live host observations, or the deferred paired coding-utility trials.

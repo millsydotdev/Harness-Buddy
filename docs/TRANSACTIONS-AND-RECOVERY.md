@@ -16,7 +16,7 @@ Portable pull stages newly registered package trees and publishes them untrusted
 
 ## Staging and backup limitations
 
-`skill-manager maintenance stages` is a bounded, read-only diagnostic. With no journal it lists transaction directories as suspected abandoned stages; it does not delete them. With a journal it reports recovery pending and suppresses orphan claims. There is no automatic garbage collection because age alone cannot prove a stage is abandoned.
+`harness-buddy maintenance stages` is a bounded, read-only diagnostic. With no journal it lists transaction directories as suspected abandoned stages; it does not delete them. With a journal it reports recovery pending and suppresses orphan claims. There is no automatic garbage collection because age alone cannot prove a stage is abandoned.
 
 In-place local backup restoration is disabled before any live mutation. Backups remain creatable, listable, and verifiable with `maintenance run`, `maintenance backups`, and `maintenance verify <id>`. The CLI does not currently offer restore into an isolated new data home; preserve or copy a verified backup manually until a recoverable multi-store restore exists. A backup spans package files, registry, memory SQLite, and sidecars, so treating it as one transaction would be unsafe.
 

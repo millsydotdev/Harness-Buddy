@@ -8,7 +8,7 @@ import { importSkills, loadTrustedSkill, scanSkills, trustSkill } from '../dist/
 
 const root = resolve('fixtures/skill-resolution/catalogue');
 const cases = JSON.parse(readFileSync(resolve('fixtures/skill-resolution/cases.json'), 'utf8'));
-const home = mkdtempSync(join(tmpdir(), 'skill-manager-scorecard-'));
+const home = mkdtempSync(join(tmpdir(), 'harness-buddy-scorecard-'));
 
 try {
   const imported = importSkills(scanSkills(root, [{ path: root, harness: 'Codex' }]), home).skills;
