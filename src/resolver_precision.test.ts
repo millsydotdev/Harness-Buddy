@@ -111,3 +111,24 @@ test('dedupeDuplicateSkillGroups resolves same-name duplicate ambiguities withou
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('explicitly excluded skill cannot return through topic matches or continuation', () => {
+  const root = tempDir();
+  try {
+    const src = join(root, 'skills');
+    const home = join(root, 'home');
+    seedSkill(src, 'component-cleanup', 'component-cleanup', 'Refactor React rendering, component state and lifecycle.');
+    seedSkill(src, 'render-metrics', 'render-metrics', 'Measure rendering latency and React render cost.');
+    const { skills } = importSkills(scanSkills(src, [{ path: src, harness: 'fixture' }]), home);
+    for (const skill of skills) trustSkill(skill.id, home);
+    const excluded = skills.find(skill => skill.name === 'component-cleanup')!;
+    const selected = resolveSkills('Measure React rendering latency and cost; do not use `component-cleanup`.', { home, cwd: root, preferredIds: [excluded.id] });
+    assert.equal(selected.skills[0]?.name, 'render-metrics');
+    assert.ok(!selected.candidates.some(skill => skill.name === excluded.name));
+    const noMatch = resolveSkills('Just say hello; skip the component cleanup skill.', { home, cwd: root, preferredIds: [excluded.id] });
+    assert.equal(noMatch.skills.length, 0);
+    assert.equal(resolveSkills('Use component-cleanup to refactor React state.', { home, cwd: root }).skills[0]?.id, excluded.id);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

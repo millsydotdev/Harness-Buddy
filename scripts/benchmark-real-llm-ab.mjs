@@ -12,13 +12,15 @@
  *   --harness codex        Runs `codex exec` (uses your local Codex CLI)
  *   --harness gemini       Runs `gemini -p` (uses your local Gemini CLI)
  *   --tasks <1..3>         Number of paired tasks to execute (default 3)
- *   --unblind              Unblind the final summary report
+ *   --unblind              Show diagnostics for the requested conditions
+ *   --run-unverified-live  Explicitly allow provider-backed diagnostic trials
  */
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
+import { codexBenchmarkUsage } from './codex-benchmark-usage.mjs';
 import { generateAbBenchmarkReport, initAbBenchmarkSuite, recordAbTrialResult } from '../dist/benchmark_ab.js';
 
 const args = process.argv.slice(2);
@@ -29,6 +31,10 @@ const flag = (name, fallback) => {
 const harness = flag('--harness', 'mock');
 const taskLimit = Math.max(1, Math.min(3, Number(flag('--tasks', '3'))));
 const unblind = args.includes('--unblind') || harness === 'mock';
+if (harness !== 'mock' && !args.includes('--run-unverified-live')) {
+  console.error('Live diagnostics require --run-unverified-live. No provider process was started.');
+  process.exit(2);
+}
 
 const taskSpecs = [
   {
@@ -75,32 +81,30 @@ function runArm(spec, condition, workspace) {
   }
   execFileSync('git', ['init', '-q'], { cwd: workspace });
   const t0 = performance.now();
-  let inputTokens = 0;
-  let outputTokens = 0;
+  let usage = { inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheWriteTokens: null, usageSource: harness === 'mock' ? 'synthetic' : 'unavailable' };
+  let harnessExitCode = null;
   if (harness === 'mock') {
     // Deterministic local smoke verification without spending LLM API credits
     for (const [file, content] of Object.entries(spec.mockFix)) {
       writeFileSync(join(workspace, file), content);
     }
-    inputTokens = condition === 'with-companion' ? 950 : 8400;
-    outputTokens = 320;
   } else {
     const env = { ...process.env };
     if (condition === 'baseline') env.HARNESS_BUDDY_SKIP_PROMPT_HOOK = '1';
     const cmdMap = {
       claude: ['claude', ['-p', spec.prompt, '--permission-mode', 'acceptEdits']],
-      codex: ['codex', ['exec', spec.prompt]],
+      codex: ['codex', ['exec', '--json', spec.prompt]],
       gemini: ['gemini', ['-p', spec.prompt]]
     };
     const entry = cmdMap[harness];
     if (!entry) throw new Error(`Unsupported --harness: ${harness}. Use mock, claude, codex, or gemini.`);
     const res = spawnSync(entry[0], entry[1], { cwd: workspace, env, encoding: 'utf8', timeout: 180_000 });
-    inputTokens = Math.ceil(Buffer.byteLength(spec.prompt, 'utf8') / 4) + (condition === 'with-companion' ? 600 : 4000);
-    outputTokens = Math.ceil(Buffer.byteLength(res.stdout ?? '', 'utf8') / 4);
+    harnessExitCode = res.status;
+    if (harness === 'codex') usage = codexBenchmarkUsage(res.stdout, res.status);
   }
   const durationMs = Math.max(1, Math.round(performance.now() - t0));
   const check = spawnSync(process.execPath, ['--test', 'index.test.mjs'], { cwd: workspace, encoding: 'utf8', timeout: 15_000 });
-  return { durationMs, inputTokens, outputTokens, testsPassed: check.status === 0 };
+  return { durationMs, ...usage, testsPassed: check.status === 0 && (harness === 'mock' || harnessExitCode === 0) };
 }
 
 const root = mkdtempSync(join(tmpdir(), 'harness-buddy-live-ab-'));
@@ -129,16 +133,31 @@ try {
         durationMs: res.durationMs,
         inputTokens: res.inputTokens,
         outputTokens: res.outputTokens,
+        cacheReadTokens: res.cacheReadTokens,
+        cacheWriteTokens: res.cacheWriteTokens,
+        usageSource: res.usageSource,
         testsPassed: res.testsPassed,
         guardrailBlocks: 0,
-        reviewerScore: res.testsPassed ? 5 : 1,
         home
       });
     }
   }
 
   const report = generateAbBenchmarkReport(suite.suiteId, { unblind, home });
-  console.log(JSON.stringify({ harness, ...report }, null, 2));
+  const {summary, usageCoverage, ...identity} = report;
+  // This runner does not yet establish isolated control and same-turn receipt
+  // provenance. Requested arm and actual treatment are different facts.
+  const diagnostics = summary ? {
+    requestedTreatment: summary.withCompanion,
+    requestedControl: summary.baseline,
+    usageCoverage,
+  } : null;
+  console.log(JSON.stringify({
+    harness, mode: harness === 'mock' ? 'synthetic' : 'harness-run', ...identity,
+    attribution: { eligiblePairs: 0, eligible: false, reason: harness === 'mock'
+      ? 'synthetic-fixture' : 'isolated-control-and-same-turn-treatment-receipt-unverified' },
+    requestedConditionDiagnostics: diagnostics,
+  }, null, 2));
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

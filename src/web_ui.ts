@@ -330,7 +330,7 @@ async function loadAll() {
     kpi.replaceChildren();
     const cards = [
       ['Trusted Assets', ov.status.antiOverload.totalTrustedAssets, ov.status.antiOverload.servedOnDemandViaCompanion + ' served on-demand'],
-      ['Est. Tokens Saved', ov.telemetry.tokenSavings.estimatedCumulativeTokensSaved, ov.telemetry.tokenSavings.onDemandSkillTokensSavedPerTurn + ' per turn'],
+      ['Potential context reduction', ov.telemetry.tokenSavings.onDemandSkillTokensSavedPerTurn, 'estimated tokens per turn, not provider savings'],
       ['PreToolUse Blocks', ov.telemetry.guardrails.preToolDenied, ov.telemetry.guardrails.stopGateBlocked + ' stop-gate blocks'],
       ['Policy & Gate', gov.policy.profile.toUpperCase(), gov.gate.allowed ? 'Completion gate open' : 'Completion gate blocked']
     ];

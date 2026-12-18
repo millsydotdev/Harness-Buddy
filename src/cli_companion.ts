@@ -1,3 +1,4 @@
+import { exportCloudHandoff, restoreCloudHandoff } from './cloud_handoff.js';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { generateAbBenchmarkReport, initAbBenchmarkSuite, listAbBenchmarkSuites, recordAbTrialResult, type BenchmarkArmLabel } from './benchmark_ab.js';
@@ -633,6 +634,16 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
         return true;
       }
       throw new Error('Usage: harness-buddy goal add <title> [--checks a,b] | list | update <id> --status ... | milestone add|update ... | verify <name> --command <cmd> --passed|--failed | verifications | gate');
+    }
+    case 'cloud-handoff': {
+      const [action] = rest;
+      const base = { project: flagValue('--name', ''), projectPath: flagValue('--project', ''), home };
+      const file = flagValue(action === 'export' ? '--out' : '--in', '');
+      if (!file || !['export', 'restore'].includes(action ?? ''))
+        throw new Error('Usage: harness-buddy cloud-handoff export --name <project> --project <path> --out <file> | restore --name <project> --project <path> --in <file> --sha256 <digest> [--apply]');
+      output(action === 'export' ? exportCloudHandoff({ ...base, file })
+        : restoreCloudHandoff({ ...base, file, digest: flagValue('--sha256', ''), apply: rest.includes('--apply') }));
+      return true;
     }
     case 'checkpoint': {
       const [action, first] = rest;

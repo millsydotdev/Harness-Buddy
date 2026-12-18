@@ -19,7 +19,7 @@ const skippedDirs = new Set(['.git', 'node_modules', '.cache', '__pycache__']);
 const sensitivePath = /(^|\/)(\.env(?:\..*)?|credentials?(?:\..*)?|secrets?(?:\..*)?|id_(?:rsa|ed25519)|[^/]*(?:private[-_]?key|token|secret)[^/]*)$/i;
 const sensitiveContent = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{24,}|AKIA[0-9A-Z]{16})\b|["'](?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|client[_-]?secret|secret|token|authorization|x-api-key)["']\s*:\s*["'](?!\$\{)[^"']{8,}["']/i;
 
-type CapabilityOptions = { name?: string; description?: string; home?: string; allowDeclarativeAgents?: boolean };
+type CapabilityOptions = { name?: string; description?: string; home?: string; allowDeclarativeAgents?: boolean; pinnedSourceUrl?: string };
 
 function packageFiles(root: string, formatVersion?: 2): { files: SkillFile[]; contents: Map<string, Buffer>; sha256: string } {
   const physicalRoot = realpathSync(root);
@@ -60,18 +60,23 @@ export function importCapability(kind: CapabilityKind, source: string, options: 
   if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) || name.length > 64) throw new Error('Capability names must use lowercase letters, digits, and single hyphens (max 64 characters).');
   const description = (options.description ?? `${kind} capability imported for native harness use.`).trim();
   if (!description || description.length > 1024) throw new Error('Capability description must be 1–1024 characters.');
+  const pinned = options.pinnedSourceUrl;
+  if (pinned && !/^https:\/\/github\.com\/[a-z0-9_.-]+\/[a-z0-9_.-]+\/blob\/[a-f0-9]{40}\/instructions\/[a-z0-9-]+\.instructions\.md$/.test(pinned))
+    throw new Error('Invalid pinned GitHub rule provenance.');
+  const provenance = { path: pinned ?? root, harness: pinned ? 'pinned GitHub rule' : 'local import', firstSeen: new Date().toISOString() };
   const tree = packageFiles(root);
   const id = `${kind}--${name}--${tree.sha256.slice(0, 16)}`;
   const registry = readRegistry(home);
   const existing = registry.capabilities.find(item => item.id === id);
   if (existing) {
-    if (!existing.sources.some(sourceRecord => sourceRecord.path === root)) existing.sources.push({ path: root, harness: 'local import', firstSeen: new Date().toISOString() });
+    if (existing.sources.some(sourceRecord => sourceRecord.path === provenance.path)) return existing;
+    existing.sources.push(provenance);
     writeRegistry(registry, home);
     return existing;
   }
   const record: CapabilityRecord = {
     id, kind, name, description, sha256: tree.sha256, files: tree.files,
-    sources: [{ path: root, harness: 'local import', firstSeen: new Date().toISOString() }],
+    sources: [provenance],
     reviewRequired: true, reviewReasons: ['New capability package requires explicit review.'],
     runtimeTrust: 'untrusted', importedAt: new Date().toISOString()
   };
@@ -334,10 +339,18 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
     }
   }
   if (capability.kind !== 'mcp' && capability.kind !== 'hook' && capability.kind !== 'lsp') {
-    return capability.files.filter(file => capability.kind !== 'skill' || file.path === 'SKILL.md' || !skillResourcePaths || skillResourcePaths.has(file.path)).map(file => {
+    let payloadFiles = capability.files;
+    if (capability.kind === 'rule' && capability.sources.some(source => source.harness === 'pinned GitHub rule')) {
+      const expected = [`${capability.name}.instructions.md`, 'GITHUB-PROVENANCE.json', 'LICENSE'].sort();
+      if (JSON.stringify(capability.files.map(file => file.path).sort()) !== JSON.stringify(expected)) {
+        throw new Error('Pinned GitHub rule must contain one exact rule, license and provenance.');
+      }
+      payloadFiles = capability.files.filter(file => file.path === `${capability.name}.instructions.md`);
+    }
+    return payloadFiles.filter(file => capability.kind !== 'skill' || file.path === 'SKILL.md' || !skillResourcePaths || skillResourcePaths.has(file.path)).map(file => {
       if (capability.kind === 'skill') return { path: join(capability.name, file.path), content: readFileSync(join(packageRoot, file.path)), ...(file.mode === undefined ? {} : { mode: file.mode }) };
       if (capability.kind === 'rule') {
-        if (capability.files.length !== 1 || !/\.(?:md|mdc)$/i.test(file.path)) throw new Error('Rule wiring requires one Markdown rule file.');
+        if (payloadFiles.length !== 1 || !/\.(?:md|mdc)$/i.test(file.path)) throw new Error('Rule wiring requires one Markdown rule file.');
         const rawText = readFileSync(join(packageRoot, file.path), 'utf8');
         if (harness === 'codex' || harness === 'gemini' || harness === 'freebuff') {
           const relFile = harness === 'freebuff'

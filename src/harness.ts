@@ -1541,7 +1541,8 @@ const harnessContractMeta: Record<string, { declaredSupport: 'supported' | 'mcp-
 export function harnessCapabilityMatrix(
   home = process.env.HOME ?? homedir(),
   project = process.cwd(),
-  library = dataHome()
+  library = dataHome(),
+  includeScopes = false
 ): { schemaVersion: 1; generatedAt: string; harnesses: Record<string, unknown>[] } {
   const statusRows = harnessStatus(home, project, library);
   return {
@@ -1549,18 +1550,21 @@ export function harnessCapabilityMatrix(
     generatedAt: new Date().toISOString(),
     harnesses: statusRows.map(row => {
       const meta = harnessContractMeta[row.id] ?? { declaredSupport: 'unsupported', minimumVersion: null, hookEvent: null, nativeConfigPaths: [] };
-      const capabilityEvidence = Object.fromEntries(matrixKinds.map(kind => {
-        if (nativeHarnessIds.has(row.id as NativeHarness)) {
-          const info = capabilitySupportInfo(kind, row.id as NativeHarness);
-          return [kind, info.evidence];
+      const describeScope = (scope: 'global' | 'project') => {
+        const support: Record<string, string> = {};
+        const evidence: Record<string, string> = {};
+        for (const kind of matrixKinds) {
+          const info = nativeHarnessIds.has(row.id as NativeHarness)
+            ? capabilitySupportInfo(kind, row.id as NativeHarness, scope)
+            : kind === 'mcp' && meta.declaredSupport === 'mcp-only'
+              ? { support: 'partial', evidence: 'official-contract' }
+              : { support: 'unsupported', evidence: 'no-adapter' };
+          support[kind] = kind === 'agent' || kind === 'subagent' ? 'disabled-by-policy' : info.support;
+          evidence[kind] = info.evidence;
         }
-        return [kind, kind === 'mcp' && meta.declaredSupport === 'mcp-only' ? 'official-contract' : 'no-adapter'];
-      }));
-      const capabilities = Object.fromEntries(matrixKinds.map(kind => {
-        if (kind === 'agent' || kind === 'subagent') return [kind, 'disabled-by-policy'];
-        if (nativeHarnessIds.has(row.id as NativeHarness)) return [kind, capabilitySupportInfo(kind, row.id as NativeHarness).support];
-        return [kind, kind === 'mcp' && meta.declaredSupport === 'mcp-only' ? 'partial' : 'unsupported'];
-      }));
+        return { support, evidence };
+      };
+      const global = describeScope('global');
       const verificationStatus = row.verified
         ? 'live-verified'
         : (row.connected === true || row.mcpConfigured === true)
@@ -1578,8 +1582,12 @@ export function harnessCapabilityMatrix(
         mcpConfigured: row.mcpConfigured,
         verificationStatus,
         ...(row.verification ? { verification: row.verification } : {}),
-        capabilities,
-        capabilityEvidence,
+        capabilities: global.support,
+        capabilityEvidence: global.evidence,
+        ...(includeScopes ? {
+          capabilityScopes: { global, project: describeScope('project') },
+          capabilityVerificationNote: 'Scope support describes adapter contracts or fixtures, not observed host loading. The host status is not a component test.'
+        } : {}),
         componentHostVerification: Object.fromEntries(matrixKinds.map(kind => [kind, 'unobserved'])),
         hookEvent: meta.hookEvent,
         nativeConfigPaths: meta.nativeConfigPaths,

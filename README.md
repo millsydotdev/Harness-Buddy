@@ -133,3 +133,157 @@ Phase 6C.2B.1 adds serialized source state, durable exact-candidate plans, npm c
 ## Integration status
 
 Phase 6D.2A remains in progress. MCP runtime exposes 14 tools; the explicit `--admin` profile adds 11. `product_status` reports available tools and required mode. MCP, project guidance, and the universal gateway share a versioned workflow. Receipts can register an exact selected dependency closure and distinguish complete, missing, stale, identity-changed, and revoked requirements. Native skill publication reconciles hash-matched manager-owned files after permission changes. These changes do not certify current compatibility across every harness; see the [Phase 6D.2A.1 ledger](docs/PHASE-6D.2A.1.md), [full integration audit](docs/FULL-INTEGRATION-AUDIT.md), [tool matrix](docs/TOOL-CAPABILITY-MATRIX.md), and [runtime contract](docs/UNIFIED-RUNTIME-CONTRACT.md).
+
+### Run on a Linux cloud server and connect a harness
+
+Use a dedicated, non-root SSH account and a private Harness Buddy data directory.
+On the server, install Node.js 24.15+ from the Node 24 line, check out the reviewed
+revision of this repository, then build and install it under your own account:
+
+```sh
+node --version
+npm ci
+npm run build
+npm pack
+npm install --global --prefix "$HOME/.local/harness-buddy" ./harness-buddy-1.0.0.tgz
+export HARNESS_BUDDY_HOME="$HOME/.local/share/hb-cloud"
+export PATH="$HOME/.local/harness-buddy/bin:$PATH"
+harness-buddy init --dry-run
+harness-buddy init
+harness-buddy doctor --json
+```
+
+Keep that data directory private and provision resources there separately.
+Remote clients see resources trusted by this server account, not the caller's
+local resources. Imports do not automatically inherit trust. Do not share this
+account or its SSH key across unrelated projects or users.
+
+If the harness also runs on the server, register a **stdio MCP** server that runs
+`harness-buddy mcp serve` with the same `HARNESS_BUDDY_HOME`. For a harness on
+another machine, carry stdio over SSH instead of opening a public port:
+
+1. Configure an SSH host alias such as `hb-cloud` on the harness machine. Verify
+   the server host key and use key-based authentication. Make sure this works
+   without password or host-key prompts before registering MCP.
+2. On the server, save the following as `~/.local/bin/hb-mcp` and make it
+   executable. Set the Node bin directory to the actual directory reported by
+   `command -v node` on the server. The wrapper must not print anything to stdout.
+
+   ```sh
+   #!/bin/sh
+   export PATH="$HOME/.local/harness-buddy/bin:/usr/local/bin:/usr/bin:/bin"
+   export HARNESS_BUDDY_HOME="$HOME/.local/share/hb-cloud"
+   exec harness-buddy mcp serve
+   ```
+
+3. For Codex on the client machine, register that command via SSH, then check the
+   registration:
+
+   ```sh
+   codex mcp add harness-buddy-cloud -- ssh -T -o BatchMode=yes hb-cloud 'exec "$HOME/.local/bin/hb-mcp"'
+   codex mcp list
+   ```
+
+   For another stdio-capable harness, use command `ssh` and args
+   `["-T", "-o", "BatchMode=yes", "hb-cloud", "exec \"$HOME/.local/bin/hb-mcp\""]`
+   in that harness's MCP settings. Native skills and hooks are still local to
+   the harness; registering MCP does not install them on the client.
+
+4. From the harness, call the remote MCP server's `product_status` tool and check
+   that the build matches the server's `doctor` report and mode is `runtime`.
+   A registration listing alone is not a connection test. If the server prints
+   banners on stdout, asks for a password, or cannot find Node, fix that before
+   using the integration. Leave off `--admin` for normal harness clients.
+
+This pattern does not require opening an HTTP listener. If your client requires
+HTTP instead, keep `mcp serve --http` on server loopback, tunnel it over SSH, and
+pass its bearer token via the client's secret configuration. Never publish the
+listener or put its bearer token in a shared configuration file.
+
+### Move a checkpoint between cloud workers
+
+Choose an absolute checkout path and a separate, dedicated absolute
+`HARNESS_BUDDY_HOME` on each worker. Keep checkpoint artifacts private:
+they contain the summary and next action in plaintext. The receiving worker
+must use the same project name and Git revision, but its paths can differ.
+
+```sh
+harness-buddy checkpoint save --project "$PROJECT" --summary "Verified work" --next "Next check"
+harness-buddy cloud-handoff export --name my-project --project "$PROJECT" --out "$PRIVATE_HANDOFF" --json
+# Transfer the private file and separately record its SHA-256 from the export.
+harness-buddy cloud-handoff restore --name my-project --project "$PROJECT" --in "$PRIVATE_HANDOFF" --sha256 "$PINNED_SHA256" --json
+# Add --apply to the same restore command only after a successful preview.
+harness-buddy checkpoint latest --project "$PROJECT" --json
+```
+
+The transfer restores one checkpoint, not a running session, skills, settings,
+credentials, or approvals. It does not overwrite a different destination
+checkpoint. Provision resources separately in the isolated directory; use
+`harness-buddy get <exact-id> --json` to retrieve the complete instructions
+of a runtime-trusted skill and `harness-buddy resource` for permitted supporting
+files. The handoff never installs or executes third-party content.
+
+### Interpret paired benchmark usage
+
+The default `npm run benchmark:live-ab` uses synthetic local task fixes and
+runs the actual task acceptance tests. It does not call a model or report
+model token savings. An explicitly requested Codex arm can read the installed
+CLI's `exec --json` completed-turn token counters. Input already includes
+cached reads; cache writes are reported separately when supplied. Missing
+fields and unsupported harness formats are unknown, not zero. Unblinded token comparisons cover only pairs with structured
+measurements on both sides; see `usageCoverage`. Manually entered and legacy
+counts are not treated as provider evidence. This is a token-use comparison,
+not a dollar estimate or proof that Companion caused a difference.
+
+### Review and import a pinned public GitHub rule
+
+This first provider adapter accepts an exact public repository and full commit.
+It can discover regular direct `instructions/*.instructions.md` files, then
+verify one selected blob and a matching MIT root license. Unsupported
+providers, formats, subdirectories, redirects, and ambiguous licenses are
+refused rather than guessed.
+
+```sh
+harness-buddy sources github-rules list OWNER/REPO COMMIT --json
+harness-buddy sources github-rules preview OWNER/REPO COMMIT instructions/example.instructions.md --json
+harness-buddy sources github-rules apply OWNER/REPO COMMIT instructions/example.instructions.md --apply --plan-id PLAN_SHA256 --json
+```
+
+Preview does not change local state. Apply re-fetches and verifies the exact
+reviewed plan and adds one resource with preserved license and provenance.
+New imports are untrusted and are not enabled in a consuming harness. Use
+the existing matched capability review, trust and activation workflow only
+after reviewing its contents. This adapter does not import agents, hooks,
+MCP servers, workflows, or scripts.
+
+### Discover and save an official MCP Registry reference
+
+```sh
+harness-buddy sources mcp-registry search filesystem --json
+harness-buddy sources mcp-registry preview SERVER_ID EXACT_VERSION --json
+harness-buddy sources mcp-registry save SERVER_ID EXACT_VERSION --out PRIVATE_REFERENCE.json --apply --plan-id PLAN_SHA256 --json
+```
+
+Search reports active results from the current bounded page and returns the
+provider cursor for the next page. Preview must use an exact version, not
+`latest`. Save rechecks the preview and writes one private, non-overwriting
+JSON reference. It retains the registry address, version, provenance digest,
+transport declarations and counts of declared required/secret inputs, but
+not executable content, remote endpoint options, argument or header values.
+This is **metadata only**, not a Harness Buddy MCP registration, installation,
+auth verification, or runtime connection.
+
+For a small reviewed batch, pass up to three explicit paths from one pinned
+repository. Keep the preview JSON and review its plans before applying:
+
+```sh
+harness-buddy sources github-rules batch-preview OWNER/REPO COMMIT instructions/one.instructions.md instructions/two.instructions.md --json > reviewed-batch.json
+harness-buddy sources github-rules batch-apply reviewed-batch.json --apply --batch-id BATCH_SHA256 --json
+```
+
+Each returned result separates additions, duplicates, refusals and remaining
+paths. On refusal (including a rate limit), processing stops; rerun the same
+manifest only after resolving the blocker. Previously registered exact plans
+are verified locally and skipped. Identical rule bytes do not add a second
+resource. New entries are untrusted. Later explicit wiring sends only the
+rule payload, not the retained MIT license or provenance metadata.

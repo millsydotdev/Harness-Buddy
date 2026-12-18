@@ -171,3 +171,27 @@ test('disabling Codex leaves core CLI operations available and blocks only its a
   assert.equal(codex.status, 1);
   assert.match(codex.stdout + codex.stderr, /adapter is disabled/);
 });
+
+test('scoped matrix distinguishes wiring contracts from observed component loading', () => {
+  const home = temp();
+  const baseline = harnessCapabilityMatrix(home, home, home).harnesses;
+  const scoped = harnessCapabilityMatrix(home, home, home, true).harnesses;
+  type Scope = { support: Record<string, string>; evidence: Record<string, string> };
+  for (const row of scoped) {
+    const matrix = row.capabilityScopes as { global: Scope; project: Scope };
+    const legacy = baseline.find(item => item.id === row.id);
+    assert.deepEqual(matrix.global.support, legacy?.capabilities);
+    assert.deepEqual(matrix.global.evidence, legacy?.capabilityEvidence);
+    assert.equal(legacy?.capabilityScopes, undefined);
+    assert.ok(Object.values(row.componentHostVerification as Record<string, string>).every(item => item === 'unobserved'));
+    assert.equal(matrix.project.support.agent, 'disabled-by-policy');
+    if (row.id === 'freebuff') {
+      assert.equal(matrix.global.support.rule, 'unsupported');
+      assert.equal(matrix.project.support.rule, 'native');
+    }
+    if (row.id === 'codex') {
+      assert.equal(matrix.global.support.workflow, 'partial');
+      assert.equal(matrix.project.support.workflow, 'preview-only');
+    }
+  }
+});

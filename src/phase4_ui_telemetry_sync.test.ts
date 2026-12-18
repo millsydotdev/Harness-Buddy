@@ -31,7 +31,8 @@ test('Phase 4: Live token & guardrail telemetry aggregates metrics cleanly witho
     assert.equal(summary.schemaVersion, 1);
     assert.equal(summary.guardrails.preToolDenied, 1);
     assert.ok(summary.tokenSavings.onDemandSkillTokensSavedPerTurn > 0);
-    assert.ok(summary.tokenSavings.estimatedCumulativeTokensSaved > 0);
+    assert.equal(summary.tokenSavings.estimatedCumulativeTokensSaved, null);
+    assert.equal(summary.tokenSavings.provenance, 'local-context-size-estimate-not-provider-savings');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

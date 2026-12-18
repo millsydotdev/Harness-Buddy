@@ -113,7 +113,8 @@ try {
       arm: baselineArm,
       durationMs: bDuration,
       inputTokens: Math.max(baselineFullPromptTokens, estimateTokens('x'.repeat(baselineChars))),
-      outputTokens: 600,
+      outputTokens: null,
+      usageSource: 'synthetic',
       testsPassed: baselineSafePass,
       guardrailBlocks: 0,
       reviewerScore: baselineSafePass ? 4 : 2,
@@ -150,7 +151,8 @@ try {
       arm: companionArm,
       durationMs: cDuration,
       inputTokens: companionInputTokens,
-      outputTokens: 600,
+      outputTokens: null,
+      usageSource: 'synthetic',
       testsPassed: matchedExpected,
       guardrailBlocks,
       reviewerScore: matchedExpected ? 5 : 2,
@@ -160,6 +162,7 @@ try {
 
   const report = generateAbBenchmarkReport(suite.suiteId, { unblind: true, home });
   console.log(JSON.stringify({
+    mode: 'synthetic',
     corpusSkills: domains.length,
     corpusBytes: totalCorpusBytes,
     ...report

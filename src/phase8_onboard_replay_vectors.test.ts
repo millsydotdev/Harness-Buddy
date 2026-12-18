@@ -204,20 +204,20 @@ test('Phase 8: paired A/B impact benchmark harness randomizes blinded arms and c
     assert.equal(blinded.blinded, true);
     assert.equal(JSON.stringify(blinded).includes('with-companion'), false);
 
-    // Unblinded report computes exact savings & win-rate deltas.
+    // Manual counts without structured provenance are not measured savings.
     const report = generateAbBenchmarkReport(suite.suiteId, { unblind: true, home }) as {
       blinded: boolean;
       summary: {
         withCompanion: { passRate: number; guardrailBlocks: number };
         baseline: { passRate: number };
-        deltas: { tokenDeltaPct: number; passRateDelta: number; reviewerWins: { withCompanion: number; baseline: number } };
+        deltas: { tokenDeltaPct: number | null; passRateDelta: number; reviewerWins: { withCompanion: number; baseline: number } };
       };
     };
     assert.equal(report.blinded, false);
     assert.equal(report.summary.withCompanion.passRate, 1);
     assert.equal(report.summary.baseline.passRate, 0);
     assert.equal(report.summary.withCompanion.guardrailBlocks, 2);
-    assert.ok(report.summary.deltas.tokenDeltaPct < -50);
+    assert.equal(report.summary.deltas.tokenDeltaPct, null);
     assert.equal(report.summary.deltas.reviewerWins.withCompanion, 2);
   } finally {
     rmSync(home, { recursive: true, force: true });

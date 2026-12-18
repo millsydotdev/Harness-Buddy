@@ -65,14 +65,16 @@ function requestBytes(url: URL, addresses: string[], maxBytes: number): Promise<
   });
 }
 
-export async function fetchPublicHttps(urlText: string, maxBytes = maxArchiveBytes, transport: HttpsTransport = { lookup: lookupDns, request: requestBytes }): Promise<Buffer> {
+export async function fetchPublicHttps(urlText: string, maxBytes = maxArchiveBytes, transport: HttpsTransport = { lookup: lookupDns, request: requestBytes }, options?: { fixedOrigin: string }): Promise<Buffer> {
   if ((transport.lookup !== lookupDns || transport.request !== requestBytes) && process.env.HARNESS_BUDDY_TESTING !== '1') throw new Error('Custom HTTPS transports are available only to isolated tests.');
   let url: URL;
   try { url = new URL(urlText); } catch { throw new Error('Invalid remote source URL.'); }
+  if (options && url.origin !== options.fixedOrigin) throw new Error('Remote source origin is not approved.');
   for (let redirects = 0; redirects <= 4; redirects++) {
     const addresses = await checkPublicHost(url, transport.lookup);
     const response = await transport.request(url, addresses, maxBytes);
     if ([301, 302, 303, 307, 308].includes(response.status)) {
+      if (options) throw new Error('Redirects are not allowed for this source.');
       const location = response.location;
       if (!location || redirects === 4) throw new Error('Remote source has too many or invalid redirects.');
       url = new URL(location, url);

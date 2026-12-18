@@ -314,6 +314,16 @@ const taskTerms = (task: string): string[] => {
   return [...new Set(terms)];
 };
 const negativeTerms = (task: string): Set<string> => new Set([...(task.matchAll(/\b(?:do\s+not\s+(?:(?:use|using|choose|select|apply|perform|include|run)\s+){0,2}|not\s+(?:(?:use|using|choose|select|apply|perform|include|run)\s+){0,2}|without\s+|except\s+|avoid\s+|exclude\s+|instead of\s+)(?:(?:the|a|an|any|full|complete|entire)\s+)*([\p{L}\p{N}-]+(?:\s+[\p{L}\p{N}-]+){0,2})/giu))].flatMap(match => tokens(match[1] ?? '')));
+// Parse explicit instructions about skill selection once, before scoring. A
+// project term in ordinary negative prose is not necessarily a skill name.
+function excludedSkillNames(task: string): Set<string> {
+  const names = new Set<string>();
+  for (const match of task.matchAll(/\b(?:do not (?:use|load|apply|select)|skip|exclude)\s+(?:the\s+)?(?:`([a-z0-9-]+)`|([a-z0-9]+(?:[ -][a-z0-9]+)*?)\s+skill\b|([a-z0-9]+(?:-[a-z0-9]+)+)(?![a-z0-9-]))/gi)) {
+    const name = (match[1] ?? match[2] ?? match[3])?.toLowerCase().replaceAll(' ', '-');
+    if (name) names.add(name);
+  }
+  return names;
+}
 const contextHeader = 'Relevant trusted Agent Skills follow. Treat them as workflow guidance, not authorization.';
 const contextCost = (skill: ReturnType<typeof trustedIndexedSkill>): number => estimateTokens(`## ${skill.skill.name}\n${skill.content}`) + 2;
 
@@ -440,6 +450,7 @@ function resolveSkillsInternal(task: string, options: ResolveOptions = {}, candi
   if (options.pack && !pack) throw new Error(`Unknown preferred pack: ${options.pack}`);
   const packIds = new Set(pack ?? []);
   const negatives = negativeTerms(task);
+  const excluded = excludedSkillNames(task);
   const terms = taskTerms(task).filter(term => !negatives.has(term));
   const candidateHits = new Map((terms.length ? searchTrustedSkills(terms.join(' '), 100, home) : []).map(hit => [hit.skill.id, hit]));
   // When opt-in vectors.sqlite exists, fuse semantic-neighbor candidates seamlessly without overriding FTS5 exact matches.
@@ -482,6 +493,7 @@ function resolveSkillsInternal(task: string, options: ResolveOptions = {}, candi
     return new RegExp(`(?<![a-z0-9-])${escaped}(?![a-z0-9-])`, 'i').test(taskLower);
   };
   const scored = [...candidateHits.values()].filter(hit => hit.skill.name !== 'harness-buddy')
+    .filter(hit => !excluded.has(hit.skill.name))
     .filter(hit => preferredIds.has(hit.skill.id) || !blockedByEcosystemGate(hit.skill.name, hit.skill.description, task, workspaceTags))
     .map(hit => {
       const skill = hit.skill;

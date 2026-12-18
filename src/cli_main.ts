@@ -1,3 +1,5 @@
+import { discoverMcpRegistryReferences, previewMcpRegistryReference, saveMcpRegistryReference } from './mcp_registry_reference.js';
+import { applyGithubRule, applyGithubRuleBatch, discoverGithubRules, previewGithubRule, previewGithubRuleBatch } from './github_rule_intake.js';
 import { accessSync, closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, readSync, statSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -137,6 +139,7 @@ Getting started
   setup --guided --apply                                      Apply the reviewed setup plan
   init [--project [PATH]] [--harness <name>] [--all] [--dry-run]  Initialize library, import skills, set harnesses
   status [--skills] | doctor | compatibility                    Inspect local installation
+  cloud-handoff export|restore                               Transfer a pinned checkpoint without configuration
   doctor --installations                                     Show selected CLI and PATH duplicates
   doctor --harness-buddy-mcp                                 Inspect the Harness Buddy MCP stanza
   shortcut install|remove|status                              Manage the optional hb command shortcut
@@ -623,6 +626,41 @@ async function main(): Promise<void> {
     }
     case 'sources': {
       const [action, source, candidate] = rest;
+      if (action === 'mcp-registry') {
+        const [,, name, version] = rest;
+        if (!name) throw new Error('Usage: harness-buddy sources mcp-registry search QUERY | preview NAME VERSION | save NAME VERSION --apply --plan-id DIGEST --out PATH');
+        if (source === 'search') { output(await discoverMcpRegistryReferences(name, flagValue('--cursor', ''))); return; }
+        if (!version) throw new Error('Provide an exact MCP Registry server version.');
+        if (source === 'preview') { output(await previewMcpRegistryReference({name,version})); return; }
+        const path = flagValue('--out', '');
+        if (source === 'save' && path && rest.includes('--apply')) { output(await saveMcpRegistryReference({ name, version, path, planId: flagValue('--plan-id', '') })); return; }
+        throw new Error('MCP Registry metadata-only save requires explicit --out, --apply, and --plan-id.');
+      }
+      if (action === 'github-rules') {
+        const [,, repository, revision, path] = rest;
+        if (source === 'batch-apply') {
+          const file = repository;
+          const batchId = flagValue('--batch-id','');
+          if (!file || !rest.includes('--apply') || !/^[a-f0-9]{64}$/.test(batchId)) throw new Error('Usage: sources github-rules batch-apply MANIFEST --apply --batch-id SHA256');
+          if (lstatSync(file).isSymbolicLink() || !lstatSync(file).isFile() || lstatSync(file).size > 65_536) throw new Error('Expected bounded local batch manifest file.');
+          const parsed = JSON.parse(readFileSync(file,'utf8')) as {manifest?:unknown};
+          const result = await applyGithubRuleBatch({manifest:parsed.manifest??parsed,batchId,home});
+          output(result);
+          if (!result.complete) process.exitCode=1;
+          return;
+        }
+        if (source === 'batch-preview' && repository && revision) {
+          const paths = rest.slice(4);
+          output(await previewGithubRuleBatch({repository,revision,paths})); return;
+        }
+        if (!repository || !revision) throw new Error('Usage: harness-buddy sources github-rules list|preview|apply OWNER/REPO COMMIT [path] [--apply --plan-id SHA256]');
+        const scope = { repository, revision };
+        if (source === 'list') { output(await discoverGithubRules(scope)); return; }
+        if (!path) throw new Error('Select one path from the pinned GitHub discovery result.');
+        if (source === 'preview') { output(await previewGithubRule({ ...scope, path })); return; }
+        if (source === 'apply' && rest.includes('--apply')) { output(await applyGithubRule({ ...scope, path, planId: flagValue('--plan-id', ''), home })); return; }
+        throw new Error('GitHub rule intake only accepts list, preview, or a reviewed apply with --apply and --plan-id.');
+      }
       if (action === 'list') { output(approvedSources(home).map(({ id, label, type, configRevision, approvedAt }) => ({ id, label, type, configRevision, approvedAt }))); return; }
       if ((action === 'add' || action === 'approve') && source) { output(approveSource(source, home)); return; }
       if (action === 'show' && source) {
@@ -1277,7 +1315,7 @@ async function main(): Promise<void> {
         return;
       }
       if (action === 'matrix') {
-        output(harnessCapabilityMatrix(undefined, process.cwd(), home));
+        output(harnessCapabilityMatrix(undefined, process.cwd(), home, rest.includes('--scoped')));
         return;
       }
       if (action === 'verify-live') {

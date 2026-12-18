@@ -8,8 +8,11 @@ export type BenchmarkCondition = 'with-companion' | 'baseline';
 
 export type BenchmarkArmObservation = {
   durationMs: number;
-  inputTokens: number;
-  outputTokens: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cacheReadTokens?: number | null;
+  cacheWriteTokens?: number | null;
+  usageSource?: 'codex-cli-json' | 'synthetic' | 'unavailable';
   testsPassed: boolean;
   guardrailBlocks: number;
   reviewerScore?: number;
@@ -103,8 +106,11 @@ export function recordAbTrialResult(options: {
   trialId: string;
   arm: BenchmarkArmLabel;
   durationMs: number;
-  inputTokens: number;
-  outputTokens: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cacheReadTokens?: number | null;
+  cacheWriteTokens?: number | null;
+  usageSource?: 'codex-cli-json' | 'synthetic' | 'unavailable';
   testsPassed: boolean;
   guardrailBlocks?: number;
   reviewerScore?: number;
@@ -116,10 +122,15 @@ export function recordAbTrialResult(options: {
   const trial = suite.trials.find(t => t.trialId === options.trialId);
   if (!trial) throw new Error(`Unknown trialId "${options.trialId}" in suite "${options.suiteId}".`);
   if (options.arm !== 'A' && options.arm !== 'B') throw new Error('arm must be "A" or "B".');
+  const count = (value: number | null | undefined): number | null =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
   trial.observations[options.arm] = {
     durationMs: Math.max(0, Math.round(options.durationMs)),
-    inputTokens: Math.max(0, Math.round(options.inputTokens)),
-    outputTokens: Math.max(0, Math.round(options.outputTokens)),
+    inputTokens: count(options.inputTokens),
+    outputTokens: count(options.outputTokens),
+    cacheReadTokens: count(options.cacheReadTokens),
+    cacheWriteTokens: count(options.cacheWriteTokens),
+    ...(options.usageSource ? { usageSource: options.usageSource } : {}),
     testsPassed: Boolean(options.testsPassed),
     guardrailBlocks: Math.max(0, Math.round(options.guardrailBlocks ?? 0)),
     ...(options.reviewerScore !== undefined ? { reviewerScore: options.reviewerScore } : {}),
@@ -174,8 +185,28 @@ export function generateAbBenchmarkReport(
     };
   }
 
-  let compTokens = 0;
-  let baseTokens = 0;
+  const measured = completed.flatMap(t => {
+    const c = t.observations[t.armMapping.A === 'with-companion' ? 'A' : 'B']!;
+    const b = t.observations[t.armMapping.A === 'baseline' ? 'A' : 'B']!;
+    const usable = (arm: BenchmarkArmObservation) => arm.usageSource === 'codex-cli-json' &&
+      Number.isSafeInteger(arm.inputTokens) && Number.isSafeInteger(arm.outputTokens) &&
+      arm.inputTokens! >= 0 && arm.outputTokens! >= 0;
+    return usable(c) && usable(b) ? [{ c, b }] : [];
+  });
+  const measuredPairs = measured.length;
+  const measuredCount = (arm: 'c' | 'b', key: 'inputTokens' | 'outputTokens' | 'cacheReadTokens' | 'cacheWriteTokens') => {
+    const known = measured.map(pair => pair[arm][key]).filter((n): n is number => typeof n === 'number');
+    return { total: known.length === measuredPairs && known.length > 0 ? known.reduce((sum, n) => sum + n, 0) : null, measuredArms: known.length };
+  };
+  const usage = (arm: 'c' | 'b') => ({
+    inputTokens: measuredCount(arm, 'inputTokens'),
+    outputTokens: measuredCount(arm, 'outputTokens'),
+    cacheReadTokens: measuredCount(arm, 'cacheReadTokens'),
+    cacheWriteTokens: measuredCount(arm, 'cacheWriteTokens'),
+  });
+  const usageSources: Record<string, number> = {};
+  const compTokens = measured.reduce((sum, pair) => sum + pair.c.inputTokens! + pair.c.outputTokens!, 0);
+  const baseTokens = measured.reduce((sum, pair) => sum + pair.b.inputTokens! + pair.b.outputTokens!, 0);
   let compDuration = 0;
   let baseDuration = 0;
   let compPasses = 0;
@@ -190,8 +221,10 @@ export function generateAbBenchmarkReport(
     const baseArm: BenchmarkArmLabel = compArm === 'A' ? 'B' : 'A';
     const c = t.observations[compArm]!;
     const b = t.observations[baseArm]!;
-    compTokens += c.inputTokens + c.outputTokens;
-    baseTokens += b.inputTokens + b.outputTokens;
+    for (const arm of [c, b]) {
+      const source = arm.usageSource ?? 'legacy-unverified';
+      usageSources[source] = (usageSources[source] ?? 0) + 1;
+    }
     compDuration += c.durationMs;
     baseDuration += b.durationMs;
     if (c.testsPassed) compPasses++;
@@ -205,7 +238,7 @@ export function generateAbBenchmarkReport(
   }
 
   const pairCount = completed.length;
-  const tokenDeltaPct = baseTokens > 0 ? Number((((compTokens - baseTokens) / baseTokens) * 100).toFixed(2)) : 0;
+  const tokenDeltaPct = baseTokens > 0 ? Number((((compTokens - baseTokens) / baseTokens) * 100).toFixed(2)) : null;
   const durationDeltaPct = baseDuration > 0 ? Number((((compDuration - baseDuration) / baseDuration) * 100).toFixed(2)) : 0;
 
   return {
@@ -216,15 +249,18 @@ export function generateAbBenchmarkReport(
     blinded: false,
     totalTrials: suite.trials.length,
     completedPairs: pairCount,
+    usageCoverage: { measuredPairs, completedPairs: pairCount, armsBySource: usageSources },
     summary: {
       withCompanion: {
-        totalTokens: compTokens,
+        totalTokens: measuredPairs ? compTokens : null,
+        usage: usage('c'),
         avgDurationMs: pairCount ? Math.round(compDuration / pairCount) : 0,
         passRate: pairCount ? Number((compPasses / pairCount).toFixed(3)) : 0,
         guardrailBlocks: compGuardrailSaves
       },
       baseline: {
-        totalTokens: baseTokens,
+        totalTokens: measuredPairs ? baseTokens : null,
+        usage: usage('b'),
         avgDurationMs: pairCount ? Math.round(baseDuration / pairCount) : 0,
         passRate: pairCount ? Number((basePasses / pairCount).toFixed(3)) : 0
       },

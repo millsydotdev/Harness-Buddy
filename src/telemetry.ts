@@ -34,7 +34,8 @@ export type TelemetrySummary = {
   tokenSavings: {
     onDemandSkillTokensSavedPerTurn: number;
     lazyMcpProxySchemaTokensCached: number;
-    estimatedCumulativeTokensSaved: number;
+    estimatedCumulativeTokensSaved: null;
+    provenance: 'local-context-size-estimate-not-provider-savings';
     anyHarnessOverBudget: boolean;
   };
   harnessUsage: {
@@ -190,9 +191,7 @@ export function buildTelemetrySummary(options: {
   }
 
   const proxySchemaTokens = cachedProxySchemaTokens(home);
-  const turnsObserved = Math.max(1, hooks.length + Math.ceil(traces.length / 3));
   const perTurnSaved = budget.centralLibrary.onDemandSavedTokens;
-  const estimatedCumulativeTokensSaved = (perTurnSaved + proxySchemaTokens) * turnsObserved;
 
   const harnessUsage = collectLocalHarnessUsage(options.homeDir ?? process.env.HOME ?? homedir());
 
@@ -225,7 +224,8 @@ export function buildTelemetrySummary(options: {
     tokenSavings: {
       onDemandSkillTokensSavedPerTurn: perTurnSaved,
       lazyMcpProxySchemaTokensCached: proxySchemaTokens,
-      estimatedCumulativeTokensSaved,
+      estimatedCumulativeTokensSaved: null,
+      provenance: 'local-context-size-estimate-not-provider-savings',
       anyHarnessOverBudget: budget.anyOverBudget
     },
     harnessUsage

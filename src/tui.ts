@@ -55,7 +55,7 @@ export function renderTuiSnapshot(options: {
     const budget = promptBudgetReport({ projectPath, home });
     lines.push(style('Overview & Telemetry', '1', color));
     lines.push(fit(`Trusted Assets: ${anti.totalTrustedAssets} (${anti.servedOnDemandViaCompanion} served on-demand)`, width));
-    lines.push(fit(`Est. Tokens Saved: ${tel.tokenSavings.estimatedCumulativeTokensSaved} (${tel.tokenSavings.onDemandSkillTokensSavedPerTurn}/turn)`, width));
+    lines.push(fit(`Potential context reduction: ~${tel.tokenSavings.onDemandSkillTokensSavedPerTurn} tokens/turn`, width));
     lines.push(fit(`Observed Harness Usage: ${tel.harnessUsage.totalInputTokens + tel.harnessUsage.totalOutputTokens} tokens (~$${tel.harnessUsage.estimatedCostUsd.toFixed(4)} est.)`, width));
     lines.push(fit(`Guardrails: ${tel.guardrails.preToolDenied} denied, ${tel.guardrails.preToolAsked} asked, ${tel.guardrails.stopGateBlocked} stop-gate blocks`, width));
     lines.push(fit(`Native Drift: ${drift.ok ? `CLEAN (${drift.checkedFiles} files)` : `${drift.driftedCount} DRIFTED, ${drift.missingCount} MISSING`}`, width));
