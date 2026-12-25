@@ -368,8 +368,10 @@ export function readRegistry(home = dataHome()): Registry {
         const paths = new Set<string>();
         for (const file of capability.files) {
           if (typeof file.path !== 'string' || isAbsolute(file.path) || file.path.includes('\\') || file.path.split('/').some(part => !part || part === '.' || part === '..') || typeof file.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(file.sha256) || !Number.isSafeInteger(file.size) || file.size < 0 || paths.has(file.path)) throw new Error('Unsafe or duplicate capability file path or metadata in registry.');
+          if(capability.packageFormatVersion===2 && (file.mode!==0&&file.mode!==1||!['instructions','documentation','text-reference','template','binary','executable','unknown'].includes(file.classification??'')))throw new Error('Invalid hash-bound capability file classification.');
           paths.add(file.path);
         }
+        if(capability.packageFormatVersion!==undefined&&capability.packageFormatVersion!==2)throw new Error('Invalid capability package format metadata.');
         if (!capability.files.length || !capability.sources.every(source => typeof source.path === 'string' && typeof source.harness === 'string' && typeof source.firstSeen === 'string')) throw new Error('Invalid capability package files or provenance.');
       }
       const skillsById = new Map(registry.skills.map(record => [record.id, record]));

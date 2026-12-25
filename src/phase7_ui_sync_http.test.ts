@@ -164,11 +164,13 @@ test('Phase 7: Streamable HTTP MCP issues Mcp-Session-Id, streams SSE events on 
     const sessionId = initRes.headers.get('mcp-session-id');
     assert.ok(sessionId && sessionId.length >= 16);
 
+    const protocol='2025-06-18';
+    const ready=await fetch(srv.url,{method:'POST',headers:{authorization:`Bearer ${srv.token}`,'mcp-session-id':sessionId,'mcp-protocol-version':protocol,'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})});assert.equal(ready.status,202);
     // 2. Open GET /mcp SSE stream bound to session and receive ready + notification event.
     const controller = new AbortController();
     const sseRes = await fetch(srv.url, {
       method: 'GET',
-      headers: { authorization: `Bearer ${srv.token}`, 'mcp-session-id': sessionId },
+      headers: { authorization: `Bearer ${srv.token}`, 'mcp-session-id': sessionId, 'mcp-protocol-version':protocol },
       signal: controller.signal
     });
     assert.equal(sseRes.status, 200);
@@ -195,7 +197,7 @@ test('Phase 7: Streamable HTTP MCP issues Mcp-Session-Id, streams SSE events on 
     // Subsequent POST using closed session returns 404.
     const staleRes = await fetch(srv.url, {
       method: 'POST',
-      headers: { authorization: `Bearer ${srv.token}`, 'mcp-session-id': sessionId, 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${srv.token}`, 'mcp-session-id': sessionId, 'mcp-protocol-version':protocol, 'content-type': 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' })
     });
     assert.equal(staleRes.status, 404);

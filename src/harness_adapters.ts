@@ -1,7 +1,7 @@
 /** Shared adapter registry. Native configuration remains owned by each adapter implementation. */
 export type HarnessAdapterId =
   | 'codex' | 'claude' | 'gemini' | 'opencode' | 'antigravity' | 'pi' | 'cursor' | 'goose' | 'freebuff'
-  | 'aider' | 'openai-agents-sdk';
+  | 'aider';
 
 
 export type CapabilityPathKind = 'agent' | 'subagent' | 'rule' | 'prompt-command' | 'workflow' | 'shell-command' | 'tool' | 'skill' | 'plugin' | 'hook' | 'mcp' | 'lsp';
@@ -47,8 +47,7 @@ const builtIns: HarnessAdapter[] = [
   { id: 'cursor', integration: 'native', capabilities: ['skills', 'mcp', 'hooks', 'native-config'] },
   { id: 'goose', integration: 'native', capabilities: ['skills', 'mcp', 'hooks', 'native-config'] },
   { id: 'freebuff', integration: 'native', capabilities: ['skills', 'mcp', 'native-config'] },
-  { id: 'aider', integration: 'mcp-only', capabilities: ['mcp'] },
-  { id: 'openai-agents-sdk', integration: 'mcp-only', capabilities: ['mcp'] }
+  { id: 'aider', integration: 'mcp-only', capabilities: ['mcp'] }
 ];
 
 const adapters = new Map<string, HarnessAdapter>();

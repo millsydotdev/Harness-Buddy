@@ -1,11 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, opendirSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { dataHome, isExecutableResource, readRegistry, skillPermissions, writeRegistry } from './store.js';
 import { classifySkillFile, getSkill, trustedSkillResourcePaths } from './skills.js';
 import { runtimeEligibility } from './lifecycle-state.js';
-import { assertNoRawSecrets, impliedPermissionsForKind, mergeAntigravityHooks, mergeCodexTomlMcp, mergeGooseYamlMcp, mergeManagedRuleBlock, parseJsoncObject, parseMcpConfigText, patchJsoncTopLevelKey, redactSecretsInText, renderCursorMdcRule, renderGooseYamlRecipe, renderMarkdownAgentToCodexToml, toggleCodexTomlPlugin, verifyNativeConfigHealth, type NativeConfigHealthReport } from './native_config.js';
+import { assertNoRawSecrets, assertSafeMcpDefinition, impliedPermissionsForKind, mergeAntigravityHooks, mergeCodexTomlMcp, mergeGooseYamlMcp, mergeManagedRuleBlock, parseJsoncObject, parseMcpConfigText, patchJsoncTopLevelKey, redactSecretsInText, renderCursorMdcRule, renderGooseYamlRecipe, renderMarkdownAgentToCodexToml, toggleCodexTomlPlugin, verifyNativeConfigHealth, type NativeConfigHealthReport } from './native_config.js';
 import { mergeNativeLspConfig } from './lsp.js';
 import { recordAuditEvent } from './security_guard.js';
 import type { CapabilityKind, CapabilityRecord, Registry, SkillFile } from './types.js';
@@ -21,29 +21,69 @@ const sensitiveContent = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?
 
 type CapabilityOptions = { name?: string; description?: string; home?: string; allowDeclarativeAgents?: boolean; pinnedSourceUrl?: string };
 
+const MAX_CAPABILITY_DEPTH=16;
+const MAX_CAPABILITY_ENTRIES=2048;
+const MAX_CAPABILITY_FILES=256;
+const MAX_CAPABILITY_FILE_BYTES=2*1024*1024;
+const MAX_CAPABILITY_BYTES=8*1024*1024;
+
+/** Read a fixed-size regular file; never follow symlinks or let a growing
+ * source allocate arbitrary memory after the initial stat. */
+function readBoundedCapabilityFile(path:string):{contents:Buffer;mode:number}{
+  if(realpathSync(path)!==path)throw new Error('Capability package path changed or is a symlink.');
+  const fd=openSync(path,constants.O_RDONLY|(constants.O_NOFOLLOW??0));
+  try {
+    const before=fstatSync(fd);
+    if(!before.isFile()||before.size>MAX_CAPABILITY_FILE_BYTES)throw new Error('Capability file exceeds its size limit or is not a regular file.');
+    const contents=Buffer.alloc(before.size);
+    let total=0;
+    while(total<contents.length){
+      const n=readSync(fd,contents,total,contents.length-total,total);
+      if(!n)throw new Error('Capability file changed during import.');
+      total+=n;
+    }
+    const extra=Buffer.alloc(1);
+    const after=fstatSync(fd), current=lstatSync(path);
+    if(readSync(fd,extra,0,1,total)!==0||after.size!==before.size||
+        after.mtimeMs!==before.mtimeMs||after.ctimeMs!==before.ctimeMs||
+        current.ino!==before.ino||current.dev!==before.dev||current.mtimeMs!==before.mtimeMs||
+        current.ctimeMs!==before.ctimeMs||current.isSymbolicLink())throw new Error('Capability file changed during import.');
+    return {contents,mode:before.mode&0o111?1:0};
+  }finally{closeSync(fd);}
+}
+
 function packageFiles(root: string, formatVersion?: 2): { files: SkillFile[]; contents: Map<string, Buffer>; sha256: string } {
+  if(lstatSync(root).isSymbolicLink())throw new Error('Capability root cannot be a symbolic link.');
   const physicalRoot = realpathSync(root);
   const rows: SkillFile[] = [];
   const contents = new Map<string, Buffer>();
-  const visit = (dir: string): void => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (skippedDirs.has(entry.name)) continue;
-      const path = join(dir, entry.name);
-      if (entry.isSymbolicLink()) throw new Error(`Capability packages cannot contain symbolic links: ${path}`);
-      if (entry.isDirectory()) { visit(path); continue; }
-      if (!entry.isFile()) throw new Error(`Unsupported capability package entry: ${path}`);
-      const rel = relative(physicalRoot, path).split(sep).join('/');
-      if (sensitivePath.test(rel)) throw new Error(`Credential-like file excluded from capability package: ${rel}`);
-      const bytes = readFileSync(path);
-      if (sensitiveContent.test(bytes.toString('utf8'))) throw new Error(`Credential-like content excluded from capability package: ${rel}`);
-      const sha256 = createHash('sha256').update(bytes).digest('hex');
-      const mode = lstatSync(path).mode & 0o111 ? 1 : 0;
-      const classification = classifySkillFile(rel, mode);
-      rows.push({ path: rel, sha256, size: bytes.byteLength, ...(formatVersion === 2 ? { mode, classification } : {}) });
-      contents.set(rel, bytes);
-    }
+  let entries=0,total=0;
+  const visit = (dir: string,depth:number): void => {
+    if(depth>MAX_CAPABILITY_DEPTH||realpathSync(dir)!==dir)throw new Error('Capability package exceeds depth limit or contains a symlink.');
+    const handle=opendirSync(dir);
+    try {
+      for(let entry=handle.readSync();entry;entry=handle.readSync()){
+        if(++entries>MAX_CAPABILITY_ENTRIES)throw new Error('Capability package exceeds entry-count limit.');
+        if (skippedDirs.has(entry.name)) continue;
+        const path = join(dir, entry.name);
+        if (entry.isSymbolicLink()) throw new Error('Capability packages cannot contain symbolic links.');
+        if (entry.isDirectory()) { visit(path,depth+1); continue; }
+        if (!entry.isFile()) throw new Error('Unsupported capability package entry.');
+        if(rows.length>=MAX_CAPABILITY_FILES)throw new Error('Capability package exceeds file-count limit.');
+        const rel = relative(physicalRoot, path).split(sep).join('/');
+        if (sensitivePath.test(rel)||/[\0\r\n\\]/.test(rel)) throw new Error('Credential-like or invalid capability file path excluded.');
+        const {contents:bytes,mode}=readBoundedCapabilityFile(path);
+        total+=bytes.byteLength;
+        if(total>MAX_CAPABILITY_BYTES)throw new Error('Capability package exceeds aggregate size limit.');
+        if (sensitiveContent.test(bytes.toString('utf8'))) throw new Error(`Credential-like content excluded from capability package: ${rel}`);
+        const sha256 = createHash('sha256').update(bytes).digest('hex');
+        const classification = classifySkillFile(rel, mode);
+        rows.push({ path: rel, sha256, size: bytes.byteLength, ...(formatVersion === 2 ? { mode, classification } : {}) });
+        contents.set(rel, bytes);
+      }
+    }finally{handle.closeSync();}
   };
-  visit(physicalRoot);
+  visit(physicalRoot,0);
   if (!rows.length) throw new Error('Capability package is empty.');
   rows.sort((a, b) => a.path.localeCompare(b.path));
   const sha256 = createHash('sha256').update(rows.map(file => formatVersion === 2 ? `${file.path}\0${file.sha256}\0${file.size}\0${file.mode}\0${file.classification}` : `${file.path}\0${file.sha256}\0${file.size}`).join('\n')).digest('hex');
@@ -64,29 +104,38 @@ export function importCapability(kind: CapabilityKind, source: string, options: 
   if (pinned && !/^https:\/\/github\.com\/[a-z0-9_.-]+\/[a-z0-9_.-]+\/blob\/[a-f0-9]{40}\/instructions\/[a-z0-9-]+\.instructions\.md$/.test(pinned))
     throw new Error('Invalid pinned GitHub rule provenance.');
   const provenance = { path: pinned ?? root, harness: pinned ? 'pinned GitHub rule' : 'local import', firstSeen: new Date().toISOString() };
-  const tree = packageFiles(root);
+  const tree = packageFiles(root,2);
   const id = `${kind}--${name}--${tree.sha256.slice(0, 16)}`;
   const registry = readRegistry(home);
   const existing = registry.capabilities.find(item => item.id === id);
   if (existing) {
+    readVerifiedCapability(existing.id,home);
     if (existing.sources.some(sourceRecord => sourceRecord.path === provenance.path)) return existing;
     existing.sources.push(provenance);
     writeRegistry(registry, home);
     return existing;
   }
   const record: CapabilityRecord = {
-    id, kind, name, description, sha256: tree.sha256, files: tree.files,
+    id, kind, name, description, sha256: tree.sha256, files: tree.files, packageFormatVersion:2,
     sources: [provenance],
     reviewRequired: true, reviewReasons: ['New capability package requires explicit review.'],
     runtimeTrust: 'untrusted', importedAt: new Date().toISOString()
   };
   const transactionId = `transaction-${randomUUID()}`;
   const packageRoot = join(home, 'transactions', transactionId, 'capabilities', id, name);
-  mkdirSync(packageRoot, { recursive: true, mode: 0o700 });
-  for (const file of tree.files) {
-    const target = join(packageRoot, file.path);
-    mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
-    writeFileSync(target, tree.contents.get(file.path)!, { mode: file.mode ? 0o700 : 0o600, flag: 'wx' });
+  try {
+    mkdirSync(packageRoot, { recursive: true, mode: 0o700 });
+    for (const file of tree.files) {
+      const target = join(packageRoot, file.path);
+      mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+      writeFileSync(target, tree.contents.get(file.path)!, { mode: file.mode ? 0o700 : 0o600, flag: 'wx' });
+    }
+    const staged=packageFiles(packageRoot,2);
+    if(staged.sha256!==tree.sha256||JSON.stringify(staged.files)!==JSON.stringify(tree.files))throw new Error('Staged capability integrity check failed.');
+  }catch(error){
+    // Before handing off to the registry transaction, we own this staging root.
+    rmSync(join(home,'transactions',transactionId),{recursive:true,force:true});
+    throw error;
   }
   registry.capabilities.push(record);
   writeRegistry(registry, home, undefined, { id: transactionId, moves: [{ staged: `transactions/${transactionId}/capabilities/${id}/${name}`, target: `library/capabilities/${id}/${name}` }] });
@@ -97,7 +146,11 @@ function readVerifiedCapability(id: string, home: string): { capability: Capabil
   const capability = readRegistry(home).capabilities.find(item => item.id === id);
   if (!capability) throw new Error(`Unknown capability id: ${id}`);
   const path = join(home, 'library', 'capabilities', id, capability.name);
-  const actual = packageFiles(path);
+  if(capability.packageFormatVersion!==2)throw new Error('Legacy capability lacks mode/classification integrity. Re-import and explicitly approve the new exact digest.');
+  const physicalLibrary=realpathSync(join(home,'library','capabilities'));
+  const physicalPath=realpathSync(path);
+  if(physicalPath!==join(physicalLibrary,id,capability.name))throw new Error('Capability package escaped its exact library owner.');
+  const actual = packageFiles(path,capability.packageFormatVersion);
   if (actual.sha256 !== capability.sha256 || JSON.stringify(actual.files) !== JSON.stringify(capability.files)) throw new Error(`Capability package integrity check failed: ${id}`);
   return { capability, path, contents: actual.contents };
 }
@@ -542,10 +595,12 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
     const incoming = record(packageConfig.mcpServers ?? packageConfig.servers, 'MCP server');
     if (harness === 'opencode') {
       const mcp = record(current.mcp ?? {}, 'OpenCode MCP');
-      const servers = record(mcp.servers ?? {}, 'OpenCode MCP server');
+      const nested = Object.hasOwn(mcp, 'servers') || Object.keys(mcp).length === 0;
+      const servers = nested ? record(mcp.servers ?? {}, 'OpenCode MCP server') : mcp;
       for (const [name, serverValue] of Object.entries(incoming)) {
         if (Object.hasOwn(servers, name)) throw new Error(`MCP server already exists in OpenCode config: ${name}`);
         const server = record(serverValue, 'MCP server');
+        assertSafeMcpDefinition(server);
         const endpoint = typeof server.url === 'string' ? server.url : typeof server.serverUrl === 'string' ? server.serverUrl : undefined;
         if (!endpoint && typeof server.command !== 'string') throw new Error(`MCP server needs a URL or local command: ${name}`);
         if (endpoint && !['http:', 'https:'].includes(new URL(endpoint).protocol)) throw new Error(`MCP server URL must use HTTP or HTTPS: ${name}`);
@@ -557,13 +612,14 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
           ? { type: 'remote', url: endpoint, ...(server.headers ? { headers: server.headers } : {}), ...(server.disabled ? { disabled: true } : {}) }
           : { type: 'local', command: [server.command, ...(Array.isArray(server.args) ? server.args : [])], ...(server.cwd ? { cwd: server.cwd } : {}), ...(openCodeEnv ? { environment: openCodeEnv } : {}), ...(server.disabled ? { disabled: true } : {}) };
       }
-      mcp.servers = servers;
+      if (nested) mcp.servers = servers;
       current.mcp = mcp;
     } else {
       const servers = record(current.mcpServers ?? {}, 'MCP server');
       for (const [name, server] of Object.entries(incoming)) {
         if (Object.hasOwn(servers, name)) throw new Error(`MCP server already exists in ${harness} config: ${name}`);
         const item = record(server, 'MCP server');
+        assertSafeMcpDefinition(item);
         const endpoint = typeof item.url === 'string' ? item.url : typeof item.serverUrl === 'string' ? item.serverUrl : undefined;
         if (!endpoint && typeof item.command !== 'string') throw new Error(`MCP server needs a URL or local command: ${name}`);
         if (endpoint && !['http:', 'https:'].includes(new URL(endpoint).protocol)) throw new Error(`MCP server URL must use HTTP or HTTPS: ${name}`);
@@ -751,7 +807,7 @@ export function resolveTrustedCapabilities(query: string, options: { kind?: Capa
   const terms = [...new Set((query.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter(w => w.length > 1))];
   const registry = readRegistry(home);
   const scored = registry.capabilities
-    .filter(item => item.runtimeTrust === 'trusted' && item.trustHash === item.sha256 && (options.allowDeclarativeAgents || (item.kind !== 'agent' && item.kind !== 'subagent')) && (!options.kind || item.kind === options.kind))
+    .filter(item => item.packageFormatVersion===2 && item.runtimeTrust === 'trusted' && item.trustHash === item.sha256 && (options.allowDeclarativeAgents || (item.kind !== 'agent' && item.kind !== 'subagent')) && (!options.kind || item.kind === options.kind))
     .map(item => {
       const hayName = item.name.toLowerCase();
       const hayDesc = item.description.toLowerCase();
@@ -766,7 +822,15 @@ export function resolveTrustedCapabilities(query: string, options: { kind?: Capa
     })
     .filter(item => !terms.length || item.score > 0)
     .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
-  return scored.slice(0, Math.max(1, Math.min(20, options.limit ?? 10)));
+  const valid:typeof scored=[];
+  const limit=Math.max(1,Math.min(20,options.limit??10));
+  // Only current exact verified packages are eligible; avoid an unbounded
+  // disk scan over a large third-party resource catalogue.
+  for(const item of scored.slice(0,Math.min(200,limit*10))){
+    try{readVerifiedCapability(item.id,home);valid.push(item);}catch{/* no trust for changed packages */}
+    if(valid.length>=limit)break;
+  }
+  return valid;
 }
 
 export function nativeSkillLinked(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome(), scope: WiringScope = 'global'): boolean {
@@ -936,7 +1000,7 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
 }
 
 export function capabilityStatus(registry: Registry = readRegistry()): { id: string; kind: CapabilityKind; name: string; trusted: boolean; activationApproved: boolean; targets: Record<NativeHarness, string> }[] {
-  const rows = registry.capabilities.map(item => ({ id: item.id, kind: item.kind, name: item.name, trusted: item.runtimeTrust === 'trusted' && item.trustHash === item.sha256, activationApproved: item.activationHash === item.sha256 }));
+  const rows = registry.capabilities.map(item => ({ id: item.id, kind: item.kind, name: item.name, trusted: item.packageFormatVersion===2 && item.runtimeTrust === 'trusted' && item.trustHash === item.sha256, activationApproved: item.packageFormatVersion===2 && item.activationHash === item.sha256 }));
   rows.push(...registry.skills.map(item => ({ id: item.id, kind: 'skill' as const, name: item.name, trusted: runtimeEligibility(registry, item).eligible, activationApproved: runtimeEligibility(registry, item).eligible })));
   return rows.map(item => ({ ...item, targets: Object.fromEntries((Object.keys(nativeRoots) as NativeHarness[]).map(harness => [harness, capabilitySupport(item.kind, harness)])) as Record<NativeHarness, string> }));
 }
@@ -958,15 +1022,15 @@ export function pluginStatus(home = dataHome(), homeDir = process.env.HOME ?? pr
       const root = join(resolve(homeDir), nativeRoots[harness].plugin!, item.name);
       if (!existsSync(root)) continue;
       try {
-        if (packageFiles(root).sha256 === item.sha256) { installed = true; integrity = 'valid'; break; }
+        if (item.packageFormatVersion===2 && packageFiles(root,2).sha256 === item.sha256) { installed = true; integrity = 'valid'; break; }
         integrity = 'changed';
       } catch { integrity = 'changed'; }
     }
     return {
       id: item.id,
       name: item.name,
-      trusted: item.runtimeTrust === 'trusted' && item.trustHash === item.sha256,
-      activationApproved: item.activationHash === item.sha256,
+      trusted: item.packageFormatVersion===2 && item.runtimeTrust === 'trusted' && item.trustHash === item.sha256,
+      activationApproved: item.packageFormatVersion===2 && item.activationHash === item.sha256,
       installed,
       integrity,
       targets: Object.fromEntries((Object.keys(nativeRoots) as NativeHarness[]).map(harness => [harness, capabilitySupport('plugin', harness)])) as Record<NativeHarness, string>

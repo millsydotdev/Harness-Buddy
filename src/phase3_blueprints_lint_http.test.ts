@@ -145,9 +145,14 @@ test('Phase 3: Managed rule blocks, Cursor .mdc, Goose YAML recipes, shell compl
     const unauth = await fetch(started.url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
     assert.equal(unauth.status, 401);
 
+    const auth={ 'content-type':'application/json',authorization:`Bearer ${started.token}` };
+    const init=await fetch(started.url,{method:'POST',headers:auth,body:JSON.stringify({jsonrpc:'2.0',id:0,method:'initialize',params:{protocolVersion:'2025-06-18'}})});
+    assert.equal(init.status,200);const sid=init.headers.get('mcp-session-id');assert.ok(sid);
+    const sessionHeaders={...auth,'mcp-session-id':sid,'mcp-protocol-version':'2025-06-18'};
+    const ready=await fetch(started.url,{method:'POST',headers:sessionHeaders,body:JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})});assert.equal(ready.status,202);
     const toolsRes = await fetch(started.url, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${started.token}` },
+      headers: sessionHeaders,
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })
     });
     assert.equal(toolsRes.status, 200);
@@ -157,7 +162,7 @@ test('Phase 3: Managed rule blocks, Cursor .mdc, Goose YAML recipes, shell compl
 
     const callRes = await fetch(started.url, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${started.token}` },
+      headers: sessionHeaders,
       body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'product_status', arguments: {} } })
     });
     assert.equal(callRes.status, 200);

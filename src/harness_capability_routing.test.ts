@@ -82,7 +82,7 @@ test('prompt routing rejects unrelated specialized rules that share generic term
 
 test('capability loading returns only the bytes verified against the trusted hash', () => {
   const root = mkdtempSync(join(tmpdir(), 'hb-capability-read-'));
-  const originalRead = fs.readFileSync;
+  const originalRead = fs.readSync;
   try {
     const home = join(root, 'home');
     const source = join(root, 'trusted-rule');
@@ -91,17 +91,24 @@ test('capability loading returns only the bytes verified against the trusted has
     const cap = importCapability('rule', source, { home });
     trustCapability(cap.id, home);
     const target = join(home, 'library/capabilities', cap.id, cap.name, 'rule.md');
-    let reads = 0;
-    fs.readFileSync = ((...args: Parameters<typeof fs.readFileSync>) => {
-      const bytes = originalRead(...args);
-      if (args[0] === target && ++reads === 1) writeFileSync(target, 'Changed guidance.');
-      return bytes;
-    }) as typeof fs.readFileSync;
-    syncBuiltinESMExports();
     assert.equal(loadTrustedCapability(cap.id, home).files[0]?.content, 'Trusted guidance.');
+    const identity = fs.statSync(target);
+    let mutations = 0;
+    fs.readSync = ((...args: Parameters<typeof fs.readSync>) => {
+      const count = Reflect.apply(originalRead, fs, args) as number;
+      const stat = fs.fstatSync(args[0]);
+      if (count > 0 && stat.dev === identity.dev && stat.ino === identity.ino && mutations === 0) {
+        mutations++;
+        writeFileSync(target, 'Changed guidance.');
+      }
+      return count;
+    }) as typeof fs.readSync;
+    syncBuiltinESMExports();
+    assert.throws(() => loadTrustedCapability(cap.id, home), /file changed during import/);
+    assert.equal(mutations, 1);
     assert.throws(() => loadTrustedCapability(cap.id, home), /integrity check failed/);
   } finally {
-    fs.readFileSync = originalRead;
+    fs.readSync = originalRead;
     syncBuiltinESMExports();
     rmSync(root, { recursive: true, force: true });
   }

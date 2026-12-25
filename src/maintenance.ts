@@ -80,7 +80,7 @@ function validatePackagePayload(payload: string, registry: Registry): void {
     }
   };
   for (const skill of registry.skills) checkPackage('', skill.id, skill.name, skill.files, skill.sha256, skill.packageFormatVersion);
-  for (const capability of registry.capabilities) checkPackage('capabilities', capability.id, capability.name, capability.files, capability.sha256);
+  for (const capability of registry.capabilities) checkPackage('capabilities', capability.id, capability.name, capability.files, capability.sha256,capability.packageFormatVersion);
 }
 
 function readManifest(home: string, id: string): { path: string; payload: string; manifest: BackupManifest } {

@@ -17,10 +17,10 @@ The supported runtime minimum is Node.js 24.15.0. See [the tested OS/Node matrix
 
 ## Start
 
-For a stable per-user install from this checkout, build and pack the tested version, then install the archive globally:
+For a stable per-user install from this checkout, build and pack the tested version, then install the archive globally. The single authoritative npm-shrinkwrap.json is included in the package and all four production roots are bundled from the exact lock. The isolated package gate checks installed production versions, integrities, file hashes, and licenses against an independently clean npm-ci tree. Update that lock deliberately; do not create a separate package-lock.json.
 
 ```sh
-npm install
+npm ci
 npm run build
 npm pack
 npm install --global ./harness-buddy-1.0.0.tgz
@@ -101,7 +101,7 @@ Harness Buddy includes an integrated local-first **Harness Companion** layer tha
 
 - **Guardrails, Policies & Auto-Verification:** `guard policy get|set`, `guard install|uninstall`, `guard reset-loop`, custom project `policyRules` & `loopBreakerThreshold` in `companion.json`, automatic `PostToolUse` verification recording (`tests`, `build`, `lint`, `typecheck`), and `companion ci-gate [--strict-lock] [install-hook]`.
 - **Warm LSP & Lazy MCP Proxy Gateway:** `lsp detect|register-preset|approve|query` (warm pooled sessions with push-diagnostic cache, `symbols`, `workspace_symbols`, `hover`, `definition`, `references`, `diagnostics`, `code_actions`, `prepare_rename`) and `proxy register|approve|discover|call` (warm stdio pool, downstream Streamable HTTP/SSE, per-tool rate caps & argument policies).
-- **Sandboxed CLI Tools & Visual UI QA:** `tool register|approve|run` (allowlisted args, scrubbed env, secret redaction) and `goal ui-check <url> [--update-baselines] [--max-diff-pct N]` (Playwright + `axe-core` WCAG 2.2 AA + pure-Node PNG visual diffing & crimson diff PNGs).
+- **Digest-bound CLI Tools & Visual UI QA:** `tool register|approve|run` (exact artifact digest, allowlisted args, path checks, restricted env, secret redaction; not an OS sandbox) and `goal ui-check <url> [--update-baselines] [--max-diff-pct N]` (Playwright + `axe-core` WCAG 2.2 AA + pure-Node PNG visual diffing & crimson diff PNGs).
 - **Secrets, Signatures & Signed Pack Catalogs:** `secrets` (`secret://env`, `secret://keyring` on Linux/macOS/Windows, `secret://op`, `secret://vault`), `trust-key keygen|add|list|remove`, `pack sign|verify`, and `pack catalog add|list|remove` + `pack search <query>`.
 - **Onboarding, Replay, Hybrid Vectors, Workspaces & Benchmarks:** `companion onboard [--apply]`, `companion replay`, `companion vectors index|search|status` (auto-incremental `local-ngrams` + optional loopback Ollama RRF fusion), `companion workspace create|add|remove|list|handoff`, `companion digest [--apply]`, `companion benchmark init|record|list|report [--unblind]`, and `harness verify-live`.
 - **Interfaces & Encrypted Sync:** Loopback-only Streamable HTTP MCP (`mcp serve --http`, `POST`/`GET` SSE/`DELETE` with `Mcp-Session-Id`), Interactive Web Control Center (`harness-buddy ui` with live SSE, approvals, diff viewer, replay, workspaces, policy controls, and UI diff previews), SSH-friendly ANSI TUI (`harness-buddy tui [--snapshot]`), shell completions (`completion bash|zsh|fish`), staged in-place restore (`maintenance restore <id> --in-place --confirm-backup <id>`), and one-command AES-256-GCM state sync (`sync --push|--pull --include-state`).
@@ -136,6 +136,8 @@ Phase 6D.2A remains in progress. MCP runtime exposes 14 tools; the explicit `--a
 
 ### Run on a Linux cloud server and connect a harness
 
+See [cloud-worker onboarding and connection verification](docs/CLOUD-WORKER-ONBOARDING.md) for a project-scoped wrapper, native MCP configuration examples, the exact private HTTP tunnel and the distinction between configured and genuinely observed host use.
+
 Use a dedicated, non-root SSH account and a private Harness Buddy data directory.
 On the server, install Node.js 24.15+ from the Node 24 line, check out the reviewed
 revision of this repository, then build and install it under your own account:
@@ -166,11 +168,13 @@ another machine, carry stdio over SSH instead of opening a public port:
    the server host key and use key-based authentication. Make sure this works
    without password or host-key prompts before registering MCP.
 2. On the server, save the following as `~/.local/bin/hb-mcp` and make it
-   executable. Set the Node bin directory to the actual directory reported by
+   executable. Replace the sample checkout path with the absolute reviewed project checkout, and set the Node bin directory to the actual directory reported by
    `command -v node` on the server. The wrapper must not print anything to stdout.
 
    ```sh
    #!/bin/sh
+   # Set the absolute reviewed project checkout first.
+   cd /srv/kinora/reviewed-checkout || exit 1
    export PATH="$HOME/.local/harness-buddy/bin:/usr/local/bin:/usr/bin:/bin"
    export HARNESS_BUDDY_HOME="$HOME/.local/share/hb-cloud"
    exec harness-buddy mcp serve
@@ -196,7 +200,7 @@ another machine, carry stdio over SSH instead of opening a public port:
    using the integration. Leave off `--admin` for normal harness clients.
 
 This pattern does not require opening an HTTP listener. If your client requires
-HTTP instead, keep `mcp serve --http` on server loopback, tunnel it over SSH, and
+HTTP instead, keep `mcp serve --http` on server loopback, use its required private bearer option, tunnel the same loopback address and port over SSH, and
 pass its bearer token via the client's secret configuration. Never publish the
 listener or put its bearer token in a shared configuration file.
 

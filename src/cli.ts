@@ -5,7 +5,12 @@ const fastHookSub = argv[0] === 'hook' && !argv.includes('--help') && !argv.incl
 
 async function readStdinFast(): Promise<string> {
   const chunks: Buffer[] = [];
-  for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk));
+  let size=0;
+  for await (const chunk of process.stdin) {
+    const buffer=Buffer.from(chunk);size+=buffer.byteLength;
+    if(size>1024*1024)throw new Error('Hook payload exceeds size limit.');
+    chunks.push(buffer);
+  }
   return Buffer.concat(chunks).toString('utf8');
 }
 
@@ -17,7 +22,7 @@ function fastFlagValue(args: string[], name: string, fallback: string): string {
 const supportedHookHarnesses = new Set(['codex', 'claude', 'gemini', 'antigravity', 'opencode', 'cursor', 'pi', 'goose']);
 
 async function runFastHook(sub: 'pre-tool' | 'post-tool' | 'stop'): Promise<void> {
-  if (process.env.HARNESS_BUDDY_SKIP_PROMPT_HOOK === '1') return;
+  if (sub !== 'pre-tool' && process.env.HARNESS_BUDDY_SKIP_PROMPT_HOOK === '1') return;
   const harness = fastFlagValue(argv, '--harness', '');
   if (!supportedHookHarnesses.has(harness)) {
     throw new Error(harness ? 'Unsupported prompt hook harness.' : 'Prompt hooks require an explicit --harness value.');
@@ -53,9 +58,16 @@ async function runFastHook(sub: 'pre-tool' | 'post-tool' | 'stop'): Promise<void
       return;
     }
   } catch (error) {
-    if (process.env.HARNESS_BUDDY_HOOK_DEBUG) console.error(error);
-    else if (sub === 'pre-tool' && harness === 'antigravity') console.log(JSON.stringify({ decision: 'allow' }));
-    else if (sub === 'pre-tool' && harness === 'cursor') console.log(JSON.stringify({ permission: 'allow' }));
+    if (sub === 'pre-tool') {
+      // Malformed input or unavailable policy is never a positive allow.
+      // Keep stdout protocol-correct even with debugging enabled.
+      const reason='Harness Buddy security policy could not be evaluated. Retry after checking the hook.';
+      if (harness==='cursor') console.log(JSON.stringify({permission:'deny',userMessage:reason,agentMessage:reason}));
+      else if(harness==='claude')console.log(JSON.stringify({hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'deny',permissionDecisionReason:reason}}));
+      else console.log(JSON.stringify({decision:'deny',reason}));
+      if(process.env.HARNESS_BUDDY_HOOK_DEBUG)console.error('Pre-tool guard unavailable.');
+    }
+    else if (process.env.HARNESS_BUDDY_HOOK_DEBUG) console.error(error);
     else if (sub === 'stop' && harness === 'antigravity') console.log(JSON.stringify({ decision: 'allow' }));
     else { console.error(error instanceof Error ? error.message : 'Hook failed.'); process.exitCode = 1; }
   }

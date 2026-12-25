@@ -1,0 +1,15 @@
+import assert from 'node:assert/strict';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { resolve, join } from 'node:path';
+import { assertCanonicalProductionTree, bundleReceipt, readConsumerLock } from './consumer-lock.mjs';
+const stage=process.argv[2];
+assert.ok(stage,'Usage: node scripts/generate-bundle-receipt.mjs <clean-production-only-stage>');
+const { lock,raw }=readConsumerLock();
+const root=resolve(stage);
+assert.notEqual(root,process.cwd(),'Use an independently clean production-only stage, not the working checkout.');
+assert.deepEqual(readFileSync(join(root,'npm-shrinkwrap.json')),raw,'Stage shrinkwrap differs.');
+assertCanonicalProductionTree(lock,JSON.parse(readFileSync(join(root,'node_modules','.package-lock.json'),'utf8')));
+const noticeRoot=join(process.cwd(),'licenses','third-party');
+const receipt=bundleReceipt(lock,raw,root,noticeRoot);
+writeFileSync(join(noticeRoot,'production-bundle.json'),JSON.stringify(receipt,null,2)+'\n');
+console.log(JSON.stringify({packageCount:receipt.packageCount,totalFiles:receipt.totalFiles,canonicalLockSha256:receipt.canonicalLockSha256}));

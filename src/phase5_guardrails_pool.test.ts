@@ -211,6 +211,7 @@ rl.on('line', line => {
       command: process.execPath,
       args: [serverScript],
       allowedTools: ['whoami'],
+      toolPolicies:{whoami:{mode:'read-only'}},
       home
     });
     approveProxyServer('mock-pooled', reg.sha256, home);

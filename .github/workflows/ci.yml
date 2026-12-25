@@ -3,12 +3,8 @@ name: CI
 on:
   push:
   pull_request:
+  merge_group:
   workflow_dispatch:
-    inputs:
-      cross_platform:
-        description: Run full Linux, macOS, and Windows Node 22/24 matrix
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -18,37 +14,82 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test-linux:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22.x
-          cache: npm
-      - run: npm ci
-      - run: npm run build
-      - run: node dist/cli.js companion ci-gate --json
-      - run: npm test
-      - run: npm audit --audit-level=high
-      - run: npm pack --dry-run --json
-      - run: npm run test:package
-
-  test-cross-platform:
-    if: github.event_name == 'workflow_dispatch' && inputs.cross_platform == true
+  supported-runtime:
+    name: Verify ${{ matrix.platform.id }} / Node ${{ matrix.node.id }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-latest]
-        node: [22.x, 24.x]
-    runs-on: ${{ matrix.os }}
+        platform:
+          - { id: linux-x64, os: ubuntu-24.04, node-platform: linux, arch: x64 }
+          - { id: macos-arm64, os: macos-15, node-platform: darwin, arch: arm64 }
+          - { id: macos-x64, os: macos-15-intel, node-platform: darwin, arch: x64 }
+        node:
+          - { id: '24', range: '>=24.15.0 <25', major: '24' }
+          - { id: '26', range: '26.x', major: '26' }
+        include:
+          - platform: { id: linux-x64, os: ubuntu-24.04, node-platform: linux, arch: x64 }
+            node: { id: '24.15.0 minimum', range: '24.15.0', major: '24' }
+    runs-on: ${{ matrix.platform.os }}
+    timeout-minutes: 35
+    env:
+      npm_config_engine_strict: 'true'
+      EXPECTED_PLATFORM: ${{ matrix.platform.node-platform }}
+      EXPECTED_ARCH: ${{ matrix.platform.arch }}
+      EXPECTED_NODE_MAJOR: ${{ matrix.node.major }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
-          node-version: ${{ matrix.node }}
+          node-version: ${{ matrix.node.range }}
+          architecture: ${{ matrix.platform.arch }}
+          check-latest: true
           cache: npm
+          cache-dependency-path: npm-shrinkwrap.json
+      - name: Verify runner and checkout identity
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          node -e 'const a = require("node:assert/strict"); a.equal(process.platform, process.env.EXPECTED_PLATFORM); a.equal(process.arch, process.env.EXPECTED_ARCH); a.equal(process.versions.node.split(".")[0], process.env.EXPECTED_NODE_MAJOR);'
       - run: npm ci
-      - run: npm run build
       - run: npm test
-      - run: npm run test:package
+      - name: Companion governance gate
+        run: node dist/cli.js companion ci-gate --json
+      - run: npm audit --audit-level=high
+      - name: Verify locked bundle source before ignoring pack lifecycle scripts
+        run: node scripts/verify-bundle-source.mjs
+      - run: npm pack --ignore-scripts --dry-run --json
+      - name: Isolated package CLI, core API and MCP smoke
+        shell: bash
+        run: |
+          npm run test:package | tee "$RUNNER_TEMP/packed-install.log"
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { readFileSync } from "node:fs";
+            const log = readFileSync(process.argv[1], "utf8").trim().split(/\r?\n/);
+            const receipt = JSON.parse(log.at(-1));
+            const { buildId } = JSON.parse(readFileSync("dist/build-info.json", "utf8"));
+            assert.equal(receipt.buildId, buildId);
+            assert.ok(buildId.startsWith(process.env.GITHUB_SHA.slice(0, 12) + "-"));
+            assert.equal(receipt.consumerDependencyGraph.actual, receipt.consumerDependencyGraph.expected);
+            assert.ok(receipt.consumerDependencyGraph.actual > 0);
+            assert.ok(receipt.bundledFiles > receipt.consumerDependencyGraph.actual);
+            assert.ok(receipt.packIntegrity);
+            for (const name of ["packedSkill","liveRuntimeAndAdminInstructions","packedCodexGuidance","projectRegistration","unrelatedProjectBytesPreserved","idempotentProjectPreview","explicitAuthorizedDelegation","noAutonomousDispatch","minimalCategoryNoRawPrompt"]) {
+              assert.equal(receipt.workerGuidance?.[name], true, "Missing packed worker guidance proof: " + name);
+            }
+            assert.equal(receipt.referenceRuntime, process.version);
+            assert.equal(receipt.environment, process.platform + "-" + process.arch);
+            console.log(JSON.stringify({ commit: process.env.GITHUB_SHA, runId: process.env.GITHUB_RUN_ID, runAttempt: process.env.GITHUB_RUN_ATTEMPT, receipt }));
+          ' "$RUNNER_TEMP/packed-install.log"
+
+  # Keep the old required check context. A skipped, failed or cancelled matrix is not a pass.
+  test-linux:
+    needs: supported-runtime
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require all supported platform checks
+        env:
+          MATRIX_RESULT: ${{ needs.supported-runtime.result }}
+        run: test "$MATRIX_RESULT" = success

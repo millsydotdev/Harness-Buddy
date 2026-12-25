@@ -1,5 +1,6 @@
 import { parse as parseYaml, parseDocument, stringify as stringifyYaml } from 'yaml';
 import type { CapabilityKind } from './types.js';
+import { parseCodexMcpTables } from './mcp_config_parse.js';
 
 /**
  * Safely parses JSONC (JSON with `//` line comments, `/* *\/` block comments, and trailing commas)
@@ -34,17 +35,74 @@ export function parseJsoncObject(source: string, label = 'JSONC'): Record<string
         i++;
       }
       if (!closed) throw new Error(`Unclosed block comment in ${label}.`);
+      out += ' ';
       continue;
     }
     out += ch;
   }
   if (inString) throw new Error(`Unclosed string literal in ${label}.`);
-  const withoutTrailingCommas = out.replace(/,\s*([}\]])/g, '$1');
+  // Remove trailing commas only outside quoted strings; comments retain token boundaries.
+  let withoutTrailingCommas = '';
+  inString = escape = false;
+  for (let i = 0; i < out.length; i++) {
+    const ch = out[i]!;
+    if (inString) {
+      withoutTrailingCommas += ch;
+      if (escape) escape = false;
+      else if (ch === '\\') escape = true;
+      else if (ch === '"') inString = false;
+    } else if (ch === '"') {
+      inString = true;
+      withoutTrailingCommas += ch;
+    } else if (ch === ',' && /^\s*[}\]]/.test(out.slice(i + 1))) {
+      // A trailing comma, not text.
+    } else withoutTrailingCommas += ch;
+  }
   const parsed = JSON.parse(withoutTrailingCommas) as unknown;
+  rejectDuplicateJsonKeys(withoutTrailingCommas);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error(`${label} root must be a JSON object.`);
   }
   return parsed as Record<string, unknown>;
+}
+
+/** JSON.parse accepts duplicate object properties; configuration must not. */
+function rejectDuplicateJsonKeys(source: string): void {
+  let pos = 0;
+  const ws = () => { while (pos < source.length && /\s/.test(source[pos]!)) pos++; };
+  const str = () => {
+    const start = pos++;
+    while (pos < source.length) {
+      const ch = source[pos++]!;
+      if (ch === '\\') pos++;
+      else if (ch === '"') break;
+    }
+    return JSON.parse(source.slice(start, pos)) as string;
+  };
+  const visit = (depth = 0): void => {
+    if (depth > 64) throw new Error('JSON configuration nesting is too deep.');
+    ws();
+    if (source[pos] === '{') {
+      pos++; ws();
+      const keys = new Set<string>();
+      while (source[pos] !== '}') {
+        ws(); const key = str();
+        if (keys.has(key)) throw new Error('Duplicate JSON configuration key.');
+        keys.add(key); ws(); pos++; visit(depth + 1); ws();
+        if (source[pos] === ',') pos++; else break;
+      }
+      pos++;
+    } else if (source[pos] === '[') {
+      pos++; ws();
+      while (source[pos] !== ']') {
+        visit(depth + 1); ws();
+        if (source[pos] === ',') pos++; else break;
+      }
+      pos++;
+    } else if (source[pos] === '"') str();
+    else while (pos < source.length && !/[\s,}\]]/.test(source[pos]!)) pos++;
+  };
+  visit();
 }
 
 /**
@@ -185,6 +243,7 @@ export function parseMcpConfigText(fileName: string, content: string): Record<st
       for (const [name, raw] of Object.entries(obj.extensions as Record<string, unknown>)) {
         if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
         const ext = raw as Record<string, unknown>;
+        if (!['stdio', 'sse', 'streamable_http', 'streamable-http'].includes(String(ext.type)) && typeof ext.cmd !== 'string' && typeof ext.uri !== 'string') continue;
         mapped[name] = typeof ext.uri === 'string'
           ? { url: ext.uri, ...(ext.type ? { type: ext.type } : {}), ...(ext.headers ? { headers: ext.headers } : {}) }
           : { command: ext.cmd ?? ext.command, ...(Array.isArray(ext.args) ? { args: ext.args } : {}), ...(ext.envs ? { env: ext.envs } : ext.env ? { env: ext.env } : {}) };
@@ -194,43 +253,22 @@ export function parseMcpConfigText(fileName: string, content: string): Record<st
     return obj;
   }
   if (lower.endsWith('.toml')) {
-    const servers: Record<string, Record<string, unknown>> = {};
-    let currentServer: string | null = null;
-    let currentSub: 'env' | 'http_headers' | null = null;
-    for (const rawLine of content.split(/\r?\n/)) {
-      const line = rawLine.replace(/^\s+|\s+$/g, '');
-      if (!line || line.startsWith('#')) continue;
-      const headerMatch = /^\[mcp_servers\.(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9._-]+))(?:\.(env|http_headers))?\]$/.exec(line);
-      if (headerMatch) {
-        currentServer = headerMatch[1] ?? headerMatch[2] ?? headerMatch[3] ?? null;
-        currentSub = (headerMatch[4] as 'env' | 'http_headers' | undefined) ?? null;
-        if (currentServer) servers[currentServer] ??= {};
-        continue;
-      }
-      if (line.startsWith('[')) { currentServer = null; currentSub = null; continue; }
-      if (!currentServer) continue;
-      const eq = line.indexOf('=');
-      if (eq < 1) continue;
-      const rawKey = line.slice(0, eq).trim().replace(/^["']|["']$/g, '');
-      const rawVal = line.slice(eq + 1).trim();
-      let value: unknown;
-      try { value = JSON.parse(rawVal); } catch { value = rawVal.replace(/^['"]|['"]$/g, ''); }
-      const target = servers[currentServer]!;
-      if (currentSub === 'env') {
-        target.env = { ...(target.env as Record<string, unknown> | undefined), [rawKey]: String(value) };
-      } else if (currentSub === 'http_headers') {
-        target.headers = { ...(target.headers as Record<string, unknown> | undefined), [rawKey]: String(value) };
-      } else {
-        target[rawKey] = value;
-      }
-    }
-    if (!Object.keys(servers).length) throw new Error(`${fileName} contains no [mcp_servers.<name>] tables.`);
-    return { mcpServers: servers };
+    const servers = parseCodexMcpTables(content);
+    if (!Object.keys(servers).length) throw new Error('MCP config contains no server tables.');
+    const mapped = Object.fromEntries(Object.entries(servers).map(([name, raw]) => {
+      const { http_headers, ...server } = raw as Record<string, unknown>;
+      return [name, { ...server, ...(http_headers !== undefined ? { headers: http_headers } : {}) }];
+    }));
+    return { mcpServers: mapped };
   }
   throw new Error(`Unsupported MCP config format: ${fileName}`);
 }
 
 const rawSecretLiteral = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{24,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})\b/;
+const jwtLiteral = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/;
+const bearerLiteral = /\bBearer\s+(?!\$\{|\{env:|secret:\/\/)[^\s"',}]+/i;
+const directCredentialEnv = /^(?:bearer_token_env_var|bearerTokenEnvVar)$/;
+const envName = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const sensitiveKeyName = /(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|client[_-]?secret|secret|token|authorization|x-api-key|bearer|credential)/i;
 const credentialReferencePattern = /^(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\{env:[A-Za-z_][A-Za-z0-9_]*\}|secret:\/\/[A-Za-z0-9._:/#-]+)$/;
 const envVarExtraction = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\{env:([A-Za-z_][A-Za-z0-9_]*)\}/g;
@@ -258,18 +296,22 @@ export function assertNoRawSecrets(value: unknown, pathLabel = 'config'): string
   const refs = new Set<string>();
   const visit = (node: unknown, currentPath: string, keyName?: string): void => {
     if (typeof node === 'string') {
-      if (rawSecretLiteral.test(node)) {
-        throw new Error(`Raw secret literal rejected at ${currentPath}; use an environment reference such as \${ENV_VAR}.`);
+      if (rawSecretLiteral.test(node) || jwtLiteral.test(node) || bearerLiteral.test(node)) {
+        throw new Error('Raw secret literal rejected; use an environment reference.');
       }
       for (const match of node.matchAll(envVarExtraction)) {
         const ref = match[1] ?? match[2];
         if (ref) refs.add(ref);
       }
+      if (keyName && (directCredentialEnv.test(keyName) || /\.env_http_headers\.[^.]+$/.test(currentPath))) {
+        if (!envName.test(node)) throw new Error('MCP bearer environment reference is invalid.');
+        refs.add(node); return;
+      }
       if (keyName && sensitiveKeyName.test(keyName)) {
         const trimmed = node.trim();
         const withoutBearer = trimmed.replace(/^Bearer\s+/i, '');
-        if (trimmed.length >= 6 && !credentialReferencePattern.test(trimmed) && !credentialReferencePattern.test(withoutBearer)) {
-          throw new Error(`Credential key "${currentPath}" must use a secret reference (e.g. \${ENV_VAR} or {env:ENV_VAR}), not a raw literal.`);
+        if (!credentialReferencePattern.test(trimmed) && !credentialReferencePattern.test(withoutBearer)) {
+          throw new Error('Credential field must use a secret reference, not a raw literal.');
         }
       }
       return;
@@ -292,10 +334,56 @@ export function assertNoRawSecrets(value: unknown, pathLabel = 'config'): string
  * Redacts raw secret-like patterns before emitting any diagnostic preview or log string.
  */
 export function redactSecretsInText(text: string): string {
-  return text
-    .replace(/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]')
-    .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{24,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})\b/g, '[REDACTED_TOKEN]')
-    .replace(/((?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|client[_-]?secret|secret|token|authorization)\s*[:=]\s*["']?)(?!\$\{|\{env:|secret:\/\/)[^\s"',}]{8,}/gi, '$1[REDACTED]');
+  const redact = (value: unknown, key?: string): unknown => {
+    if (typeof value === 'string') {
+      const candidate = value.trim().replace(/^Bearer\s+/i, '');
+      if (key && sensitiveKeyName.test(key) && !credentialReferencePattern.test(candidate) && !(directCredentialEnv.test(key) && envName.test(value))) return '[REDACTED]';
+      return value.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_TOKEN]')
+        .replace(/\bBearer\s+(?!\$\{|\{env:|secret:\/\/)[^\s"',}]+/gi, 'Bearer [REDACTED]')
+        .replace(/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]')
+        .replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{24,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35})\b/g, '[REDACTED_TOKEN]')
+        .replace(/(["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|client[_-]?secret|secret|token|authorization)["']?\s*[:=]\s*["']?)(?!\$\{|\{env:|secret:\/\/)[^\s"',}]+/gi, '$1[REDACTED]');
+    }
+    if (Array.isArray(value)) return value.map(item => redact(item, key));
+    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([k,v]) => [k, redact(v,k)]));
+    return value;
+  };
+  try { return JSON.stringify(redact(JSON.parse(text)), null, 2); } catch { return String(redact(text)); }
+}
+
+/** Canonical MCP definition validation only. No credential resolution, process launch or network. */
+export function assertSafeMcpDefinition(value: unknown): void {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('MCP definition must be an object.');
+  const spec = value as Record<string, unknown>;
+  assertNoRawSecrets(spec, 'mcp');
+  const endpoint = spec.url ?? spec.serverUrl ?? spec.httpUrl ?? spec.uri;
+  const command = spec.command ?? spec.cmd;
+  if ((endpoint === undefined) === (command === undefined)) throw new Error('MCP definition must choose exactly one transport.');
+  if (endpoint !== undefined) {
+    if (typeof endpoint !== 'string') throw new Error('MCP endpoint must be a URL.');
+    let url: URL;
+    try { url = new URL(endpoint); } catch { throw new Error('Invalid MCP endpoint.'); }
+    const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+    if (url.username || url.password || url.search || url.hash || (url.protocol !== 'https:' && !(url.protocol === 'http:' && local))) throw new Error('MCP endpoint must be HTTPS or loopback HTTP, without inline credentials, query, or fragment.');
+    if (spec.args !== undefined) throw new Error('Remote MCP cannot declare local arguments.');
+  } else {
+    const argv = Array.isArray(command) ? command : [command, ...(Array.isArray(spec.args) ? spec.args : [])];
+    if (!argv.length || argv.some(arg => typeof arg !== 'string' || /[\0\r\n]/.test(arg)) || !String(argv[0]).trim() || (spec.args !== undefined && !Array.isArray(spec.args))) throw new Error('Invalid MCP executable or argument list.');
+    if (Array.isArray(command) && spec.args !== undefined) throw new Error('MCP executable arguments are ambiguous.');
+    for (let i = 1; i < argv.length; i++) {
+      const arg = String(argv[i]);
+      const match = /^(?:--?|\/)(?:api[-_]?key|access[-_]?token|refresh[-_]?token|token|password|passwd|secret|client[-_]?secret|authorization|bearer|credential)(?:=(.*))?$/i.exec(arg);
+      if (match) {
+        const supplied = match[1] ?? String(argv[i + 1] ?? '');
+        if (!credentialReferencePattern.test(supplied.replace(/^Bearer\s+/i, ''))) throw new Error('MCP argument contains an inline credential; use an explicit reference.');
+      }
+      if (/^https?:\/\//i.test(arg)) {
+        let url: URL;
+        try { url = new URL(arg); } catch { throw new Error('Invalid MCP argument URL.'); }
+        if (url.username || url.password || url.search || url.hash) throw new Error('MCP URL argument must not contain inline credentials, query, or fragment.');
+      }
+    }
+  }
 }
 
 /**
@@ -374,11 +462,7 @@ function validateAntigravityHandler(handler: unknown, label: string): void {
  */
 export function mergeCodexTomlMcp(existingToml: string, incomingServers: Record<string, unknown>): string {
   assertNoRawSecrets(incomingServers, 'codex.mcpServers');
-  const existingNames = new Set<string>();
-  for (const match of existingToml.matchAll(/^\s*\[mcp_servers\.(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9._-]+))(?:\.[^\]]+)?\]/gm)) {
-    const found = match[1] ?? match[2] ?? match[3];
-    if (found) existingNames.add(found);
-  }
+  const existingNames = new Set(Object.keys(parseCodexMcpTables(existingToml)));
   const tomlString = (s: string): string => JSON.stringify(s);
   const blocks: string[] = [];
   for (const [name, raw] of Object.entries(incomingServers)) {
@@ -386,20 +470,47 @@ export function mergeCodexTomlMcp(existingToml: string, incomingServers: Record<
     if (existingNames.has(name)) throw new Error(`MCP server already exists in codex config: ${name}`);
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`Invalid MCP server object: ${name}`);
     const server = raw as Record<string, unknown>;
+    assertSafeMcpDefinition(server);
     const endpoint = typeof server.url === 'string' ? server.url : typeof server.serverUrl === 'string' ? server.serverUrl : undefined;
     if (!endpoint && typeof server.command !== 'string') throw new Error(`MCP server needs a URL or local command: ${name}`);
     if (endpoint && !['http:', 'https:'].includes(new URL(endpoint).protocol)) throw new Error(`MCP server URL must use HTTP or HTTPS: ${name}`);
     const lines = [`[mcp_servers.${tomlString(name)}]`];
     if (endpoint) {
       lines.push(`url = ${tomlString(endpoint)}`);
-      if (server.headers !== undefined) {
-        if (!server.headers || typeof server.headers !== 'object' || Array.isArray(server.headers)) throw new Error(`Invalid MCP headers for ${name}`);
-        const headerEntries = Object.entries(server.headers as Record<string, unknown>);
-        if (headerEntries.some(([, v]) => typeof v !== 'string')) throw new Error(`MCP header values must be strings: ${name}`);
-        if (headerEntries.length) {
-          lines.push(`[mcp_servers.${tomlString(name)}.http_headers]`);
-          for (const [k, v] of headerEntries) lines.push(`${tomlString(k)} = ${tomlString(v as string)}`);
+      const plainHeaders: [string, string][] = [];
+      const envHeaders = new Map<string, string>();
+      let bearer = typeof server.bearer_token_env_var === 'string' ? server.bearer_token_env_var : undefined;
+      if (server.env_http_headers !== undefined) {
+        if (!server.env_http_headers || typeof server.env_http_headers !== 'object' || Array.isArray(server.env_http_headers)) throw new Error('Invalid MCP environment headers.');
+        for (const [key, value] of Object.entries(server.env_http_headers)) {
+          if (typeof value !== 'string' || !envName.test(value)) throw new Error('Invalid MCP environment header reference.');
+          envHeaders.set(key, value);
         }
+      }
+      if (server.headers !== undefined) {
+        if (!server.headers || typeof server.headers !== 'object' || Array.isArray(server.headers)) throw new Error('Invalid MCP headers.');
+        for (const [key, value] of Object.entries(server.headers)) {
+          if (typeof value !== 'string') throw new Error('MCP header values must be strings.');
+          const ref = /^(Bearer )?(?:\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\{env:([A-Za-z_][A-Za-z0-9_]*)\})$/i.exec(value);
+          const variable = ref?.[2] ?? ref?.[3];
+          if (variable && ref?.[1]) {
+            if (key.toLowerCase() !== 'authorization' || (bearer && bearer !== variable)) throw new Error('Ambiguous Codex bearer header reference.');
+            bearer = variable;
+          } else if (variable) {
+            if (envHeaders.has(key) && envHeaders.get(key) !== variable) throw new Error('Ambiguous Codex header reference.');
+            envHeaders.set(key, variable);
+          } else if (value.startsWith('secret://')) throw new Error('Codex requires an environment-variable reference for headers.');
+          else plainHeaders.push([key, value]);
+        }
+      }
+      if (bearer) lines.push(`bearer_token_env_var = ${tomlString(bearer)}`);
+      if (plainHeaders.length) {
+        lines.push(`[mcp_servers.${tomlString(name)}.http_headers]`);
+        for (const [key, value] of plainHeaders) lines.push(`${tomlString(key)} = ${tomlString(value)}`);
+      }
+      if (envHeaders.size) {
+        lines.push(`[mcp_servers.${tomlString(name)}.env_http_headers]`);
+        for (const [key, value] of envHeaders) lines.push(`${tomlString(key)} = ${tomlString(value)}`);
       }
     } else {
       lines.push(`command = ${tomlString(server.command as string)}`);
@@ -442,6 +553,7 @@ export function mergeGooseYamlMcp(existingYaml: string, incomingServers: Record<
     if (Object.hasOwn(existingExtensions, name)) throw new Error(`MCP server already exists in goose config: ${name}`);
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`Invalid MCP server object: ${name}`);
     const server = raw as Record<string, unknown>;
+    assertSafeMcpDefinition(server);
     const endpoint = typeof server.url === 'string' ? server.url : typeof server.serverUrl === 'string' ? server.serverUrl : undefined;
     if (!endpoint && typeof server.command !== 'string') throw new Error(`MCP server needs a URL or local command: ${name}`);
     if (endpoint && !['http:', 'https:'].includes(new URL(endpoint).protocol)) throw new Error(`MCP server URL must use HTTP or HTTPS: ${name}`);

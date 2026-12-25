@@ -644,6 +644,16 @@ export function formatPreToolHookOutput(
   },
   home = dataHome()
 ): Record<string, unknown> {
+  if(!payload||typeof payload!=='object'||Array.isArray(payload))throw new Error('Invalid pre-tool hook payload.');
+  const name=typeof payload.toolCall?.name==='string'?payload.toolCall.name:typeof payload.tool_name==='string'?payload.tool_name:'';
+  const hasCommand=typeof payload.command==='string'&&Boolean(payload.command.trim());
+  if(!name.trim()&&!hasCommand)throw new Error('Missing pre-tool hook invocation identity.');
+  if(payload.toolCall!==undefined&&(!payload.toolCall||typeof payload.toolCall!=='object'||Array.isArray(payload.toolCall)))throw new Error('Invalid pre-tool invocation.');
+  const normalizedName=(name||'run_command').toLowerCase().replace(/[^a-z_]/g,'');
+  const args=(payload.toolCall?.args??payload.tool_input??(hasCommand?{command:payload.command}:{}));
+  if(!args||typeof args!=='object'||Array.isArray(args))throw new Error('Invalid pre-tool invocation arguments.');
+  if(shellToolNames.has(normalizedName)&&!extractCommandString(args as Record<string,unknown>))throw new Error('Missing shell command for pre-tool policy.');
+  if(writeToolNames.has(normalizedName)&&!extractTargetPath(args as Record<string,unknown>)&&!extractWrittenContent(args as Record<string,unknown>))throw new Error('Missing write target and content for pre-tool policy.');
   const result = evaluatePreToolUse(harness, payload, home);
   if (result.decision === 'allow') {
     if (harness === 'antigravity') return { decision: 'allow' };

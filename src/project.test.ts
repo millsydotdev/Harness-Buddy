@@ -30,8 +30,11 @@ test('project init preserves AGENTS.md, supports dry-run, and updates idempotent
   assert.match(configured, /native discovery and activation tools first/);
   assert.match(configured, /native loading does not require a Harness Buddy receipt/);
   assert.match(configured, /skill_load_v1/);
-  assert.match(configured, /current assistant completes the user’s task in this chat/);
-  assert.match(configured, /delegation and agent dispatch are disabled/);
+  assert.match(configured, /current worker completes its assigned scope/);
+  assert.match(configured, /User-authorized or parent-authorized delegation/);
+  assert.match(configured, /Harness Buddy does not dispatch agents or grant delegation/);
+  assert.match(configured, /never submit raw task prompts/);
+  assert.doesNotMatch(configured, /delegation and agent dispatch are disabled/);
   assert.match(configured, /applying the complete instructions from each selected skill/);
   assert.doesNotMatch(configured, /memory_search|memory_propose/);
   assert.equal(initializeProject(root).action, 'unchanged');

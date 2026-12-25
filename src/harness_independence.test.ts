@@ -37,6 +37,8 @@ test('the adapter registry supports independent registration, disablement, and d
 test('every declared adapter has an independent capability entry, including MCP-only clients', () => {
   const adapters = listHarnessAdapters({ includeDisabled: true });
   const matrix = harnessCapabilityMatrix().harnesses;
+  assert.equal(adapters.length, 10);
+  assert.equal(adapters.some(item => item.id === 'openai-agents-sdk'), false);
   assert.deepEqual(adapters.map(item => item.id).sort(), matrix.map(item => item.id as string).filter(id => id !== 'custom').sort());
   for (const adapter of adapters) {
     const row = matrix.find(item => item.id === adapter.id);
@@ -140,7 +142,7 @@ test('guided setup configures only explicitly selected native adapters', () => {
 test('guided setup describes MCP-only clients without fabricating native setup', () => {
   const root = temp();
   const cli = join(process.cwd(), 'dist/cli.js');
-  for (const harness of ['aider', 'openai-agents-sdk']) {
+  for (const harness of ['aider']) {
     const result = spawnSync(process.execPath, [cli, 'setup', '--guided', '--harness', harness], {
       cwd: root,
       encoding: 'utf8',

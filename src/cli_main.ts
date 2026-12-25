@@ -1,9 +1,11 @@
+import { homedir } from 'node:os';
+import { discoverMcpConfigurations, MCP_DISCOVERY_HARNESSES } from './mcp_discovery.js';
 import { discoverMcpRegistryReferences, previewMcpRegistryReference, saveMcpRegistryReference } from './mcp_registry_reference.js';
 import { applyGithubRule, applyGithubRuleBatch, discoverGithubRules, previewGithubRule, previewGithubRuleBatch } from './github_rule_intake.js';
 import { accessSync, closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, readSync, statSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 import semver from 'semver';
 import { approveSkill, checkSourceUpdates, createSkillSource, getSkill, importSkills, installSource, parseManifest, previewSource, quarantineSkill, registryCounts, scanSkills, setSkillPermission, trustSkill, trustedSkill } from './skills.js';
@@ -165,7 +167,7 @@ Review and permissions
   review report [--details] | review <content-id> --trust|--approve|--quarantine
 
 Harness integrations
-  harness status | harness detect | harness adapters | harness matrix | harness inventory [--project PATH]
+  harness status | harness detect | harness adapters | harness matrix | harness inventory [--project PATH] | harness mcp-inventory [--project PATH] [--harness NAME]
   harness connect <name> | harness disconnect <name>
   mcp serve [--admin]
 
@@ -190,7 +192,7 @@ function contextualHelp(group: string, action?: string): string {
     watch: `Watch — poll known skill roots in the foreground\n\n  watch [--interval-ms N] [--json]\n\nDefault interval is 30000 ms; minimum is 1000 ms. Stop with Ctrl-C.`,
     packages: `Packages — list and manage immutable package versions\n\n  packages list [--offset N --limit N] [--json]\n  packages show <logical-id> | versions <logical-id> | status <logical-id>\n  packages select|deselect|pin|unpin|archive|unarchive|uninstall|rollback <logical-id> [content-id] --dry-run|--apply --plan-id ID\n  packages outdated --source ID|--all | update <logical-id> --source ID --candidate ID --dry-run\n\nMutations require a preview and exact plan ID. Unambiguous display names are accepted only by read commands.`,
     sources: `Sources — manage explicitly approved package sources\n\n  sources list | add <source> | show <source-id> | search <query>\n  sources refresh|versions|revoke <source-id> | install <source-id> <candidate-id>\n  sources relocate <source-id> <new-location> [--apply --plan-id ID]\n\nSource discovery is read-only; installation uses exact candidate identities.`,
-    harness: `Harness — inspect or explicitly configure integrations\n\n  harness status | detect | list | adapters | matrix\n  harness inventory [--project PATH]\n  harness connect <name> | disconnect <name>\n  harness consolidate codex --dry-run|--apply\n\nInventory is project-scoped and read-only. It reports known configuration paths and names without reading file contents. Diagnostics do not start external model processes. Setup does not connect detected harnesses unless selected.`,
+    harness: `Harness — inspect or explicitly configure integrations\n\n  harness status | detect | list | adapters | matrix\n  harness inventory [--project PATH] | harness mcp-inventory [--project PATH] [--harness NAME]\n  harness connect <name> | disconnect <name>\n  harness consolidate codex --dry-run|--apply\n\nInventory is project-scoped and read-only. MCP inventory reads bounded known config files, returns only safe metadata and never starts or authenticates a server. Diagnostics do not start external model processes. Setup does not connect detected harnesses unless selected.`,
     import: `Import — import packages from known skill roots\n\n  import --all\n  import --candidate <name--hash> --dry-run\n  import --candidate <name--hash> --apply --plan-id <id>\n\nCandidate plans bind the exact package hash and registry revision. Imports remain untrusted.`,
     setup: `Setup — guided, preview-first onboarding\n\n  setup --guided [--core-only] [--library PATH ...] [--harness <name>] [--project PATH]\n  setup --guided --apply [same selections]\n  setup --guided --preview-only\n\nThe legacy 'init' command configures only a uniquely detected active harness; without one it initializes the shared library only.`,
     init: `Init — initialize the shared library and optionally configure harnesses\n\n  init [--project [PATH]] [--harness <name>] [--all] [--dry-run]\n\nWithout a uniquely detected or explicitly selected harness, init configures no harness. Use --harness to select one, or --all to preview/configure all enabled native adapters. --project also updates project guidance.`,
@@ -690,9 +692,13 @@ async function main(): Promise<void> {
       if (rest.includes('--http')) {
         const portRaw = flagValue('--port', '3847');
         const host = flagValue('--host', '127.0.0.1');
-        const started = await startMcpHttpServer({ host, port: Number(portRaw), home, mode });
-        console.error(`Harness Buddy HTTP MCP listening on ${started.url} (mode=${mode})`);
-        console.error(`Authorization: Bearer ${started.token}`);
+        const tokenEnv=flagValue('--token-env',''),tokenFile=flagValue('--token-file','');
+        if(Boolean(tokenEnv)===Boolean(tokenFile))throw new Error('HTTP MCP requires exactly one --token-env <name> or --token-file <new private path>; bearer tokens are never logged.');
+        let token:string;
+        if(tokenEnv){if(!/^[A-Za-z_][A-Za-z0-9_]*$/.test(tokenEnv)||!process.env[tokenEnv])throw new Error('HTTP MCP bearer environment reference unavailable.');token=process.env[tokenEnv]!;}
+        else{token=randomBytes(32).toString('hex');const fd=openSync(resolve(tokenFile),'wx',0o600);try{writeFileSync(fd,token+'\n');}finally{closeSync(fd);}}
+        const started = await startMcpHttpServer({ host, port: Number(portRaw), home, mode,token });
+        console.error(`Harness Buddy HTTP MCP listening on ${started.url} (mode=${mode}); use configured private bearer reference.`);
         await new Promise<void>(resolveShutdown => {
           process.once('SIGINT', () => { void started.close().then(resolveShutdown); });
           process.once('SIGTERM', () => { void started.close().then(resolveShutdown); });
@@ -1068,11 +1074,18 @@ async function main(): Promise<void> {
           else if (activity.error) console.log(JSON.stringify(harness === 'codex' ? { systemMessage: 'Harness Buddy local discovery failed. Native skills remain available; check `harness-buddy compatibility` and `harness-buddy status`.' } : { hookSpecificOutput: { hookEventName: harness === 'gemini' ? 'BeforeAgent' : 'UserPromptSubmit', additionalContext: 'Harness Buddy local discovery failed. Continue with native skills; check the local Harness Buddy installation.' } }));
         }
       } catch (error) {
-        if (process.env.HARNESS_BUDDY_HOOK_DEBUG) console.error(error);
+        const harness = flagValue('--harness', '');
+        if(rest[0]==='pre-tool'){
+          const reason='Harness Buddy security policy could not be evaluated. Retry after checking the hook.';
+          if(harness==='cursor')console.log(JSON.stringify({permission:'deny',userMessage:reason,agentMessage:reason}));
+          else if(harness==='claude')console.log(JSON.stringify({hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'deny',permissionDecisionReason:reason}}));
+          else if(['antigravity','gemini','codex','opencode','pi','goose'].includes(harness))console.log(JSON.stringify({decision:'deny',reason}));
+          else {console.error(reason);process.exitCode=1;}
+          if(process.env.HARNESS_BUDDY_HOOK_DEBUG)console.error('Pre-tool guard unavailable.');
+        }
+        else if (process.env.HARNESS_BUDDY_HOOK_DEBUG) console.error(error);
         else {
-          const harness = flagValue('--harness', '');
-          if (rest[0] === 'pre-tool' && harness === 'antigravity') console.log(JSON.stringify({ decision: 'allow' }));
-          else if (harness === 'codex') console.log(JSON.stringify({ systemMessage: 'Harness Buddy prompt discovery could not run. Native skills remain available; check `harness-buddy compatibility` and `harness-buddy status`.' }));
+          if (harness === 'codex') console.log(JSON.stringify({ systemMessage: 'Harness Buddy prompt discovery could not run. Native skills remain available; check `harness-buddy compatibility` and `harness-buddy status`.' }));
           else if (harness === 'claude' || harness === 'gemini') console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: harness === 'gemini' ? 'BeforeAgent' : 'UserPromptSubmit', additionalContext: 'Harness Buddy local discovery failed. Continue with native skills; check the local Harness Buddy installation.' } }));
           else { console.error(error instanceof Error ? error.message : 'Hook failed.'); process.exitCode = 1; }
         }
@@ -1290,6 +1303,26 @@ async function main(): Promise<void> {
     }
     case 'harness': {
       const [action, target] = rest;
+      if (action === 'mcp-inventory') {
+        const selectors = flagValues('--harness');
+        if (selectors.length > 1 || selectors.some(value => typeof value !== 'string' || !MCP_DISCOVERY_HARNESSES.includes(value as typeof MCP_DISCOVERY_HARNESSES[number]))) throw new Error('Use one supported MCP discovery harness name.');
+        const selected = selectors[0] as typeof MCP_DISCOVERY_HARNESSES[number] | undefined;
+        // Only location variables are inspected; credentials and host stores
+        // are not resolved or exported by read-only inventory.
+        const locations = {
+          codexHome: process.env.CODEX_HOME,
+          claudeConfigDir: process.env.CLAUDE_CONFIG_DIR,
+          piAgentDir: process.env.PI_CODING_AGENT_DIR,
+          opencodeConfig: process.env.OPENCODE_CONFIG,
+          xdgConfigHome: process.env.XDG_CONFIG_HOME,
+        };
+        output(discoverMcpConfigurations({
+          home: homedir(), project: flagValue('--project', process.cwd()),
+          ...(selected ? { harness: selected } : {}),
+          ...Object.fromEntries(Object.entries(locations).filter(([, value]) => Boolean(value))),
+        }));
+        return;
+      }
       if (action === 'inventory') {
         output(inspectProjectConfiguration(flagValue('--project', process.cwd())));
         return;
@@ -1356,7 +1389,7 @@ async function main(): Promise<void> {
         const userGateways = target === '--all' ? connectUserGateways(undefined, dryRun) : [];
         const promptHooks = target === '--all' ? [...connectPromptHooksAll(undefined, dryRun), ...connectGuardHooksAll(undefined, dryRun), connectAntigravityHooks(undefined, dryRun)] : [];
         const harnessMcp = target === '--all' ? connectHarnessMcpAll(undefined, dryRun) : [];
-        const mcpOnly = target === '--all' ? harnessStatus().filter(item => ['aider', 'openai-agents-sdk'].includes(item.id)).map(item => ({ id: item.id, configured: item.mcpConfigured, connection: item.connected, reason: 'No client-specific MCP auto-link is implemented.' })) : [];
+        const mcpOnly = target === '--all' ? harnessStatus().filter(item => item.id === 'aider').map(item => ({ id: item.id, configured: item.mcpConfigured, connection: item.connected, reason: 'No client-specific MCP auto-link is implemented.' })) : [];
         output({ codex: { gateway: codexGateway, mcp: codexMcp }, nativeLinks, userGateways, promptHooks, harnessMcp, mcpOnly });
         return;
       }

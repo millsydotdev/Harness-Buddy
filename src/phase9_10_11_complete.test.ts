@@ -144,11 +144,19 @@ test('Phase 10: auto-updated vectors fuse into resolveSkills, visual diff PNG is
     assert.ok(baselines.some(b => b.isDiff));
 
     // 3. Downstream Streamable HTTP SSE proxy + per-tool argument policy & rate cap
+    let closedSseSessions = 0;
     const sseServer = createServer((req, res) => {
+      if(req.method==='DELETE'){
+        assert.equal(req.headers['mcp-session-id'],'sess-downstream-1');
+        assert.equal(req.headers['mcp-protocol-version'],'2025-06-18');
+        closedSseSessions++;
+        res.writeHead(204);res.end();return;
+      }
       const chunks: Buffer[] = [];
       req.on('data', (c: Buffer) => chunks.push(c));
       req.on('end', () => {
         const msg = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { id: number; method: string; params?: Record<string, unknown> };
+        if(msg.method==='notifications/initialized'){res.writeHead(202);res.end();return;}
         res.writeHead(200, { 'content-type': 'text/event-stream', 'mcp-session-id': 'sess-downstream-1' });
         if (msg.method === 'initialize') {
           res.end(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-06-18', capabilities: {} } })}\n\n`);
@@ -177,11 +185,13 @@ test('Phase 10: auto-updated vectors fuse into resolveSkills, visual diff PNG is
       );
       const okCall = await callProxyTool({ serverName: 'sse-downstream', toolName: 'query_db', arguments: { sql: 'SELECT 1' }, home });
       assert.equal(okCall.ok, true);
+      assert.equal(closedSseSessions, 1);
       // 2nd call within 1 minute hits per-tool rate cap!
       await assert.rejects(
         () => callProxyTool({ serverName: 'sse-downstream', toolName: 'query_db', arguments: { sql: 'SELECT 2' }, home }),
         /Rate limit exceeded/
       );
+      assert.equal(closedSseSessions, 1);
     } finally {
       await new Promise<void>(r => sseServer.close(() => r()));
     }
@@ -314,6 +324,9 @@ test('Phase 11: real harness cost telemetry, signed pack catalogs, pending memor
     const live = verifyLiveHarnesses({ harnesses: ['claude'], home });
     assert.equal(live.mcpProbe.ok, true);
     assert.ok(live.mcpProbe.toolCount >= 40);
+    assert.equal(live.harnesses[0]?.mcpHandshakeOk, false);
+    assert.equal(live.harnesses[0]?.hostHandshake, 'not-observed');
+    assert.notEqual(live.harnesses[0]?.status, 'verified-live');
   } finally {
     rmSync(home, { recursive: true, force: true });
     rmSync(fakeUserHome, { recursive: true, force: true });

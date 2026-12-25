@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { readConsumerLock, assertInstalledProductionGraph, assertCanonicalProductionTree, verifyBundleReceipt, assertBundleManifest } from './consumer-lock.mjs';
 
 const root = process.cwd();
 const temp = realpathSync(mkdtempSync(join(tmpdir(), 'harness-buddy-packed-')));
@@ -25,21 +26,76 @@ const run = (args, options = {}) => {
   return result.stdout.trim();
 };
 
+const assertWorkerGuidance = (text) => {
+  assert.match(text, /native discovery and activation tools first/);
+  assert.match(text, /User-authorized or parent-authorized delegation/);
+  assert.match(text, /Harness Buddy does not dispatch agents or grant delegation/);
+  assert.match(text, /minimal non-sensitive technical categories/);
+  assert.match(text, /never submit raw task prompts/);
+  assert.match(text, /without duplicating native skill activation/);
+  assert.doesNotMatch(text, /delegation and agent dispatch are disabled|resolve "<task>"/);
+};
+const packedProjectStatus = (cli, project, projectEnv) => {
+  const input = [
+    {jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18',clientInfo:{name:'packed-project-registration-proof',version:'1'},capabilities:{}}},
+    {jsonrpc:'2.0',method:'notifications/initialized'},
+    {jsonrpc:'2.0',id:2,method:'tools/call',params:{name:'project_status',arguments:{}}},
+  ].map(value=>JSON.stringify(value)).join('\n')+'\n';
+  const r = spawnSync(process.execPath,[cli,'mcp','serve'],{encoding:'utf8',env:projectEnv,cwd:project,input,timeout:10_000});
+  assert.equal(r.status,0,r.stderr);
+  const replies = r.stdout.trim().split(/\r?\n/).map(line=>JSON.parse(line));
+  const result = replies.find(row=>row.id===2)?.result;
+  assert.ok(result && result.isError!==true);
+  return JSON.parse(result.content[0].text);
+};
+
 try {
-  const pack = JSON.parse(run(['pack', '--ignore-scripts', '--pack-destination', temp, '--json']))[0];
+  const {raw: canonicalShrinkwrap, lock: canonicalLock} = readConsumerLock(root);
+  const stage = join(temp,'pack-source');
+  mkdirSync(stage);
+  const manifest = JSON.parse(readFileSync(join(root,'package.json'),'utf8'));
+  assertBundleManifest(manifest,canonicalLock);
+  // Always build the actual acceptance tarball from an independently clean
+  // production-only npm-ci tree. Never copy developer node_modules or SDK.
+  const staged = new Set(['package.json','npm-shrinkwrap.json',...manifest.files.filter(name=>!name.startsWith('!'))]);
+  for (const name of ['LICENSE','LICENSE.md','LICENSE.txt','COPYING','NOTICE']) if(existsSync(join(root,name))) staged.add(name);
+  for(const name of staged){
+    assert.ok(name && !name.split('/').includes('..') && !name.startsWith('/'),'Unsafe package staging path');
+    mkdirSync(dirname(join(stage,name)),{recursive:true});
+    cpSync(join(root,name),join(stage,name),{recursive:true});
+  }
+  run(['ci','--omit=dev','--ignore-scripts','--no-audit','--no-fund'],{cwd:stage});
+  assert.deepEqual(readFileSync(join(stage,'npm-shrinkwrap.json')),canonicalShrinkwrap);
+  assertCanonicalProductionTree(canonicalLock,JSON.parse(readFileSync(join(stage,'node_modules','.package-lock.json'),'utf8')));
+  const canonicalBundle=verifyBundleReceipt(canonicalLock,canonicalShrinkwrap,stage);
+  const pack = JSON.parse(run(['pack', '--ignore-scripts', '--pack-destination', temp, '--json'],{cwd:stage}))[0];
+  assert.ok(pack.files.some(file => file.path === 'npm-shrinkwrap.json'), 'packed archive omitted canonical npm-shrinkwrap');
+  assert.ok(pack.files.some(file=>file.path==='licenses/third-party/yoga-layout-3.2.1-LICENSE.txt'),'packed archive omitted supplemental Yoga notice');
+  assert.ok(pack.files.some(file=>file.path==='licenses/third-party/production-bundle.json'),'packed archive omitted production receipt');
   const prefix = join(temp, 'prefix');
   mkdirSync(prefix);
   const workflowStarted = Date.now();
   const timings = {};
   let timingStart = Date.now();
-  run(['install', '--prefix', prefix, '--no-audit', '--no-fund', join(temp, pack.filename)], { cwd: temp });
+  run(['install', '--ignore-scripts', '--prefix', prefix, '--no-audit', '--no-fund', join(temp, pack.filename)], { cwd: temp });
   timings.installationMs = Date.now() - timingStart;
   const tree = JSON.parse(run(['ls', '--prefix', prefix, '--omit=dev', '--all', '--json'], { cwd: temp }));
   const serialized = JSON.stringify(tree);
+  const installedShrinkwrap=join(prefix,'node_modules','harness-buddy','npm-shrinkwrap.json');
+  assert.deepEqual(readFileSync(installedShrinkwrap),canonicalShrinkwrap,'installed shrinkwrap bytes differ');
+  const dependencyGraph=assertInstalledProductionGraph(canonicalLock,JSON.parse(readFileSync(join(prefix,'node_modules','.package-lock.json'),'utf8')),'harness-buddy');
+  const bundledRoot=join(prefix,'node_modules','harness-buddy');
+  const installedBundle=verifyBundleReceipt(canonicalLock,canonicalShrinkwrap,bundledRoot);
+  assert.deepEqual(installedBundle,canonicalBundle,'Installed bundled bytes differ from independently clean canonical package tree.');
+  assert.deepEqual(readFileSync(join(bundledRoot,'licenses','third-party','production-bundle.json')),readFileSync(join(root,'licenses','third-party','production-bundle.json')));
+  const packageReceipt={ consumerDependencyGraph:dependencyGraph, bundledFiles:installedBundle.totalFiles, packBytes:pack.size, unpackedBytes:pack.unpackedSize, packEntries:pack.entryCount, packIntegrity:pack.integrity, shrinkwrapSha256:createHash('sha256').update(canonicalShrinkwrap).digest('hex') };
+  console.log(JSON.stringify(packageReceipt));
   assert.equal(serialized.includes('@openai/codex-sdk'), false, 'core install unexpectedly contains the optional SDK');
   const cli = join(prefix, 'node_modules', 'harness-buddy', 'dist', 'cli.js');
   assert.ok(existsSync(join(prefix, 'node_modules', '.bin', process.platform === 'win32' ? 'harness-buddy.cmd' : 'harness-buddy')));
-  assert.ok(existsSync(join(prefix, 'node_modules', 'harness-buddy', 'skills', 'harness-buddy', 'SKILL.md')), 'packed runtime is missing the Harness Buddy skill');
+  const installedSkill = join(prefix, 'node_modules', 'harness-buddy', 'skills', 'harness-buddy', 'SKILL.md');
+  assert.ok(existsSync(installedSkill), 'packed runtime is missing the Harness Buddy skill');
+  assertWorkerGuidance(readFileSync(installedSkill,'utf8'));
   const tuiRenderer = join(prefix, 'node_modules', 'harness-buddy', 'dist', 'tui', 'renderer.js');
   assert.ok(existsSync(join(prefix, 'node_modules', 'harness-buddy', 'dist', 'tui', 'discovery.js')), 'packed TUI is missing its discovery module');
   const tuiImport = spawnSync(process.execPath, [tuiRenderer], { encoding: 'utf8', env });
@@ -97,6 +153,7 @@ try {
     const server = spawnSync(process.execPath, args, { encoding: 'utf8', env, input, timeout: 30_000 });
     assert.equal(server.status, 0, server.stderr);
     const rows = server.stdout.trim().split(/\r?\n/).map(value => JSON.parse(value));
+    assertWorkerGuidance(rows.find(value=>value.id===1).result.instructions);
     const listed = rows.find(value => value.id === 2).result.tools.map(value => value.name);
     assert.ok(listed.includes('product_status'));
     assert.equal(listed.includes('skill_create'), mode === 'admin');
@@ -105,6 +162,43 @@ try {
     assert.equal(status.cliServerMismatch, true);
     assert.equal(typeof status.buildId, 'string');
     assert.equal(status.cliServerBuildMismatch, true);
+  }
+  // Additional actual installed CLI Streamable HTTP acceptance, all loopback.
+  const ephemeralToken=randomBytes(32).toString('hex');
+  const http=spawn(process.execPath,[cli,'mcp','serve','--http','--port','0','--host','127.0.0.1','--token-env','HB_TEST_BEARER'],{env:{...env,HB_TEST_BEARER:ephemeralToken},stdio:['ignore','pipe','pipe']});
+  let endpoint;
+  try {
+    endpoint=await new Promise((resolveReady,reject)=>{
+      let text='';const timer=setTimeout(()=>reject(Error('Packed HTTP endpoint did not start')),10000);
+      const done=(error,url)=>{clearTimeout(timer);error?reject(error):resolveReady(url);};
+      http.stderr.on('data',chunk=>{text+=String(chunk);const match=/listening on (http:\/\/127\.0\.0\.1:\d+\/mcp)/.exec(text);if(match)done(null,match[1]);});
+      http.once('error',err=>done(err));http.once('exit',code=>done(Error('Packed HTTP endpoint exited before startup: '+code)));
+    });
+    const send=(method,payload,headers={})=>fetch(endpoint,{method,headers:{'content-type':'application/json','accept':'application/json, text/event-stream',...headers},...(payload===undefined?{}:{body:JSON.stringify(payload)}),redirect:'error',signal:AbortSignal.timeout(5000)});
+    const init={jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18',clientInfo:{name:'packed-http-fixture',version:'1'},capabilities:{}}};
+    assert.equal((await send('POST',init)).status,401);
+    const auth={authorization:'Bearer '+ephemeralToken};
+    assert.equal((await send('POST',init,{...auth,origin:'https://invalid.test'})).status,403);
+    const initialized=await send('POST',init,auth);assert.equal(initialized.status,200);
+    const sid=initialized.headers.get('mcp-session-id');assert.ok(sid);
+    const initReply=await initialized.json();const protocol=initReply.result.protocolVersion;
+    const session={...auth,'mcp-session-id':sid,'mcp-protocol-version':protocol};
+    const list={jsonrpc:'2.0',id:2,method:'tools/list',params:{}};
+    assert.equal((await send('POST',list,session)).status,409);
+    assert.equal((await send('POST',{jsonrpc:'2.0',method:'notifications/initialized'},session)).status,202);
+    const listed=await send('POST',list,session);assert.equal(listed.status,200);
+    const tools=(await listed.json()).result.tools.map(t=>t.name);assert.ok(tools.includes('product_status'));assert.ok(!tools.includes('skill_create'));
+    const stream=await send('GET',undefined,session);assert.equal(stream.status,200);
+    const reader=stream.body.getReader();const chunk=await reader.read();assert.match(new TextDecoder().decode(chunk.value),/event: ready/);await reader.cancel();
+    const status=await send('POST',{jsonrpc:'2.0',id:3,method:'tools/call',params:{name:'product_status',arguments:{clientVersion:packedVersion.version,clientBuildId:packedVersion.buildId}}},session);
+    assert.equal(status.status,200);const statusPayload=JSON.parse((await status.json()).result.content[0].text);
+    assert.equal(statusPayload.buildId,packedVersion.buildId);assert.equal(statusPayload.cliServerBuildMismatch,false);
+    assert.equal((await send('DELETE',undefined,session)).status,200);
+    assert.equal((await send('POST',list,session)).status,404);
+    console.log(JSON.stringify({packedHttp:'passed',tools:tools.length,credential:'ephemeral authored fixture only',cleanup:'DELETE and rejected replay',hostHandshake:'not third-party host'}));
+  } finally {
+    http.kill('SIGTERM');
+    await new Promise(resolve=>{if(http.exitCode!==null||http.signalCode!==null){resolve();return;}const timer=setTimeout(()=>{http.kill('SIGKILL');resolve();},5000);http.once('exit',()=>{clearTimeout(timer);resolve();});});
   }
   const coreOnlyHome = join(temp, 'core-only-data');
   const coreOnlyEnv = { ...env, HARNESS_BUDDY_HOME: coreOnlyHome };
@@ -553,19 +647,34 @@ process.stdin.setEncoding('utf8').on('data', chunk => {
   const codexApply = spawnSync(process.execPath, [cli, 'setup', '--guided', '--harness', 'codex', '--apply', '--plan-id', codexPlan.planId], { encoding: 'utf8', env: codexEnv });
   assert.equal(codexApply.status, 0, codexApply.stderr);
   assert.equal(existsSync(join(codexHome, 'AGENTS.md')), true);
+  assertWorkerGuidance(readFileSync(join(codexHome, 'AGENTS.md'),'utf8'));
   assert.equal(existsSync(join(codexHome, 'hooks.json')), true);
   assert.equal(readFileSync(join(codexHome, 'config.toml'), 'utf8'), 'theme = "synthetic"\n');
   timings.codexConfigurationMs = Date.now() - timingStart;
   const selectedProject = join(temp, 'selected-project');
   mkdirSync(selectedProject);
-  writeFileSync(join(selectedProject, 'AGENTS.md'), '# Synthetic project instructions\n\nKeep this guidance.\n');
+  const originalProject = '# Synthetic project instructions\n\nKeep this guidance.\n';
+  const projectGuidanceFile = join(selectedProject,'AGENTS.md');
+  writeFileSync(projectGuidanceFile, originalProject);
+  const expectedProjectId = createHash('sha256').update(realpathSync(selectedProject)).digest('hex').slice(0,24);
+  assert.deepEqual(packedProjectStatus(cli,selectedProject,guidedEnv),{projectId:expectedProjectId,registered:false,action:'update'});
   timingStart = Date.now();
   const projectPreview = spawnSync(process.execPath, [cli, 'setup', '--guided', '--project', selectedProject], { encoding: 'utf8', env: guidedEnv });
   assert.equal(projectPreview.status, 0, projectPreview.stderr);
   const projectPlan = JSON.parse(projectPreview.stdout);
+  assert.equal(projectPlan.project.action,'update');
+  assert.equal(readFileSync(projectGuidanceFile,'utf8'),originalProject);
   const projectApply = spawnSync(process.execPath, [cli, 'setup', '--guided', '--project', selectedProject, '--apply', '--plan-id', projectPlan.planId], { encoding: 'utf8', env: guidedEnv });
   assert.equal(projectApply.status, 0, projectApply.stderr);
-  assert.match(readFileSync(join(selectedProject, 'AGENTS.md'), 'utf8'), /^# Synthetic project instructions[\s\S]*Keep this guidance\./);
+  const configuredProject = readFileSync(projectGuidanceFile,'utf8');
+  assert.ok(configuredProject.startsWith(originalProject));
+  assertWorkerGuidance(configuredProject);
+  assert.deepEqual(packedProjectStatus(cli,selectedProject,guidedEnv),{projectId:expectedProjectId,registered:true,action:'unchanged'});
+  const repeatProjectPreview=spawnSync(process.execPath,[cli,'setup','--guided','--project',selectedProject],{encoding:'utf8',env:guidedEnv,timeout:10_000});
+  assert.equal(repeatProjectPreview.status,0,repeatProjectPreview.stderr);
+  assert.equal(JSON.parse(repeatProjectPreview.stdout).project.action,'unchanged');
+  assert.equal(readFileSync(projectGuidanceFile,'utf8'),configuredProject);
+  const workerGuidance={packedSkill:true,liveRuntimeAndAdminInstructions:true,packedCodexGuidance:true,projectRegistration:true,unrelatedProjectBytesPreserved:true,idempotentProjectPreview:true,explicitAuthorizedDelegation:true,noAutonomousDispatch:true,minimalCategoryNoRawPrompt:true};
   timings.projectConfigurationMs = Date.now() - timingStart;
   timingStart = Date.now();
   const status = spawnSync(process.execPath, [cli, 'status', '--json'], { encoding: 'utf8', env: guidedEnv });
@@ -604,5 +713,5 @@ process.stdin.setEncoding('utf8').on('data', chunk => {
   assert.equal(JSON.parse(failedSourceRead.stdout).error.code, 'UNSUPPORTED_SCHEMA');
   assert.equal(readFileSync(sourcePath, 'utf8'), unsupportedSource, 'unsupported source registry was modified');
   assert.ok(readFileSync(join(prefix, 'node_modules', 'harness-buddy', 'dist', 'core.js'), 'utf8'));
-  console.log(JSON.stringify({ packedInstall: pack.filename, buildId: JSON.parse(versionJson.stdout).buildId, productionDependencyContainsCodexSdk: serialized.includes('@openai/codex-sdk'), packageCount: importedPackages.packages.length, dependencyClosure: resolved.packages.length, managedRetrievalWorkflow, updateVersions: versionsAfter.length, recoveryJournalPreserved: true, referenceRuntime: process.version, environment: `${process.platform}-${process.arch}`, timings, workflowElapsedMs: Date.now() - workflowStarted }));
+  console.log(JSON.stringify({ packedInstall: pack.filename, buildId: JSON.parse(versionJson.stdout).buildId, ...packageReceipt, productionDependencyContainsCodexSdk: serialized.includes('@openai/codex-sdk'), packageCount: importedPackages.packages.length, dependencyClosure: resolved.packages.length, managedRetrievalWorkflow, workerGuidance, updateVersions: versionsAfter.length, recoveryJournalPreserved: true, referenceRuntime: process.version, environment: `${process.platform}-${process.arch}`, timings, workflowElapsedMs: Date.now() - workflowStarted }));
 } finally { rmSync(temp, { recursive: true, force: true }); }

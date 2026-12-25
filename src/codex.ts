@@ -41,7 +41,7 @@ const canExposePackagePath = (skill: ReturnType<typeof trustedSkill>, home = dat
 export function agentWorkflowInstruction(skillCount: number, stages: string[]): string {
   if (skillCount < 2) return '';
   const stageOrder = stages.length ? ` Follow the selected skill stages in order: ${stages.join(' → ')}.` : '';
-  return `For work using multiple skill areas, the current assistant completes research, implementation, and review in this chat. This workflow has no delegation or agent-dispatch path.${stageOrder}`;
+  return `For work using multiple skill areas, the current worker completes its assigned research, implementation, and review. User-authorized or parent-authorized delegation may divide distinct scopes and independent review through the active harness’s authorized orchestration; Harness Buddy itself never dispatches agents or grants authority.${stageOrder}`;
 }
 function renderedSkillContext(resolved: ReturnType<typeof resolveSkills>): string {
   const instructions = resolved.skills.map(item => {

@@ -7,6 +7,12 @@
     "": {
       "name": "harness-buddy",
       "version": "1.0.0",
+      "bundleDependencies": [
+        "ink",
+        "react",
+        "semver",
+        "yaml"
+      ],
       "dependencies": {
         "ink": "^8.0.0",
         "react": "^19.3.1",
@@ -24,7 +30,7 @@
         "typescript": "^7.0.2"
       },
       "engines": {
-        "node": "^22.13.0 || ^24.15.0 || ^26.0.0"
+        "node": "^24.15.0 || ^26.0.0"
       }
     },
     "node_modules/@alcalzone/ansi-tokenize": {

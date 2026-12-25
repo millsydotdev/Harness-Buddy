@@ -18,6 +18,7 @@ export type SkillRecord = {
 
 export type CapabilityKind = 'skill' | 'rule' | 'workflow' | 'tool' | 'mcp' | 'lsp' | 'prompt-command' | 'shell-command' | 'agent' | 'subagent' | 'plugin' | 'hook';
 export type CapabilityRecord = {
+  packageFormatVersion?: 2;
   id: string;
   kind: CapabilityKind;
   name: string;

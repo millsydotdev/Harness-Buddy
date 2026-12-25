@@ -8,7 +8,7 @@ import { addContext, buildCrossHarnessHandoff, deleteContext, listContext, searc
 import { buildSessionReplay } from './flight_recorder.js';
 import { addMilestone, checkGoalAndVerificationGate, createGoal, getLatestCheckpoint, listCheckpoints, listGoals, listVerifications, recordVerificationResult, runVerificationCheck, saveCheckpoint, updateGoal, updateMilestone, type GoalStatus, type MilestoneStatus } from './goals.js';
 import { approveLspServer, detectProjectLsp, listLspServers, queryLspServer, registerLspPreset, registerLspServer, removeLspServer, type LspOperation } from './lsp.js';
-import { approveProxyServer, callProxyTool, discoverProxyTools, listProxyServers, registerProxyServer, removeProxyServer } from './mcp_proxy.js';
+import { approveProxyServer, callProxyTool, discoverProxyTools, listProxyServerMetadata, listProxyServers, registerProxyServer, removeProxyServer } from './mcp_proxy.js';
 import { approveMemory, deleteMemory, listMemories, listMemoryConsent, proposeMemory, pruneExpiredMemories, rejectMemory, searchMemories, setMemoryConsent, setMemoryEnabled, type MemoryScope } from './memory.js';
 import { generatePendingMemoryProposals } from './memory_digest.js';
 import { onboardProject } from './onboard.js';
@@ -446,17 +446,29 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
     case 'proxy': {
       const [action, first, second] = rest;
       if (action === 'list') { output(listProxyServers(home)); return true; }
+      if(action==='inventory'){output(listProxyServerMetadata(home));return true;}
       if (action === 'register' && first) {
         const cmd = flagValue('--command', '');
         const url = flagValue('--url', '');
         const argsRaw = flagValue('--args', '');
         const allowRaw = flagValue('--allow-tools', '');
         const description = flagValue('--description', '');
+        const recipePath=flagValue('--recipe','');
+        if(recipePath){
+          const text=readFileSync(recipePath,'utf8');if(Buffer.byteLength(text)>65536)throw new Error('MCP recipe exceeds limit.');
+          const spec=JSON.parse(text);if(!spec||typeof spec!=='object'||Array.isArray(spec)||Object.keys(spec).some(key=>!['command','args','url','env','headers','allowedTools','toolPolicies','description'].includes(key)))throw new Error('Unsupported MCP recipe field.');
+          output(registerProxyServer({...spec,name:first,home}));return true;
+        }
+        const reads=flagValue('--read-only-tools','').split(',').map(x=>x.trim()).filter(Boolean);
+        const mutations=flagValue('--mutating-tools','').split(',').map(x=>x.trim()).filter(Boolean);
+        const toolPolicies=Object.fromEntries([...reads.map(t=>[t,{mode:'read-only' as const}]),...mutations.map(t=>[t,{mode:'mutating' as const}])]);
+        if(reads.some(t=>mutations.includes(t)))throw new Error('MCP tool has conflicting modes.');
         output(registerProxyServer({
           name: first,
           ...(cmd ? { command: cmd, args: argsRaw ? argsRaw.split(',').map(s => s.trim()).filter(Boolean) : [] } : {}),
           ...(url ? { url } : {}),
-          ...(allowRaw ? { allowedTools: allowRaw.split(',').map(s => s.trim()).filter(Boolean) } : {}),
+          ...(allowRaw ? { allowedTools: allowRaw.split(',').map(s => s.trim()).filter(Boolean) } : reads.length||mutations.length?{allowedTools:[...reads,...mutations]}:{}),
+          ...(reads.length||mutations.length?{toolPolicies}:{}),
           ...(description ? { description } : {}),
           home
         }));
@@ -484,10 +496,10 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
       if (action === 'call' && first && second) {
         const argsJson = flagValue('--args-json', '{}');
         const parsed = JSON.parse(argsJson) as Record<string, unknown>;
-        output(await callProxyTool({ serverName: first, toolName: second, arguments: parsed, harness: 'cli', home }));
+        output(await callProxyTool({ serverName: first, toolName: second, arguments: parsed, harness: 'cli', ...(flagValue('--confirm-mutation-digest','')?{mutationDigest:flagValue('--confirm-mutation-digest','')}:{}), home }));
         return true;
       }
-      throw new Error('Usage: harness-buddy proxy list | register <name> (--command <bin> [--args a,b] | --url <http>) [--allow-tools t1,t2] | approve <name> [--digest <sha>] | remove <name> | discover [query] [--server <name>] | call <server> <tool> [--args-json <json>]');
+      throw new Error('Usage: harness-buddy proxy list | inventory | register <name> (--recipe <json-file> | --command <bin> [--args a,b] | --url <https-or-loopback>) [--read-only-tools t1,t2] [--mutating-tools t3] | approve <name> --digest <sha> | remove <name> | discover [query] [--server <name>] | call <server> <tool> [--args-json <json>] [--confirm-mutation-digest <sha>]');
     }
     case 'tool': {
       const [action, first] = rest;
@@ -529,7 +541,7 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
         if (!res.ok) process.exitCode = 1;
         return true;
       }
-      throw new Error('Usage: harness-buddy tool list | register <name> --command <bin> [--base-args a,b] [--allow-arg <regex>] [--allow-files] | approve <name> [--digest <sha>] | remove <name> | run <name> [--project <dir>] [-- extra args...]');
+      throw new Error('Usage: harness-buddy tool list | register <name> --command <bin> [--base-args a,b] [--allow-arg <regex>] [--allow-files] | approve <name> --digest <sha> | remove <name> | run <name> [--project <dir>] [-- extra args...]');
     }
     case 'goal': {
       const [action, first, second] = rest;

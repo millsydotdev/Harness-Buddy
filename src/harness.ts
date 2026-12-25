@@ -3,7 +3,6 @@ import { execFileSync } from 'node:child_process';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
-import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { parse as parseYaml, parseDocument, stringify as stringifyYaml } from 'yaml';
 import { readRegistry, dataHome, estimateTokens, lastHookActivityForSession, recordHookActivity, recordSkillToolTrace, skillPermissions, type HookActivity } from './store.js';
@@ -24,7 +23,7 @@ const end = '<!-- harness-buddy:end -->';
 const gateway = `${start}
 ## Harness Buddy (Mandatory)
 
-MANDATORY: Before planning, editing, debugging, or reviewing any non-trivial task, query Harness Buddy for reusable, task-specific instructions and state which trusted skill IDs were applied (or confirm none matched). ${retrievalWorkflow(runtimeToolNames, 'If MCP is unavailable, use harness-buddy resolve "<task>" --json, search "<query>" --json, and get "<exact-id>" --json; otherwise continue without a skill.')}
+Before non-trivial work, follow native-first retrieval and any project-required Harness Buddy metadata preflight. State which trusted skill IDs were actually applied (or confirm none matched). ${retrievalWorkflow(runtimeToolNames, 'If MCP is unavailable, use harness-buddy resolve "<non-sensitive technical category>" --json, search "<focused keywords>" --json, and get "<exact-id>" --json; otherwise continue without a skill.')}
 ${end}`;
 const skillGateway = gateway.replace(end, `Native discovery and activation need no Harness Buddy receipt. Receipts are optional transfer diagnostics. For an exact transfer audit, use \`skill_session_start\`, \`skill_session_require\`, \`skill_session_status\`, and \`skill_session_close\` when available.
 
@@ -64,7 +63,6 @@ const preToolHookCommand = (harness = 'antigravity', cliOverride?: string): stri
 const postToolHookCommand = (harness = 'antigravity', cliOverride?: string): string => `${quoteExecutable(cliOverride ?? managerExecutable())} hook post-tool --harness ${harness}`;
 const stopHookCommand = (harness = 'antigravity', cliOverride?: string): string => `${quoteExecutable(cliOverride ?? managerExecutable())} hook stop --harness ${harness}`;
 const isPromptHook = (command: unknown): boolean => typeof command === 'string' && (/(?:^|[\\/])harness-buddy(?:\.cmd|\.exe)?["']?\s+hook prompt(?: --harness (?:codex|claude|gemini|antigravity))?$/.test(command) || /(?:^|\s)['"][^'"]*cli\.js['"] ['"]?hook['"]? ['"]?prompt['"]? ['"]?--harness['"]? ['"]?(?:codex|claude|gemini|antigravity)['"]?$/.test(command));
-const harnesses = ['codex', 'claude', 'gemini', 'antigravity', 'openai-agents-sdk', 'custom'];
 export function findExecutable(name: string, env: NodeJS.ProcessEnv = process.env, platform = process.platform): string | undefined {
   const configured = name === 'codex' ? env.CODEX_CLI_PATH : undefined;
   const candidates = configured ? [configured] : (env.PATH ?? '').split(delimiter).filter(Boolean).flatMap(directory => {
@@ -955,7 +953,7 @@ function harnessBuddyMcpConfigured(files: McpConfigFile[]): boolean | null {
     try {
       const source = readFileSync(file.path, 'utf8');
       const data = (file.format === 'json' ? JSON.parse(source) : file.format === 'jsonc' ? parseJsonc(source) : parseYaml(source)) as Record<string, unknown>;
-      const root = file.servers === 'opencode' ? (data.mcp as Record<string, unknown> | undefined)?.servers : data[file.servers];
+      const root = file.servers === 'opencode' ? ((data.mcp as Record<string, unknown> | undefined)?.servers ?? data.mcp) : data[file.servers];
       if (root && typeof root === 'object' && Object.entries(root).some(([name, raw]) => {
         if (name === 'harness-buddy') return true;
         if (!raw || typeof raw !== 'object') return false;
@@ -967,15 +965,23 @@ function harnessBuddyMcpConfigured(files: McpConfigFile[]): boolean | null {
   return unreadable ? null : false;
 }
 
-type VerifiedHarness = 'codex' | 'claude' | 'gemini' | 'opencode' | 'antigravity' | 'pi' | 'cursor' | 'goose' | 'freebuff' | 'aider' | 'openai-agents-sdk';
+type VerifiedHarness = 'codex' | 'claude' | 'gemini' | 'opencode' | 'antigravity' | 'pi' | 'cursor' | 'goose' | 'freebuff' | 'aider';
 type HarnessVerification = { harness: VerifiedHarness; route: 'native-skills' | 'mcp'; version: string; skillId: string; sha256: string; verifiedAt: string; permissionsVerified: boolean };
-const verifiedHarnesses: VerifiedHarness[] = ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'pi', 'cursor', 'goose', 'freebuff', 'aider', 'openai-agents-sdk'];
+const verifiedHarnesses: VerifiedHarness[] = ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'pi', 'cursor', 'goose', 'freebuff', 'aider'];
 const harnessVerificationPath = (home: string): string => join(home, 'harness-verifications.json');
 
 function isHarnessVerification(value: unknown): value is HarnessVerification {
   if (!value || typeof value !== 'object') return false;
   const row = value as Record<string, unknown>;
   return verifiedHarnesses.includes(row.harness as VerifiedHarness) && ['native-skills', 'mcp'].includes(String(row.route)) && typeof row.version === 'string' && row.version.length > 0 && row.version.length <= 128 && !/[\r\n\0]/.test(row.version) && typeof row.skillId === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(row.skillId) && typeof row.sha256 === 'string' && /^[a-f0-9]{64}$/.test(row.sha256) && row.skillId.endsWith(row.sha256.slice(0, 16)) && typeof row.verifiedAt === 'string' && !Number.isNaN(Date.parse(row.verifiedAt)) && typeof row.permissionsVerified === 'boolean';
+}
+
+// Preserve historical SDK example receipts on disk, but never present them as a
+// supported adapter or admit a new verification for that external example.
+function isLegacySdkReceipt(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false;
+  const row = value as Record<string, unknown>;
+  return row.harness === 'openai-agents-sdk' && isHarnessVerification({ ...row, harness: 'aider' });
 }
 
 function readHarnessVerifications(home: string): Partial<Record<VerifiedHarness, HarnessVerification>> {
@@ -989,10 +995,13 @@ function readHarnessVerifications(home: string): Partial<Record<VerifiedHarness,
 export function recordHarnessVerification(input: { harness: string; route: string; version: string; skillId: string; sha256: string; observed: boolean; permissionsVerified?: boolean }, home = dataHome()): HarnessVerification {
   if (!input.observed || !verifiedHarnesses.includes(input.harness as VerifiedHarness) || !['native-skills', 'mcp'].includes(input.route) || typeof input.version !== 'string' || input.version.length > 128 || !input.version.trim() || /[\r\n\0]/.test(input.version) || !/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(input.skillId) || !/^[a-f0-9]{64}$/.test(input.sha256) || !input.skillId.endsWith(input.sha256.slice(0, 16))) throw new Error('A live verification requires --observed, a supported harness route, version, exact skill ID, and matching SHA-256.');
   let records: Partial<Record<VerifiedHarness, HarnessVerification>> = {};
+  let legacyReceipts: unknown[] = [];
   try {
     const value: unknown = JSON.parse(readFileSync(harnessVerificationPath(home), 'utf8'));
-    if (!value || typeof value !== 'object' || (value as { version?: unknown }).version !== 1 || !Array.isArray((value as { records?: unknown }).records) || !(value as { records: unknown[] }).records.every(isHarnessVerification)) throw new Error('Existing harness verification data is invalid; refusing to overwrite it.');
-    records = Object.fromEntries((value as { records: HarnessVerification[] }).records.map(record => [record.harness, record]));
+    if (!value || typeof value !== 'object' || (value as { version?: unknown }).version !== 1 || !Array.isArray((value as { records?: unknown }).records) || !(value as { records: unknown[] }).records.every(row => isHarnessVerification(row) || isLegacySdkReceipt(row))) throw new Error('Existing harness verification data is invalid; refusing to overwrite it.');
+    const stored = (value as { records: unknown[] }).records;
+    legacyReceipts = stored.filter(isLegacySdkReceipt);
+    records = Object.fromEntries(stored.filter(isHarnessVerification).map(record => [record.harness, record]));
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   const record: HarnessVerification = { harness: input.harness as VerifiedHarness, route: input.route as 'native-skills' | 'mcp', version: input.version.trim(), skillId: input.skillId, sha256: input.sha256, verifiedAt: new Date().toISOString(), permissionsVerified: input.permissionsVerified === true };
   records[record.harness] = record;
@@ -1000,7 +1009,7 @@ export function recordHarnessVerification(input: { harness: string; route: strin
   const target = harnessVerificationPath(home);
   const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
   try {
-    writeFileSync(temporary, `${JSON.stringify({ version: 1, records: Object.values(records).filter(Boolean) }, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+    writeFileSync(temporary, `${JSON.stringify({ version: 1, records: [...legacyReceipts, ...Object.values(records).filter(Boolean)] }, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
     renameSync(temporary, target);
   } finally { try { unlinkSync(temporary); } catch { /* Temporary file was already renamed. */ } }
   return record;
@@ -1014,8 +1023,6 @@ export function harnessStatus(home = process.env.HOME ?? homedir(), project = pr
   const openCodeFiles: McpConfigFile[] = process.env.OPENCODE_CONFIG
     ? [{ path: process.env.OPENCODE_CONFIG, format: process.env.OPENCODE_CONFIG.endsWith('.jsonc') ? 'jsonc' : 'json', servers: 'opencode' }]
     : [join(home, '.config/opencode/opencode.json'), join(home, '.config/opencode/opencode.jsonc'), join(project, 'opencode.json'), join(project, 'opencode.jsonc'), join(project, '.opencode/opencode.json'), join(project, '.opencode/opencode.jsonc')].map(path => ({ path, format: path.endsWith('.jsonc') ? 'jsonc' : 'json', servers: 'opencode' }));
-  let agentsSdk = false;
-  try { createRequire(join(process.cwd(), 'package.json')).resolve('@openai/agents'); agentsSdk = true; } catch { /* SDK is not installed in this project. */ }
   const freebuffDetected = Boolean(executable('freebuff')) || existsSync(join(home, '.config/Freebuff')) || existsSync(join(home, '.freebuff'));
   const rows = [
     { id: 'codex', installed: codexInstalled, detected: codexDetected, connected: codexGatewayConnected() && codexPromptHookConnected(), mcpConfigured: codexMcpConfiguredFromConfig(), verified: false, mechanism: 'user-level UserPromptSubmit hook and Codex App Server' },
@@ -1028,7 +1035,6 @@ export function harnessStatus(home = process.env.HOME ?? homedir(), project = pr
     { id: 'goose', installed: Boolean(executable('goose')), detected: Boolean(executable('goose')), connected: hasSkillPackage(join(home, '.agents/skills')) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(home, '.config/goose/config.yaml'), format: 'yaml', servers: 'extensions' }]), verified: false, mechanism: 'shared Agent Skills root or configured MCP; live session is checked separately' },
     { id: 'freebuff', installed: freebuffDetected, detected: freebuffDetected, connected: (hasSkillPackage(join(project, '.agents/skills')) || hasSkillPackage(join(home, '.agents/skills'))) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(home, '.agents/mcp.json'), format: 'json', servers: 'mcpServers' }, { path: join(project, '.agents/mcp.json'), format: 'json', servers: 'mcpServers' }]), verified: false, mechanism: 'native .agents/skills, project AGENTS.md, or stdio MCP from .agents/mcp.json; Desktop approval of the server is separate' },
     { id: 'aider', installed: Boolean(executable('aider')), detected: Boolean(executable('aider')), connected: null, mcpConfigured: null, verified: false, mechanism: 'MCP server available; client configuration not inspected' },
-    { id: 'openai-agents-sdk', installed: agentsSdk, detected: agentsSdk, connected: null, mcpConfigured: null, verified: false, mechanism: 'project SDK with MCP server available; client configuration not inspected' },
     { id: 'custom', installed: Boolean(process.env.HARNESS_BUDDY_CUSTOM_HARNESS), detected: Boolean(process.env.HARNESS_BUDDY_CUSTOM_HARNESS), connected: false, mcpConfigured: null, verified: false, mechanism: 'unsupported adapter' }
   ];
   const verifications = readHarnessVerifications(library);
@@ -1534,7 +1540,6 @@ const harnessContractMeta: Record<string, { declaredSupport: 'supported' | 'mcp-
   goose: { declaredSupport: 'supported', minimumVersion: '1.50.0', hookEvent: 'hooks.json', nativeConfigPaths: ['~/.config/goose/config.yaml', '~/.config/goose/lsp.json', '~/.config/goose/hooks.json', '~/.config/goose/rules/', '~/.config/goose/recipes/', '~/.config/goose/plugins/', '~/.config/goose/agents/', '~/.agents/skills/'] },
   freebuff: { declaredSupport: 'supported', minimumVersion: null, hookEvent: null, nativeConfigPaths: ['~/.agents/mcp.json', '~/.agents/skills/', 'AGENTS.md'] },
   aider: { declaredSupport: 'mcp-only', minimumVersion: null, hookEvent: null, nativeConfigPaths: [] },
-  'openai-agents-sdk': { declaredSupport: 'mcp-only', minimumVersion: null, hookEvent: null, nativeConfigPaths: [] },
   custom: { declaredSupport: 'unsupported', minimumVersion: null, hookEvent: null, nativeConfigPaths: [] }
 };
 

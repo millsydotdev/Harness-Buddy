@@ -12,7 +12,7 @@ import { parse as parseYaml } from 'yaml';
 import { approveSkill, applySourceUpdates, checkSourceUpdates, getSkill, importSkills, installSource, loadTrustedSkill, PACKAGE_LIMITS, parseGitSource, parseManifest, previewSource, quarantineSkill, readTrustedSkillResource, scanSkills, setPreferredPack, setPreferredSkill, setSkillPermission, skillDependencies, trustSkill, trustedSkill, trustedSkillDirectoryExposure } from './skills.js';
 import { estimateTokens, readRegistry, searchIndex, searchTrustedSkills, recentHookActivity, recentSkillToolTraces, recordSkillToolTrace, lastHookActivityForSession, rebuildIndex, registryRevision, skillPermissions, summarizeSkillActivity, transactionDiagnostics, writeRegistry } from './store.js';
 import { resolveSkills } from './resolver.js';
-import { approveReviewGroup, applyRuntimeTrustPlan, restoreRuntimeTrustPlan, reviewReport } from './review.js';
+import { approveReviewGroup, applyRuntimeTrustPlan, restoreRuntimeTrustPlan, reviewReport, reviewSkill } from './review.js';
 import { codexConsolidationPlan, codexHome, codexPromptHookConnected, HOOK_CONTEXT_BUDGET, isSubstantialPrompt, resolvePromptContext, runPromptHook } from './harness.js';
 import { connectCodex, connectCodexMcp, connectHarnessMcpAll, connectPromptHooksAll, connectUserGateways, disconnectCodex, disconnectCodexMcp, codexGatewayConnected, harnessStatus, recordHarnessVerification, runtimeLaunchDescriptor } from './harness.js';
 import { mergePortablePackages, porcelainPaths, pushDestinationsMatch, registerPortablePackage, restorePortablePackage, restorePortablePackages, unpublishedCommitCount } from './remote.js';
@@ -436,12 +436,13 @@ test('Codex workspace-write mode keeps on-request approvals and read-only remain
   assert.throws(() => codexSandboxOptions('danger-full-access'), /read-only or workspace-write/);
 });
 
-test('Codex keeps multi-skill work in the current chat and preserves stage order', () => {
+test('Codex preserves scoped worker ownership and explicit orchestration authority', () => {
   assert.equal(agentWorkflowInstruction(1, []), '');
   const instruction = agentWorkflowInstruction(3, ['plan', 'implement', 'verify']);
-  assert.match(instruction, /current assistant completes research, implementation, and review in this chat/i);
-  assert.match(instruction, /no delegation or agent-dispatch path/i);
-  assert.doesNotMatch(instruction, /unless the user explicitly asks/i);
+  assert.match(instruction, /current worker completes its assigned research, implementation, and review/i);
+  assert.match(instruction, /User-authorized or parent-authorized delegation/i);
+  assert.match(instruction, /Harness Buddy itself never dispatches agents or grants authority/i);
+  assert.doesNotMatch(instruction, /no delegation or agent-dispatch path/i);
   assert.match(instruction, /plan → implement → verify/);
 });
 
@@ -1066,7 +1067,9 @@ test('MCP stdio tools use runtime trust and keep supporting-resource access sepa
   assert.match(legacyInstructions, /native discovery and activation tools first/);
   assert.match(legacyInstructions, /skill_resolve.*skill_search.*skill_load_v1/);
   assert.match(legacyInstructions, /applying the complete instructions from each selected skill/);
-  assert.match(legacyInstructions, /delegation and agent dispatch are disabled/);
+  assert.match(legacyInstructions, /User-authorized or parent-authorized delegation/);
+  assert.match(legacyInstructions, /Harness Buddy does not dispatch agents or grant delegation/);
+  assert.match(legacyInstructions, /never submit raw task prompts/);
   assert.match(legacyInstructions, /memory_search.*approved user or project memories/);
   assert.match(legacyInstructions, /never submit raw prompts, transcripts, secrets, or credentials/);
   assert.match(legacyInstructions, /pending until approved in the local CLI/);
@@ -1492,6 +1495,9 @@ test('retrieval guidance mentions only tools in its supplied capability subset',
   assert.match(managed, /does not require a Harness Buddy receipt/);
   assert.match(managed, /Follow explicit paging through complete=true/);
   assert.match(managed, /optional transfer diagnostics/);
+  assert.match(managed, /minimal non-sensitive technical categories/);
+  assert.match(managed, /never submit raw task prompts/);
+  assert.match(managed, /without duplicating native skill activation/);
 });
 
 test('bundled Harness Buddy skill and SDK example use native-first retrieval with optional receipts', () => {
@@ -2774,7 +2780,9 @@ test('agent and subagent imports and wiring are disabled', () => {
   registry.capabilities.push({ id, kind:'subagent', name:'reviewer', description:'Legacy subagent.', sha256, files:[{path:'reviewer.toml',sha256:fileHash,size}], sources:[], reviewRequired:false, reviewReasons:[], runtimeTrust:'trusted', trustHash:sha256, activationHash:sha256, importedAt:new Date().toISOString() });
   writeRegistry(registry, home);
   const harnessHome = temp();
-  assert.throws(() => wireCapability(id, 'codex', harnessHome, home), /delegation is not supported/);
+  assert.throws(() => wireCapability(id, 'codex', harnessHome, home), /Legacy capability lacks mode\/classification integrity/);
+  const current=importCapability('subagent',source,{home,name:'current-reviewer',description:'Review changes.',allowDeclarativeAgents:true});
+  assert.throws(() => wireCapability(current.id,'codex',harnessHome,home),/delegation is not supported/);
   assert.equal(capabilityStatus(readRegistry(home))[0]?.targets.codex, 'unsupported');
   assert.equal(existsSync(join(harnessHome, '.codex/agents')), false);
 
@@ -3216,7 +3224,7 @@ test('OpenCode plugin toggles preserve config and roll back exact prior contents
   assert.equal(readFileSync(configPath, 'utf8'), original);
 });
 
-test('generic capability sync approval is separate from runtime trust and survives portable restoration', () => {
+test('generic capability sync approval is separate from runtime trust and is not inherited by portable restoration', () => {
   const source = temp();
   const bytes = Buffer.from(JSON.stringify({ mcpServers: { docs: { command: 'node', args: ['server.js'] } } }));
   writeFileSync(join(source, 'mcp.json'), bytes);
@@ -3226,7 +3234,7 @@ test('generic capability sync approval is separate from runtime trust and surviv
   assert.equal(approved.syncApprovalHash, capability.sha256);
   assert.equal(approved.runtimeTrust, 'untrusted');
   assert.equal(approved.trustHash, undefined);
-  const portable = { id: capability.id, kind: 'mcp' as const, name: capability.name, description: capability.description, sha256: capability.sha256, files: capability.files };
+  const portable = { id: capability.id, kind: 'mcp' as const, name: capability.name, description: capability.description, sha256: capability.sha256, files: capability.files, packageFormatVersion: 2 as const };
   const repository = temp();
   const target = join(repository, 'library', 'capabilities', capability.id, capability.name, 'mcp.json');
   mkdirSync(dirname(target), { recursive: true });
@@ -3236,7 +3244,8 @@ test('generic capability sync approval is separate from runtime trust and surviv
   const registry = readRegistry(localHome);
   assert.equal(registerPortablePackage(registry, portable), false);
   assert.equal(registry.capabilities[0]?.runtimeTrust, 'untrusted');
-  assert.equal(registry.capabilities[0]?.syncApprovalHash, capability.sha256);
+  assert.equal(registry.capabilities[0]?.syncApprovalHash, undefined);
+  assert.equal(registry.capabilities[0]?.reviewRequired, true);
   assert.deepEqual(registry.capabilities[0]?.sources, []);
   assert.equal(restorePortablePackage(portable, repository, localHome), false);
 });
@@ -3440,7 +3449,7 @@ test('runtime launch descriptor resolves symlinks and preserves paths with space
 test('harness inventory separates native detection, unknown MCP connections, and live verification', () => {
   const root = temp();
   const rows = harnessStatus(root, process.cwd(), join(root, 'library'));
-  for (const id of ['codex','claude','gemini','opencode','antigravity','pi','cursor','goose','freebuff','aider','openai-agents-sdk']) {
+  for (const id of ['codex','claude','gemini','opencode','antigravity','pi','cursor','goose','freebuff','aider']) {
     const row = rows.find(item => item.id === id);
     assert.ok(row, `missing ${id}`);
     assert.equal(typeof row.installed, 'boolean');
@@ -3448,6 +3457,7 @@ test('harness inventory separates native detection, unknown MCP connections, and
     assert.ok(typeof row.connected === 'boolean' || row.connected === null);
     assert.equal(row.verified, false);
   }
+  assert.equal(rows.some(row => row.id === 'openai-agents-sdk'), false);
   const sharedSkill = join(root, '.agents/skills/harness-buddy');
   mkdirSync(sharedSkill, { recursive: true });
   writeFileSync(join(sharedSkill, 'SKILL.md'), '---\nname: harness-buddy\ndescription: Shared native skill route.\n---\n');
@@ -3577,14 +3587,15 @@ test('prompt hook skips short conversation and returns only trusted relevant ins
   const packagePath = join(home, 'library', skill.id, skill.name);
   const untrustedRoute = resolvePromptContext('Draft a checklist for accessible settings panels with keyboard navigation.', home);
   assert.match(untrustedRoute?.context ?? '', /skill_search/);
-  assert.match(untrustedRoute?.context ?? '', /current assistant completes the user’s task in this chat/);
+  assert.match(untrustedRoute?.context ?? '', /current worker completes its assigned scope/);
   assert.equal(untrustedRoute?.delivered.length, 0);
   trustSkill(skill.id, home);
   setSkillPermission(skill.id, 'supportingResources', true, home);
   const result = resolvePromptContext('Draft a checklist for accessible settings panels with keyboard navigation.', home);
   assert.deepEqual(result?.selected, [skill.id]);
   assert.match(result?.context ?? '', /applying the complete instructions from each selected skill/);
-  assert.match(result?.context ?? '', /delegation and agent dispatch are disabled/);
+  assert.match(result?.context ?? '', /User-authorized or parent-authorized delegation/);
+  assert.match(result?.context ?? '', /Harness Buddy does not dispatch agents or grant delegation/);
   assert.match(result?.context ?? '', /accessible settings/i);
   assert.match(result?.context ?? '', new RegExp(packagePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.match(result?.context ?? '', new RegExp(join(packagePath, 'references/guide.md').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
@@ -3774,11 +3785,28 @@ test('corrupt local trust policy is rejected instead of broadening permissions',
   assert.throws(() => readRegistry(home), /trust policy/);
 });
 
+// Distinguish a fixture eligibility failure from transaction/approval policy
+// failures without changing any of the authority predicates in production.
+function assertRuntimeMigrationFixture(id: string, home: string): void {
+  const skill = readRegistry(home).skills.find(row => row.id === id);
+  const assessment = reviewSkill(id, home);
+  assert.deepEqual({
+    trust: skill?.runtimeTrust,
+    digestMatches: skill?.sha256 === assessment.sha256,
+    eligible: assessment.localRuntimeEligible,
+    risk: assessment.risk,
+    documentationOnly: assessment.documentationOnly,
+    executableCount: assessment.executableResources.length,
+  }, { trust: 'untrusted', digestMatches: true, eligible: true, risk: 'low', documentationOnly: true, executableCount: 0 },
+  JSON.stringify({ fixture: id, provenance: assessment.provenance, sources: assessment.sources, findings: assessment.findings.map(row => row.code), reviewReasons: skill?.reviewReasons }));
+}
+
 test('runtime approval plan applies as one hash-bound registry transaction and restores from backup', () => {
   const root = temp();
   createSkill(root, 'migration-candidate', 'migration-candidate', 'A low-risk documentation workflow.');
   const home = join(temp(), 'plan-data');
   const skill = importSkills(scanSkills(root, [{ path: root, harness: 'Claude Code' }]), home).skills[0]!;
+  assertRuntimeMigrationFixture(skill.id, home);
   const digest = createHash('sha256').update(`${skill.id}:${skill.sha256}`).digest('hex');
   const planPath = join(temp(), 'exact-plan.json');
   writeFileSync(planPath, JSON.stringify({ batches: { docs: { packages: [{ id: skill.id, sha256: skill.sha256 }] } }, approval: { decisionDigest: digest } }));
@@ -3798,6 +3826,7 @@ test('runtime plan revalidates only selected packages before applying', () => {
   const home = join(temp(), 'targeted-plan-data');
   const [selected, unrelated] = importSkills(scanSkills(root, [{ path: root, harness: 'Claude Code' }]), home).skills;
   rmSync(join(home, 'library', unrelated!.id), { recursive: true, force: true });
+  assertRuntimeMigrationFixture(selected!.id, home);
   const digest = createHash('sha256').update(`${selected!.id}:${selected!.sha256}`).digest('hex');
   const planPath = join(temp(), 'targeted-plan.json');
   writeFileSync(planPath, JSON.stringify({ batches: { docs: { packages: [{ id: selected!.id, sha256: selected!.sha256 }] } }, approval: { decisionDigest: digest } }));
@@ -3817,6 +3846,7 @@ test('runtime plan rollback refuses to overwrite a later quarantine or backup re
   const [existing, candidate] = importSkills(scanSkills(root, [{ path: root, harness: 'Claude Code' }]), home).skills;
   trustSkill(existing!.id, home);
   approveSkill(existing!.id, home);
+  assertRuntimeMigrationFixture(candidate!.id, home);
   const digest = createHash('sha256').update(`${candidate!.id}:${candidate!.sha256}`).digest('hex');
   const planPath = join(temp(), 'rollback-plan.json');
   writeFileSync(planPath, JSON.stringify({ batches: { docs: { packages: [{ id: candidate!.id, sha256: candidate!.sha256 }] } }, approval: { decisionDigest: digest } }));
@@ -3931,7 +3961,8 @@ test('portable pull stages all newly registered files with one untrusted registr
   assert.deepEqual(restorePortablePackages([portable], repository, home), { restored: 1, skipped: 0 });
   const restored = readRegistry(home).skills[0]!;
   assert.equal(restored.runtimeTrust, 'untrusted');
-  assert.equal(restored.syncApprovalHash, restored.sha256);
+  assert.equal(restored.syncApprovalHash, undefined);
+  assert.equal(skillPermissions(restored, home).privateGithubBackup, false);
   assert.equal(readFileSync(join(home, 'library', skill.id, skill.name, 'SKILL.md'), 'utf8').includes('Pulled portable package.'), true);
   assert.equal(existsSync(join(home, 'registry-transaction.json')), false);
   assert.deepEqual(restorePortablePackages([portable], repository, home), { restored: 0, skipped: 1 });
@@ -3944,7 +3975,12 @@ test('porcelain v1 NUL parsing preserves the leading status column and paths wit
 });
 
 test('portable manifest merging retains remote packages and rejects same-id conflicts', () => {
-  const entry = (name: string, marker: string) => ({ id: `${name}--${marker.repeat(16)}`, name, description: `${name} package`, sha256: marker.repeat(64), files: [{ path: 'SKILL.md', sha256: 'b'.repeat(64), size: 10 }] });
+  const entry = (name: string, marker: string) => {
+    const bytes = Buffer.from(marker.repeat(10));
+    const file={path:'SKILL.md',sha256:createHash('sha256').update(bytes).digest('hex'),size:bytes.byteLength};
+    const sha256=createHash('sha256').update(`${file.path}\0${file.sha256}\0${file.size}`).digest('hex');
+    return {id:`${name}--${sha256.slice(0,16)}`,name,description:`${name} package`,sha256,files:[file]};
+  };
   const local = entry('local', 'a');
   const remote = entry('remote', 'b');
   assert.deepEqual(mergePortablePackages([remote], [local]).map(item => item.id), [local.id, remote.id].sort((a, b) => a.localeCompare(b)));
@@ -3975,7 +4011,8 @@ test('portable pull registers verified packages and is idempotent after publicat
   assert.deepEqual(restorePortablePackages([portable], repository, home), { restored: 0, skipped: 1 });
   assert.equal(registry.skills.length, 1);
   assert.equal(registry.skills[0]?.runtimeTrust, 'untrusted');
-  assert.equal(registry.skills[0]?.syncApprovalHash, portable.sha256);
+  assert.equal(readRegistry(home).skills[0]?.syncApprovalHash, undefined);
+  assert.equal(skillPermissions(readRegistry(home).skills[0]!, home).privateGithubBackup, false);
 });
 
 test('sync retry detects commits left unpublished after a failed push', () => {
@@ -4064,7 +4101,11 @@ test('connectUserGateways and connectHarnessMcpAll wire Antigravity, Gemini, Cla
     assert.equal(gwFirst.find(g => g.harness === 'claude')?.action, 'create');
     const geminiMd = readFileSync(join(userHome, '.gemini/GEMINI.md'), 'utf8');
     assert.ok(geminiMd.startsWith('# Existing global rules\n'));
-    assert.match(geminiMd, /MANDATORY:/);
+    assert.match(geminiMd, /project-required Harness Buddy metadata preflight/);
+    assert.match(geminiMd, /User-authorized or parent-authorized delegation/);
+    assert.match(geminiMd, /Harness Buddy does not dispatch agents or grant delegation/);
+    assert.match(geminiMd, /never submit raw task prompts/);
+    assert.doesNotMatch(geminiMd, /delegation and agent dispatch are disabled/);
     assert.match(geminiMd, /native discovery and activation tools first/);
     const gwSecond = connectUserGateways(userHome);
     assert.ok(gwSecond.every(g => g.action === 'unchanged'));

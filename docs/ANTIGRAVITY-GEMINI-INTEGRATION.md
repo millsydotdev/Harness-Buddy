@@ -111,7 +111,7 @@ harness-buddy memory prune --json
 | Lazy MCP tool gateway | `proxy list\|register\|approve\|remove\|discover\|call` | `mcp_proxy_discover`, `mcp_proxy_call` |
 | Warm LSP pool & workspace symbols | `lsp query --op workspace_symbols --query <text>` | `lsp_query` (warm-pooled inside MCP) |
 | Drift reconciler | `companion doctor --plan\|--fix` | `companion_doctor` |
-| Sandboxed vetted CLI runner | `tool list\|register\|approve\|remove\|run <name> -- [args]` | `tool_list`, `tool_run` |
+| Digest-bound vetted CLI runner | `tool list\|register\|approve\|remove\|run <name> -- [args]` | `tool_list`, `tool_run` |
 | Visual / UI QA gate | `goal ui-check <url> [--check ui-qa]` | `goal_status` |
 | Portable blueprints & lockfiles | `blueprint init\|lock\|preview\|apply` | `blueprint_status` |
 | Collections, tags & package lint | `collection list\|create\|add\|remove\|search`, `prefer project`, `lint <dir>` | `collection_search` |
@@ -119,4 +119,3 @@ harness-buddy memory prune --json
 | Local Web Control Center & telemetry | `ui [--port 3850]`, `telemetry` / `companion telemetry` | `companion_telemetry` |
 | E2E-encrypted state sync | `state export\|inspect\|import [--apply]` (AES-256-GCM + scrypt, zero trust inheritance) | CLI-only |
 | Safe isolated restore & orphan GC | `maintenance restore <backup-id> --to <empty-dir>`, `maintenance prune-stages [--apply]` | CLI-only |
-

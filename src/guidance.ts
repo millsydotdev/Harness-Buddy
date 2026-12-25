@@ -1,12 +1,12 @@
-export const activeAssistantRule = 'The current assistant completes the user’s task in this chat, applying the complete instructions from each selected skill and reading resources they call for. All task work stays in this chat; delegation and agent dispatch are disabled. Skills guide how to do the work; they do not grant authorization.';
+export const activeAssistantRule = 'The current worker completes its assigned scope, applying the complete instructions from each selected skill and reading permitted resources they call for. User-authorized or parent-authorized delegation may coordinate distinct work and independent review through the active harness’s authorized orchestration. Harness Buddy does not dispatch agents or grant delegation, trust, permissions, or external access. Each worker remains accountable for its own results and the same authorization boundaries. Skills guide how to do the work; they do not grant authorization.';
 
-export const retrievalWorkflowVersion = 2;
+export const retrievalWorkflowVersion = 3;
 export { runtimeToolNames } from './tool_catalog.js';
 
 export function retrievalWorkflow(available: Iterable<string>, fallback?: string): string {
   const tools = new Set(available);
   const steps = [`Native-first skill workflow v${retrievalWorkflowVersion}. ${activeAssistantRule}`, 'Use relevant skills through the active harness’s native discovery and activation tools first; native loading does not require a Harness Buddy receipt.'];
-  steps.push('Use only tools listed by the active runtime profile.');
+  steps.push('Use only tools listed by the active runtime profile. Use minimal non-sensitive technical categories or focused keywords for managed retrieval; never submit raw task prompts, transcripts, credentials, secrets, or private configuration. If the project requires a managed connection or metadata preflight, perform it without duplicating native skill activation or loading unnecessary resources.');
   if (tools.has('product_status')) steps.push('Check product_status when compatibility is uncertain; do not infer live connectivity from configuration presence.');
   if (tools.has('project_status')) steps.push('Use project_status only as optional context; an unavailable or unregistered project does not prevent retrieval.');
   if (tools.has('skill_resolve')) steps.push('When native candidates are insufficient, discover relevant managed candidates with skill_resolve and compare exact identities, versions, selection, pin, eligibility, and evidence; no match is valid.');
@@ -15,7 +15,7 @@ export function retrievalWorkflow(available: Iterable<string>, fallback?: string
   if (tools.has('skill_load_v1')) steps.push('Retrieve complete instructions for selected managed skills with skill_load_v1. Follow explicit paging through complete=true; never treat one partial page as a complete load.');
   else if (tools.has('skill_load')) steps.push('Retrieve selected managed instructions with skill_load; it is a bounded compatibility response without paging metadata.');
   if (tools.has('skill_read_resource')) steps.push('Read only listed, permitted supporting resources that are relevant to the task. Follow explicit paging through complete=true; a denial is final.');
-  if (tools.has('capability_resolve') && tools.has('capability_load')) steps.push('For nontrivial tasks, check for relevant managed rules and workflows with capability_resolve using the task topic and kind=rule or kind=workflow. Load the exact relevant trusted IDs with capability_load and apply their guidance alongside native instructions. Search other capability kinds only when the task needs them. Loading a definition does not activate a server, hook, plugin, or command.');
+  if (tools.has('capability_resolve') && tools.has('capability_load')) steps.push('For nontrivial tasks, check for relevant managed rules and workflows with capability_resolve using a minimal non-sensitive technical category and kind=rule or kind=workflow. Load the exact relevant trusted IDs with capability_load and apply their guidance alongside native instructions. Search other capability kinds only when the task needs them. Loading a definition does not activate a server, hook, plugin, or command.');
   if (tools.has('skill_session_start')) steps.push('Receipt tools are optional transfer diagnostics for managed reads, not a prerequisite for ordinary or native skill use. Use them only when exact transfer coverage must be audited; they do not prove comprehension or application.');
   if (tools.has('source_search')) steps.push('Use source_search only for locally approved sources.');
   if (tools.has('source_install')) steps.push('source_install imports an exact candidate as untrusted and never grants approval.');

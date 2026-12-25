@@ -18,9 +18,11 @@
     "benchmark:ab": "npm run build && node scripts/benchmark-companion-ab.mjs",
     "benchmark:live-ab": "npm run build && node scripts/benchmark-real-llm-ab.mjs",
     "ci:local": "npm run build && node dist/cli.js companion ci-gate --json && npm test && npm run test:package && node dist/cli.js harness verify-live --json",
-    "prepack": "npm run build"
+    "prepack": "npm run build && node scripts/verify-bundle-source.mjs"
   },
   "files": [
+    "npm-shrinkwrap.json",
+    "licenses/third-party",
     "dist/approved_sources.js",
     "dist/build-info.json",
     "dist/archive.js",
@@ -59,6 +61,8 @@
     "dist/lsp.js",
     "dist/maintenance.js",
     "dist/mcp.js",
+    "dist/mcp_discovery.js",
+    "dist/mcp_config_parse.js",
     "dist/mcp_http.js",
     "dist/mcp_proxy.js",
     "dist/memory.js",
@@ -116,8 +120,9 @@
     "skills"
   ],
   "engines": {
-    "node": "^22.13.0 || ^24.15.0 || ^26.0.0"
+    "node": "^24.15.0 || ^26.0.0"
   },
+  "bundleDependencies": ["ink", "react", "semver", "yaml"],
   "dependencies": {
     "ink": "^8.0.0",
     "react": "^19.3.1",

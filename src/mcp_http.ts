@@ -6,12 +6,19 @@ import { dataHome } from './store.js';
 
 const allowedLoopbackHosts = new Set(['127.0.0.1', 'localhost', '::1']);
 const MAX_HTTP_SESSIONS = 64;
+const MAX_SESSION_STREAMS=2;
+const SESSION_IDLE_MS=5*60_000;
+const MAX_SESSION_AGE_MS=60*60_000;
 
 type StreamableSession = {
   id: string;
   createdAt: number;
   lastSeenAt: number;
   streams: Set<ServerResponse>;
+  protocol:string;
+  initialized:boolean;
+  busy:boolean;
+  skillSessions:SkillSessions;
 };
 
 function readBody(req: IncomingMessage, maxBytes = 1024 * 1024): Promise<string> {
@@ -24,7 +31,7 @@ function readBody(req: IncomingMessage, maxBytes = 1024 * 1024): Promise<string>
       chunks.push(chunk);
     });
     req.on('end', () => res(Buffer.concat(chunks).toString('utf8')));
-    req.on('error', rej);
+    req.on('error',()=>rej(new Error('Invalid request body.')));req.on('aborted',()=>rej(new Error('Request aborted.')));
   });
 }
 
@@ -65,11 +72,15 @@ export async function startMcpHttpServer(options: {
   const home = options.home ?? dataHome();
   const mode = options.mode ?? 'runtime';
   const token = options.token?.trim() || randomBytes(24).toString('hex');
-  const skillSessions = new SkillSessions(Date.now, home);
+  if(!/^[A-Za-z0-9._~+/=-]{32,256}$/.test(token))throw new Error('HTTP MCP requires a strong bearer token.');
+  const urlHost=host==='::1'?'[::1]':host;
+  let expectedAuthority='';
+  let expectedOrigin='';
   const httpSessions = new Map<string, StreamableSession>();
 
   const sendJson = (res: ServerResponse, status: number, body: unknown, extraHeaders: Record<string, string> = {}): void => {
     const payload = `${JSON.stringify(body)}\n`;
+    if(Buffer.byteLength(payload)>1024*1024){res.writeHead(413,{'cache-control':'no-store'});res.end();return;}
     res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...extraHeaders });
     res.end(payload);
   };
@@ -77,28 +88,26 @@ export async function startMcpHttpServer(options: {
   const broadcastNotification = (sessionId: string, event: string, payload: unknown): number => {
     const session = httpSessions.get(sessionId);
     if (!session) return 0;
+    if(!/^[a-zA-Z0-9_.-]{1,64}$/.test(event))return 0;
     const frame = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
+    if(Buffer.byteLength(frame)>65536)return 0;
     let sent = 0;
     for (const stream of session.streams) {
-      try { stream.write(frame); sent++; } catch { session.streams.delete(stream); }
+      try { if(stream.writableLength>65536){stream.end();session.streams.delete(stream);continue;} stream.write(frame); sent++; } catch { session.streams.delete(stream); }
     }
     return sent;
   };
 
-  const evictIfFull = (): void => {
-    if (httpSessions.size < MAX_HTTP_SESSIONS) return;
-    const oldest = [...httpSessions.values()].sort((a, b) => a.lastSeenAt - b.lastSeenAt)[0];
-    if (oldest) {
-      for (const stream of oldest.streams) { try { stream.end(); } catch { /* ignore */ } }
-      httpSessions.delete(oldest.id);
-    }
-  };
-
+  const retire=(session:StreamableSession):void=>{for(const stream of session.streams)try{stream.end();}catch{/* ignore */}session.streams.clear();httpSessions.delete(session.id);};
+  const expire=()=>{const now=Date.now();for(const session of httpSessions.values())if(!session.busy&&(now-session.lastSeenAt>SESSION_IDLE_MS||now-session.createdAt>MAX_SESSION_AGE_MS))retire(session);};
+  const expiry=setInterval(expire,30_000);expiry.unref();
   const server = createServer((req, res) => {
     void (async () => {
-      const urlPath = (req.url ?? '/').split('?')[0];
+      expire();
+      if(req.headers.host!==expectedAuthority||req.headers.origin!==undefined&&req.headers.origin!==expectedOrigin){sendJson(res,403,{error:'HTTP MCP origin refused.'});return;}
+      const urlPath = req.url ?? '/';
       if (req.method === 'GET' && urlPath === '/health') {
-        sendJson(res, 200, { ok: true, transport: 'streamable-http', mode, activeSessions: httpSessions.size });
+        sendJson(res, 200, { ok: true });
         return;
       }
       if (!bearerMatches(req.headers.authorization, token)) {
@@ -116,17 +125,10 @@ export async function startMcpHttpServer(options: {
 
       // GET /mcp -> Server-Sent Events stream for server notifications & keepalive
       if (req.method === 'GET') {
-        if (incomingSessionId && !httpSessions.has(incomingSessionId)) {
-          sendJson(res, 404, { error: `Unknown Mcp-Session-Id: ${incomingSessionId}` });
-          return;
-        }
-        let session = incomingSessionId ? httpSessions.get(incomingSessionId)! : undefined;
-        if (!session) {
-          evictIfFull();
-          const newId = randomUUID();
-          session = { id: newId, createdAt: Date.now(), lastSeenAt: Date.now(), streams: new Set() };
-          httpSessions.set(newId, session);
-        }
+        const session=incomingSessionId?httpSessions.get(incomingSessionId):undefined;
+        if(!session||!session.initialized){sendJson(res,404,{error:'Unknown or uninitialized MCP session.'});return;}
+        if(req.headers['mcp-protocol-version']!==session.protocol){sendJson(res,400,{error:'MCP protocol version mismatch.'});return;}
+        if(session.streams.size>=MAX_SESSION_STREAMS){sendJson(res,429,{error:'MCP session stream limit reached.'});return;}
         session.lastSeenAt = Date.now();
         res.writeHead(200, {
           'content-type': 'text/event-stream; charset=utf-8',
@@ -135,12 +137,12 @@ export async function startMcpHttpServer(options: {
           'mcp-session-id': session.id
         });
         session.streams.add(res);
-        res.write(`event: ready\ndata: ${JSON.stringify({ sessionId: session.id, mode })}\n\n`);
+        res.write(`event: ready\ndata: ${JSON.stringify({ sessionId: session.id })}\n\n`);
         const ping = setInterval(() => {
-          try { res.write(': keepalive\n\n'); } catch { clearInterval(ping); }
+          try { if(res.writableLength>65536){res.end();clearInterval(ping);}else res.write(': keepalive\n\n'); } catch { clearInterval(ping); }
         }, 25_000);
         ping.unref();
-        req.on('close', () => {
+        res.on('close', () => {
           clearInterval(ping);
           session?.streams.delete(res);
         });
@@ -169,53 +171,52 @@ export async function startMcpHttpServer(options: {
         return;
       }
 
+      let active:StreamableSession|undefined;
       try {
-        const raw = await readBody(req);
-        const parsed = JSON.parse(raw) as Record<string, unknown>;
-        let sessionId = incomingSessionId;
-        if (parsed.method === 'initialize' && !sessionId) {
-          evictIfFull();
-          sessionId = randomUUID();
-          httpSessions.set(sessionId, { id: sessionId, createdAt: Date.now(), lastSeenAt: Date.now(), streams: new Set() });
-        } else if (sessionId) {
-          const existing = httpSessions.get(sessionId);
-          if (!existing) {
-            sendJson(res, 404, { jsonrpc: '2.0', id: null, error: { code: -32001, message: `Unknown Mcp-Session-Id: ${sessionId}` } });
-            return;
-          }
-          existing.lastSeenAt = Date.now();
+        if(!String(req.headers['content-type']??'').startsWith('application/json')){sendJson(res,415,{error:'JSON-RPC content type required.'});return;}
+        const parsed=JSON.parse(await readBody(req)) as Record<string,unknown>;
+        if(!parsed||Array.isArray(parsed)||parsed.jsonrpc!=='2.0'||typeof parsed.method!=='string'){sendJson(res,400,{error:'Invalid JSON-RPC request.'});return;}
+        const method=parsed.method;
+        if(method==='initialize'){
+          if(incomingSessionId||!Object.hasOwn(parsed,'id')||httpSessions.size>=MAX_HTTP_SESSIONS){sendJson(res,400,{error:'MCP initialization refused.'});return;}
+          const skillSessions=new SkillSessions(Date.now,home);
+          const response=await dispatchMcpRequest(parsed,{home,mode,skillSessions,harness:'mcp-http'});
+          const protocol=(response?.result as {protocolVersion?:unknown}|undefined)?.protocolVersion;
+          if(typeof protocol!=='string'||response?.error){sendJson(res,400,{error:'MCP initialization refused.'});return;}
+          const id=randomUUID();const now=Date.now();httpSessions.set(id,{id,protocol,initialized:false,busy:false,createdAt:now,lastSeenAt:now,streams:new Set(),skillSessions});
+          sendJson(res,200,response,{'mcp-session-id':id});return;
         }
+        const session=incomingSessionId?httpSessions.get(incomingSessionId):undefined;
+        if(!session){sendJson(res,404,{error:'Missing or unknown MCP session.'});return;}
+        if(req.headers['mcp-protocol-version']!==session.protocol){sendJson(res,400,{error:'MCP protocol version mismatch.'});return;}
+        if(method==='notifications/initialized'&&!Object.hasOwn(parsed,'id')&&!session.initialized){session.initialized=true;session.lastSeenAt=Date.now();res.writeHead(202,{'mcp-session-id':session.id});res.end();return;}
+        if(!session.initialized){sendJson(res,409,{error:'MCP initialization must finish before requests.'});return;}
+        if(session.busy){sendJson(res,429,{error:'MCP session request already pending.'});return;}
+        active=session;session.busy=true;session.lastSeenAt=Date.now();
+        const response=await dispatchMcpRequest(parsed,{home,mode,skillSessions:session.skillSessions,harness:'mcp-http'});
+        const extraHeaders={'mcp-session-id':session.id};
+        if(response===null){res.writeHead(202,extraHeaders);res.end();return;}
+        if(method==='tools/call')broadcastNotification(session.id,'tool_result',{completed:true});
+        sendJson(res,200,response,extraHeaders);
+      } catch {
+        if(!res.headersSent)sendJson(res,400,{jsonrpc:'2.0',id:null,error:{code:-32700,message:'MCP request failed.'}});
+      } finally {if(active){active.busy=false;active.lastSeenAt=Date.now();}}
 
-        const response = await dispatchMcpRequest(parsed, { home, mode, skillSessions, harness: 'mcp-http' });
-        const extraHeaders: Record<string, string> = sessionId ? { 'mcp-session-id': sessionId } : {};
-        if (response === null) {
-          res.writeHead(202, extraHeaders);
-          res.end();
-          return;
-        }
-        if (sessionId && parsed.method === 'tools/call') {
-          const toolName = (parsed.params as { name?: unknown } | undefined)?.name;
-          if (typeof toolName === 'string') {
-            broadcastNotification(sessionId, 'tool_result', { tool: toolName, timestamp: new Date().toISOString() });
-          }
-        }
-        sendJson(res, 200, response, extraHeaders);
-      } catch (err) {
-        sendJson(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: err instanceof Error ? err.message : 'Invalid JSON-RPC request.' } });
-      }
     })();
   });
 
+  server.requestTimeout=15_000;server.headersTimeout=10_000;server.maxConnections=128;
   await new Promise<void>((res, rej) => {
     server.once('error', rej);
     server.listen(options.port ?? 0, host, () => res());
   });
   const addr = server.address() as { port: number };
+  expectedAuthority=`${urlHost}:${addr.port}`;expectedOrigin=`http://${expectedAuthority}`;
   return {
     server,
     host,
     port: addr.port,
-    url: `http://${host}:${addr.port}/mcp`,
+    url: `${expectedOrigin}/mcp`,
     token,
     broadcastNotification,
     close: async () => {
@@ -223,7 +224,7 @@ export async function startMcpHttpServer(options: {
         for (const stream of session.streams) { try { stream.end(); } catch { /* ignore */ } }
         session.streams.clear();
       }
-      httpSessions.clear();
+      httpSessions.clear();clearInterval(expiry);
       await new Promise<void>(res => server.close(() => res()));
     }
   };

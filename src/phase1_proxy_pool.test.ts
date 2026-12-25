@@ -126,6 +126,7 @@ test('Phase 1: Lazy MCP proxy gateway discovers tools on demand, enforces digest
       command: process.execPath,
       args: [mockScript],
       allowedTools: ['db_schema', 'issue_list'],
+      toolPolicies:{db_schema:{mode:'read-only'},issue_list:{mode:'read-only'}},
       home
     });
     assert.equal(rec.approved, false);
@@ -255,8 +256,9 @@ test('Phase 1: Drift reconciler previews and repairs tampered native configs; JS
     // 3. Codex TOML & Goose YAML remote MCP headers + TOML pack parse
     const parsedToml = parseMcpConfigText('mcp.toml', '[mcp_servers."api"]\nurl = "https://api.example.test/mcp"\n[mcp_servers."api".http_headers]\n"X-Key" = "${API_KEY}"\n');
     const codexOut = mergeCodexTomlMcp('', parsedToml.mcpServers as Record<string, unknown>);
-    assert.match(codexOut, /\[mcp_servers\."api"\.http_headers\]/);
-    assert.match(codexOut, /"X-Key" = "\$\{API_KEY\}"/);
+    assert.match(codexOut, /\[mcp_servers\."api"\.env_http_headers\]/);
+    assert.match(codexOut, /"X-Key" = "API_KEY"/);
+    assert.doesNotMatch(codexOut, /\[mcp_servers\."api"\.http_headers\]|\$\{API_KEY\}/);
 
     const gooseOut = mergeGooseYamlMcp('', { docs: { url: 'https://docs.example.test/mcp', type: 'sse', headers: { Authorization: 'Bearer ${DOCS_TOKEN}' } } });
     assert.match(gooseOut, /type: sse/);
