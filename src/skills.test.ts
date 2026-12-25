@@ -50,6 +50,11 @@ test('Git storage monitor tolerates only listed in-flight metadata locks that ac
   writeFileSync(lock, 'still here');
   assert.equal(temporaryBytes(root, 100, true), 18);
   assert.throws(() => temporaryBytes(root, 100, false, vanish(lock)), { code: 'ENOENT' });
+  const objects = join(gitDir, 'objects'); mkdirSync(objects);
+  const maintenanceLock = join(objects, 'maintenance.lock'); writeFileSync(maintenanceLock, 'late background lock');
+  // The actual ARM CI failure was a post-child-exit maintenance lock. Do not
+  // make the final scan ignore this race; prevent detached maintenance instead.
+  assert.throws(() => temporaryBytes(root, 100, false, vanish(maintenanceLock)), { code: 'ENOENT' });
   writeFileSync(lock, 'permission denied');
   assert.throws(() => temporaryBytes(root, 100, true, path => {
     if (path === lock) throw Object.assign(new Error('permission denied'), { code: 'EACCES' });

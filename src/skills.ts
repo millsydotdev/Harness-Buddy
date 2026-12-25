@@ -262,7 +262,14 @@ function boundedGit(args: string[], temporaryRoot: string, timeoutMs: number): P
   return new Promise((resolvePromise, rejectPromise) => {
     const gitConfig = join(tmpdir(), `harness-buddy-git-${randomUUID()}.config`);
     writeFileSync(gitConfig, '', { mode: 0o600, flag: 'w' });
-    const child = spawn('git', args, { stdio: 'ignore', env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: gitConfig } });
+    // The temporary clone is discarded, so automatic housekeeping is unnecessary.
+    // Git can detach auto-maintenance and mutate .git/objects after the parent
+    // exits. Disable it for these invocations only, with non-detach fallbacks
+    // for older Git GC, so the final strict storage scan remains authoritative.
+    const child = spawn('git', [
+      '-c', 'maintenance.auto=false', '-c', 'maintenance.autoDetach=false',
+      '-c', 'gc.auto=0', '-c', 'gc.autoDetach=false', ...args
+    ], { stdio: 'ignore', env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: gitConfig } });
     let settled = false;
     const finish = (error?: Error): void => {
       if (settled) return;

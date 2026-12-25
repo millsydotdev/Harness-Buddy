@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { afterEach, test } from 'node:test';
@@ -807,10 +807,14 @@ test('exact mocked npm acquisition applies through a durable plan without changi
 
 test('Git update plans retrieve the recorded commit after the tracked branch advances', async () => {
   const originalTesting = process.env.HARNESS_BUDDY_TESTING; const originalRemote = process.env.HARNESS_BUDDY_TEST_GIT_REMOTE;
+  const originalTrace = process.env.GIT_TRACE2_EVENT;
   process.env.HARNESS_BUDDY_TESTING = '1';
   const root = temp(); const bare = join(root, 'remote.git'); const working = join(root, 'working');
+  const trace = join(root, 'authored-git-trace.jsonl');
+  process.env.GIT_TRACE2_EVENT = trace;
   const git = (...args: string[]) => {
-    const result = spawnSync('git', args, { encoding: 'utf8' });
+    // Trace only the product's actual subprocesses, not fixture setup commands.
+    const result = spawnSync('git', args, { encoding: 'utf8', env: { ...process.env, GIT_TRACE2_EVENT: '0' } });
     assert.equal(result.status, 0, result.stderr);
     return result.stdout.trim();
   };
@@ -844,8 +848,22 @@ test('Git update plans retrieve the recorded commit after the tracked branch adv
     const installed = readRegistry(home).packageVersions.find(item => item.contentId === updated.id)!;
     assert.equal(installed.sourceRevision, plannedRevision);
     assert.equal(installed.provenance.some(item => item.sourceRevision === plannedRevision), true);
+    // Actual Git Trace2 process starts prove every private-clone write disables
+    // auto-maintenance; no detached --auto descendant can mutate the final scan.
+    type TraceEvent = { event?: string; sid?: string; argv?: string[] };
+    const events = readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line) as TraceEvent);
+    const commands = ['clone', 'init', 'remote', 'fetch', 'checkout'];
+    const boundedStarts = events.filter(row => row.event === 'start' && row.argv?.some(arg => /^harness-buddy-[A-Za-z0-9]{6}$/.test(basename(arg))) && commands.some(command => row.argv?.includes(command)));
+    for (const command of commands) assert.ok(boundedStarts.some(row => row.argv?.includes(command)), `Missing actual bounded Git ${command} process`);
+    const options = ['-c', 'maintenance.auto=false', '-c', 'maintenance.autoDetach=false', '-c', 'gc.auto=0', '-c', 'gc.autoDetach=false'];
+    for (const start of boundedStarts) {
+      assert.deepEqual(start.argv?.slice(1, 9), options);
+      assert.ok(start.sid);
+      assert.equal(events.some(row => row.sid && start.sid && (row.sid === start.sid || row.sid.startsWith(`${start.sid}/`)) && row.event === 'child_start' && row.argv?.includes('--auto') && (row.argv.includes('maintenance') || row.argv.includes('gc'))), false);
+    }
   } finally {
     if (originalTesting === undefined) delete process.env.HARNESS_BUDDY_TESTING; else process.env.HARNESS_BUDDY_TESTING = originalTesting;
     if (originalRemote === undefined) delete process.env.HARNESS_BUDDY_TEST_GIT_REMOTE; else process.env.HARNESS_BUDDY_TEST_GIT_REMOTE = originalRemote;
+    if (originalTrace === undefined) delete process.env.GIT_TRACE2_EVENT; else process.env.GIT_TRACE2_EVENT = originalTrace;
   }
 });
