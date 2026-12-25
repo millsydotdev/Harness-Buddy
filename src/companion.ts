@@ -22,6 +22,12 @@ import { checkNativeDrift, recordAuditEvent, type DriftItem } from './security_g
 import { dataHome, estimateTokens, readRegistry } from './store.js';
 import type { CapabilityKind } from './types.js';
 
+// A selected native command namespace cannot be qualified if another
+// projection will introduce OpenCode's raw pre-parse variable substitutions.
+const openCodeCommandKinds:readonly CapabilityKind[]=['workflow','prompt-command','shell-command'];
+const openCodeConfigKinds:readonly CapabilityKind[]=['mcp','lsp'];
+const openCodeMixedExpansionReason='OpenCode named commands cannot be combined with projected configuration containing raw environment/file substitutions; use static configuration or a separate host authority. No secret values were resolved.';
+
 const allNativeHarnesses: NativeHarness[] = ['antigravity', 'gemini', 'codex', 'claude', 'opencode', 'cursor', 'pi', 'goose'];
 
 export type CompanionProfile = {
@@ -193,6 +199,7 @@ export function previewCompanionSync(options: {
   const registry = readRegistry(home);
   const items: CompanionSyncItemPreview[] = [];
   const blockers: string[] = [];
+  let openCodeDynamicConfig=false;
 
   for (const id of profile.nativeProjections) {
     const cap = registry.capabilities.find(c => c.id === id);
@@ -235,6 +242,7 @@ export function previewCompanionSync(options: {
           items.push({ id, kind, name, harness, action: 'unsupported', destination: relative(targetRoot, target) || '.', permissions: preview.permissions, referencedCredentials: preview.health.referencedCredentials, reason });
           blockers.push(`${harness}:${id}: ${reason}`);
         } else {
+          if(harness==='opencode'&&openCodeConfigKinds.includes(kind)&&preview.openCodeConfigUsesRawSubstitutions)openCodeDynamicConfig=true;
           items.push({
             id, kind, name, harness,
             action: 'wire-native',
@@ -250,6 +258,10 @@ export function previewCompanionSync(options: {
         blockers.push(`${harness}:${id}: ${reason}`);
       }
     }
+  }
+
+  if(openCodeDynamicConfig&&items.some(item=>item.harness==='opencode'&&item.action==='wire-native'&&openCodeCommandKinds.includes(item.kind))){
+    blockers.push(openCodeMixedExpansionReason);
   }
 
   const centralTrustedSkills = registry.skills.filter(s => runtimeEligibility(registry, s).eligible);
@@ -305,6 +317,24 @@ export function applyCompanionSync(
   if (!plan.valid || plan.blockers.length) throw new Error(`Cannot apply blocked Companion sync plan: ${plan.blockers.join('; ')}`);
 
   const toWire = plan.items.filter(item => item.action === 'wire-native');
+  // Re-evaluate the exact prospective config bytes as well as current named
+  // command authority before any native write, including for previously saved
+  // plans. Do not rely on a stale preview flag or reorder conflicting projections.
+  const openCodeItems=toWire.filter(item=>item.harness==='opencode');
+  if(openCodeItems.length){
+    const registry=readRegistry(home,true);
+    for(const item of openCodeItems){
+      const actual=registry.capabilities.find(cap=>cap.id===item.id)?.kind??(registry.skills.some(skill=>skill.id===item.id)?'skill':undefined);
+      if(actual!==item.kind)throw new Error('OpenCode Companion projection kind changed; re-preview sync.');
+    }
+    if(openCodeItems.some(item=>openCodeCommandKinds.includes(item.kind))){
+      for(const item of openCodeItems.filter(item=>openCodeCommandKinds.includes(item.kind)||openCodeConfigKinds.includes(item.kind))){
+        const current=previewCapabilityWiring(item.id,item.harness,plan.targetRoot,home,plan.scope,plan.allowDeclarativeAgents===true);
+        if(!current.health.ok||current.kind!==item.kind)throw new Error('Current OpenCode native projection failed health; re-preview Companion sync.');
+        if(openCodeConfigKinds.includes(item.kind)&&current.openCodeConfigUsesRawSubstitutions)throw new Error(openCodeMixedExpansionReason);
+      }
+    }
+  }
   const wirings: CompanionSyncTransaction['wirings'] = [];
 
   try {

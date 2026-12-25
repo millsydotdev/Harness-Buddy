@@ -243,7 +243,12 @@ test('reviewed standalone rule reference admits exact file only, preserves appli
     assert.equal(readFileSync(join(f.home,'registry.json'),'utf8'),JSON.stringify(forged));
     writeFileSync(join(f.home,'registry.json'),beforeAltered);
 
+    const freshPiHome=join(root,'reference-pi-home');mkdirSync(freshPiHome);
     const before=readFileSync(join(f.home,'registry.json'));
+    assert.throws(()=>wireCapability(id,'pi',freshPiHome,f.home),/reference-only/);
+    assert.equal(existsSync(join(freshPiHome,'.pi')),false);
+    assert.equal(existsSync(join(f.home,'.native-package-writer.lock')),false);
+    assert.deepEqual(readFileSync(join(f.home,'registry.json')),before);
     for(const action of [()=>trustCapability(id,f.home),()=>approveCapabilityActivation(id,f.home,'codex'),()=>approveCapabilitySync(id,f.home),()=>previewCapabilityWiring(id,'codex',root,f.home),()=>wireCapability(id,'codex',root,f.home),()=>loadTrustedCapability(id,f.home)]) assert.throws(action,/reference-only/);
     assert.deepEqual(resolveTrustedCapabilities('example',{home:f.home}),[]);
     assert.deepEqual(resolvePromptCapabilities('example',f.home),[]);

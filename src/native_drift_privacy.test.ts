@@ -302,3 +302,34 @@ test('Doctor refuses old missing repair when a newer receipt is unconfirmed, mal
     assert.equal(existsSync(target),false);
   }finally{rmSync(root,{recursive:true,force:true});}
 });
+
+test('Checked generic shared instruction writes do not authorize automatic doctor recreation in any supported scope',()=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-doctor-generic-shared-')));
+  try{
+    const source=join(root,'source');mkdirSync(source);
+    writeFileSync(join(source,'rule.md'),'Use authored fixture context only.\n');
+    for(const [harness,scope,relative] of [
+      ['codex','global','.codex/AGENTS.md'],['codex','project','AGENTS.md'],
+      ['gemini','global','.gemini/GEMINI.md'],['gemini','project','GEMINI.md'],
+      ['freebuff','project','AGENTS.md']
+    ] as const){
+      const base=join(root,harness+'-'+scope),other=join(root,'other-'+harness+'-'+scope);mkdirSync(base);mkdirSync(other);
+      const authority=scope==='global'?{globalHome:base,projectRoot:other}:{globalHome:other,projectRoot:base};
+      // Separate registry per scope so unrelated root receipts are not
+      // mistaken for a competing unknown latest owner of this destination.
+      const library=join(root,'registry-'+harness+'-'+scope);
+      const item=importCapability('rule',source,{home:library,name:'checked-generic-rule'});
+      trustCapability(item.id,library);approveCapabilityActivation(item.id,library);
+      const receipt=wireCapability(item.id,harness,base,library,scope);
+      const path=join(base,relative);
+      assert.equal(checkNativeDrift(library,authority).ok,true);
+      assert.equal(existsSync(path),true);rmSync(path);
+      const missing=checkNativeDrift(library,authority).items[0]!;
+      assert.equal(missing.transaction,receipt.transaction);assert.equal(missing.status,'missing');
+      assert.throws(()=>assertNativeDriftRepair(missing,authority,library),/explicit reviewed re-wiring/);
+      assert.equal(reconcileNativeDrift({home:library,authority}).reconciled[0]?.action,'skipped');
+      assert.equal(reconcileNativeDrift({home:library,authority,apply:true}).reconciled[0]?.action,'skipped');
+      assert.equal(existsSync(path),false);
+    }
+  }finally{rmSync(root,{recursive:true,force:true})}
+});

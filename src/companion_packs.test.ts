@@ -351,12 +351,59 @@ test('Premade agent packs retain exact-digest review and wire only to verified n
       allowDeclarativeAgents: true,
       home
     });
-    const syncPlan = previewCompanionSync({ scope: 'global', homeDir: userHome, home });
-    assert.equal(syncPlan.valid, true, syncPlan.blockers.join('; '));
+    // The exact approved dynamic MCP still renders the native raw env
+    // placeholder. It must not be combined with a statically qualified named
+    // OpenCode command, even when both were separately approved.
+    const registryBefore=readFileSync(join(home,'registry.json'));
+    const configPath=join(userHome,'.config/opencode/opencode.json');
+    const namedPath=join(userHome,'.config/opencode/commands/ship.md');
+    const mixed=previewCompanionSync({scope:'global',homeDir:userHome,home});
+    assert.equal(mixed.valid,false);
+    assert.ok(mixed.blockers.some(blocker=>blocker.includes('raw environment/file substitutions')));
+    assert.throws(()=>applyCompanionSync(mixed.planId,{home}),/raw environment\/file substitutions/);
+    assert.ok(readFileSync(join(home,'registry.json')).equals(registryBefore));
+    for(const path of [configPath,namedPath,join(userHome,'.claude/agents/architect.md'),join(userHome,'.codex/agents/architect.toml'),join(userHome,'.config/opencode/AGENTS.md')])assert.equal(existsSync(path),false);
+
+    // Independent explicitly approved dynamic MCP-only projection remains
+    // functional at the checked file-adapter layer. No host is launched and
+    // no actual credential value is looked up.
+    setCompanionProfile({scope:'global',harnesses:['opencode'],nativeProjections:[mcpId],home});
+    const credentialPlan=previewCompanionSync({scope:'global',homeDir:userHome,home});
+    assert.equal(credentialPlan.valid,true,credentialPlan.blockers.join('; '));
+    const credentialTx=applyCompanionSync(credentialPlan.planId,{home});
+    assert.match(readFileSync(configPath,'utf8'),/"API_TOKEN": "\{env:CREATOR_TOKEN\}"/);
+    assert.equal(existsSync(namedPath),false);
+    rollbackCompanionSync(credentialTx.transactionId,{home});
+    assert.equal(existsSync(configPath),false);
+
+    // Preserve the full original mixed native Companion sync with a second
+    // exact-digest approved keyless MCP package rather than unsafe raw config.
+    const keylessPack=join(base,'keyless-pack');mkdirSync(keylessPack);
+    writeFileSync(join(keylessPack,'mcp.json'),JSON.stringify({mcpServers:{'creator-keyless':{command:'node',args:['fixture.js']}}}));
+    const keylessPreview=await previewOnlinePack(keylessPack,{home});
+    const keylessInstalled=await installOnlinePack(keylessPack,{home,expectedDigest:keylessPreview.packDigest});
+    approveInstalledPack(keylessInstalled.packId,{home,expectedDigest:keylessInstalled.packDigest,approveActivation:true});
+    const keylessId=keylessInstalled.components.find(component=>component.kind==='mcp')!.registryId;
+    setCompanionProfile({scope:'global',harnesses:['claude','codex','opencode'],nativeProjections:[agentId,ruleId,commandId,hookId,keylessId],allowDeclarativeAgents:true,home});
+    let syncPlan=previewCompanionSync({scope:'global',homeDir:userHome,home});
+    assert.equal(syncPlan.valid,true,syncPlan.blockers.join('; '));
+    // A formerly clean plan must refuse before any native write if owner
+    // config changes to an unresolved raw placeholder after preview.
+    mkdirSync(join(userHome,'.config/opencode'),{recursive:true});
+    const foreignConfig='{"{env:HB_AUTHORED_KEY}":{"marker":{"template":"Owner"}}}';
+    writeFileSync(configPath,foreignConfig);
+    assert.throws(()=>applyCompanionSync(syncPlan.planId,{home}),/raw environment\/file substitutions|dynamic substitutions/);
+    assert.equal(readFileSync(configPath,'utf8'),foreignConfig);
+    for(const path of [namedPath,join(userHome,'.claude/agents/architect.md'),join(userHome,'.codex/agents/architect.toml'),join(userHome,'.config/opencode/AGENTS.md')])assert.equal(existsSync(path),false);
+    rmSync(configPath);
+    syncPlan=previewCompanionSync({scope:'global',homeDir:userHome,home});
+    assert.equal(syncPlan.valid,true,syncPlan.blockers.join('; '));
     assert.ok(syncPlan.items.some(item => item.harness === 'opencode' && item.kind === 'rule' && item.action === 'wire-native'));
     assert.ok(syncPlan.items.some(item => item.harness === 'codex' && item.kind === 'rule' && item.action === 'wire-native'));
     const syncTx = applyCompanionSync(syncPlan.planId, { home });
-    assert.ok(existsSync(join(userHome, '.config/opencode/opencode.json')));
+    const configText=readFileSync(configPath,'utf8');
+    assert.match(configText,/"creator-keyless"/);assert.doesNotMatch(configText,/\{(?:env|file):/);
+    assert.equal(readFileSync(namedPath,'utf8'),'# Ship\n\n1. Test.\n2. Tag.\n');
     assert.ok(existsSync(join(userHome, '.claude/agents/architect.md')));
     assert.ok(existsSync(join(userHome, '.codex/agents/architect.toml')));
     assert.ok(existsSync(join(userHome, '.config/opencode/agents/architect.md')));
@@ -372,6 +419,7 @@ test('Premade agent packs retain exact-digest review and wire only to verified n
     assert.equal(existsSync(join(userHome, '.codex/agents/architect.toml')), false);
     assert.equal(existsSync(join(userHome, '.config/opencode/agents/architect.md')), false);
     assert.equal(existsSync(join(userHome, '.config/opencode/AGENTS.md')), false);
+    assert.equal(existsSync(configPath),false);assert.equal(existsSync(namedPath),false);
 
     // Native Claude JS remains inert in the pack until the independently
     // reviewed Claude-only projection; no translation to other hosts.

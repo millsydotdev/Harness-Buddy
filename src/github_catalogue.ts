@@ -112,10 +112,12 @@ export function classifyGithubCandidate(path: string): CapabilityKind | null {
   if (inFolder('subagents') && /\.md$/.test(name)) return 'subagent';
   if (/\.agent\.md$/.test(name) || (inFolder('agents') && /\.md$/.test(name))) return 'agent';
   if (/\.instructions\.md$/.test(name) || (inFolder('rules') && /\.(?:md|mdc)$/.test(name))) return 'rule';
-  if (inFolder('commands') && /\.(?:sh|bash|zsh|fish|ps1|cmd|bat)$/.test(name)) return 'shell-command';
-  if (/\.prompt\.md$/.test(name) || (inFolder('commands') && /\.(?:md|toml)$/.test(name))) return 'prompt-command';
+  const openCodeLegacyCommand=folders.at(-2)==='.opencode'&&folders.at(-1)==='command';
+  const openCodeLegacyTool=folders.at(-2)==='.opencode'&&folders.at(-1)==='tool';
+  if ((inFolder('commands')||openCodeLegacyCommand) && /\.(?:sh|bash|zsh|fish|ps1|cmd|bat)$/.test(name)) return 'shell-command';
+  if (/\.prompt\.md$/.test(name) || ((inFolder('commands')||openCodeLegacyCommand) && /\.(?:md|toml)$/.test(name))) return 'prompt-command';
   if (inFolder('workflows') && !inFolder('.github') && /\.(?:md|json|yaml|yml|toml)$/.test(name)) return 'workflow';
-  if (name === 'tool.json' || (inFolder('tools') && /\.(?:json|yaml|yml)$/.test(name)) || (folders.at(-1)==='tools' && /\.(?:js|mjs|cjs|ts)$/.test(name))) return 'tool';
+  if (name === 'tool.json' || (inFolder('tools') && /\.(?:json|yaml|yml)$/.test(name)) || ((folders.at(-1)==='tools'||openCodeLegacyTool) && /\.(?:js|mjs|cjs|ts)$/.test(name))) return 'tool';
   return null;
 }
 

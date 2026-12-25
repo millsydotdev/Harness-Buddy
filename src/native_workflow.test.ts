@@ -189,7 +189,7 @@ test('native workflow authority is shared by direct health and exact bundle proj
   assert.deepEqual(impliedPermissionsForKind('prompt-command','goose'),['prompt-scope:invoked-workflow-template','host:model-and-agent-recipe-execution']);
   assert.ok(impliedPermissionsForKind('workflow').includes('executable:claude-workflow-script-and-subagents'));
   assert.ok(impliedPermissionsForKind('workflow').includes('host:model-and-agent-recipe-execution'));
-  assert.deepEqual(impliedPermissionsForKind('workflow','opencode'),['prompt-scope:invoked-workflow-template']);
+  assert.deepEqual(impliedPermissionsForKind('workflow','opencode'),['prompt-scope:invoked-workflow-template','executable:opencode-expanded-command-shell-outside-agent-permissions']);
   assert.equal(verifyNativeConfigHealth('claude','workflow',[{path:'fixture.js',content:Buffer.from(authoredWorkflow('fixture'))}]).impliedPermissions.join(','),impliedPermissionsForKind('workflow','claude').join(','));
   assert.equal(nativeWorkflowDefinitionPath('workflow','same','goose'),'same.yaml');
   assert.equal(nativeWorkflowDefinitionPath('prompt-command','same','goose'),'same.yaml');

@@ -17,6 +17,10 @@ test('GitHub catalogue classifies only candidate shapes for the twelve supported
   };
   for (const [path,kind] of Object.entries(fixtures)) assert.equal(classifyGithubCandidate(path),kind);
   assert.equal(classifyGithubCandidate('.opencode/tools/lookup.ts'),'tool');
+  assert.equal(classifyGithubCandidate('.opencode/tool/lookup.ts'),'tool');
+  // Markdown shell interpolation needs later exact-byte review, not a path guess.
+  assert.equal(classifyGithubCandidate('.opencode/command/status.md'),'prompt-command');
+  assert.equal(classifyGithubCandidate('unrelated/tool/lookup.ts'),null);
   assert.equal(classifyGithubCandidate('.opencode/plugins/extension.js'),'plugin');
   assert.equal(classifyGithubCandidate('.cursor-plugin/plugin.json'),'plugin');
   assert.equal(classifyGithubCandidate('.codex-plugin/plugin.json'),'plugin');

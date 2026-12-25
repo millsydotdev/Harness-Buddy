@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import semver from 'semver';
-import { approveCapabilityActivation, capabilitySupportInfo, importCapability, nativeCapabilityTarget, previewCapabilityWiring, restoreWiring, trustCapability, wireCapability, type CapabilitySupport, type NativeHarness, type WiringScope } from './capabilities.js';
+import { approveCapabilityActivation, capabilitySupportInfo, importCapability, nativeCapabilityTarget, previewOpenCodeBundleDefinition, previewOpenCodeBundleConfig, previewCapabilityWiring, restoreWiring, trustCapability, wireCapability, type CapabilitySupport, type NativeHarness, type WiringScope } from './capabilities.js';
 import { assertNoRawSecrets, impliedPermissionsForKind, workflowDefinitionFormatIssue, workflowProjectedFilename } from './native_config.js';
 import { importSkills, scanSkills, trustSkill } from './skills.js';
 import { dataHome } from './store.js';
@@ -124,7 +124,7 @@ function writeBundleState(state: BundleStateFile, home: string): void {
   writeFileSync(bundleStatePath(home), `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
 }
 
-function hashDirectorySafe(rootDir: string, relPath: string): { fullPath: string; sha256: string; referencedCredentials: string[]; files: string[] } {
+function hashDirectorySafe(rootDir: string, relPath: string): { fullPath: string; sha256: string; referencedCredentials: string[]; files: string[]; singleContent?: Buffer } {
   const base = realpathSync(resolve(rootDir));
   const candidate = resolve(base, relPath);
   if (candidate !== base && !candidate.startsWith(`${base}${sep}`)) {
@@ -139,6 +139,7 @@ function hashDirectorySafe(rootDir: string, relPath: string): { fullPath: string
   }
   const files: { rel: string; sha256: string; size: number; mode: number }[] = [];
   const referenced = new Set<string>();
+  let singleContent:Buffer|undefined;
   const walk = (dir: string): void => {
     for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
       const target = join(dir, entry.name);
@@ -146,6 +147,7 @@ function hashDirectorySafe(rootDir: string, relPath: string): { fullPath: string
       if (entry.isDirectory()) { walk(target); continue; }
       if (!entry.isFile()) throw new Error(`Unsupported file entry in bundle component: ${target}`);
       const bytes = readFileSync(target);
+      singleContent=files.length===0&&bytes.length<=128*1024?bytes:undefined;
       const rel = relative(physical, target).split(sep).join('/');
       if (rel.endsWith('.json')) {
         const parsed = JSON.parse(bytes.toString('utf8')) as unknown;
@@ -159,10 +161,11 @@ function hashDirectorySafe(rootDir: string, relPath: string): { fullPath: string
   walk(physical);
   if (!files.length) throw new Error(`Bundle component directory is empty: ${relPath}`);
   const digest = createHash('sha256').update(files.map(f => `${f.rel}\0${f.sha256}\0${f.size}\0${f.mode}`).join('\n')).digest('hex');
-  return { fullPath: physical, sha256: digest, referencedCredentials: [...referenced].sort(), files: files.map(file => file.rel) };
+  return { fullPath: physical, sha256: digest, referencedCredentials: [...referenced].sort(), files: files.map(file => file.rel), ...(files.length===1&&singleContent?{singleContent}:{}) };
 }
 
 function projectedDefinitionPath(kind: CapabilityKind, name: string, harness: NativeHarness, files: string[]): string | undefined {
+  if(harness==='opencode'&&kind==='tool'&&files.length===1&&/\.(?:ts|js)$/i.test(files[0]!))return name+files[0]!.slice(files[0]!.lastIndexOf('.')).toLowerCase();
   if (kind === 'skill') return `${name}/`;
   if (!['rule', 'workflow', 'prompt-command', 'shell-command', 'agent', 'subagent'].includes(kind) || files.length !== 1) return undefined;
   if(kind==='workflow'||kind==='prompt-command') return workflowProjectedFilename(kind,name,harness,files);
@@ -249,6 +252,7 @@ function buildBundlePlan(
   const excludeOptional = new Set(options.excludeOptional ?? []);
   const componentMap = new Map(manifest.components.map(c => [c.id, c]));
 
+  const hashedConfigSources=new Map<string,{files:string[];content:Buffer|undefined}>();
   const previews: BundleComponentPreview[] = manifest.components.map(component => {
     const required = component.required !== false;
     const supportInfo = capabilitySupportInfo(component.kind, harness, scope, allowAgents);
@@ -259,16 +263,19 @@ function buildBundlePlan(
     let sha256 = '';
     let referencedCredentials: string[] = [];
     let files: string[] = [];
+    let singleContent:Buffer|undefined;
     try {
       const hashed = hashDirectorySafe(physicalBundleDir, component.path);
       sha256 = hashed.sha256;
       referencedCredentials = hashed.referencedCredentials;
       files = hashed.files;
+      singleContent=hashed.singleContent;
+      if(harness==='opencode'&&(component.kind==='mcp'||component.kind==='lsp'))hashedConfigSources.set(component.id,{files,content:singleContent});
     } catch (error) {
       issues.push(error instanceof Error ? error.message : 'Component validation failed.');
     }
 
-    const formatIssue=sha256&&adapterSupport==='native'?workflowDefinitionFormatIssue(component.kind,harness,files):undefined;
+    const formatIssue=sha256&&adapterSupport==='native'?(workflowDefinitionFormatIssue(component.kind,harness,files)??(harness==='opencode'?previewOpenCodeBundleDefinition(component.kind,component.name,files,singleContent,homeDir,scope):undefined)):undefined;
     const rawSupport=formatIssue?'unsupported' as const:adapterSupport;
     if(formatIssue) issues.push(formatIssue);
     let selected: boolean;
@@ -312,6 +319,26 @@ function buildBundlePlan(
     };
   });
 
+  // Named commands and raw dynamic config cannot share a statically
+  // qualified OpenCode command namespace. Use the same native renderer as
+  // registered Companion/direct wiring, with the exact bytes already hashed.
+  const selectedOpenCodeCommands=harness==='opencode'&&previews.some(item=>item.selected&&item.support==='native'&&['workflow','prompt-command','shell-command'].includes(item.kind));
+  if(selectedOpenCodeCommands){
+    for(const preview of previews){
+      if(!preview.selected||preview.support!=='native'||(preview.kind!=='mcp'&&preview.kind!=='lsp'))continue;
+      const source=hashedConfigSources.get(preview.id);
+      if(!source){
+        preview.issues.push('OpenCode mixed bundle configuration source is not verified; no component can be imported.');continue;
+      }
+      const health=previewOpenCodeBundleConfig(preview.kind,source.files,source.content,homeDir,scope);
+      if(health.usesRawSubstitutions){
+        preview.issues.push('OpenCode named commands cannot be combined with projected configuration containing raw environment/file substitutions; use static configuration or a separate host authority. No secret values were resolved.');
+      }else if(!health.ok){
+        preview.issues.push('OpenCode mixed bundle prospective configuration could not be safely qualified from the exact hashed source.');
+      }
+    }
+  }
+
   const projected = new Map<string, BundleComponentPreview>();
   for (const preview of previews) {
     if (!preview.selected || preview.support !== 'native' || !preview.sha256) continue;
@@ -319,7 +346,10 @@ function buildBundlePlan(
     const hash = hashDirectorySafe(physicalBundleDir, manifestComponent.path);
     const relativePath = projectedDefinitionPath(preview.kind, preview.name, harness, hash.files);
     if (!relativePath || !preview.destination) continue;
-    const key = `${preview.destination}/${relativePath}`;
+    // Native standalone .js/.ts tools share a logical basename. Commands
+    // (workflow/prompt/shell) also share one namespace, regardless of kind.
+    const key = harness==='opencode'&&['tool','workflow','prompt-command','shell-command'].includes(preview.kind)
+      ? `${preview.destination}/${preview.name}` : `${preview.destination}/${relativePath}`;
     const prior = projected.get(key);
     if (prior) {
       const issue = `Destination collision: component "${preview.id}" and "${prior.id}" both write ${key}.`;
@@ -434,7 +464,10 @@ export function applyBundlePlan(
     includeOptional: plan.components.filter(component => !component.required && component.selected).map(component => component.id),
     homeDir
   });
-  if (!freshPlan.valid || freshPlan.planId !== planId) throw new Error('Bundle manifest or reviewed wiring plan changed; run preview again.');
+  if (!freshPlan.valid || freshPlan.planId !== planId) {
+    const rawExpansion=freshPlan.blockers.some(blocker=>blocker.includes('raw environment/file substitutions'));
+    throw new Error('Bundle manifest or reviewed wiring plan changed; run preview again.'+(rawExpansion?' OpenCode named commands cannot be combined with raw environment/file substitutions.':''));
+  }
 
   // Handle upgrade cleanly: if an older applied version of this bundle exists on the same harness, remember it.
   const state = readBundleState(home);

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
 // Cooperating HB writers share an exclusive physical-target sibling and a
@@ -7,7 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 type NativeWriterToken = object;
 export type { NativeWriterToken };
 type Held = { path: string; receipt: string; dev: number; ino: number };
-type Lease = { home: string; target?: string; locks: Held[]; mutated: boolean };
+type Lease = { home?: string; target?: string; locks: Held[]; mutated: boolean };
 const active = new WeakMap<NativeWriterToken, Lease>();
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === 'ENOENT';
 
@@ -52,7 +52,7 @@ function syncParent(path: string): void {
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
 
-function acquire(path: string, operation: string, owner: { operationId: string; registryKey: string; targetKey: string | null }, role: 'registry' | 'target'): Held {
+function acquire(path: string, operation: string, owner: { operationId: string; registryKey: string | null; targetKey: string | null }, role: 'registry' | 'target'): Held {
   // A crash during receipt creation leaves the exclusive file itself as a
   // durable fence. Never infer ownership from a PID, age or a partial record.
   let fd: number;
@@ -128,14 +128,14 @@ function assertLegacyRecoveryClear(home: string): void {
 export function assertNativeWriter(token: NativeWriterToken | undefined, home: string, target?: string): asserts token is NativeWriterToken {
   const lease = token && active.get(token);
   if (!lease || lease.home !== resolve(home) || (target !== undefined && lease.target !== resolve(target))) throw new Error('Exact native writer lease is required.');
-  assertRestoreComplete(lease.home);
+  if (lease.home !== undefined) assertRestoreComplete(lease.home);
   for (const lock of lease.locks) verify(lock);
 }
 
 export function markNativeWriterMutation(token: NativeWriterToken): void {
   const lease = active.get(token);
   if (!lease) throw new Error('Exact native writer lease is required.');
-  assertRestoreComplete(lease.home);
+  if (lease.home !== undefined) assertRestoreComplete(lease.home);
   for (const lock of lease.locks) verify(lock);
   lease.mutated = true;
 }
@@ -181,4 +181,90 @@ export function withNativeWriter<T>(home: string, target: string | undefined, op
     // Read-only/preflight refusal releases only the exact leases we acquired.
     if (success || !lease.mutated) for (const lock of [...lease.locks].reverse()) release(lock);
   }
+}
+
+/** Registry-free gateway updates cooperate with the same physical-directory
+ * fence as native capability writers. No registry is opened or created. */
+function withNativeTargetWriter<T>(target: string, operation: string, run: (token: NativeWriterToken) => T): T {
+  const physicalTarget=canonicalDirectory(target,true);
+  const parentDirectory=canonicalDirectory(dirname(physicalTarget),false);
+  const targetKey=createHash('sha256').update(physicalTarget).digest('hex');
+  const token:NativeWriterToken=Object.freeze({});
+  const lease:Lease={target:physicalTarget,locks:[],mutated:false};
+  active.set(token,lease);
+  let success=false;
+  try {
+    lease.locks.push(acquire(join(parentDirectory,'.hb-native-target-'+targetKey+'.lock'),operation,{operationId:randomUUID(),registryKey:null,targetKey},'target'));
+    const value=run(token);
+    for(const lock of lease.locks)verify(lock);
+    success=true;
+    return value;
+  }finally{
+    active.delete(token);
+    if(success||!lease.mutated)for(const lock of [...lease.locks].reverse())release(lock);
+  }
+}
+
+const maxInstructionBytes=2*1024*1024;
+type CheckedInstruction={bytes:Buffer; mode:number; dev:bigint; ino:bigint; ctimeNs:bigint; mtimeNs:bigint};
+function checkedInstruction(path:string):CheckedInstruction|undefined {
+  const directory=dirname(path);
+  try{canonicalDirectory(directory,false)}catch(error){if(missing(error))return undefined;throw error}
+  let initial:import('node:fs').BigIntStats;
+  try{initial=lstatSync(path,{bigint:true})}catch(error){if(missing(error))return undefined;throw error}
+  if(!initial.isFile()||initial.isSymbolicLink()||Number(initial.nlink)!==1||realpathSync(path)!==path)throw new Error('Native instruction must be an ordinary, canonical regular file with a single-link identity.');
+  const fd=openSync(path,constants.O_RDONLY|(constants.O_NOFOLLOW??0)|(constants.O_NONBLOCK??0));
+  try{
+    const before=fstatSync(fd,{bigint:true});
+    if(!before.isFile()||before.nlink!==1n||before.size>BigInt(maxInstructionBytes)||before.dev!==BigInt(initial.dev)||before.ino!==BigInt(initial.ino))throw new Error('Native instruction identity or bounded size is invalid.');
+    const bytes=Buffer.alloc(Number(before.size));let offset=0;
+    while(offset<bytes.length){const count=readSync(fd,bytes,offset,bytes.length-offset,offset);if(!count)throw new Error('Native instruction changed during read.');offset+=count}
+    const after=fstatSync(fd,{bigint:true}), current=lstatSync(path,{bigint:true});
+    const same=(row:typeof before)=>row.isFile()&&row.nlink===1n&&row.dev===before.dev&&row.ino===before.ino&&row.ctimeNs===before.ctimeNs&&row.mtimeNs===before.mtimeNs&&row.size===before.size&&row.mode===before.mode;
+    if(readSync(fd,Buffer.alloc(1),0,1,offset)!==0||!same(after)||!same(current))throw new Error('Native instruction changed during read.');
+    return {bytes,mode:Number(before.mode)&0o777,dev:before.dev,ino:before.ino,ctimeNs:before.ctimeNs,mtimeNs:before.mtimeNs};
+  }finally{closeSync(fd)}
+}
+function sameInstruction(left:CheckedInstruction|undefined,right:CheckedInstruction|undefined):boolean{
+  return left===undefined?right===undefined:right!==undefined&&left.mode===right.mode&&left.dev===right.dev&&left.ino===right.ino&&left.ctimeNs===right.ctimeNs&&left.mtimeNs===right.mtimeNs&&left.bytes.equals(right.bytes);
+}
+
+/** Checked, exact-byte project/gateway edit. Dry run is read-only and has no
+ * target lease or directory creation. Cooperating HB writers are fenced;
+ * an external editor can still race POSIX rename, not an OS-level CAS. */
+export function editNativeInstruction(path:string,dryRun:boolean,operation:string,edit:(existing:string)=>string,assertAuthority?:()=>void):'create'|'update'|'unchanged' {
+  path=resolve(path);
+  const run=(token?:NativeWriterToken):'create'|'update'|'unchanged'=>{
+    assertAuthority?.();
+    const prior=checkedInstruction(path),original=prior===undefined?'':new TextDecoder('utf-8',{fatal:true}).decode(prior.bytes);
+    if(prior&&!Buffer.from(original,'utf8').equals(prior.bytes)||original.includes('\0'))throw new Error('Native instruction encoding cannot be preserved byte-for-byte.');
+    const next=edit(original);
+    assertAuthority?.();
+    if(next===original)return 'unchanged';
+    const bytes=Buffer.from(next,'utf8');
+    if(bytes.length>maxInstructionBytes)throw new Error('Native instruction exceeds checked text size limit.');
+    if(dryRun)return prior?'update':'create';
+    if(!token)throw new Error('Exact target writer lease is required.');
+    const mode=prior?.mode??0o644;
+    const check=()=>{assertAuthority?.();if(!sameInstruction(prior,checkedInstruction(path)))throw new Error('Native instruction changed before publication; owner bytes left unchanged.')};
+    check();
+    if(prior===undefined){
+      markNativeWriterMutation(token);
+      const fd=openSync(path,'wx',mode);
+      try{writeFileSync(fd,bytes);fchmodSync(fd,mode);fsyncSync(fd)}finally{closeSync(fd)}
+    }else{
+      const temporary=join(dirname(path),'.hb-native-instruction-'+randomUUID()+'.tmp');
+      const fd=openSync(temporary,'wx',0o600);
+      try{
+        try{writeFileSync(fd,bytes);fchmodSync(fd,mode);fsyncSync(fd)}finally{closeSync(fd)}
+        check();markNativeWriterMutation(token);renameSync(temporary,path);
+      }finally{try{unlinkSync(temporary)}catch(error){if(!missing(error))throw error}}
+    }
+    assertAuthority?.();
+    const saved=checkedInstruction(path);
+    if(!saved||!saved.bytes.equals(bytes)||saved.mode!==mode&&process.platform!=='win32')throw new Error('Native instruction changed before checked readback.');
+    syncParent(path);
+    return prior?'update':'create';
+  };
+  return dryRun?run():withNativeTargetWriter(dirname(path),operation,run);
 }

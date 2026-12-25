@@ -19,6 +19,8 @@ import { projectStatus } from './project.js';
 import { BUILD_ID, PRODUCT_VERSION } from './product.js';
 import type { CapabilityKind } from './types.js';
 import { parseJsoncObject } from './native_config.js';
+import { editNativeInstruction } from './native_writer.js';
+import { validateManagedRuleBoundaries } from './goose_rule.js';
 import { parseCodexMcpTables } from './mcp_config_parse.js';
 import { connectOpenCodeMcp, openCodeGlobalConfigRoot } from './opencode_setup.js';
 export { detectActiveHarness } from './harness_adapters.js';
@@ -112,8 +114,9 @@ const codexAdapter = async (): Promise<typeof import('./codex.js')> => import('.
 export function codexHome(): string { return process.env.CODEX_HOME ?? join(process.env.HOME ?? homedir(), '.codex'); }
 export function codexGatewayPath(): string {
   const override = join(codexHome(), 'AGENTS.override.md');
-  try { if (readFileSync(override, 'utf8').trim()) return override; } catch { /* Use the standard instruction file. */ }
-  return join(codexHome(), 'AGENTS.md');
+  let active=false;
+  editNativeInstruction(override,true,'inspect-codex-gateway-target',content=>{active=Boolean(content.trim());return content});
+  return active?override:join(codexHome(), 'AGENTS.md');
 }
 
 export function preflightCodexMcp(): { codex: string; cli: string; args: string[]; env: { HARNESS_BUDDY_HOME: string }; alreadyConfigured: boolean } | { connected: false; reason: string } {
@@ -212,7 +215,6 @@ export function codexPromptHookConnected(path = join(codexHome(), 'hooks.json'))
 export function connectCodex(path = codexGatewayPath(), includePromptHook = true): { connected: boolean; path: string } {
   const root = dirname(path);
   const hooksPath = join(root, 'hooks.json');
-  mkdirSync(root, { recursive: true, mode: 0o700 });
   const nextHooks = includePromptHook ? withPromptHook(readCodexHooks(hooksPath), true) : null;
   upsertManagedGatewayFile(path);
   if (nextHooks) atomicWriteFile(hooksPath, `${JSON.stringify(nextHooks, null, 2)}\n`, existsSync(hooksPath) ? Number(statSync(hooksPath).mode) & 0o777 : 0o600);
@@ -233,38 +235,16 @@ function atomicWriteFile(filePath: string, content: string, mode = 0o600): void 
   }
 }
 
-function upsertManagedGatewayFile(filePath: string, dryRun = false, content = gateway): { path: string; action: 'create' | 'update' | 'unchanged' } {
-  let original = '';
-  let exists = false;
-  let mode = 0o644;
-  try {
-    const stat = lstatSync(filePath);
-    if (!stat.isFile() || stat.isSymbolicLink()) {
-      throw new Error(`Refusing to modify non-regular or symlinked gateway file: ${filePath}`);
-    }
-    exists = true;
-    mode = Number(stat.mode) & 0o777;
-    original = readFileSync(filePath, 'utf8');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-  }
-  const begin = original.indexOf(start);
-  const finish = original.indexOf(end);
-  if ((begin < 0) !== (finish < 0) || (begin >= 0 && finish < begin)) {
-    throw new Error(`Malformed Harness Buddy block in ${filePath}; file left unchanged.`);
-  }
-  let next: string;
-  if (begin >= 0) {
-    next = `${original.slice(0, begin)}${content}${original.slice(finish + end.length)}`;
-  } else {
-    const sep = !original ? '' : original.endsWith('\n\n') ? '' : original.endsWith('\n') ? '\n' : '\n\n';
-    next = `${original}${sep}${content}\n`;
-  }
-  const action: 'create' | 'update' | 'unchanged' = next === original ? 'unchanged' : exists ? 'update' : 'create';
-  if (action !== 'unchanged' && !dryRun) {
-    atomicWriteFile(filePath, next, mode);
-  }
-  return { path: filePath, action };
+function upsertManagedGatewayFile(filePath: string, dryRun = false, content = gateway,assertAuthority?:()=>void): { path: string; action: 'create' | 'update' | 'unchanged' } {
+  const action=editNativeInstruction(filePath,dryRun,'upsert-user-gateway',original=>{
+    validateManagedRuleBoundaries(original,'Native gateway');
+    validateManagedRuleBoundaries(content,'New gateway');
+    const begin=original.indexOf(start),finish=original.indexOf(end);
+    if(begin>=0)return original.slice(0,begin)+content+original.slice(finish+end.length);
+    const sep=!original?'':original.endsWith('\n\n')?'':original.endsWith('\n')?'\n':'\n\n';
+    return original+sep+content+'\n';
+  },assertAuthority);
+  return {path:filePath,action};
 }
 
 function gatewayParentSafe(path: string): boolean {
@@ -294,32 +274,64 @@ export function upsertGatewaySkill(path: string, dryRun: boolean): 'create' | 'u
   return 'create';
 }
 
+// Pi v1.0.1 resource-loader selects the first regular context file in
+// this exact priority order. Never create a higher-priority shadow. A
+// linked or ambiguous entry is a refusal, not permission to skip it.
+function piGatewayTarget(home:string):string {
+  const configured=selectedHostEnvironment(home).PI_CODING_AGENT_DIR;
+  if(configured&&!isAbsolute(configured))throw new Error('Pi gateway requires an absolute active agent directory.');
+  const dir=piAgentDirectory(home);
+  for(const name of ['AGENTS.override.md','AGENTS.md','AGENTS.MD','CLAUDE.md','CLAUDE.MD']){
+    const path=join(dir,name);
+    let row:import('node:fs').Stats;
+    try{row=lstatSync(path)}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')continue;throw error}
+    if(name==='AGENTS.override.md')throw new Error('Pi AGENTS.override.md owns this context directory; no gateway was written.');
+    if(!row.isFile()||row.isSymbolicLink()||row.nlink!==1||realpathSync(path)!==path||row.size>2*1024*1024)throw new Error('Pi gateway context is linked, ambiguous, non-regular or too large.');
+    return path;
+  }
+  return join(dir,'AGENTS.md');
+}
+
 /** Update managed blocks in native instruction files and gateway skills where supported. */
 export function connectUserGateways(home = process.env.HOME ?? homedir(), dryRun = false, only?: string[]): { harness: string; path: string; action: 'create' | 'update' | 'unchanged' | 'skipped' }[] {
-  const piDir = piAgentDirectory(home);
-  const openCodeDir = join(home, '.config/opencode');
-  const openCodeAgents = join(openCodeDir, 'AGENTS.md');
-  const claudeDir = process.env.CLAUDE_CONFIG_DIR ?? join(home, '.claude');
-  const claudeGlobal = join(claudeDir, 'CLAUDE.md');
-  const piAgents = join(piDir, 'AGENTS.md');
-  const piClaude = join(piDir, 'CLAUDE.md');
-  const targets = [
-    { harness: 'gemini-antigravity', names: ['gemini', 'antigravity'], dir: join(home, '.gemini'), file: join(home, '.gemini/GEMINI.md') },
-    { harness: 'claude', names: ['claude'], dir: claudeDir, file: claudeGlobal },
-    { harness: 'opencode', names: ['opencode'], dir: openCodeDir, file: !existsSync(openCodeAgents) && existsSync(claudeGlobal) ? claudeGlobal : openCodeAgents },
-    { harness: 'pi', names: ['pi'], dir: piDir, file: !existsSync(piAgents) && existsSync(piClaude) ? piClaude : piAgents },
-    { harness: 'goose', names: ['goose'], dir: activeGooseConfigDirectory(home), file: join(activeGooseConfigDirectory(home), '.goosehints') }
-  ].filter(target => !['opencode', 'pi', 'goose'].includes(target.harness) || existsSync(target.dir))
-    .filter(target => !only || only.includes(target.harness) || target.names.some(name => only.includes(name)));
-  const instructions = targets.map(target => {
-    if (!existsSync(target.dir)) return { harness: target.harness, path: target.file, action: 'skipped' as const };
-    const result = upsertManagedGatewayFile(target.file, dryRun);
-    return { harness: target.harness, path: result.path, action: result.action };
+  const hostEnv=selectedHostEnvironment(home);
+  const selected=(names:string[])=>!only||names.some(name=>only.includes(name));
+  const claudeDir=hostEnv.CLAUDE_CONFIG_DIR??join(home,'.claude');
+  const claudeGlobal=join(claudeDir,'CLAUDE.md');
+  const present=(path:string):boolean=>{try{lstatSync(path);return true}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return false;throw error}};
+  type GatewayTarget={harness:string;dir:()=>string;file:(dir:string)=>string;check?: (file:string)=>void;optional?:boolean};
+  // Select before resolving or inspecting native paths. A disabled or
+  // excluded adapter must not probe unrelated locations.
+  const targets:GatewayTarget[]=[];
+  if(selected(['gemini-antigravity','gemini','antigravity']))targets.push({harness:'gemini-antigravity',dir:()=>join(home,'.gemini'),file:dir=>join(dir,'GEMINI.md')});
+  if(selected(['claude']))targets.push({harness:'claude',dir:()=>claudeDir,file:()=>claudeGlobal});
+  if(selected(['opencode']))targets.push({harness:'opencode',dir:()=>openCodeGlobalConfigRoot(home,hostEnv),file:dir=>{
+    const agents=join(dir,'AGENTS.md');
+    return !present(agents)&&present(claudeGlobal)?claudeGlobal:agents;
+  },optional:true});
+  if(selected(['pi']))targets.push({harness:'pi',dir:()=>{
+    if(hostEnv.PI_CODING_AGENT_DIR&&!isAbsolute(hostEnv.PI_CODING_AGENT_DIR))throw new Error('Pi gateway requires an absolute active agent directory.');
+    return piAgentDirectory(home);
+  },file:()=>piGatewayTarget(home),check:file=>{
+    if(piGatewayTarget(home)!==file)throw new Error('Pi gateway context authority changed before publication.');
+  },optional:true});
+  if(selected(['goose']))targets.push({harness:'goose',dir:()=>activeGooseConfigDirectory(home),file:dir=>join(dir,'.goosehints'),optional:true});
+  // Resolve selected destinations before the first write, retaining existing
+  // plan semantics. Pi selection is rechecked under its physical lease.
+  const prepared=targets.flatMap(target=>{
+    const dir=target.dir();
+    if(target.optional&&!existsSync(dir))return [];
+    return [{target,dir,file:target.file(dir)}];
+  });
+  const instructions=prepared.map(({target,dir,file})=>{
+    if(!existsSync(dir))return {harness:target.harness,path:file,action:'skipped' as const};
+    const result=upsertManagedGatewayFile(file,dryRun,gateway,target.check?()=>target.check!(file):undefined);
+    return {harness:target.harness,path:result.path,action:result.action};
   });
   const skills = [
     { harness: 'cursor', dir: join(home, '.cursor'), file: join(home, '.cursor/skills/harness-buddy/SKILL.md') },
     { harness: 'freebuff', dir: join(home, '.freebuff'), file: join(home, '.agents/skills/harness-buddy/SKILL.md') }
-  ].filter(target => existsSync(target.dir) && (!only || only.includes(target.harness)));
+  ].filter(target => selected([target.harness]) && existsSync(target.dir));
   return [...instructions, ...skills.map(target => ({ harness: target.harness, path: target.file, action: upsertGatewaySkill(target.file, dryRun) }))];
 }
 
@@ -778,18 +790,18 @@ function codexMcpConfiguredFromConfig(home = codexHome(), library = dataHome()):
 }
 
 export function disconnectCodex(path = codexGatewayPath()): { disconnected: boolean; path: string } {
-  let content = '';
-  try { content = readFileSync(path, 'utf8'); } catch { /* Continue removing the managed hook if its instruction file is already absent. */ }
-  const begin = content.indexOf(start);
-  const finish = content.indexOf(end);
-  if ((begin < 0) !== (finish < 0) || (begin >= 0 && finish < begin)) throw new Error(`Malformed Harness Buddy block in ${path}; file left unchanged.`);
-  const hooksPath = join(dirname(path), 'hooks.json');
-  const nextHooks = withPromptHook(readCodexHooks(hooksPath), false);
-  if (begin >= 0) {
-    const before = content.slice(0, begin).replace(/\n*$/, '\n');
-    const after = content.slice(finish + end.length).replace(/^\n+/, '');
-    writeFileSync(path, `${before}${after}`, { mode: 0o600 });
-  }
+  const hooksPath=join(dirname(path),'hooks.json');
+  const nextHooks=withPromptHook(readCodexHooks(hooksPath),false);
+  // No stored preimage establishes ownership of separators. Remove only
+  // the exact managed marker block, preserving every outside byte.
+  editNativeInstruction(path,true,'preview-disconnect-codex',content=>{validateManagedRuleBoundaries(content,'Codex gateway');return content});
+  if(existsSync(dirname(path)))editNativeInstruction(path,false,'disconnect-codex-gateway',content=>{
+    validateManagedRuleBoundaries(content,'Codex gateway');
+    const begin=content.indexOf(start),finish=content.indexOf(end);
+    if(begin<0)return content;
+    const before=content.slice(0,begin), after=content.slice(finish+end.length);
+    return before+after;
+  });
   if (existsSync(hooksPath)) writeFileSync(hooksPath, `${JSON.stringify(nextHooks, null, 2)}\n`, { mode: 0o600 });
   return { disconnected: true, path };
 }

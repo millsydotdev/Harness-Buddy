@@ -1,4 +1,4 @@
-import { parse as parseYaml, parseDocument, stringify as stringifyYaml } from 'yaml';
+import { parse as parseYaml, parseDocument, isMap, isScalar, stringify as stringifyYaml } from 'yaml';
 import { parseGeminiCommand } from './gemini_command.js';
 import { parsePiPrompt } from './pi_prompt.js';
 import { parseAntigravityRule } from './antigravity_rule.js';
@@ -711,11 +711,12 @@ export function impliedPermissionsForKind(kind: CapabilityKind, harness?: string
     case 'prompt-command':
       return ['prompt-scope:invoked-workflow-template',
         ...(kind==='workflow' && (harness===undefined||harness==='claude') ? ['executable:claude-workflow-script-and-subagents'] : []),
-        ...(harness===undefined||harness==='goose' ? ['host:model-and-agent-recipe-execution'] : [])];
+        ...(harness===undefined||harness==='goose' ? ['host:model-and-agent-recipe-execution'] : []),
+        ...(harness===undefined||harness==='opencode' ? ['executable:opencode-expanded-command-shell-outside-agent-permissions'] : [])];
     case 'shell-command':
-      return ['executable:shell-command-invocation'];
+      return ['executable:shell-command-invocation', 'executable:opencode-expanded-command-shell-outside-agent-permissions'];
     case 'tool':
-      return ['executable:harness-tool-module'];
+      return ['executable:harness-tool-module', 'executable:opencode-standalone-module-import-outside-agent-permissions'];
     case 'hook':
       return ['executable:lifecycle-hook-command'];
     case 'mcp':
@@ -732,7 +733,7 @@ export function impliedPermissionsForKind(kind: CapabilityKind, harness?: string
 
 /** Version the exact conservative permission contract independently of package bytes. An old prompt-only approval cannot authorize newly supported native execution. */
 export function workflowActivationPermissionsHash(kind:CapabilityKind,harness?:string):string|undefined {
-  if(kind!=='workflow'&&kind!=='prompt-command'&&kind!=='plugin') return undefined;
+  if(!['workflow','prompt-command','plugin','tool','shell-command'].includes(kind)) return undefined;
   // Preserve the explicitly disclosed all-harness contract. A bundle only
   // reviews one harness, so its digest also binds that exact host.
   const contract=harness===undefined
@@ -747,7 +748,14 @@ export function capabilityActivationCurrent(capability:Pick<CapabilityRecord,'ki
   if(harness===undefined) return false;
   // Legacy prompt-only approvals preserve their pre-existing non-execution
   // routes, but new scoped approvals never grant a different host.
-  if(capability.activationPermissionsHash===undefined) return capability.kind==='plugin' ? harness!=='opencode' : !nativeWorkflowDefinitionPath(capability.kind,'fixture',harness);
+  if(capability.activationPermissionsHash===undefined) return capability.kind==='plugin' ? harness!=='opencode' :
+    !['tool','shell-command'].includes(capability.kind)&&harness!=='opencode'&&!nativeWorkflowDefinitionPath(capability.kind,'fixture',harness);
+  // Old all-host workflow grants did not disclose OpenCode shell expansion.
+  // Keep their previously reviewed other-host authority, never OpenCode.
+  if(harness!=='opencode'&&(capability.kind==='workflow'||capability.kind==='prompt-command')){
+    const legacyAll=createHash('sha256').update(JSON.stringify(['native-workflow-permissions-v1',capability.kind,impliedPermissionsForKind(capability.kind).filter(value=>value!=='executable:opencode-expanded-command-shell-outside-agent-permissions')])).digest('hex');
+    if(capability.activationPermissionsHash===legacyAll)return true;
+  }
   return capability.activationPermissionsHash===workflowActivationPermissionsHash(capability.kind,harness);
 }
 
@@ -755,6 +763,147 @@ export function capabilityActivationCurrent(capability:Pick<CapabilityRecord,'ki
  * Harmless, isolated verification of rendered native config payloads before or after staging.
  * Never executes third-party commands and never touches live credentials or network endpoints.
  */
+/** Bounded lexical declaration check, not an executable JS/TS compiler.
+ * Accept one actual leading official tool import and a real top-level default
+ * tool-object declaration. Comments, quoted strings, and template literals
+ * cannot supply either marker. Ambiguous slash syntax fails
+ * closed instead of guessing regex vs division. The module's body, runtime
+ * imports, dependency availability, and installed host discovery are unverified. */
+function hasOpenCodeToolDeclaration(source:string):boolean {
+  if(Buffer.byteLength(source,'utf8')>128*1024||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\uFEFF]/u.test(source))return false;
+  type Token={kind:'word'|'quoted'|'punct'|'opaque';value:string;start:number;end:number};
+  let at=0,steps=0;
+  const fail=():never=>{throw new Error('Unsupported or ambiguous OpenCode tool declaration.');};
+  const skip=()=>{
+    while(at<source.length){
+      if(/\s/u.test(source[at]!)){at++;continue;}
+      if(source.startsWith('//',at)){const end=source.slice(at+2).search(/[\r\n\u2028\u2029]/u);at=end<0?source.length:at+2+end+1;continue;}
+      if(source.startsWith('/*',at)){const end=source.indexOf('*/',at+2);if(end<0)fail();at=end+2;continue;}
+      break;
+    }
+  };
+  const quoted=():string=>{
+    const quote=source[at++]!,start=at;
+    while(at<source.length){
+      const ch=source[at++]!;
+      if(ch===quote)return source.slice(start,at-1);
+      if(ch==='\\'){if(at>=source.length)fail();at++;continue;}
+      if(/[\r\n\u2028\u2029]/u.test(ch))fail();
+    }
+    return fail();
+  };
+  function template(depth:number):void{
+    if(depth>32)fail();
+    at++;
+    while(at<source.length){
+      const ch=source[at++]!;
+      if(ch==='\x60')return;
+      if(ch==='\\'){if(at>=source.length)fail();at++;continue;}
+      if(ch==='$'&&source[at]==='{'){
+        at++;let balance=1;
+        while(at<source.length&&balance){
+          skip();const next=source[at];
+          if(next==='"'||next==="'"){quoted();continue;}
+          if(next==='\x60'){template(depth+1);continue;}
+          if(next==='/')fail();
+          if(next==='{')balance++;else if(next==='}')balance--;
+          at++;
+        }
+        if(balance)fail();
+      }
+    }
+    fail();
+  }
+  let previous:Token|undefined, beforePrevious:Token|undefined;
+  const scan=():Token|undefined=>{
+    skip();
+    if(at>=source.length)return undefined;
+    if(++steps>32000)fail();
+    const start=at,ch=source[at]!;
+    if(ch==='"'||ch==="'"){const value=quoted();return {kind:'quoted',value,start,end:at};}
+    if(ch==='\x60'){template(0);return {kind:'opaque',value:'',start,end:at};}
+    // Admit the pinned standalone example's bounded member-expression
+    // division form; other slash contexts remain ambiguous and fail closed.
+    if(ch==='/'){
+      if(previous?.kind!=='word'||beforePrevious?.kind!=='punct'||beforePrevious.value!=='.'||!/^\/\s*[A-Za-z_$]/.test(source.slice(at)))fail();
+      at++;return {kind:'punct',value:'/',start,end:at};
+    }
+    const word=/^[A-Za-z_$][A-Za-z0-9_$]*/.exec(source.slice(at))?.[0];
+    if(word){at+=word.length;return {kind:'word',value:word,start,end:at};}
+    at++;return {kind:'punct',value:ch,start,end:at};
+  };
+  const token=()=>{const item=scan();beforePrevious=previous;previous=item;return item;};
+  const expect=(value:string,kind:Token['kind'])=>{
+    const item=token();if(item?.kind!==kind||item.value!==value)fail();return item;
+  };
+  try{
+    expect('import','word');expect('{','punct');expect('tool','word');expect('}','punct');expect('from','word');
+    const pkg=token();
+    if(pkg?.kind!=='quoted'||!['@opencode/plugin','@opencode-ai/plugin'].includes(pkg.value))return false;
+    let item=token(),statementBoundary=true;
+    if(item&&item.value!==';'&&!/[\r\n\u2028\u2029]/u.test(source.slice(pkg.end,item.start)))return false;
+    if(item?.kind==='punct'&&item.value===';')item=token();
+    if(item&&!(item.kind==='word'&&['export','async','function','interface','type','const','let','var','class','import'].includes(item.value)))return false;
+    const stack:string[]=[];
+    while(item){
+      if(!stack.length&&statementBoundary&&item.kind==='word'&&item.value==='export'){
+        expect('default','word');expect('tool','word');expect('(','punct');expect('{','punct');
+        const declaration=['(','{'];
+        for(let part=token();part;part=token()){
+          if(part.kind!=='punct')continue;
+          if(['{','(','['].includes(part.value)){declaration.push(part.value);if(declaration.length>128)return false;}
+          else if(['}',')',']'].includes(part.value)){
+            const want=part.value==='}'?'{':part.value===')'?'(':'[';
+            if(declaration.pop()!==want)return false;
+            if(!declaration.length){
+              const tail=token();
+              return !tail||(tail.kind==='punct'&&tail.value===';'&&!token());
+            }
+          }
+        }
+        return false;
+      }
+      if(item.kind==='punct'){
+        if(['{','(','['].includes(item.value)){stack.push(item.value);if(stack.length>128)return false;}
+        else if(['}',')',']'].includes(item.value)){
+          const want=item.value==='}'?'{':item.value===')'?'(':'[';
+          if(stack.pop()!==want)return false;
+        }
+      }
+      statementBoundary=!stack.length&&item.kind==='punct'&&(item.value==='}'||item.value===';');
+      item=token();
+    }
+    return false;
+  }catch{return false;}
+}
+
+/** Conservative standalone native command subset. The host can merge YAML
+ * name aliases and evaluate template shell blocks; never admit such aliases.
+ * Only actual template content determines explicit shell classification. */
+export function parseOpenCodeNamedCommand(source:string):{body:string;explicitShell:boolean;ambiguousShell:boolean}{
+  if(Buffer.byteLength(source,'utf8')>128*1024||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\uFEFF]/u.test(source))throw new Error('Unsupported OpenCode command text.');
+  const lines=source.split(/\r?\n/);
+  let body=source;
+  if(/^---[ \t]*$/.test(lines[0]??'')){
+    const end=lines.findIndex((line,index)=>index>0&&/^---[ \t]*$/.test(line));
+    if(end<0||end>128)throw new Error('Unsupported OpenCode frontmatter boundary.');
+    const header=lines.slice(1,end).join('\n');
+    if(Buffer.byteLength(header,'utf8')>8192)throw new Error('OpenCode command metadata exceeds limit.');
+    const doc=parseDocument(header,{strict:true,uniqueKeys:true,schema:'core'});
+    if(doc.errors.length||doc.warnings.length||!isMap(doc.contents)||doc.contents.anchor||doc.contents.tag)throw new Error('OpenCode command metadata is ambiguous.');
+    for(const pair of doc.contents.items){
+      if(!isScalar(pair.key)||pair.key.anchor||pair.key.tag||typeof pair.key.value!=='string'||!isScalar(pair.value)||pair.value.anchor||pair.value.tag)throw new Error('OpenCode command metadata requires literal scalar fields.');
+      const key=pair.key.value,value=pair.value.value;
+      if(key==='subtask'?typeof value!=='boolean':!['description','agent','model','variant'].includes(key)||typeof value!=='string')throw new Error('Unsupported OpenCode command metadata field or alias.');
+    }
+    body=lines.slice(end+1).join('\n');
+  }else if(/^\s*---/.test(lines[0]??'')){
+    throw new Error('Ambiguous OpenCode command metadata delimiter.');
+  }
+  if(!body.trim())throw new Error('OpenCode command template is empty.');
+  return {body,explicitShell:/!\x60[^\x60]+\x60/.test(body),ambiguousShell:/!\s*\x60/.test(body)};
+}
+
 export function verifyNativeConfigHealth(
   harness: string,
   kind: CapabilityKind,
@@ -766,6 +915,25 @@ export function verifyNativeConfigHealth(
 
   for (const payload of payloads) {
     const normalizedPath = payload.path.replaceAll('\\', '/');
+    if(harness==='opencode'&&['tool','shell-command','workflow','prompt-command'].includes(kind)){
+      try {
+        const source=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(payload.content);
+        if(!source.trim())throw new Error('Empty OpenCode definition.');
+        if(kind==='tool'){
+          if(!/^[a-z0-9]+(?:-[a-z0-9]+)*\.(?:ts|js)$/.test(normalizedPath))throw new Error('Expected a direct OpenCode V1 tool module.');
+          // A bounded official standalone-tool source shape, not a JS
+          // compiler, dependency resolver, or security certificate.
+          if(!hasOpenCodeToolDeclaration(source))throw new Error('Unsupported OpenCode standalone tool declaration.');
+        }else{
+          if(!/^[a-z0-9]+(?:-[a-z0-9]+)*\.md$/.test(normalizedPath))throw new Error('Expected a direct OpenCode Markdown command.');
+          const template=parseOpenCodeNamedCommand(source);
+          if(kind==='shell-command'?!template.explicitShell:template.ambiguousShell)throw new Error('Explicit OpenCode shell blocks require the shell-command kind.');
+        }
+        for(const ref of assertNoRawSecrets(source,normalizedPath))referencedCredentials.add(ref);
+        checks.push({check:'opencode-native-definition:'+normalizedPath,passed:true,detail:kind==='tool'?'Bounded official standalone tool source shape; host import and execution unverified.':'Native Markdown exact shape; argument expansion can execute shell outside agent permissions. Host invocation remains unverified.'});
+      }catch{checks.push({check:'opencode-native-definition:'+normalizedPath,passed:false,detail:'Invalid, unsupported or wrongly classified native OpenCode definition.'});}
+      continue;
+    }
     if (harness === 'claude' && kind === 'workflow') {
       try {
         if (!/^[a-z0-9]+(?:-[a-z0-9]+)*\.js$/.test(normalizedPath)) throw new Error('Claude workflow output must be a direct JS child.');
@@ -829,6 +997,16 @@ export function verifyNativeConfigHealth(
       } catch {
         checks.push({ check: 'antigravity-rule-schema:' + normalizedPath, passed: false, detail: 'Invalid, unsupported or unsafe Antigravity modular rule.' });
       }
+      continue;
+    }
+    if(harness==='pi'&&kind==='rule'){
+      try{
+        if(normalizedPath!=='AGENTS.md')throw new Error('Pi rule must target AGENTS.md.');
+        const text=new TextDecoder('utf-8',{fatal:true}).decode(payload.content);
+        if(!/^<!-- harness-buddy-rule:[a-z0-9]+(?:-[a-z0-9]+)*:begin -->\r?$/m.test(text))throw new Error('Managed Pi context rule boundary is missing.');
+        for(const ref of assertNoRawSecrets(text,'Pi context rule'))referencedCredentials.add(ref);
+        checks.push({check:'pi-context-rule-schema',passed:true,detail:'Plain Pi AGENTS.md with managed declarative rule; actual host context consumption not observed.'});
+      }catch{checks.push({check:'pi-context-rule-schema',passed:false,detail:'Invalid or unsafe Pi AGENTS.md context payload.'});}
       continue;
     }
     if (harness === 'goose' && kind === 'rule') {

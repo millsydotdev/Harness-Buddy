@@ -8,13 +8,13 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { dataHome, isExecutableResource, readRegistry, skillPermissions, writeRegistry } from './store.js';
 import { classifySkillFile, getSkill, skillResourcePathsForPermissions, trustedSkillResourcePaths } from './skills.js';
 import { runtimeEligibility } from './lifecycle-state.js';
-import { assertNoRawSecrets, assertSafeMcpDefinition, capabilityActivationCurrent, impliedPermissionsForKind, nativeWorkflowDefinitionPath, workflowActivationPermissionsHash, mergeAntigravityHooks, mergeCodexTomlMcp, mergeGooseYamlMcp, mergeManagedRuleBlock, parseJsoncObject, parseMcpConfigText, patchJsoncTopLevelKey, redactSecretsInText, renderCursorMdcRule, renderGooseYamlRecipe, renderMarkdownAgentToCodexToml, toggleCodexTomlPlugin, verifyNativeConfigHealth, type NativeConfigHealthReport } from './native_config.js';
+import { assertNoRawSecrets, assertSafeMcpDefinition, capabilityActivationCurrent, impliedPermissionsForKind, nativeWorkflowDefinitionPath, workflowActivationPermissionsHash, mergeAntigravityHooks, mergeCodexTomlMcp, mergeGooseYamlMcp, mergeManagedRuleBlock, parseJsoncObject, parseOpenCodeNamedCommand, parseMcpConfigText, patchJsoncTopLevelKey, redactSecretsInText, renderCursorMdcRule, renderGooseYamlRecipe, renderMarkdownAgentToCodexToml, toggleCodexTomlPlugin, verifyNativeConfigHealth, type NativeConfigHealthReport } from './native_config.js';
 import { renderGeminiCommand } from './gemini_command.js';
 import { piAgentDirectory } from './host_config_paths.js';
 import { renderPiPrompt } from './pi_prompt.js';
 import { renderAntigravityRule } from './antigravity_rule.js';
 import { activeGooseConfigDirectory } from './host_config_paths.js';
-import { mergeGooseHintsRule } from './goose_rule.js';
+import { mergeGooseHintsRule, validateManagedRuleBoundaries, containsManagedInstructionMarker } from './goose_rule.js';
 import { mergeNativeLspConfig } from './lsp.js';
 import { renderGeminiSubagent } from './gemini_subagent.js';
 import { parseClaudeWorkflow, inspectClaudePluginWorkflows } from './claude_workflow.js';
@@ -282,6 +282,112 @@ function isGeminiNamed(kind: CapabilityKind, harness: NativeHarness): boolean {
 function isClaudeWorkflow(kind: CapabilityKind, harness: NativeHarness): boolean { return harness === 'claude' && kind === 'workflow'; }
 function isGooseRecipe(kind: CapabilityKind, harness: NativeHarness): boolean { return harness === 'goose' && (kind === 'workflow' || kind === 'prompt-command'); }
 function isNativeWorkflow(kind: CapabilityKind, harness: NativeHarness): boolean { return isClaudeWorkflow(kind,harness) || isGooseRecipe(kind,harness); }
+function isOpenCodeNamed(kind: CapabilityKind,harness: NativeHarness): boolean {
+  return harness==='opencode'&&['tool','shell-command','workflow','prompt-command'].includes(kind);
+}
+function openCodeDefinitionAuthority(baseDir:string,scope:WiringScope):string {
+  const env=scope==='project'?process.env:selectedHostEnvironment(baseDir);
+  if(env.OPENCODE_CONFIG_DIR||env.OPENCODE_CONFIG||env.OPENCODE_CONFIG_CONTENT!==undefined)throw new Error('OpenCode active config override is ambiguous; no native definition written.');
+  if(scope==='project'){
+    if(/^(?:1|true)$/i.test(env.OPENCODE_DISABLE_PROJECT_CONFIG??''))throw new Error('OpenCode project configuration is disabled.');
+    return resolve(baseDir,'.opencode');
+  }
+  return resolve(openCodeGlobalConfigRoot(baseDir,env));
+}
+// Conservative static selected-root collision check, never a guarantee of
+// effective whole-host discovery (plugins/MCP/ancestors).
+function assertOpenCodeCommandConfigName(baseDir:string,scope:WiringScope,authority:string,name:string):void {
+  if(name==='init'||name==='review')throw new Error('OpenCode built-in command name is reserved.');
+  const configPaths=[
+    ...['config.json','opencode.json','opencode.jsonc'].map(file=>join(authority,file)),
+    ...(scope==='project'?['opencode.json','opencode.jsonc'].map(file=>resolve(baseDir,file)):[])
+  ];
+  for(const path of configPaths){
+    const bytes=readGooseHints(path,'OpenCode selected command config');
+    if(!bytes)continue;
+    const source=new TextDecoder('utf-8',{fatal:true}).decode(bytes);
+    // Host substitutes raw text before parse. Never resolve variables/files.
+    if(/\{(?:env|file):/.test(source))throw new Error('OpenCode selected config uses dynamic substitutions; native command name review refused.');
+    let parsed:Record<string,unknown>;
+    try{parsed=parseJsoncObject(source,'OpenCode selected command config');}
+    catch{throw new Error('OpenCode selected command config is invalid; native command name review refused.');}
+    for(const key of ['command','commands']){
+      if(!Object.hasOwn(parsed,key))continue;
+      const map=parsed[key];
+      if(!map||typeof map!=='object'||Array.isArray(map))throw new Error('OpenCode selected config command map is ambiguous.');
+      if(Object.hasOwn(map,name))throw new Error('OpenCode native command name already exists in selected config.');
+    }
+  }
+}
+/** Bound the selected native discovery inventory; invalid or aliasing
+ * foreign metadata is ambiguous, not permission to shadow its owner. */
+function assertOpenCodeCommandInventory(authority:string,destination:string,name:string):void {
+  let entries=0,bytes=0;
+  const walk=(directory:string,depth:number):void=>{
+    assertGooseRuleDirectory(directory,'OpenCode selected commands');
+    if(depth>12)throw new Error('OpenCode selected command inventory exceeds depth limit.');
+    let handle:ReturnType<typeof opendirSync>;
+    try{handle=opendirSync(directory);}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return;throw error;}
+    try{
+      for(let entry=handle.readSync();entry;entry=handle.readSync()){
+        if(++entries>2048)throw new Error('OpenCode selected command inventory exceeds entry limit.');
+        const path=join(directory,entry.name);
+        if(entry.isSymbolicLink())throw new Error('OpenCode selected command inventory contains a link.');
+        if(entry.isDirectory()){walk(path,depth+1);continue;}
+        if(!entry.isFile())throw new Error('OpenCode selected command inventory contains an unsupported entry.');
+        if(!entry.name.endsWith('.md')||path===destination)continue;
+        if(entry.name.slice(0,-3)===name)throw new Error('OpenCode native definition name already exists in another discovery path.');
+        const payload=readBoundedCapabilityFile(path,true,128*1024).contents;
+        if((bytes+=payload.length)>8*1024*1024)throw new Error('OpenCode selected command inventory exceeds byte limit.');
+        try{parseOpenCodeNamedCommand(new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(payload));}
+        catch{throw new Error('OpenCode selected foreign command metadata or alias is ambiguous.');}
+      }
+    }finally{handle.closeSync();}
+  };
+  for(const folder of ['command','commands'])walk(join(authority,folder),0);
+}
+function assertOpenCodeNamedDestination(kind:CapabilityKind,baseDir:string,scope:WiringScope,target:string,path:string,desired?:Buffer,missingOnly=false):void {
+  const authority=openCodeDefinitionAuthority(baseDir,scope),folder=kind==='tool'?'tools':'commands';
+  if(target!==join(authority,folder)||!/^[a-z0-9]+(?:-[a-z0-9]+)*\.(?:md|ts|js)$/.test(path)||
+    (kind==='tool'?!/\.(?:ts|js)$/.test(path):!path.endsWith('.md')))throw new Error('OpenCode native definition target or file shape changed.');
+  assertGooseRuleDirectory(target,'OpenCode native definition');
+  const name=path.slice(0,path.lastIndexOf('.')),extensions=kind==='tool'?['.ts','.js']:['.md'];
+  if(kind!=='tool')assertOpenCodeCommandConfigName(baseDir,scope,authority,name);
+  // OpenCode's legacy singular discovery directory and plural modern
+  // directory share names. Never overwrite or shadow another file.
+  for(const candidateFolder of [folder,kind==='tool'?'tool':'command']){
+    const directory=join(authority,candidateFolder);
+    assertGooseRuleDirectory(directory,'OpenCode native definition');
+    for(const extension of extensions){
+      const other=join(directory,name+extension);
+      if(other===join(target,path))continue;
+      try{lstatSync(other);throw new Error('OpenCode native definition name already exists in another discovery path.');}
+      catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+    }
+  }
+  const destination=join(target,path);
+  if(kind!=='tool')assertOpenCodeCommandInventory(authority,destination,name);
+  if(missingOnly)assertNativeDestinationAbsent(destination,'OpenCode native definition');
+  else assertAntigravityRulePath(destination,desired,'OpenCode native definition',MAX_CAPABILITY_FILE_BYTES);
+}
+/** Bundle preview uses the same native shape and selected namespace checks
+ * as direct wiring; changed existing OpenCode named-file bundles must be
+ * explicitly rolled back then re-previewed. Exact matching bytes are still
+ * subject to direct wiring's independent ownership and lease rechecks. */
+export function previewOpenCodeBundleDefinition(kind:CapabilityKind,name:string,files:readonly string[],content:Buffer|undefined,baseDir:string,scope:WiringScope):string|undefined {
+  if(!isOpenCodeNamed(kind,'opencode'))return undefined;
+  if(files.length!==1||!content||!(kind==='tool'?/\.(?:ts|js)$/i:/\.md$/i).test(files[0]??''))return 'OpenCode requires one direct native definition file.';
+  const extension=files[0]!.slice(files[0]!.lastIndexOf('.')).toLowerCase();
+  const path=name+extension;
+  const health=verifyNativeConfigHealth('opencode',kind,[{path,content}]);
+  if(!health.ok)return 'OpenCode native definition shape or classification failed.';
+  try {
+    const target=nativeCapabilityTarget(kind,'opencode',baseDir,scope);
+    if(!target)throw new Error('Native definition target unavailable.');
+    assertOpenCodeNamedDestination(kind,baseDir,scope,target,path,content);
+  }catch{return 'OpenCode selected native definition namespace or destination is occupied or ambiguous; roll back an owned previous bundle before re-previewing changed named files.';}
+  return undefined;
+}
 function workflowAuthority(harness: NativeHarness, baseDir: string, scope: WiringScope): string {
   if (scope === 'project') return resolve(baseDir);
   if (harness === 'goose') return resolve(activeGooseConfigDirectory(baseDir));
@@ -290,16 +396,72 @@ function workflowAuthority(harness: NativeHarness, baseDir: string, scope: Wirin
   return resolve(configured || join(baseDir,'.claude'));
 }
 function namedLabel(harness: NativeHarness): string {
-  return harness === 'pi' ? 'Pi prompt' : harness === 'antigravity' ? 'Antigravity rule' : harness === 'claude' ? 'Claude workflow' : harness === 'goose' ? 'Goose recipe' : 'Gemini named definition';
+  return harness === 'pi' ? 'Pi prompt' : harness === 'antigravity' ? 'Antigravity rule' : harness === 'claude' ? 'Claude workflow' : harness === 'goose' ? 'Goose recipe' : harness==='opencode' ? 'OpenCode native definition' : 'Gemini named definition';
 }
 function isNamedExclusive(kind: CapabilityKind, harness: NativeHarness): boolean {
-  return isGeminiNamed(kind,harness) || isPiPrompt(kind,harness) || isNativeWorkflow(kind,harness) || (kind === 'rule' && harness === 'antigravity');
+  return isGeminiNamed(kind,harness) || isPiPrompt(kind,harness) || isNativeWorkflow(kind,harness) || isOpenCodeNamed(kind,harness) || (kind === 'rule' && harness === 'antigravity');
 }
-function isCheckedSingleFile(kind: CapabilityKind, harness: NativeHarness): boolean {
-  return isNamedExclusive(kind,harness) || isOpenCodeRule(kind,harness) || isGooseRule(kind,harness);
+function isSharedProjectInstructions(kind:CapabilityKind,harness:NativeHarness,scope:WiringScope):boolean {
+  return kind==='rule'&&scope==='project'&&['codex','opencode','freebuff','pi'].includes(harness);
+}
+function isSharedInstructionWriter(kind:CapabilityKind,harness:NativeHarness,scope:WiringScope):boolean {
+  return kind==='rule'&&(['pi','codex','opencode','goose','gemini'].includes(harness)||harness==='freebuff'&&scope==='project');
+}
+function isCheckedManagedRule(kind:CapabilityKind,harness:NativeHarness,scope:WiringScope):boolean {
+  return isOpenCodeRule(kind,harness)||isGooseRule(kind,harness)||isSharedInstructionWriter(kind,harness,scope);
+}
+function managedRuleLabel(harness:NativeHarness):string {
+  return harness==='pi'?'Pi context rule':harness==='goose'?'Goose hints':harness==='opencode'?'OpenCode instructions':harness==='codex'?'Codex instructions':harness==='gemini'?'Gemini instructions':'Freebuff project instructions';
+}
+function mergeCheckedManagedRule(ownerText:string,name:string,rule:string,harness:NativeHarness,scope:WiringScope):string {
+  const label=managedRuleLabel(harness);
+  validateManagedRuleBoundaries(ownerText,label);
+  if(containsManagedInstructionMarker(rule)||rule.includes('\0'))throw new Error(label+' source contains reserved managed markers or invalid text.');
+  const merged=['codex','freebuff','gemini'].includes(harness)?mergeManagedRuleBlock(ownerText,name,rule):mergeGooseHintsRule(ownerText,name,rule,label);
+  validateManagedRuleBoundaries(merged,label);
+  if(isSharedInstructionWriter('rule',harness,scope)&&ownerText.includes('<!-- harness-buddy-rule:'+name+':begin -->')&&merged!==ownerText)throw new Error(managedRuleLabel(harness)+' managed block already has different owner bytes; explicit rollback or review is required.');
+  return merged;
+}
+function isCheckedSingleFile(kind: CapabilityKind, harness: NativeHarness, scope:WiringScope='global'): boolean {
+  return isNamedExclusive(kind,harness) || isCheckedManagedRule(kind,harness,scope);
+}
+// Checked IO/confirmation alone does not grant automatic recovery for a
+// shared instruction file. Keep generic Codex, Gemini and Freebuff rules on
+// explicit reviewed re-wiring even after their normal writes are checked.
+function isDoctorRepairableSingleFile(kind:CapabilityKind,harness:NativeHarness):boolean {
+  // New OpenCode standalone named kinds have checked IO and rollback, but
+  // no separately qualified missing-file doctor repair contract yet.
+  return (isNamedExclusive(kind,harness)&&!isOpenCodeNamed(kind,harness))||isOpenCodeRule(kind,harness)||isGooseRule(kind,harness)||isPiRule(kind,harness);
 }
 function isOpenCodeRule(kind: CapabilityKind, harness: NativeHarness): boolean {
   return harness === 'opencode' && kind === 'rule';
+}
+function isPiRule(kind:CapabilityKind,harness:NativeHarness):boolean {
+  return harness==='pi'&&kind==='rule';
+}
+function piRuleAuthority(baseDir:string,scope:WiringScope):string {
+  if(scope==='project') return resolve(baseDir);
+  const configured=selectedHostEnvironment(baseDir).PI_CODING_AGENT_DIR;
+  // Pi expands tilde and then resolves active agentDir. Do not silently
+  // reinterpret an unsupported relative or tilde override as a local path.
+  if(configured&&!isAbsolute(configured))throw new Error('Pi rule agent directory must be an explicit absolute path.');
+  return resolve(piAgentDirectory(baseDir));
+}
+function piRuleDestination(baseDir:string,scope:WiringScope):string {
+  const target=piRuleAuthority(baseDir,scope);
+  assertGooseRuleDirectory(target,'Pi context rule');
+  const present=(name:string)=>{try{return lstatSync(join(target,name));}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return undefined;throw error;}};
+  // Native Pi v1.0.1 loadContextFileFromDir selects only the first
+  // present regular context file in this exact order, per directory.
+  if(present('AGENTS.override.md'))throw new Error('Pi AGENTS.override.md owns this context directory; no rule was written.');
+  const current=present('AGENTS.md');
+  if(current){
+    const path=join(target,'AGENTS.md');
+    if(!current.isFile()||current.isSymbolicLink()||current.nlink!==1||realpathSync(path)!==path||current.size>MAX_CAPABILITY_FILE_BYTES)throw new Error('Pi AGENTS.md is linked, ambiguous or too large.');
+  }else if(['AGENTS.MD','CLAUDE.md','CLAUDE.MD'].some(name=>present(name)!==undefined)){
+    throw new Error('Pi AGENTS.md would shadow an existing context fallback; preserve owner guidance before wiring a rule.');
+  }
+  return 'AGENTS.md';
 }
 function isGooseRule(kind: CapabilityKind, harness: NativeHarness): boolean {
   return harness === 'goose' && kind === 'rule';
@@ -398,7 +560,9 @@ function writeGooseHints(path: string, expected: Buffer | undefined, bytes: Buff
 }
 export function nativeCapabilityTarget(kind: CapabilityKind, harness: NativeHarness, baseDir = process.env.HOME ?? process.cwd(), scope: WiringScope = 'global'): string | undefined {
   if (isPiPrompt(kind, harness)) return scope === 'global' ? join(piPromptAuthority(baseDir, scope), 'prompts') : resolve(baseDir, '.pi/prompts');
+  if (isPiRule(kind,harness)) return piRuleAuthority(baseDir,scope);
   if (isGooseRule(kind, harness)) return gooseRuleAuthority(baseDir, scope);
+  if (isOpenCodeNamed(kind,harness)) return join(openCodeDefinitionAuthority(baseDir,scope),kind==='tool'?'tools':'commands');
   if (isNativeWorkflow(kind,harness)) {
     const authority = workflowAuthority(harness,baseDir,scope);
     return scope === 'global' ? join(authority,harness === 'claude' ? 'workflows' : 'recipes') : join(authority,harness === 'claude' ? '.claude/workflows' : '.goose/recipes');
@@ -449,6 +613,9 @@ export function capabilitySupportInfo(kind: CapabilityKind, harness: NativeHarne
   if (harness === 'antigravity' && kind === 'workflow') {
     return { support: 'native', evidence: 'official-contract', reason: 'Antigravity legacy Markdown workflows remain discoverable but are deprecated in favor of Agent Skills.' };
   }
+  if (isPiRule(kind,harness)) {
+    return { support:'native',evidence:'official-contract',reason:'Pi v1 loads AGENTS.md from the active agent or project context directory. Checked managed rules preserve owner prose and refuse override/fallback shadowing; runtime consumption is not asserted.' };
+  }
   if (isPiPrompt(kind, harness)) {
     return { support: 'native', evidence: 'official-contract', reason: 'Pi loads declarative Markdown prompt templates from its active user prompts or project prompts directory; project trust remains host-controlled.' };
   }
@@ -497,16 +664,14 @@ export function capabilitySupportInfo(kind: CapabilityKind, harness: NativeHarne
     return { support: 'native', evidence: 'official-contract', reason: `${harness} documents an LSP configuration surface implemented by this adapter.` };
   }
   if (kind === 'shell-command' && harness === 'opencode') {
-    return { support: 'native', evidence: 'official-contract', reason: 'OpenCode discovers Markdown commands with shell blocks; execution remains under OpenCode tool permissions.' };
+    return { support: 'native', evidence: 'official-contract', reason: 'OpenCode native Markdown shell blocks run during command expansion outside agent tool permissions. Exact executable approval is required; host invocation remains unverified.' };
   }
   if (kind === 'hook' && harness === 'opencode') return { support: 'partial', evidence: 'official-contract', reason: 'OpenCode hooks are configuration-based; this adapter does not safely wire hook definitions.' };
   if (kind === 'plugin' && harness !== 'opencode') return { support: 'partial', evidence: 'adapter-fixture', reason: 'The adapter handles only a subset of native plugin package formats.' };
   if (kind === 'tool') return harness === 'opencode'
-    ? { support: 'native', evidence: 'official-contract', reason: 'OpenCode discovers TypeScript and JavaScript tools from its native tools directory.' }
+    ? { support: 'native', evidence: 'official-contract', reason: 'Pinned official standalone TypeScript/JavaScript tool module shape; full module import is executable authority. Actual installed V1/V2 discovery and plugin registration are not established by this file adapter.' }
     : { support: 'unsupported', evidence: 'official-contract', reason: 'This adapter does not implement a native tool module format for the selected harness.' };
-  if (kind === 'shell-command') return harness === 'opencode'
-    ? { support: 'partial', evidence: 'official-contract', reason: 'OpenCode shell blocks execute outside the agent tool permission flow and require explicit review.' }
-    : { support: 'unsupported', evidence: 'official-contract', reason: 'This adapter does not implement native shell command wiring for the selected harness.' };
+  if (kind === 'shell-command') return { support: 'unsupported', evidence: 'official-contract', reason: 'This adapter does not implement native shell command wiring for the selected harness.' };
   if (rootsForScope(scope)[harness][kind]) {
     return { support: 'preview-only', evidence: 'adapter-fixture', reason: 'Destination is covered by Harness Buddy fixtures only; host discovery and file format are not established.' };
   }
@@ -661,6 +826,24 @@ function openCodeRuleDestination(homeDir: string, scope: WiringScope): string {
   return relative(homeDir, target);
 }
 
+function managedRuleRelativePath(harness:NativeHarness,baseDir:string,scope:WiringScope):string {
+  const homeDir=resolve(baseDir);
+  if(harness==='pi')return piRuleDestination(homeDir,scope);
+  if(harness==='goose')return '.goosehints';
+  if(harness==='opencode')return openCodeRuleDestination(homeDir,scope);
+  if(harness==='freebuff'&&scope==='project')return 'AGENTS.md';
+  if(harness==='codex')return scope==='project'?'AGENTS.md':'.codex/AGENTS.md';
+  if(harness==='gemini')return scope==='project'?'GEMINI.md':'.gemini/GEMINI.md';
+  throw new Error('Unsupported managed instruction authority.');
+}
+function managedRuleLeaseTarget(harness:NativeHarness,baseDir:string,scope:WiringScope,target:string):string {
+  const destination=resolve(target,managedRuleRelativePath(harness,baseDir,scope));
+  if(!destination.startsWith(resolve(target)+sep))throw new Error('Managed instruction target escapes its authority.');
+  const physicalParent=dirname(destination);
+  assertGooseRuleDirectory(physicalParent,managedRuleLabel(harness));
+  return physicalParent;
+}
+
 function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness, homeDir: string, packageRoot: string, scope: WiringScope = 'global', skillResourcePaths?: Set<string>, missingOnly=false): { path: string; content: Buffer; mode?: number }[] {
   if (capability.kind === 'plugin' && harness === 'claude') {
     const manifestPath = join(packageRoot, '.claude-plugin', 'plugin.json');
@@ -712,6 +895,20 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
       if (capability.kind === 'rule') {
         if (payloadFiles.length !== 1 || !/\.(?:md|mdc)$/i.test(file.path)) throw new Error('Rule wiring requires one Markdown rule file.');
         const rawText = readFileSync(join(packageRoot, file.path), 'utf8');
+        if (harness==='pi') {
+          if(!file.path.toLowerCase().endsWith('.md')||file.path.toLowerCase().endsWith('.instructions.md')||capability.sources.some(source=>source.harness==='pinned GitHub rule'||source.harness.toLowerCase().includes('standalone rule')))throw new Error('Pi context rules require plain reviewed Markdown without host-specific source applicability.');
+          const target=piRuleAuthority(homeDir,scope),name=piRuleDestination(homeDir,scope);
+          const decoder=new TextDecoder('utf-8',{fatal:true});
+          const original=readNativeDefinitionForMerge(join(target,name),'Pi context rule',missingOnly);
+          const ownerText=original===undefined?'':decoder.decode(original);
+          if(original&&!Buffer.from(ownerText,'utf8').equals(original))throw new Error('Pi context encoding cannot be preserved byte-for-byte.');
+          const rule=decoder.decode(readFileSync(join(packageRoot,file.path)));
+          assertNoRawSecrets(rule,'Pi context rule');
+          const merged=mergeCheckedManagedRule(ownerText,capability.name,rule,harness,scope);
+          const content=Buffer.from(merged,'utf8');
+          if(content.length>MAX_CAPABILITY_FILE_BYTES)throw new Error('Pi context rule exceeds checked text size limit.');
+          return {path:name,content};
+        }
         if (harness === 'goose') {
           if (!file.path.toLowerCase().endsWith('.md')) throw new Error('Goose hints rules require plain Markdown, not host-specific activation metadata.');
           const target = gooseRuleAuthority(homeDir, scope);
@@ -722,36 +919,21 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
           if (existing && !Buffer.from(original, 'utf8').equals(existing)) throw new Error('Goose hints encoding cannot be preserved byte-for-byte.');
           const rule = decoder.decode(readFileSync(join(packageRoot, file.path)));
           assertNoRawSecrets(rule, 'Goose hints rule');
-          const content = Buffer.from(mergeGooseHintsRule(original, capability.name, rule), 'utf8');
+          const content = Buffer.from(mergeCheckedManagedRule(original,capability.name,rule,harness,scope),'utf8');
           if (content.length > MAX_CAPABILITY_FILE_BYTES) throw new Error('Goose hints exceeds the checked text size limit.');
           return { path: '.goosehints', content };
         }
         if (harness === 'codex' || harness === 'gemini' || harness === 'freebuff' || harness === 'opencode') {
-          const relFile = harness === 'opencode' ? openCodeRuleDestination(homeDir, scope)
-            : harness === 'freebuff'
-            ? 'AGENTS.md'
-            : harness === 'codex'
-              ? (scope === 'project' ? 'AGENTS.md' : '.codex/AGENTS.md')
-              : (scope === 'project' ? 'GEMINI.md' : '.gemini/GEMINI.md');
-          const destPath = join(homeDir, relFile);
-          if (harness === 'opencode') {
-            const original = readNativeDefinitionForMerge(destPath,'OpenCode instructions',missingOnly);
-            const decoder = new TextDecoder('utf-8', { fatal: true });
-            const ownerText = original === undefined ? '' : decoder.decode(original);
-            if (original && !Buffer.from(ownerText,'utf8').equals(original)) throw new Error('OpenCode instructions encoding cannot be preserved byte-for-byte.');
-            const rule = decoder.decode(readFileSync(join(packageRoot, file.path)));
-            assertNoRawSecrets(rule, 'OpenCode rule');
-            const bytes = Buffer.from(mergeGooseHintsRule(ownerText, capability.name, rule, 'OpenCode instructions'), 'utf8');
-            if (bytes.length > MAX_CAPABILITY_FILE_BYTES) throw new Error('OpenCode instructions exceeds the checked text size limit.');
-            return { path: relFile, content: bytes };
-          }
-          let existingText = '';
-          if (existsSync(destPath)) {
-            if (lstatSync(destPath).isSymbolicLink()) throw new Error(`Refusing symlinked harness rule file: ${destPath}`);
-            existingText = readFileSync(destPath, 'utf8');
-          }
-          const merged = mergeManagedRuleBlock(existingText, capability.name, rawText);
-          return { path: relFile, content: Buffer.from(merged, 'utf8') };
+          const relFile=managedRuleRelativePath(harness,homeDir,scope),destPath=join(homeDir,relFile),label=managedRuleLabel(harness);
+          const original=readNativeDefinitionForMerge(destPath,label,missingOnly);
+          const decoder=new TextDecoder('utf-8',{fatal:true});
+          const ownerText=original===undefined?'':decoder.decode(original);
+          if(original&&!Buffer.from(ownerText,'utf8').equals(original))throw new Error(label+' encoding cannot be preserved byte-for-byte.');
+          const rule=decoder.decode(readFileSync(join(packageRoot,file.path)));
+          assertNoRawSecrets(rule,label+' rule');
+          const content=Buffer.from(mergeCheckedManagedRule(ownerText,capability.name,rule,harness,scope),'utf8');
+          if(content.length>MAX_CAPABILITY_FILE_BYTES)throw new Error(label+' exceeds checked text size limit.');
+          return {path:relFile,content};
         }
         if (harness === 'antigravity') {
           if (!file.path.toLowerCase().endsWith('.md')) throw new Error('Antigravity modular rule requires a Markdown definition with native trigger metadata.');
@@ -830,7 +1012,7 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
           // Deterministically convert standard premade Markdown agent definitions to Codex TOML.
           return { path: `${capability.name}.toml`, content: Buffer.from(renderMarkdownAgentToCodexToml(content.toString('utf8'), capability.name), 'utf8') };
         }
-        if (capability.kind === 'shell-command' && (harness !== 'opencode' || extension !== '.md' || !/!\s*`[^`\n]+`/.test(content.toString('utf8')))) throw new Error('OpenCode shell commands require one Markdown command containing an explicit !`...` shell block.');
+        if (capability.kind === 'shell-command' && (harness !== 'opencode' || extension !== '.md' || !/!`[^`]+`/.test(content.toString('utf8')))) throw new Error('OpenCode shell commands require one Markdown command containing an explicit !`...` shell block.');
         if (capability.kind !== 'shell-command' && extension !== '.md') throw new Error(`${harness} ${capability.kind} definitions require Markdown.`);
         if (harness === 'gemini' && capability.kind === 'subagent') {
           const definition = new TextDecoder('utf-8', { fatal: true }).decode(content);
@@ -856,12 +1038,18 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
       return { path: join(capability.name, file.path), content: readFileSync(join(packageRoot, file.path)) };
     });
   }
-  if (capability.kind === 'lsp') {
-    const lspFile = capability.files.length === 1 && ['lsp.json', 'lsp_config.json', '.lsp.json'].includes(capability.files[0]!.path)
-      ? capability.files[0]!.path
+  return configurationPayloads(capability.kind,capability.files,path=>readFileSync(join(packageRoot,path),'utf8'),harness,homeDir,scope);
+}
+
+/** Shared native configuration renderer. Bundle admission uses the exact
+ * hashed source bytes through its callback, not a fabricated registry row. */
+function configurationPayloads(kind:'mcp'|'lsp'|'hook',sourceFiles:readonly {path:string}[],readSource:(path:string)=>string,harness:NativeHarness,homeDir:string,scope:WiringScope,readConfig:(path:string)=>Record<string,unknown>=readJsonObject,readConfigText:(path:string)=>string=path=>readFileSync(path,'utf8')):{path:string;content:Buffer}[]{
+  if (kind === 'lsp') {
+    const lspFile = sourceFiles.length === 1 && ['lsp.json', 'lsp_config.json', '.lsp.json'].includes(sourceFiles[0]!.path)
+      ? sourceFiles[0]!.path
       : undefined;
     if (!lspFile) throw new Error('lsp package must contain only lsp.json, lsp_config.json, or .lsp.json.');
-    const packageConfig = record(JSON.parse(readFileSync(join(packageRoot, lspFile), 'utf8')) as unknown, lspFile);
+    const packageConfig = record(JSON.parse(readSource(lspFile)) as unknown, lspFile);
     const openCodeJsonc = scope === 'project' ? '.opencode/opencode.jsonc' : '.config/opencode/opencode.jsonc';
     const openCodeJson = scope === 'project' ? '.opencode/opencode.json' : '.config/opencode/opencode.json';
     const openCodeRel = existsSync(join(homeDir, openCodeJsonc)) && !existsSync(join(homeDir, openCodeJson)) ? openCodeJsonc : openCodeJson;
@@ -884,24 +1072,24 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
                   : undefined;
     if (!targetRel) throw new Error('Harness does not support LSP configuration wiring.');
     const outputPath = join(homeDir, targetRel);
-    const merged = mergeNativeLspConfig(harness, readJsonObject(outputPath), packageConfig);
+    const merged = mergeNativeLspConfig(harness, readConfig(outputPath), packageConfig);
     return [{ path: relative(homeDir, outputPath), content: Buffer.from(`${JSON.stringify(merged, null, 2)}\n`) }];
   }
   const allowedMcpFiles = ['mcp.json', 'mcp_config.json', 'mcp.yaml', 'mcp.yml', 'mcp.toml'];
-  const configFile = capability.kind === 'hook'
-    ? (capability.files.length === 1 && capability.files[0]?.path === 'hooks.json' ? 'hooks.json' : undefined)
-    : (capability.files.length === 1 && allowedMcpFiles.includes(capability.files[0]?.path ?? '') ? capability.files[0]!.path : undefined);
+  const configFile = kind === 'hook'
+    ? (sourceFiles.length === 1 && sourceFiles[0]?.path === 'hooks.json' ? 'hooks.json' : undefined)
+    : (sourceFiles.length === 1 && allowedMcpFiles.includes(sourceFiles[0]?.path ?? '') ? sourceFiles[0]!.path : undefined);
   if (!configFile) {
-    throw new Error(capability.kind === 'hook'
+    throw new Error(kind === 'hook'
       ? 'hook package must contain only hooks.json.'
       : `mcp package must contain only one of: ${allowedMcpFiles.join(', ')}.`);
   }
-  const rawConfigText = readFileSync(join(packageRoot, configFile), 'utf8');
-  const packageConfig = capability.kind === 'hook'
+  const rawConfigText = readSource(configFile);
+  const packageConfig = kind === 'hook'
     ? record(JSON.parse(rawConfigText) as unknown, configFile)
     : record(parseMcpConfigText(configFile, rawConfigText), configFile);
   assertNoRawSecrets(packageConfig, configFile);
-  if (capability.kind === 'mcp' && (harness === 'codex' || harness === 'goose')) {
+  if (kind === 'mcp' && (harness === 'codex' || harness === 'goose')) {
     const incoming = record(packageConfig.mcpServers ?? packageConfig.servers, 'MCP server');
     const relFile = harness === 'codex'
       ? '.codex/config.toml'
@@ -917,7 +1105,7 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
       : mergeGooseYamlMcp(existingText, incoming);
     return [{ path: relative(homeDir, outputPath), content: Buffer.from(mergedText, 'utf8') }];
   }
-  const file = capability.kind === 'hook'
+  const file = kind === 'hook'
     ? harness === 'codex'
       ? '.codex/hooks.json'
       : harness === 'claude'
@@ -948,12 +1136,12 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
                 : (scope === 'project' ? '.opencode/opencode.json' : '.config/opencode/opencode.json');
   const openCodeJsonc = scope === 'project' ? '.opencode/opencode.jsonc' : '.config/opencode/opencode.jsonc';
   const openCodeJson = scope === 'project' ? '.opencode/opencode.json' : '.config/opencode/opencode.json';
-  const resolvedFile = harness === 'opencode' && (capability.kind === 'mcp' || capability.kind === 'hook') && existsSync(join(homeDir, openCodeJsonc)) && !existsSync(join(homeDir, openCodeJson))
+  const resolvedFile = harness === 'opencode' && (kind === 'mcp' || kind === 'hook') && existsSync(join(homeDir, openCodeJsonc)) && !existsSync(join(homeDir, openCodeJson))
     ? openCodeJsonc
     : file;
   const outputPath = join(homeDir, resolvedFile);
-  let current = readJsonObject(outputPath);
-  if (capability.kind === 'hook') {
+  let current = readConfig(outputPath);
+  if (kind === 'hook') {
     if (harness === 'antigravity') {
       current = mergeAntigravityHooks(current, packageConfig);
     } else {
@@ -1012,20 +1200,58 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
     }
   }
   if (resolvedFile.endsWith('.jsonc') && existsSync(outputPath)) {
-    const rawExisting = readFileSync(outputPath, 'utf8');
-    const topKey = capability.kind === 'hook' ? 'hooks' : (harness === 'opencode' ? 'mcp' : 'mcpServers');
+    const rawExisting = readConfigText(outputPath);
+    const topKey = kind === 'hook' ? 'hooks' : (harness === 'opencode' ? 'mcp' : 'mcpServers');
     const patched = patchJsoncTopLevelKey(rawExisting, topKey, current[topKey]);
     return [{ path: relative(homeDir, outputPath), content: Buffer.from(patched.endsWith('\n') ? patched : `${patched}\n`, 'utf8') }];
   }
-  return [{ path: harness==='freebuff' && capability.kind==='mcp' ? 'mcp.json' : relative(homeDir, outputPath), content: Buffer.from(`${JSON.stringify(current, null, 2)}\n`) }];
+  return [{ path: harness==='freebuff' && kind==='mcp' ? 'mcp.json' : relative(homeDir, outputPath), content: Buffer.from(`${JSON.stringify(current, null, 2)}\n`) }];
 }
 
-export function previewCapabilityWiring(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome(), scope: WiringScope = 'global', allowDeclarativeAgents = false): { harness: NativeHarness; scope: WiringScope; id: string; kind: CapabilityKind; name: string; support: string; target: string; destinations: { path: string; existed: boolean; bytes: number }[]; permissions: string[]; health: NativeConfigHealthReport } {
+/** The pinned host expands these raw tokens before parsing config. Only a
+ * boolean crosses the renderer boundary; referenced values are never read. */
+function openCodeConfigExpansion(payloads:readonly {content:Buffer}[]):boolean {
+  return payloads.some(payload=>/\{(?:env|file):/.test(payload.content.toString('utf8')));
+}
+
+/** Bound and render a prospective mixed-bundle config directly from its
+ * exact hashed single-file source. Current owner files are read with the
+ * same canonical, regular, uniquely linked and bounded check as command
+ * namespace inventory; no environment/file reference is resolved. */
+export function previewOpenCodeBundleConfig(kind:'mcp'|'lsp',sourceFiles:readonly string[],content:Buffer|undefined,baseDir:string,scope:WiringScope):{ok:boolean;usesRawSubstitutions:boolean}{
+  if(sourceFiles.length!==1||!content||content.length>128*1024)return {ok:false,usesRawSubstitutions:false};
+  try{
+    openCodeDefinitionAuthority(baseDir,scope);
+    const captured=new Map<string,string|undefined>();
+    const checkedText=(path:string):string|undefined=>{
+      if(!captured.has(path)){
+        const bytes=readGooseHints(path,'OpenCode prospective bundle config');
+        captured.set(path,bytes===undefined?undefined:new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes));
+      }
+      return captured.get(path);
+    };
+    const readConfig=(path:string):Record<string,unknown>=>{
+      const raw=checkedText(path);
+      if(raw===undefined)return {};
+      return path.toLowerCase().endsWith('.jsonc')?parseJsoncObject(raw,'OpenCode prospective bundle config'):record(JSON.parse(raw),'OpenCode prospective bundle config');
+    };
+    const readConfigText=(path:string):string=>{
+      const raw=checkedText(path);if(raw===undefined)throw new Error('OpenCode prospective config changed.');return raw;
+    };
+    const text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(content);
+    const payloads=configurationPayloads(kind,sourceFiles.map(path=>({path})),path=>{
+      if(path!==sourceFiles[0])throw new Error('Prospective bundle config source mismatch.');return text;
+    },'opencode',resolve(baseDir),scope,readConfig,readConfigText);
+    return {ok:verifyNativeConfigHealth('opencode',kind,payloads).ok,usesRawSubstitutions:openCodeConfigExpansion(payloads)||[...captured.values()].some(raw=>raw!==undefined&&/\{(?:env|file):/.test(raw))};
+  }catch{return {ok:false,usesRawSubstitutions:false};}
+}
+
+export function previewCapabilityWiring(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome(), scope: WiringScope = 'global', allowDeclarativeAgents = false): { harness: NativeHarness; scope: WiringScope; id: string; kind: CapabilityKind; name: string; support: string; target: string; destinations: { path: string; existed: boolean; bytes: number }[]; permissions: string[]; health: NativeConfigHealthReport; openCodeConfigUsesRawSubstitutions?:boolean } {
   let capability: CapabilityRecord;
   let packageRoot: string;
-  try { ({ capability, path: packageRoot } = inspectCapability(id, home)); }
+  try { ({ capability, path: packageRoot } = inspectCapability(id, home, harness==='opencode')); }
   catch (error) {
-    const skill = readRegistry(home).skills.find(item => item.id === id);
+    const skill = readRegistry(home,harness==='opencode').skills.find(item => item.id === id);
     if (!skill) throw error;
     const verified = getSkill(id, home);
     capability = { ...skill, kind: 'skill' };
@@ -1037,17 +1263,36 @@ export function previewCapabilityWiring(id: string, harness: NativeHarness, home
   const target = nativeCapabilityTarget(capability.kind, harness, homeDir, scope);
   if (!rootsForScope(scope)[harness][capability.kind] || support !== 'native' || !target) throw new Error(`${capability.kind} wiring is not implemented for ${harness} (${scope}); support is ${support}.`);
   const payloads = capabilityPayloads(capability, harness, resolve(homeDir), packageRoot, scope);
+  if(isOpenCodeNamed(capability.kind,harness))for(const payload of payloads)assertOpenCodeNamedDestination(capability.kind,homeDir,scope,target,payload.path,payload.content);
   const health = verifyNativeConfigHealth(harness, capability.kind, payloads);
   return {
     harness, scope, id, kind: capability.kind, name: capability.name, support, target,
     destinations: payloads.map(p => ({ path: p.path, existed: existsSync(resolve(target, p.path)), bytes: p.content.byteLength })),
     permissions: impliedPermissionsForKind(capability.kind,harness),
+    // Expose only a boolean over exact rendered config bytes. Never resolve
+    // or return substitution values, including credential references.
+    ...(harness==='opencode'&&(capability.kind==='mcp'||capability.kind==='lsp')?{openCodeConfigUsesRawSubstitutions:openCodeConfigExpansion(payloads)}:{}),
     health
   };
 }
 
 type NativeMissingRepair = { path:string; sha256:string; transaction:string; receiptSha256:string; inventorySha256:string; authority:ResolvedNativeDriftAuthority; };
 export function wireCapability(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome(), scope: WiringScope = 'global', allowDeclarativeAgents = false, writer?: NativeWriterToken, missingRepair?:NativeMissingRepair): { transaction: string; harness: NativeHarness; scope: WiringScope; id: string; target: string; support: string; health: NativeConfigHealthReport } {
+  if(!writer&&isSharedInstructionWriter('rule',harness,scope)&&readRegistry(home,true).capabilities.some(item=>item.id===id&&item.kind==='rule')){
+    // Reject reference-only, disabled, untrusted or stale permission records
+    // before resolving any native destination or taking a lease that may
+    // create parent directories. The inner operation repeats admission.
+    const {capability}=inspectCapability(id,home,true);
+    assertNotReviewedRuleReference(capability);
+    if(scope!=='global'&&scope!=='project')throw new Error('Invalid shared instruction scope.');
+    if(!harnessAdapterEnabled(harness))throw new Error('The '+harness+' adapter is disabled.');
+    if(capability.kind!=='rule'||capability.runtimeTrust!=='trusted'||capability.trustHash!==capability.sha256||!capabilityActivationCurrent(capability,harness))throw new Error('Native activation requires exact-hash trust and current permission-contract activation approval.');
+    if(capabilitySupport(capability.kind,harness,scope,allowDeclarativeAgents)!=='native')throw new Error('Native instruction scope is unsupported.');
+    const target=nativeCapabilityTarget('rule',harness,homeDir,scope);
+    if(!target)throw new Error('Native instruction target is unavailable.');
+    const leaseTarget=managedRuleLeaseTarget(harness,homeDir,scope,target);
+    return withNativeWriter(home,leaseTarget,'wire-shared-instruction-rule',lease=>wireCapability(id,harness,homeDir,home,scope,allowDeclarativeAgents,lease,missingRepair));
+  }
   if (missingRepair) assertNativeRepairInventoryCurrent(missingRepair,home,id,harness,scope,homeDir);
   if (!writer && harness==='opencode' && readRegistry(home,true).capabilities.some(item=>item.id===id&&item.kind==='plugin')) {
     const target=openCodePluginLeaseTarget(homeDir,scope);
@@ -1063,9 +1308,9 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
   let packageRoot: string;
   let skillResourcePaths: Set<string> | undefined;
   let skillPermissionsAtPublish: ReturnType<typeof skillPermissions> | undefined;
-  try { ({ capability, path: packageRoot } = inspectCapability(id, home)); }
+  try { ({ capability, path: packageRoot } = inspectCapability(id, home, harness==='opencode')); }
   catch (error) {
-    const skill = readRegistry(home).skills.find(item => item.id === id);
+    const skill = readRegistry(home,harness==='opencode').skills.find(item => item.id === id);
     if (!skill) throw error;
     const verified = getSkill(id, home);
     const permissions = skillPermissions(skill, home);
@@ -1084,21 +1329,34 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
   if (!relativeRoot || support !== 'native') throw new Error(`${capability.kind} wiring is not implemented for ${harness} (${scope}); support is ${support}.`);
   if (!target) throw new Error(`${capability.kind} wiring is not implemented for ${harness}.`);
   const openCodeStagedPlugin=capability.kind==='plugin'&&harness==='opencode';
-  const leaseTarget=openCodeStagedPlugin?openCodePluginLeaseTarget(homeDir,scope):target;
-  if (capability.kind === 'skill'||openCodeStagedPlugin) assertNativeWriter(writer,home,leaseTarget);
+  const openCodeNamed=isOpenCodeNamed(capability.kind,harness);
+  const leaseTarget=openCodeStagedPlugin?openCodePluginLeaseTarget(homeDir,scope):openCodeNamed?openCodeDefinitionAuthority(homeDir,scope):isSharedInstructionWriter(capability.kind,harness,scope)?managedRuleLeaseTarget(harness,homeDir,scope,target):target;
+  if(openCodeNamed&&missingRepair&&!isDoctorRepairableSingleFile(capability.kind,harness))throw new Error('OpenCode standalone native definition requires explicit reviewed re-wiring; doctor repair is not yet qualified.');
+  if(openCodeNamed&&!writer){
+    // Refuse malformed/disabled/untrusted/stale scope before acquiring any
+    // lease that may prepare authority parents. Then repeat inside the lease.
+    const preflight=capabilityPayloads(capability,harness,resolve(homeDir),packageRoot,scope,skillResourcePaths,Boolean(missingRepair));
+    for(const payload of preflight)assertOpenCodeNamedDestination(capability.kind,homeDir,scope,target,payload.path,payload.content,Boolean(missingRepair));
+    if(!verifyNativeConfigHealth(harness,capability.kind,preflight).ok)throw new Error('Native configuration health check failed before apply.');
+    return withNativeWriter(home,leaseTarget,'wire-opencode-named-definition',lease=>wireCapability(id,harness,homeDir,home,scope,allowDeclarativeAgents,lease,missingRepair));
+  }
+  if (capability.kind === 'skill'||openCodeStagedPlugin||openCodeNamed||isSharedInstructionWriter(capability.kind,harness,scope)) assertNativeWriter(writer,home,leaseTarget);
   if(openCodeStagedPlugin) {
     assertGooseRuleDirectory(target,'OpenCode staged plugin');
     assertOpenCodeStagedPluginUnregistered({id,target,homeDir:resolve(homeDir),scope});
   }
-  const authority = isPiPrompt(capability.kind, harness) ? piPromptAuthority(homeDir, scope) : isGooseRule(capability.kind, harness) ? gooseRuleAuthority(homeDir, scope) : isNativeWorkflow(capability.kind,harness) ? workflowAuthority(harness,homeDir,scope) : resolve(homeDir);
+  const authority = isPiRule(capability.kind,harness) ? piRuleAuthority(homeDir,scope) : isPiPrompt(capability.kind, harness) ? piPromptAuthority(homeDir, scope) : isGooseRule(capability.kind, harness) ? gooseRuleAuthority(homeDir, scope) : isNativeWorkflow(capability.kind,harness) ? workflowAuthority(harness,homeDir,scope) : isOpenCodeNamed(capability.kind,harness) ? openCodeDefinitionAuthority(homeDir,scope) : resolve(homeDir);
   if (target !== authority && !target.startsWith(`${authority}${sep}`)) throw new Error('Harness target escapes the target directory.');
   if (isPiPrompt(capability.kind, harness)) assertPiPromptDirectory(target);
+  else if (isPiRule(capability.kind,harness)) { if(piRuleAuthority(homeDir,scope)!==target)throw new Error('Pi context rule target changed.'); piRuleDestination(homeDir,scope); }
+  else if(isSharedProjectInstructions(capability.kind,harness,scope))assertGooseRuleDirectory(target,managedRuleLabel(harness));
   else if (isGooseRule(capability.kind, harness)) assertGooseRuleDirectory(target);
-  else if (isNativeWorkflow(capability.kind,harness)) assertGooseRuleDirectory(target,namedLabel(harness));
+  else if (isNativeWorkflow(capability.kind,harness)||isOpenCodeNamed(capability.kind,harness)) assertGooseRuleDirectory(target,namedLabel(harness));
   else assertNoSymlinkPath(authority, target);
   if (existsSync(target) && lstatSync(target).isSymbolicLink()) throw new Error(`Refusing to replace a symlinked harness target: ${target}`);
-  if (missingRepair && !isCheckedSingleFile(capability.kind,harness)) throw new Error('Doctor missing-only repair requires a checked native definition.');
+  if (missingRepair && !isDoctorRepairableSingleFile(capability.kind,harness)) throw new Error('Doctor missing-only repair requires an explicitly repairable checked native definition.');
   const payloads = capabilityPayloads(capability, harness, resolve(homeDir), packageRoot, scope, skillResourcePaths,Boolean(missingRepair));
+  if(isOpenCodeNamed(capability.kind,harness))for(const payload of payloads)assertOpenCodeNamedDestination(capability.kind,homeDir,scope,target,payload.path,payload.content,Boolean(missingRepair));
   if (missingRepair && (payloads.length!==1 || resolve(target,payloads[0]!.path)!==missingRepair.path || createHash('sha256').update(payloads[0]!.content).digest('hex')!==missingRepair.sha256)) throw new Error('Native repair payload no longer matches the confirmed publication.');
   const health = verifyNativeConfigHealth(harness, capability.kind, payloads);
   if (!health.ok) {
@@ -1163,15 +1421,17 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
     const destination = resolve(target, payload.path);
     if (!destination.startsWith(`${target}${sep}`)) throw new Error('Capability file path escapes the harness target.');
     assertNoSymlinkPath(target, destination);
-    if (isGooseRule(capability.kind, harness) || isOpenCodeRule(capability.kind, harness)) {
-      const label = isGooseRule(capability.kind, harness) ? 'Goose hints' : 'OpenCode instructions';
+    if (isCheckedManagedRule(capability.kind,harness,scope)) {
+      const label = managedRuleLabel(harness);
+      if(isSharedProjectInstructions(capability.kind,harness,scope)&&(target!==resolve(homeDir)||payload.path!=='AGENTS.md'))throw new Error('Shared project instruction target changed while preparing the checked merge.');
+      if(isPiRule(capability.kind,harness)&&(piRuleAuthority(homeDir,scope)!==target||piRuleDestination(homeDir,scope)!==payload.path))throw new Error('Pi context rule target changed while preparing the checked merge.');
       if (harness === 'opencode' && openCodeRuleDestination(resolve(homeDir), scope) !== payload.path) throw new Error('OpenCode rule target changed while preparing the checked merge.');
       const existing = readNativeDefinitionForMerge(destination,label,Boolean(missingRepair));
       const current = existing ? new TextDecoder('utf-8', { fatal: true }).decode(existing) : '';
       const ruleFile = capability.sources.some(source => source.harness === 'pinned GitHub rule') ? capability.files.find(file => file.path === capability.name + '.instructions.md') : capability.files[0];
       if (!ruleFile) throw new Error('Managed rule source identity is unavailable.');
       const originalRule = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(join(packageRoot, ruleFile.path)));
-      if (existing && !Buffer.from(current,'utf8').equals(existing) || !Buffer.from(mergeGooseHintsRule(current, capability.name, originalRule, label),'utf8').equals(payload.content)) throw new Error(label + ' changed while preparing the checked merge; no write performed.');
+      if (existing && !Buffer.from(current,'utf8').equals(existing) || !Buffer.from(mergeCheckedManagedRule(current,capability.name,originalRule,harness,scope),'utf8').equals(payload.content)) throw new Error(label + ' changed while preparing the checked merge; no write performed.');
       snapshot.files.push(existing === undefined
         ? { path: payload.path, existed: false, afterSha256: createHash('sha256').update(payload.content).digest('hex') }
         : { path: payload.path, existed: true, content: existing.toString('base64'), mode: statSync(destination).mode & 0o777, afterSha256: createHash('sha256').update(payload.content).digest('hex') });
@@ -1180,6 +1440,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
     if (isNamedExclusive(capability.kind, harness)) {
       const label = namedLabel(harness);
       if (missingRepair) assertNativeDestinationAbsent(destination,label);
+      else if(isOpenCodeNamed(capability.kind,harness))assertOpenCodeNamedDestination(capability.kind,homeDir,scope,target,payload.path,payload.content);
       else if (harness === 'pi') assertPiPromptDestination(destination, payload.content);
       else assertAntigravityRulePath(destination, payload.content, label, harness === 'antigravity' ? 24000 : MAX_CAPABILITY_FILE_BYTES);
       const existing = readNativeDefinitionForMerge(destination,label,Boolean(missingRepair));
@@ -1198,12 +1459,25 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
   if (missingRepair) assertNativeRepairInventoryCurrent(missingRepair,home,id,harness,scope,homeDir);
   const backup = join(backupDir, `capability-wire-${transaction}.json`);
   writeFileSync(backup, `${JSON.stringify(snapshot, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
-  if (capability.kind === 'skill'||openCodeStagedPlugin) {
+  if (capability.kind === 'skill'||openCodeStagedPlugin||openCodeNamed||isSharedInstructionWriter(capability.kind,harness,scope)) {
     assertNativeWriter(writer,home,leaseTarget);
+    if(isSharedProjectInstructions(capability.kind,harness,scope)&&(target!==resolve(homeDir)||snapshot.files[0]?.path!=='AGENTS.md'))throw new Error('Shared project instruction target changed before publication.');
+    if(isSharedInstructionWriter(capability.kind,harness,scope)){
+      if(managedRuleLeaseTarget(harness,homeDir,scope,target)!==leaseTarget||managedRuleRelativePath(harness,homeDir,scope)!==snapshot.files[0]?.path)throw new Error('Managed instruction destination changed before publication.');
+      const fresh=inspectCapability(id,home,true).capability;
+      assertNotReviewedRuleReference(fresh);
+      if(!harnessAdapterEnabled(harness)||fresh.kind!=='rule'||fresh.sha256!==capability.sha256||fresh.runtimeTrust!=='trusted'||fresh.trustHash!==fresh.sha256||!capabilityActivationCurrent(fresh,harness))throw new Error('Shared instruction approval changed before publication.');
+    }
+    if(isPiRule(capability.kind,harness)&&(piRuleAuthority(homeDir,scope)!==target||piRuleDestination(homeDir,scope)!==snapshot.files[0]?.path))throw new Error('Pi context rule target changed before publication.');
+    if(openCodeNamed){
+      const current=inspectCapability(id,home,true);
+      if(!harnessAdapterEnabled(harness)||current.path!==packageRoot||current.capability.sha256!==capability.sha256||current.capability.kind!==capability.kind||current.capability.runtimeTrust!=='trusted'||current.capability.trustHash!==capability.sha256||!capabilityActivationCurrent(current.capability,harness)||nativeCapabilityTarget(current.capability.kind,harness,homeDir,scope)!==target)throw new Error('OpenCode checked definition approval or target changed before publication.');
+      for(const payload of payloads)assertOpenCodeNamedDestination(capability.kind,homeDir,scope,target,payload.path,payload.content,Boolean(missingRepair));
+    }
     if(openCodeStagedPlugin) assertOpenCodeStagedPluginUnregistered({id,target,homeDir:resolve(homeDir),scope});
     markNativeWriterMutation(writer);
   }
-  const checkedSingleFile = isCheckedSingleFile(capability.kind, harness);
+  const checkedSingleFile = isCheckedSingleFile(capability.kind,harness,scope);
   try {
     for (const payload of payloads) {
       const destination = join(target, payload.path);
@@ -1220,9 +1494,10 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
         }
         if (!missingRepair) assertPiPromptDestination(destination, payload.content);
         if (!existsSync(destination)) throw new Error('Pi prompt publication could not be verified.');
-      } else if ((harness === 'antigravity' && capability.kind === 'rule') || isGeminiNamed(capability.kind, harness) || isNativeWorkflow(capability.kind,harness)) {
+      } else if ((harness === 'antigravity' && capability.kind === 'rule') || isGeminiNamed(capability.kind, harness) || isNativeWorkflow(capability.kind,harness) || isOpenCodeNamed(capability.kind,harness)) {
         const label = namedLabel(harness);
         const limit = harness === 'antigravity' ? 24000 : MAX_CAPABILITY_FILE_BYTES;
+        if (isOpenCodeNamed(capability.kind,harness)){assertNativeWriter(writer,home,leaseTarget);assertOpenCodeNamedDestination(capability.kind,homeDir,scope,target,payload.path,payload.content,Boolean(missingRepair));}
         if (isNativeWorkflow(capability.kind,harness) && nativeCapabilityTarget(capability.kind,harness,homeDir,scope) !== target) throw new Error(label + ' target changed before publication.');
         if (missingRepair) assertNativeDestinationAbsent(destination,label); else assertAntigravityRulePath(destination, payload.content, label, limit);
         const prior = snapshot.files.find(file => file.path === payload.path)!;
@@ -1235,8 +1510,10 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
         }
         if (!missingRepair) assertAntigravityRulePath(destination, payload.content, label, limit);
         if (!existsSync(destination)) throw new Error(label + ' publication could not be verified.');
-      } else if (isGooseRule(capability.kind, harness) || isOpenCodeRule(capability.kind, harness)) {
-        const label = harness === 'goose' ? 'Goose hints' : 'OpenCode instructions';
+      } else if (isCheckedManagedRule(capability.kind,harness,scope)) {
+        const label = managedRuleLabel(harness);
+        if(isSharedProjectInstructions(capability.kind,harness,scope)&&(target!==resolve(homeDir)||payload.path!=='AGENTS.md'))throw new Error('Shared project instruction target changed before publication.');
+        if(harness==='pi'&&(piRuleAuthority(homeDir,scope)!==target||piRuleDestination(homeDir,scope)!==payload.path))throw new Error('Pi context rule target changed before publication.');
         if (harness === 'opencode' && openCodeRuleDestination(resolve(homeDir), scope) !== payload.path) throw new Error('OpenCode rule target changed before publication.');
         const prior = snapshot.files.find(file => file.path === payload.path)!;
         const identity=writeGooseHints(destination, prior.existed ? Buffer.from(prior.content ?? '', 'base64') : undefined, payload.content, prior.mode ?? 0o600, label,false,Boolean(missingRepair));
@@ -1257,6 +1534,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
     });
     if (isPiPrompt(capability.kind, harness) && postWritePayloads.some((written, index) => !written.content.equals(payloads[index]!.content))) throw new Error('Pi prompt publication changed before readback.');
     if (harness === 'antigravity' && capability.kind === 'rule' && postWritePayloads.some((written,index)=>!written.content.equals(payloads[index]!.content))) throw new Error('Antigravity rule publication changed before readback.');
+    if(isPiRule(capability.kind,harness)&&(piRuleAuthority(homeDir,scope)!==target||piRuleDestination(homeDir,scope)!==snapshot.files[0]?.path))throw new Error('Pi context rule target changed before readback.');
     if (checkedSingleFile && postWritePayloads.some((written,index)=>!written.content.equals(payloads[index]!.content))) throw new Error('Native definition changed before readback.');
     const postHealth = verifyNativeConfigHealth(harness, capability.kind, postWritePayloads);
     if (!postHealth.ok) throw new Error('Post-write native configuration health verification failed.');
@@ -1273,6 +1551,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
       if (snapshot.publicationManifest?.legacyPath) rmSync(snapshot.publicationManifest.legacyPath, { force: true });
     }
     {
+      if(openCodeNamed)assertNativeWriter(writer,home,leaseTarget);
       const snapshotSha256 = createHash('sha256').update(readFileSync(backup)).digest('hex');
       let confirmed = snapshotSha256;
       if (isNamedExclusive(capability.kind,harness)) {
@@ -1430,7 +1709,7 @@ export function unpublishNativeSkill(id: string, harness: NativeHarness, homeDir
 
 function checkedPublicationConfirmation(backup: string, snapshot: WiringSnapshot, snapshotBytes: Buffer): NamedFileIdentity | undefined {
   let confirmedNamedIdentity: NamedFileIdentity | undefined;
-  if (isCheckedSingleFile(snapshot.kind, snapshot.harness)) {
+  if (isCheckedSingleFile(snapshot.kind,snapshot.harness,snapshot.scope==='project'?'project':'global')) {
     const confirmed = readGooseHints(backup + '.confirmed', 'Native publication confirmation');
     const snapshotSha256 = createHash('sha256').update(snapshotBytes).digest('hex');
     if (isNamedExclusive(snapshot.kind,snapshot.harness)) {
@@ -1471,6 +1750,7 @@ function nativeDriftAllowedPaths(capability: {kind:CapabilityKind;name:string;fi
   if (isPiPrompt(kind,harness)) return [name+'.md'];
   if (isGeminiNamed(kind,harness)) return [name+(kind==='subagent'?'.md':'.toml')];
   if (kind==='rule') {
+    if (harness==='pi') return [piRuleDestination(base,scope)];
     if (harness==='goose') return ['.goosehints'];
     if (harness==='opencode') return [openCodeRuleDestination(base,scope)];
     if (harness==='codex') return [scope==='project'?'AGENTS.md':join('.codex','AGENTS.md')];
@@ -1546,7 +1826,7 @@ export function readNativeDriftCandidates(transaction:string,home:string,registr
   if (!target || target!==snapshot.target) throw new Error('Native drift target is not the current adapter authority.');
   assertGooseRuleDirectory(target,'Native drift target');
   let identity:NamedFileIdentity|undefined;
-  if (isCheckedSingleFile(snapshot.kind,snapshot.harness)) {
+  if (isCheckedSingleFile(snapshot.kind,snapshot.harness,scope)) {
     if (snapshot.files.length!==1) throw new Error('Checked native drift snapshot must contain exactly one file.');
     identity=checkedPublicationConfirmation(backup,snapshot,bytes);
   } else {
@@ -1674,7 +1954,7 @@ export function assertNativeDriftRepair(item: { transaction: string; capabilityI
   if (!kind || !['global','project'].includes(item.scope)) throw new Error('Native drift package is no longer registered or its scope is invalid.');
   if (!harnessAdapterEnabled(harness) || capabilitySupport(kind,harness,scope,false)!=='native') throw new Error('Native drift adapter is disabled, unsupported, or needs explicit declarative-agent activation.');
   if (item.status!=='missing') throw new Error('Changed native definition belongs to the current file owner; doctor will not overwrite it.');
-  if (!registered || !isCheckedSingleFile(kind,harness)) throw new Error('This native configuration requires explicit reviewed re-wiring; doctor cannot establish safe whole-operation repair.');
+  if (!registered || !isDoctorRepairableSingleFile(kind,harness)) throw new Error('This native configuration requires explicit reviewed re-wiring; doctor cannot establish safe whole-operation repair.');
   const selected=resolveNativeDriftAuthority(authority);
   const inventory=readNativeDriftInventory(home,selected);
   if (!inventory.complete) throw new Error('Native repair latest receipt inventory is unresolved; explicit review required.');
@@ -1709,16 +1989,25 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
       ? resolve(snapshot.homeDir, '.gemini/config')
       : snapshot.operation === 'plugin-state' && snapshot.harness === 'codex' && snapshot.kind === 'plugin'
         ? resolve(snapshot.homeDir, '.codex')
-        : expectedRoot ? (isPiPrompt(snapshot.kind, snapshot.harness) || isGooseRule(snapshot.kind, snapshot.harness) || isNativeWorkflow(snapshot.kind,snapshot.harness) ? nativeCapabilityTarget(snapshot.kind, snapshot.harness, snapshot.homeDir, snapshotScope) : resolve(snapshot.homeDir, expectedRoot)) : undefined;
+        : expectedRoot ? (isPiPrompt(snapshot.kind, snapshot.harness) || isPiRule(snapshot.kind,snapshot.harness) || isGooseRule(snapshot.kind, snapshot.harness) || isNativeWorkflow(snapshot.kind,snapshot.harness) || isOpenCodeNamed(snapshot.kind,snapshot.harness) ? nativeCapabilityTarget(snapshot.kind, snapshot.harness, snapshot.homeDir, snapshotScope) : resolve(snapshot.homeDir, expectedRoot)) : undefined;
   const legacyGeminiSkillTarget = snapshot.harness === 'gemini' && snapshot.kind === 'skill' ? resolve(snapshot.homeDir, '.gemini/skills') : undefined;
   const expectedPluginStateFile = snapshot.harness === 'antigravity' ? 'config.json' : snapshot.harness === 'codex' ? 'config.toml' : 'opencode.json';
   if (snapshot.version !== 1 || typeof snapshot.target !== 'string' || typeof snapshot.homeDir !== 'string' || resolve(snapshot.homeDir) !== resolve(homeDir) || !expectedTarget || resolve(snapshot.target) !== expectedTarget && resolve(snapshot.target) !== legacyGeminiSkillTarget || !Array.isArray(snapshot.files) || snapshot.operation === 'plugin-state' && (snapshot.files.length !== 1 || snapshot.files[0]?.path !== expectedPluginStateFile)) throw new Error('Invalid wiring backup.');
   const openCodePluginState=snapshot.kind==='plugin'&&snapshot.harness==='opencode'&&snapshot.operation==='plugin-state';
   const openCodeStagedPlugin=snapshot.kind==='plugin'&&snapshot.harness==='opencode'&&snapshot.operation===undefined;
-  const restoreLeaseTarget=openCodeStagedPlugin||openCodePluginState?openCodePluginLeaseTarget(snapshot.homeDir,snapshotScope):resolve(snapshot.target);
-  if (snapshot.kind === 'skill'||openCodePluginState||openCodeStagedPlugin) {
+  const sharedInstruction=isSharedInstructionWriter(snapshot.kind,snapshot.harness,snapshotScope);
+  if(sharedInstruction&&(!/^rule--[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(snapshot.id)||snapshot.files.length!==1||snapshot.files[0]?.path!==managedRuleRelativePath(snapshot.harness,snapshot.homeDir,snapshotScope)))throw new Error('Invalid or changed managed instruction rollback target.');
+  const openCodeNamed=isOpenCodeNamed(snapshot.kind,snapshot.harness);
+  if(openCodeNamed){
+    const name= new RegExp('^'+snapshot.kind+'--([a-z0-9]+(?:-[a-z0-9]+)*)--[a-f0-9]{16}$').exec(snapshot.id)?.[1];
+    const paths=name?(snapshot.kind==='tool'?[name+'.ts',name+'.js']:[name+'.md']):[];
+    if(!confirmedNamedIdentity||snapshot.files.length!==1||!paths.includes(snapshot.files[0]?.path??''))throw new Error('Invalid OpenCode native definition rollback record.');
+    assertOpenCodeNamedDestination(snapshot.kind,snapshot.homeDir,snapshotScope,snapshot.target,snapshot.files[0]!.path);
+  }
+  const restoreLeaseTarget=openCodeStagedPlugin||openCodePluginState?openCodePluginLeaseTarget(snapshot.homeDir,snapshotScope):openCodeNamed?openCodeDefinitionAuthority(snapshot.homeDir,snapshotScope):sharedInstruction?managedRuleLeaseTarget(snapshot.harness,snapshot.homeDir,snapshotScope,snapshot.target):resolve(snapshot.target);
+  if (snapshot.kind === 'skill'||openCodePluginState||openCodeStagedPlugin||openCodeNamed||sharedInstruction) {
     const target = restoreLeaseTarget;
-    if (!writer) return withNativeWriter(home,target,openCodePluginState?'restore-opencode-plugin-state':openCodeStagedPlugin?'restore-opencode-staged-plugin':'restore-skill',lease=>restoreWiring(transaction,home,homeDir,lease));
+    if (!writer) return withNativeWriter(home,target,openCodePluginState?'restore-opencode-plugin-state':openCodeStagedPlugin?'restore-opencode-staged-plugin':openCodeNamed?'restore-opencode-named-definition':sharedInstruction?'restore-shared-instruction-rule':'restore-skill',lease=>restoreWiring(transaction,home,homeDir,lease));
     assertNativeWriter(writer,home,target);
   }
   if (openCodePluginState) assertOpenCodePluginStateRollback(snapshot,home);
@@ -1732,6 +2021,17 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
     const extension = snapshot.harness === 'claude' ? '.js' : '.yaml';
     if (!name || snapshot.files.length !== 1 || snapshot.files[0]?.path !== name + extension) throw new Error('Invalid native workflow rollback record.');
     assertGooseRuleDirectory(snapshot.target,namedLabel(snapshot.harness));
+  } else if (isPiRule(snapshot.kind,snapshot.harness)) {
+    if(!/^rule--[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(snapshot.id)||snapshot.files.length!==1||snapshot.files[0]?.path!==piRuleDestination(snapshot.homeDir,snapshotScope)||piRuleAuthority(snapshot.homeDir,snapshotScope)!==snapshot.target)throw new Error('Invalid or changed Pi context rollback target.');
+    assertGooseRuleDirectory(snapshot.target,'Pi context rule');
+  } else if(isSharedProjectInstructions(snapshot.kind,snapshot.harness,snapshotScope)){
+    if(!/^rule--[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(snapshot.id)||snapshot.files.length!==1||snapshot.files[0]?.path!=='AGENTS.md'||snapshot.target!==resolve(snapshot.homeDir))throw new Error('Invalid shared project instructions rollback record.');
+    assertGooseRuleDirectory(snapshot.target,managedRuleLabel(snapshot.harness));
+  } else if(isOpenCodeNamed(snapshot.kind,snapshot.harness)){
+    const name=new RegExp('^'+snapshot.kind+'--([a-z0-9]+(?:-[a-z0-9]+)*)--[a-f0-9]{16}$').exec(snapshot.id)?.[1];
+    const paths=name?(snapshot.kind==='tool'?[name+'.ts',name+'.js']:[name+'.md']):[];
+    if(snapshot.files.length!==1||!paths.includes(snapshot.files[0]?.path??''))throw new Error('Invalid OpenCode native definition rollback record.');
+    assertOpenCodeNamedDestination(snapshot.kind,snapshot.homeDir,snapshotScope,snapshot.target,snapshot.files[0]!.path);
   } else if (isGooseRule(snapshot.kind, snapshot.harness)) {
     if (!/^rule--[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(snapshot.id) || snapshot.files.length !== 1 || snapshot.files[0]?.path !== '.goosehints') throw new Error('Invalid Goose hints rollback record.');
     assertGooseRuleDirectory(snapshot.target);
@@ -1779,7 +2079,7 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
     if (isPiPrompt(snapshot.kind, snapshot.harness) && (lstatSync(target).nlink !== 1 || realpathSync(target) !== target)) throw new Error('Pi prompt identity changed after activation; rollback stopped.');
     if (isGooseRule(snapshot.kind, snapshot.harness)) readGooseHints(target);
     if (lstatSync(target).isSymbolicLink() || !statSync(target).isFile()) throw new Error(`Harness file changed after activation; rollback stopped: ${target}`);
-    const currentBytes = isCheckedSingleFile(snapshot.kind,snapshot.harness)||openCodePluginState ? readGooseHints(target, 'Native managed definition') : readFileSync(target);
+    const currentBytes = isCheckedSingleFile(snapshot.kind,snapshot.harness,snapshotScope)||openCodePluginState ? readGooseHints(target, 'Native managed definition') : readFileSync(target);
     if (!currentBytes) throw new Error('Native definition disappeared before rollback.');
     const actual = createHash('sha256').update(currentBytes).digest('hex');
     if (actual !== file.afterSha256) {
@@ -1794,7 +2094,7 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
     }
     restoreFiles.push(file);
   }
-  if (snapshot.kind === 'skill'||openCodePluginState||openCodeStagedPlugin) { assertNativeWriter(writer,home,restoreLeaseTarget); if(openCodeStagedPlugin) assertOpenCodeStagedPluginUnregistered(snapshot); if(openCodePluginState) assertOpenCodePluginStateRollback(snapshot,home); markNativeWriterMutation(writer); }
+  if (snapshot.kind === 'skill'||openCodePluginState||openCodeStagedPlugin||openCodeNamed||isSharedInstructionWriter(snapshot.kind,snapshot.harness,snapshotScope)) { assertNativeWriter(writer,home,restoreLeaseTarget); if(sharedInstruction&&(managedRuleLeaseTarget(snapshot.harness,snapshot.homeDir,snapshotScope,snapshot.target)!==restoreLeaseTarget||managedRuleRelativePath(snapshot.harness,snapshot.homeDir,snapshotScope)!==snapshot.files[0]?.path))throw new Error('Managed instruction rollback destination changed.'); if(isSharedProjectInstructions(snapshot.kind,snapshot.harness,snapshotScope)&&(snapshot.target!==resolve(snapshot.homeDir)||snapshot.files[0]?.path!=='AGENTS.md'))throw new Error('Shared project instruction rollback target changed.'); if(isPiRule(snapshot.kind,snapshot.harness)&&(piRuleAuthority(snapshot.homeDir,snapshotScope)!==snapshot.target||piRuleDestination(snapshot.homeDir,snapshotScope)!==snapshot.files[0]?.path))throw new Error('Pi context rule rollback target changed.'); if(openCodeStagedPlugin) assertOpenCodeStagedPluginUnregistered(snapshot); if(openCodePluginState) assertOpenCodePluginStateRollback(snapshot,home); markNativeWriterMutation(writer); }
   for (const file of restoreFiles) {
     const target = resolve(snapshot.target, file.path);
     if (openCodePluginState) {
@@ -1802,8 +2102,10 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
       if(!current||createHash('sha256').update(current).digest('hex')!==file.afterSha256) throw new Error('OpenCode plugin configuration changed; rollback refused.');
       if(file.existed) writeGooseHints(target,current,Buffer.from(file.content??'','base64'),file.mode??0o600,'OpenCode plugin configuration');
       else { verifyGooseHints(target,current,'OpenCode plugin configuration'); unlinkSync(target); }
-    } else if (isGooseRule(snapshot.kind, snapshot.harness) || isOpenCodeRule(snapshot.kind, snapshot.harness)) {
-      const label = snapshot.harness === 'goose' ? 'Goose hints' : 'OpenCode instructions';
+    } else if (isCheckedManagedRule(snapshot.kind,snapshot.harness,snapshotScope)) {
+      const label = managedRuleLabel(snapshot.harness);
+      if(isSharedProjectInstructions(snapshot.kind,snapshot.harness,snapshotScope)&&(snapshot.target!==resolve(snapshot.homeDir)||file.path!=='AGENTS.md'))throw new Error('Shared project instruction rollback target changed.');
+      if(snapshot.harness==='pi'&&(piRuleAuthority(snapshot.homeDir,snapshotScope)!==snapshot.target||piRuleDestination(snapshot.homeDir,snapshotScope)!==file.path))throw new Error('Pi context rule rollback target changed.');
       if (snapshot.harness === 'opencode' && file.path !== openCodeRuleDestination(resolve(snapshot.homeDir), snapshotScope)) throw new Error('OpenCode rule rollback target changed.');
       const current = readGooseHints(target, label);
       if (!current || createHash('sha256').update(current).digest('hex') !== file.afterSha256) throw new Error(label + ' changed after activation; rollback stopped.');
@@ -1811,6 +2113,7 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
       else { verifyGooseHints(target, current, label); unlinkSync(target); }
     } else if (isNamedExclusive(snapshot.kind, snapshot.harness)) {
       const label = namedLabel(snapshot.harness);
+      if(isOpenCodeNamed(snapshot.kind,snapshot.harness)){assertNativeWriter(writer,home,restoreLeaseTarget);assertOpenCodeNamedDestination(snapshot.kind,snapshot.homeDir,snapshotScope,snapshot.target,file.path);}
       if (isNativeWorkflow(snapshot.kind,snapshot.harness) && nativeCapabilityTarget(snapshot.kind,snapshot.harness,resolve(snapshot.homeDir),snapshotScope) !== snapshot.target) throw new Error(label + ' rollback target changed.');
       if (snapshot.harness === 'pi') {
         if (nativeCapabilityTarget(snapshot.kind,snapshot.harness,resolve(snapshot.homeDir),snapshotScope) !== snapshot.target) throw new Error('Pi prompt rollback target changed.');

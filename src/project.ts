@@ -1,7 +1,9 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, lstatSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { lstatSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { retrievalWorkflow, runtimeToolNames } from './guidance.js';
+import { editNativeInstruction } from './native_writer.js';
+import { validateManagedRuleBoundaries } from './goose_rule.js';
 
 const start = '<!-- harness-buddy:begin -->';
 const end = '<!-- harness-buddy:end -->';
@@ -29,45 +31,12 @@ export function initializeProject(projectPath = process.cwd(), dryRun = false): 
   const root = realpathSync(resolve(projectPath));
   if (!lstatSync(root).isDirectory()) throw new Error('Project path must be an existing directory.');
   const file = join(root, 'AGENTS.md');
-  let stat: ReturnType<typeof lstatSync> | undefined;
-  try { stat = lstatSync(file); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-  }
-  const exists = stat !== undefined;
-  let original = '';
-  let mode = 0o644;
-  if (exists) {
-    if (!stat!.isFile() || stat!.isSymbolicLink()) throw new Error('Project AGENTS.md must be a regular file.');
-    original = readFileSync(file, 'utf8');
-    mode = Number(stat!.mode) & 0o777;
-  }
-
-  const starts = original.split(start).length - 1;
-  const ends = original.split(end).length - 1;
-  if (starts > 1 || ends > 1 || starts !== ends) throw new Error('Project AGENTS.md has an incomplete or duplicated Harness Buddy block.');
-  let content: string;
-  if (starts) {
-    const from = original.indexOf(start);
-    const closing = original.indexOf(end, from + start.length);
-    if (closing < 0) throw new Error('Project AGENTS.md has an incomplete or duplicated Harness Buddy block.');
-    const to = closing + end.length;
-    content = `${original.slice(0, from)}${block}${original.slice(to)}`;
-  } else {
-    const separator = !original ? '' : original.endsWith('\n\n') ? '' : original.endsWith('\n') ? '\n' : '\n\n';
-    content = `${original}${separator}${block}\n`;
-  }
-
-  const action = content === original ? 'unchanged' : exists ? 'update' : 'create';
-  if (action !== 'unchanged' && !dryRun) {
-    const temporary = join(root, `.AGENTS.md.${randomUUID()}.tmp`);
-    try {
-      writeFileSync(temporary, content, { flag: 'wx', mode });
-      chmodSync(temporary, mode);
-      renameSync(temporary, file);
-    } catch (error) {
-      try { unlinkSync(temporary); } catch { /* No temporary file was created. */ }
-      throw error;
-    }
-  }
+  const action=editNativeInstruction(file,dryRun,'initialize-project-gateway',original=>{
+    try{validateManagedRuleBoundaries(original,'Project AGENTS.md')}catch(error){throw new Error('Project AGENTS.md has an incomplete or duplicated Harness Buddy block; owner text left unchanged.',{cause:error})}
+    const from=original.indexOf(start),closing=original.indexOf(end);
+    if(from>=0)return original.slice(0,from)+block+original.slice(closing+end.length);
+    const separator=!original?'':original.endsWith('\n\n')?'':original.endsWith('\n')?'\n':'\n\n';
+    return original+separator+block+'\n';
+  });
   return { initialized: true, root, file, action, dryRun };
 }

@@ -3418,12 +3418,13 @@ test('OpenCode tool modules and shell commands wire as harness-launched definiti
   const home = join(temp(), 'tool-data');
   const harnessHome = temp();
   const toolSource = temp();
-  writeFileSync(join(toolSource, 'search.ts'), 'export default async () => "search result";');
+  const toolDefinition = 'import { tool } from "@opencode-ai/plugin"; export default tool({ description: "Authored inert tool", args: {}, async execute() { return "search result"; } });';
+  writeFileSync(join(toolSource, 'search.ts'), toolDefinition);
   const tool = importCapability('tool', toolSource, { home, name: 'search' });
   trustCapability(tool.id, home); approveCapabilityActivation(tool.id, home);
   const toolWire = wireCapability(tool.id, 'opencode', harnessHome, home);
   const toolFile = join(toolWire.target, 'search.ts');
-  assert.equal(readFileSync(toolFile, 'utf8'), 'export default async () => "search result";');
+  assert.equal(readFileSync(toolFile, 'utf8'), toolDefinition);
   restoreWiring(toolWire.transaction, home, harnessHome);
   assert.equal(existsSync(toolFile), false);
 
@@ -3723,8 +3724,13 @@ test('gateway installation is idempotent and disconnect removes only its managed
   assert.doesNotMatch(readFileSync(path, 'utf8'), /memory_search/);
   assert.equal(JSON.parse(readFileSync(hooksPath, 'utf8')).hooks.UserPromptSubmit.length, 2);
   assert.ok(JSON.parse(readFileSync(hooksPath, 'utf8')).hooks.UserPromptSubmit[0].hooks.some((hook: { command: string }) => hook.command === 'personal-prompt-hook'));
+  const configured=readFileSync(path,'utf8');
+  const begin=configured.indexOf('<!-- harness-buddy:begin -->'),end=configured.indexOf('<!-- harness-buddy:end -->')+'<!-- harness-buddy:end -->'.length;
   disconnectCodex(path);
-  assert.equal(readFileSync(path, 'utf8'), 'Personal Codex instructions.\n');
+  // No preimage proves ownership of adjacent separators. Preserve every
+  // exact outside byte rather than silently deleting user line endings.
+  assert.equal(readFileSync(path, 'utf8'), configured.slice(0,begin)+configured.slice(end));
+  assert.ok(readFileSync(path,'utf8').startsWith('Personal Codex instructions.\n'));
   assert.deepEqual(JSON.parse(readFileSync(hooksPath, 'utf8')).hooks, { SessionStart: [{ hooks: [{ type: 'command', command: 'personal-hook' }] }], UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'personal-prompt-hook' }] }] });
   assert.equal(codexGatewayConnected(path), false);
   assert.equal(codexPromptHookConnected(hooksPath), false);
