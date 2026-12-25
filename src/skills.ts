@@ -227,34 +227,42 @@ export function parseGitSource(source: string): { repository: string; branch?: s
 }
 
 /** Bound the private clone including Git metadata; never traverse symlink entries.
- * Git atomically renames its own lock files. A listed, regular metadata lock
- * that vanished during the in-flight sample contributes no current bytes.
- * Other lookup errors, including permissions or a vanished non-lock entry,
- * remain fatal. Existing symlink entries are not followed. The final
- * post-process scan is strict.
+ * Git atomically publishes metadata from regular lock files and packed-refs.new.
+ * If one of those listed temporary files disappears during a periodic sample,
+ * restart the entire sample to account for its renamed destination. Repeated
+ * changes fail closed within three attempts. Other lookup errors, including
+ * permissions or a vanished ordinary entry, remain fatal. Existing symlink
+ * entries are not followed. The final post-process scan is strict.
  */
 export function temporaryBytes(root: string, limit: number, duringGit = false, statEntry: (path: string) => Stats = lstatSync): number {
-  const pending = [root];
-  let bytes = 0, entries = 0;
-  while (pending.length) {
-    const directory = pending.pop()!;
-    const directoryStat = statEntry(directory);
-    if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) throw new Error('Git temporary directory changed during storage accounting.');
-    for (const entry of readdirSync(directory, { withFileTypes: true })) {
-      if (++entries > PACKAGE_LIMITS.scanEntries) return limit + 1;
-      const path = join(directory, entry.name);
-      let stat: Stats;
-      try { stat = statEntry(path); }
-      catch (error) {
-        const parts = relative(root, path).split(sep);
-        if (duringGit && (error as NodeJS.ErrnoException).code === 'ENOENT' && entry.isFile() && parts.length > 1 && parts[0] === '.git' && entry.name.endsWith('.lock')) continue;
-        throw error;
+  const attempts = duringGit ? 3 : 1;
+  let entries = 0;
+  sample: for (let attempt = 0; attempt < attempts; attempt++) {
+    const pending = [root];
+    let bytes = 0;
+    while (pending.length) {
+      const directory = pending.pop()!;
+      const directoryStat = statEntry(directory);
+      if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) throw new Error('Git temporary directory changed during storage accounting.');
+      for (const entry of readdirSync(directory, { withFileTypes: true })) {
+        if (++entries > PACKAGE_LIMITS.scanEntries) return limit + 1;
+        const path = join(directory, entry.name);
+        let stat: Stats;
+        try { stat = statEntry(path); }
+        catch (error) {
+          const parts = relative(root, path).split(sep);
+          const transientGitFile = parts.length > 1 && parts[0] === '.git' &&
+            (entry.name.endsWith('.lock') || (parts.length === 2 && entry.name === 'packed-refs.new'));
+          if (duringGit && attempt + 1 < attempts && (error as NodeJS.ErrnoException).code === 'ENOENT' && entry.isFile() && transientGitFile) continue sample;
+          throw error;
+        }
+        if (stat.isDirectory()) pending.push(path);
+        else if (stat.isFile()) { bytes += stat.size; if (bytes > limit) return bytes; }
       }
-      if (stat.isDirectory()) pending.push(path);
-      else if (stat.isFile()) { bytes += stat.size; if (bytes > limit) return bytes; }
     }
+    return bytes;
   }
-  return bytes;
+  throw new Error('Git temporary storage accounting could not complete a bounded sample.');
 }
 
 function boundedGit(args: string[], temporaryRoot: string, timeoutMs: number): Promise<void> {

@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { chmodSync, cpSync, existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
@@ -66,6 +66,46 @@ test('Git storage monitor tolerates only listed in-flight metadata locks that ac
   assert.equal(temporaryBytes(root, 100), 8); // never follows symlink
   assert.throws(() => temporaryBytes(root, 100, true, vanish(join(gitDir, 'outside.lock'))), { code: 'ENOENT' });
   assert.throws(() => temporaryBytes(root, 100, true, vanish(data)), { code: 'ENOENT' });
+});
+
+test('Git storage monitor resamples renamed packed refs without dropping bytes or relaxing the final scan', () => {
+  const root = temp();
+  const gitDir = join(root, '.git'); mkdirSync(gitDir);
+  const pending = join(gitDir, 'packed-refs.new');
+  const published = join(gitDir, 'packed-refs');
+  writeFileSync(join(root, 'stable'), '12345678');
+  const publishDuringLookup = (path: string) => {
+    if (path === pending) renameSync(pending, published);
+    return lstatSync(path);
+  };
+  writeFileSync(pending, '123456');
+  assert.equal(temporaryBytes(root, 100, true, publishDuringLookup), 14);
+  assert.equal(temporaryBytes(root, 100), 14);
+  writeFileSync(pending, 'x'.repeat(12));
+  // The previous complete destination is below the cap; the renamed bytes exceed it.
+  assert.ok(temporaryBytes(root, 18, true, publishDuringLookup) > 18);
+  assert.equal(temporaryBytes(root, 100), 20);
+  writeFileSync(pending, 'x');
+  assert.throws(() => temporaryBytes(root, 100, false, publishDuringLookup), { code: 'ENOENT' });
+  assert.equal(temporaryBytes(root, 100), 9);
+
+  // Repeated actual renames must not produce an indefinitely incomplete sample.
+  let renames = 0;
+  assert.throws(() => temporaryBytes(root, 100, true, path => {
+    if (path === gitDir) writeFileSync(pending, 'x');
+    if (path === pending) { renameSync(pending, published); renames++; }
+    return lstatSync(path);
+  }), { code: 'ENOENT' });
+  assert.equal(renames, 3);
+  assert.equal(temporaryBytes(root, 100), 9);
+
+  for (const ordinary of [join(gitDir, 'other.new'), join(root, 'packed-refs.new')]) {
+    writeFileSync(ordinary, 'x');
+    assert.throws(() => temporaryBytes(root, 100, true, path => {
+      if (path === ordinary) rmSync(path);
+      return lstatSync(path);
+    }), { code: 'ENOENT' });
+  }
 });
 
 const testSessionId = '123e4567-e89b-42d3-a456-426614174000';
