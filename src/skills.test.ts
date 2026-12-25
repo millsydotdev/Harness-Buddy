@@ -3,13 +3,13 @@ import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { chmodSync, cpSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { afterEach, test } from 'node:test';
 import { parse as parseYaml } from 'yaml';
-import { approveSkill, applySourceUpdates, checkSourceUpdates, getSkill, importSkills, installSource, loadTrustedSkill, PACKAGE_LIMITS, parseGitSource, parseManifest, previewSource, quarantineSkill, readTrustedSkillResource, scanSkills, setPreferredPack, setPreferredSkill, setSkillPermission, skillDependencies, trustSkill, trustedSkill, trustedSkillDirectoryExposure } from './skills.js';
+import { approveSkill, applySourceUpdates, checkSourceUpdates, getSkill, importSkills, installSource, loadTrustedSkill, PACKAGE_LIMITS, parseGitSource, parseManifest, previewSource, quarantineSkill, readTrustedSkillResource, scanSkills, setPreferredPack, setPreferredSkill, setSkillPermission, skillDependencies, trustSkill, trustedSkill, trustedSkillDirectoryExposure, temporaryBytes } from './skills.js';
 import { estimateTokens, readRegistry, searchIndex, searchTrustedSkills, recentHookActivity, recentSkillToolTraces, recordSkillToolTrace, lastHookActivityForSession, rebuildIndex, registryRevision, skillPermissions, summarizeSkillActivity, transactionDiagnostics, writeRegistry } from './store.js';
 import { resolveSkills } from './resolver.js';
 import { approveReviewGroup, applyRuntimeTrustPlan, restoreRuntimeTrustPlan, reviewReport, reviewSkill } from './review.js';
@@ -35,6 +35,34 @@ const temp = (): string => {
   temporaryDirectories.push(path);
   return path;
 };
+test('Git storage monitor tolerates only listed in-flight metadata locks that actually vanish', () => {
+  const root = temp();
+  const gitDir = join(root, '.git'); mkdirSync(gitDir);
+  const lock = join(gitDir, 'config.lock');
+  const data = join(root, 'stable'); writeFileSync(data, '12345678');
+  writeFileSync(lock, 'temporary');
+  const vanish = (target: string) => (path: string) => {
+    if (path === target) rmSync(path);
+    return lstatSync(path);
+  };
+  assert.equal(temporaryBytes(root, 100, true, vanish(lock)), 8);
+  assert.equal(temporaryBytes(root, 7), 8);
+  writeFileSync(lock, 'still here');
+  assert.equal(temporaryBytes(root, 100, true), 18);
+  assert.throws(() => temporaryBytes(root, 100, false, vanish(lock)), { code: 'ENOENT' });
+  writeFileSync(lock, 'permission denied');
+  assert.throws(() => temporaryBytes(root, 100, true, path => {
+    if (path === lock) throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+    return lstatSync(path);
+  }), { code: 'EACCES' });
+  rmSync(lock);
+  const outside = temp(); writeFileSync(join(outside, 'secret-fixture'), 'x'.repeat(100));
+  symlinkSync(outside, join(gitDir, 'outside.lock'), 'dir');
+  assert.equal(temporaryBytes(root, 100), 8); // never follows symlink
+  assert.throws(() => temporaryBytes(root, 100, true, vanish(join(gitDir, 'outside.lock'))), { code: 'ENOENT' });
+  assert.throws(() => temporaryBytes(root, 100, true, vanish(data)), { code: 'ENOENT' });
+});
+
 const testSessionId = '123e4567-e89b-42d3-a456-426614174000';
 function withReceiptSession(messages: Record<string, unknown>[]): Record<string, unknown>[] {
   const reads = messages.filter(message => {

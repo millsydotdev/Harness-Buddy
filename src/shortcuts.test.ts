@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -31,10 +31,15 @@ test('installs an optional POSIX hb launcher that forwards arguments and preserv
   assert.equal(inspectHbShortcut(environment).installed, true);
   const defaultInvocation = spawnSync(join(bin, 'hb'), [], { cwd: project, encoding: 'utf8' });
   assert.equal(defaultInvocation.status, 0, defaultInvocation.stderr);
-  assert.deepEqual(JSON.parse(defaultInvocation.stdout), { args: ['tui'], cwd: project });
+  assert.deepEqual(JSON.parse(defaultInvocation.stdout), { args: ['tui'], cwd: realpathSync(project) });
   const invoked = spawnSync(join(bin, 'hb'), ['tui', '--snapshot', 'two words'], { cwd: project, encoding: 'utf8' });
   assert.equal(invoked.status, 0, invoked.stderr);
-  assert.deepEqual(JSON.parse(invoked.stdout), { args: ['tui', '--snapshot', 'two words'], cwd: project });
+  assert.deepEqual(JSON.parse(invoked.stdout), { args: ['tui', '--snapshot', 'two words'], cwd: realpathSync(project) });
+  const alias = join(temporary.at(-1)!, 'project-alias');
+  symlinkSync(project, alias, 'dir');
+  const aliased = spawnSync(join(bin, 'hb'), ['tui', '--snapshot', 'two words'], { cwd: alias, encoding: 'utf8' });
+  assert.equal(aliased.status, 0, aliased.stderr);
+  assert.deepEqual(JSON.parse(aliased.stdout), { args: ['tui', '--snapshot', 'two words'], cwd: realpathSync(project) });
   assert.equal(installHbShortcut(environment).status, 'already-installed');
   assert.equal(removeHbShortcut(environment).status, 'removed');
   assert.equal(existsSync(join(bin, 'hb')), false);

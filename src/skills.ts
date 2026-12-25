@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readdirSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { type Stats, closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readdirSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, delimiter, dirname, join, relative, resolve, sep } from 'node:path';
 import { parseDocument } from 'yaml';
 import { execFileSync, spawn } from 'node:child_process';
@@ -226,15 +226,30 @@ export function parseGitSource(source: string): { repository: string; branch?: s
   return /^(?:https:\/\/|ssh:\/\/|git@)/i.test(source) && source.endsWith('.git') ? { repository: source } : undefined;
 }
 
-function temporaryBytes(root: string, limit: number): number {
+/** Bound the private clone including Git metadata; never traverse symlink entries.
+ * Git atomically renames its own lock files. A listed, regular metadata lock
+ * that vanished during the in-flight sample contributes no current bytes.
+ * Other lookup errors, including permissions or a vanished non-lock entry,
+ * remain fatal. Existing symlink entries are not followed. The final
+ * post-process scan is strict.
+ */
+export function temporaryBytes(root: string, limit: number, duringGit = false, statEntry: (path: string) => Stats = lstatSync): number {
   const pending = [root];
   let bytes = 0, entries = 0;
   while (pending.length) {
     const directory = pending.pop()!;
+    const directoryStat = statEntry(directory);
+    if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) throw new Error('Git temporary directory changed during storage accounting.');
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
       if (++entries > PACKAGE_LIMITS.scanEntries) return limit + 1;
       const path = join(directory, entry.name);
-      const stat = lstatSync(path);
+      let stat: Stats;
+      try { stat = statEntry(path); }
+      catch (error) {
+        const parts = relative(root, path).split(sep);
+        if (duringGit && (error as NodeJS.ErrnoException).code === 'ENOENT' && entry.isFile() && parts.length > 1 && parts[0] === '.git' && entry.name.endsWith('.lock')) continue;
+        throw error;
+      }
       if (stat.isDirectory()) pending.push(path);
       else if (stat.isFile()) { bytes += stat.size; if (bytes > limit) return bytes; }
     }
@@ -258,12 +273,21 @@ function boundedGit(args: string[], temporaryRoot: string, timeoutMs: number): P
       if (error) rejectPromise(error); else resolvePromise();
     };
     const guard = setInterval(() => {
-      try { if (temporaryBytes(temporaryRoot, maxBytes) > maxBytes) { child.kill('SIGKILL'); finish(new Error('Git source exceeds the 25 MB temporary-storage limit.')); } }
+      try { if (temporaryBytes(temporaryRoot, maxBytes, true) > maxBytes) { child.kill('SIGKILL'); finish(new Error('Git source exceeds the 25 MB temporary-storage limit.')); } }
       catch (error) { child.kill('SIGKILL'); finish(error instanceof Error ? error : new Error('Unable to enforce Git temporary-storage limit.')); }
     }, 100);
     const timeout = setTimeout(() => { child.kill('SIGKILL'); finish(new Error('Git source operation timed out.')); }, timeoutMs);
     child.on('error', error => finish(error));
-    child.on('close', code => finish(code === 0 ? undefined : new Error(`Git source operation failed (exit ${code ?? 'unknown'}).`)));
+    child.on('close', code => {
+      if (settled) return;
+      if (code !== 0) { finish(new Error(`Git source operation failed (exit ${code ?? 'unknown'}).`)); return; }
+      try {
+        // A fast process can finish between interval ticks. Check the same cap
+        // on the completed clone before allowing any package ingestion.
+        if (temporaryBytes(temporaryRoot, maxBytes) > maxBytes) finish(new Error('Git source exceeds the 25 MB temporary-storage limit.'));
+        else finish();
+      } catch (error) { finish(error instanceof Error ? error : new Error('Unable to enforce Git temporary-storage limit.')); }
+    });
   });
 }
 

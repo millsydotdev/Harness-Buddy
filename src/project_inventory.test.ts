@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
@@ -55,13 +55,24 @@ test('project inventory reports symlinks without following them and bounds direc
 
 test('CLI exposes project inventory as a read-only command', () => {
   const root = temp();
+  const aliasHome = temp();
   try {
     writeFileSync(join(root, 'AGENTS.md'), 'local');
+    const alias = join(aliasHome, 'selected-project');
+    symlinkSync(root, alias, 'dir');
     const cli = fileURLToPath(new URL('./cli.js', import.meta.url));
-    const result = spawnSync(process.execPath, [cli, 'harness', 'inventory', '--project', root, '--json'], { encoding: 'utf8' });
-    assert.equal(result.status, 0, result.stderr);
-    const report = JSON.parse(result.stdout) as ReturnType<typeof inspectProjectConfiguration>;
-    assert.equal(report.project, root);
-    assert.equal(report.entries.find(entry => entry.path === 'AGENTS.md')?.state, 'file');
-  } finally { rmSync(root, { recursive: true, force: true }); }
+    for (const project of [root, alias]) {
+      const result = spawnSync(process.execPath, [cli, 'harness', 'inventory', '--project', project, '--json'], { encoding: 'utf8' });
+      assert.equal(result.status, 0, result.stderr);
+      const report = JSON.parse(result.stdout) as ReturnType<typeof inspectProjectConfiguration>;
+      assert.equal(report.project, realpathSync(root));
+      assert.equal(report.entries.find(entry => entry.path === 'AGENTS.md')?.state, 'file');
+      assert.equal(report.readOnly, true);
+      assert.equal(report.contentRead, false);
+    }
+    assert.equal(readFileSync(join(root, 'AGENTS.md'), 'utf8'), 'local');
+  } finally {
+    rmSync(aliasHome, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
+  }
 });
