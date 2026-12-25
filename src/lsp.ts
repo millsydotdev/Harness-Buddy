@@ -394,6 +394,30 @@ export function detectProjectLsp(projectPath = process.cwd(), home = dataHome())
   };
 }
 
+// OpenCode V1 expands native substitutions over the entire config text,
+// including JSON keys, before parsing. Never turn reviewed package data into
+// a local file read. Exact environment references remain limited to the
+// existing declared env map; arbitrary initialization is inert JSON only.
+function assertOpenCodeLspSubstitutions(value: unknown, allowEnvironment = false): void {
+  if (typeof value === 'string') {
+    if (value.includes('{file:')) throw new Error('OpenCode LSP file substitutions are not supported.');
+    if (value.includes('{env:') || value.includes('${')) {
+      if (!allowEnvironment || !/^(?:\{env:[A-Za-z_][A-Za-z0-9_]*\}|\$\{[A-Za-z_][A-Za-z0-9_]*\})$/.test(value)) {
+        throw new Error('OpenCode LSP substitutions require an exact declared environment reference.');
+      }
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) assertOpenCodeLspSubstitutions(item, allowEnvironment);
+  } else if (value && typeof value === 'object') {
+    for (const [key, item] of Object.entries(value)) {
+      assertOpenCodeLspSubstitutions(key);
+      assertOpenCodeLspSubstitutions(item, allowEnvironment);
+    }
+  }
+}
+
 /**
  * Validates and merges incoming LSP server definitions (`lspServers` or `servers` or top-level map)
  * into a harness's native LSP configuration object while preserving unrelated entries and rejecting raw secrets.
@@ -404,6 +428,18 @@ export function mergeNativeLspConfig(
   packageConfig: Record<string, unknown>
 ): Record<string, unknown> {
   assertNoRawSecrets(packageConfig, `${harness}.lsp`);
+  if (harness === 'opencode') {
+    // Refuse ambiguous native/portable aliases, including an explicit native
+    // false alongside a portable server map. Do not select by nullish precedence.
+    const containers = ['lspServers', 'servers', 'lsp'].filter(key => Object.hasOwn(packageConfig, key));
+    if (containers.length > 1) throw new Error('Ambiguous OpenCode LSP package containers.');
+    if (containers.length === 1 && (!packageConfig[containers[0]!] || typeof packageConfig[containers[0]!] !== 'object' || Array.isArray(packageConfig[containers[0]!]))) {
+      throw new Error('OpenCode LSP package container is disabled or malformed.');
+    }
+    // Inspect even fields not projected by the portable adapter; exact env
+    // syntax is checked here, and restricted to declared env values below.
+    assertOpenCodeLspSubstitutions(packageConfig, true);
+  }
   const rawIncoming = (packageConfig.lspServers ?? packageConfig.servers ?? packageConfig.lsp ?? packageConfig) as unknown;
   if (!rawIncoming || typeof rawIncoming !== 'object' || Array.isArray(rawIncoming)) {
     throw new Error('LSP package must define an object of language servers (`lspServers`, `servers`, or top-level server map).');
@@ -417,12 +453,35 @@ export function mergeNativeLspConfig(
     extensions: string[];
     extensionToLanguage: Record<string, string>;
     env?: Record<string, string>;
+    initialization?: Record<string, unknown>;
   }][] = [];
 
   for (const [name, raw] of incomingEntries) {
     if (!validServerName.test(name)) throw new Error(`Invalid LSP server name: ${name}`);
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`Invalid LSP server entry: ${name}`);
     const row = raw as Record<string, unknown>;
+    if (harness === 'opencode') {
+      for (const [key, value] of Object.entries(row)) {
+        if (key === 'env' && value && typeof value === 'object' && !Array.isArray(value)) {
+          for (const [envKey, envValue] of Object.entries(value)) {
+            assertOpenCodeLspSubstitutions(envKey);
+            assertOpenCodeLspSubstitutions(envValue, true);
+          }
+        } else {
+          assertOpenCodeLspSubstitutions(value);
+        }
+      }
+    }
+    if (harness === 'opencode' && row.disabled !== undefined && row.disabled !== false) {
+      throw new Error(`OpenCode LSP activation cannot enable a disabled or malformed package server: ${name}.`);
+    }
+    let initialization: Record<string, unknown> | undefined;
+    if (harness === 'opencode' && (Object.hasOwn(row, 'initialization') || Object.hasOwn(row, 'initializationOptions'))) {
+      if (Object.hasOwn(row, 'initialization') && Object.hasOwn(row, 'initializationOptions')) throw new Error(`Ambiguous LSP initialization for ${name}.`);
+      const value = Object.hasOwn(row, 'initialization') ? row.initialization : row.initializationOptions;
+      if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`Invalid LSP initialization for ${name}.`);
+      initialization = value as Record<string, unknown>;
+    }
     let command: string;
     let args: string[];
     if (Array.isArray(row.command)) {
@@ -475,7 +534,7 @@ export function mergeNativeLspConfig(
         env[k] = v;
       }
     }
-    normalizedEntries.push([name, { command, args, extensions, extensionToLanguage: extMap, ...(env ? { env } : {}) }]);
+    normalizedEntries.push([name, { command, args, extensions, extensionToLanguage: extMap, ...(env ? { env } : {}), ...(initialization ? { initialization } : {}) }]);
   }
 
   const next: Record<string, unknown> = { ...existing };
@@ -496,9 +555,11 @@ export function mergeNativeLspConfig(
   }
 
   if (harness === 'opencode') {
-    const existingLsp = (next.lsp && typeof next.lsp === 'object' && !Array.isArray(next.lsp))
-      ? { ...(next.lsp as Record<string, unknown>) }
-      : {};
+    if (next.lsp === false) throw new Error('OpenCode LSP is explicitly disabled; enable it in the native configuration before activating a server.');
+    if (Object.hasOwn(next, 'lsp') && next.lsp !== true && (!next.lsp || typeof next.lsp !== 'object' || Array.isArray(next.lsp))) {
+      throw new Error('OpenCode LSP configuration is malformed; no server was activated.');
+    }
+    const existingLsp = next.lsp && typeof next.lsp === 'object' ? { ...(next.lsp as Record<string, unknown>) } : {};
     for (const [name, spec] of normalizedEntries) {
       const openCodeEnv = spec.env
         ? Object.fromEntries(Object.entries(spec.env).map(([k, v]) => [k, v.replace(/^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/, '{env:$1}')]))
@@ -506,7 +567,8 @@ export function mergeNativeLspConfig(
       const entry = {
         command: [spec.command, ...spec.args],
         extensions: spec.extensions,
-        ...(openCodeEnv ? { env: openCodeEnv } : {})
+        ...(openCodeEnv ? { env: openCodeEnv } : {}),
+        ...(spec.initialization ? { initialization: spec.initialization } : {})
       };
       if (Object.hasOwn(existingLsp, name) && JSON.stringify(existingLsp[name]) !== JSON.stringify(entry)) {
         throw new Error(`LSP server already exists in opencode config: ${name}`);

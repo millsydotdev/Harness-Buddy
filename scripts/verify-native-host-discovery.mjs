@@ -351,7 +351,7 @@ async function runHost(row){
     const actual=success(row,scratch,project,['--version']);
     insist(versionMatches(actual.stdout,row.version),'native-version-mismatch');
     const receipts=[];
-    async function probe(label,work){try{receipts.push(await work());}catch(error){receipts.push({resource:label,status:'held',detail:publicError(error),execution:'not-observed'});}}
+    async function probe(label,work){try{receipts.push({...await work(),status:'passed-scoped-probe'});}catch(error){receipts.push({resource:label,status:'held',detail:publicError(error),execution:'not-observed'});}}
     if(row.harness!=='claude'&&row.harness!=='aider'){
       await probe('skill',()=>publicationProbe(row,scratch,'skill',prefix+'-skill','---\nname: '+prefix+'-skill\ndescription: Authored native discovery marker.\n---\nReturn an inert marker only.\n','.md','skill'));
     }
@@ -363,7 +363,7 @@ async function runHost(row){
     if(row.harness==='claude'){
       await probe('plugin-workflow-manifest',()=>claudePluginValidation(row,scratch,project,prefix+'-plugin'));
       await probe('authored-local-stdio-mcp',()=>claudeMcpQualification(row,scratch,project,prefix+'-mcp'));
-      receipts.push({resource:'workflow',status:'held',detail:'native-no-model-workflow-discovery-not-qualified',execution:'not-observed'});
+      receipts.push({resource:'workflow',status:'not-qualified',detail:'native-no-model-workflow-discovery-not-qualified',execution:'not-observed'});
     }
     verifyHost(row);
     return {harness:row.harness,version:row.version,entrySha256:qualified.entrySha256,treeSha256:qualified.treeSha256,networkNamespace:'isolated-observed',receipts,liveSkillDelivery:false,modelExecution:'not-requested-or-observed'};
@@ -375,6 +375,19 @@ async function runHost(row){
   }
 }
 function publicError(error){const message=error instanceof Error?error.message:'';return /^[a-z][a-z0-9-]{2,100}$/.test(message)?message:'native-probe-failed-with-redacted-detail';}
+export function summarizeNativeHostResults(results){
+  const counts={hosts:results.length,hostsHeld:0,scopedProbePasses:0,attemptedProbeHolds:0,routesNotQualified:0};
+  for(const host of results){
+    if(host.status==='held'||!Array.isArray(host.receipts)||!host.receipts.length){counts.hostsHeld++;continue;}
+    for(const receipt of host.receipts){
+      if(receipt.status==='passed-scoped-probe')counts.scopedProbePasses++;
+      else if(receipt.status==='not-qualified')counts.routesNotQualified++;
+      else counts.attemptedProbeHolds++;
+    }
+  }
+  const outcome=counts.hostsHeld||counts.attemptedProbeHolds||!counts.scopedProbePasses?'held':counts.routesNotQualified?'partial-known-unqualified':'scoped-probes-passed';
+  return {...counts,outcome,productionReadinessNotAssessed:true};
+}
 let qualificationActive=false;
 export async function runNativeHostDiscovery(rows){
   insist(!qualificationActive,'native-qualification-already-active');
@@ -386,7 +399,7 @@ export async function runNativeHostDiscovery(rows){
   try{
     const results=[];
     for(const row of rows){try{results.push(await runHost(row));}catch(error){results.push({harness:row.harness,version:row.version,status:'held',detail:publicError(error),liveSkillDelivery:false,modelExecution:'not-requested-or-observed'});}}
-    return{schemaVersion:1,buildId:BUILD_ID,hostResults:results,noModelRequested:true,userHomeAndCredentialEnvNotMounted:true,liveVerificationRecordsWritten:false,otherNativeRoutes:'unobserved'};
+    return{schemaVersion:1,buildId:BUILD_ID,hostResults:results,qualificationSummary:summarizeNativeHostResults(results),noModelRequested:true,userHomeAndCredentialEnvNotMounted:true,liveVerificationRecordsWritten:false,otherNativeRoutes:'unobserved'};
   }finally{qualificationActive=false;}
 }
 if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.url){
@@ -394,6 +407,6 @@ if(process.argv[1]&&pathToFileURL(resolve(process.argv[1])).href===import.meta.u
     insist(process.argv.length===4&&process.argv[2]==='--manifest','usage-native-host-verification-manifest-required');
     const file=resolve(process.argv[3]);
     const report=await runNativeHostDiscovery(readHostManifest(file));console.log(JSON.stringify(report,null,2));
-    if(report.hostResults.some(r=>r.status==='held'||r.receipts.some(x=>x.status==='held')))process.exitCode=1;
+    if(report.qualificationSummary.outcome!=='scoped-probes-passed')process.exitCode=1;
   }catch(error){console.error(publicError(error));process.exitCode=1;}
 }

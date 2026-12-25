@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, realpathSync, writeFileSync, rmSync, chmodSync, linkSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { parseHostManifest,hostTreeIdentity,parseNativeDiscovery } from './verify-native-host-discovery.mjs';
+import { parseHostManifest,hostTreeIdentity,parseNativeDiscovery,summarizeNativeHostResults } from './verify-native-host-discovery.mjs';
 
 const hostRoot='/tmp/hb-approved-hosts-fixture';
 const pin={harness:'goose',version:'1.64.0',root:hostRoot+'/goose-1.64.0',entry:'goose',treeSha256:'a'.repeat(64),entrySha256:'b'.repeat(64)};
@@ -50,4 +50,16 @@ test('native discovery parsing requires exact owner and does not infer rollback 
   assert.throws(()=>parseNativeDiscovery('gemini','No skills discovered.\n'+name+' [changed-format]\n',name,path),/unparsed-native-fixture-marker/);
   assert.throws(()=>parseNativeDiscovery('goose',JSON.stringify([{name,path,source:'GitHub',title:name,description:'Authored inert marker'}]),name,path,'recipe'),/wrong-or-ambiguous/);
   assert.throws(()=>parseNativeDiscovery('goose',JSON.stringify([{name,path,source:'Local',title:'Wrong title',description:'Authored inert marker'}]),name,path,'recipe'),/native-recipe-metadata-mismatch/);
+});
+
+test('native qualification reports scoped successes without promoting known unqualified routes or failed probes',()=>{
+  const passed={resource:'skill',status:'passed-scoped-probe',execution:'not-observed'};
+  const unqualified={resource:'workflow',status:'not-qualified',execution:'not-observed'};
+  const held={resource:'recipe',status:'held',execution:'not-observed'};
+  assert.deepEqual(summarizeNativeHostResults([{harness:'claude',receipts:[passed,passed,unqualified]}]),{hosts:1,hostsHeld:0,scopedProbePasses:2,attemptedProbeHolds:0,routesNotQualified:1,outcome:'partial-known-unqualified',productionReadinessNotAssessed:true});
+  assert.equal(summarizeNativeHostResults([{harness:'codex',receipts:[passed]}]).outcome,'scoped-probes-passed');
+  assert.equal(summarizeNativeHostResults([{harness:'goose',receipts:[passed,held]}]).outcome,'held');
+  assert.equal(summarizeNativeHostResults([{harness:'pi',status:'held'}]).outcome,'held');
+  assert.equal(summarizeNativeHostResults([{harness:'pi',receipts:[{resource:'unknown'}]}]).outcome,'held');
+  assert.equal(summarizeNativeHostResults([]).outcome,'held');
 });

@@ -6,6 +6,7 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { chmodSync, cpSync, existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { afterEach, test } from 'node:test';
@@ -3464,31 +3465,96 @@ test('Claude plugins are discovered, wired, and toggled only after hash approval
   restoreWiring(transaction.transaction, data, harnessHome);
 });
 
-test('OpenCode plugin toggles preserve config and roll back exact prior contents', () => {
-  const source = temp();
-  writeFileSync(join(source, 'index.ts'), 'export const plugin = () => ({})');
-  const data = join(temp(), 'opencode-plugin-data');
-  const harnessHome = temp();
-  const plugin = importCapability('plugin', source, { name: 'review-tools', home: data });
-  trustCapability(plugin.id, data); approveCapabilityActivation(plugin.id, data);
-  wireCapability(plugin.id, 'opencode', harnessHome, data);
-
-  const configPath = join(harnessHome, '.config/opencode/opencode.json');
-  mkdirSync(dirname(configPath), { recursive: true });
-  const original = '{\n  "model": "keep-me",\n  "plugins": ["*", {"package":"other","options":{"keep":true}}]\n}\n';
-  writeFileSync(configPath, original);
-  const disabled = setPluginEnabled(plugin.id, 'opencode', false, data, harnessHome);
-  let config = JSON.parse(readFileSync(configPath, 'utf8'));
-  assert.equal(config.model, 'keep-me');
-  assert.deepEqual(config.plugins, ['*', { package: 'other', options: { keep: true } }, '-review-tools']);
-
-  const enabled = setPluginEnabled(plugin.id, 'opencode', true, data, harnessHome);
-  config = JSON.parse(readFileSync(configPath, 'utf8'));
-  assert.deepEqual(config.plugins, ['*', { package: 'other', options: { keep: true } }, 'review-tools']);
-  restoreWiring(enabled.transaction!, data, harnessHome);
-  assert.deepEqual(JSON.parse(readFileSync(configPath, 'utf8')).plugins.at(-1), '-review-tools');
-  restoreWiring(disabled.transaction!, data, harnessHome);
-  assert.equal(readFileSync(configPath, 'utf8'), original);
+test('OpenCode V1 local plugin configuration uses the exact module, rollback, and no inferred runtime', () => {
+  const source=temp();
+  writeFileSync(join(source,'index.ts'),'export const plugin = () => ({})');
+  const data=join(temp(),'opencode-plugin-data');
+  const harnessHome=temp();
+  const plugin=importCapability('plugin',source,{name:'review-tools',home:data});
+  trustCapability(plugin.id,data);
+  assert.ok(approveCapabilityActivation(plugin.id,data).activationPermissions.includes('executable:opencode-native-plugin-module-on-host-start'));
+  const env={HOME:harnessHome,HARNESS_BUDDY_OPENCODE_SCHEMA:'v1'};
+  const configPath=join(harnessHome,'.config/opencode/opencode.json');
+  mkdirSync(dirname(configPath),{recursive:true});
+  const original=JSON.stringify({model:'keep-me',plugin:['unrelated-package@1.2.3',['other',{keep:true}]]},null,2)+'\n';
+  writeFileSync(configPath,original);
+  assert.throws(()=>setPluginEnabled(plugin.id,'opencode',true,data,harnessHome,env),/exact host/);
+  const staged=wireCapability(plugin.id,'opencode',harnessHome,data);
+  const target=staged.target;
+  const lockOwner=temp();
+  withNativeWriter(lockOwner,dirname(configPath),'held-foreign-registry',()=>{
+    assert.throws(()=>wireCapability(plugin.id,'opencode',harnessHome,data),/busy|recovery/i);
+    assert.throws(()=>setPluginEnabled(plugin.id,'opencode',true,data,harnessHome,env),/busy|recovery/i);
+    assert.throws(()=>restoreWiring(staged.transaction,data,harnessHome),/busy|recovery/i);
+    assert.equal(readFileSync(configPath,'utf8'),original);
+    assert.equal(readFileSync(join(target,'review-tools','index.ts'),'utf8'),'export const plugin = () => ({})');
+  });
+  const legacy=readRegistry(data);delete legacy.capabilities.find(item=>item.id===plugin.id)!.activationPermissionsHash;writeRegistry(legacy,data);
+  assert.throws(()=>setPluginEnabled(plugin.id,'opencode',true,data,harnessHome,env),/activation approval/);
+  approveCapabilityActivation(plugin.id,data);
+  const entry=pathToFileURL(join(target,'review-tools','index.ts')).href;
+  assert.equal(pluginStatus(data,harnessHome,env)[0]?.hostStates.opencode.registration,'not-configured');
+  assert.equal(pluginStatus(data,harnessHome,env)[0]?.hostStates.opencode.runtimeObserved,false);
+  assert.throws(()=>setPluginEnabled(plugin.id,'opencode',true,data,harnessHome,{HOME:harnessHome}),/explicit V1/);
+  assert.throws(()=>setPluginEnabled(plugin.id,'claude',true,data,harnessHome,env),/exact host/);
+  assert.equal(readFileSync(configPath,'utf8'),original);
+  const enabled=setPluginEnabled(plugin.id,'opencode',true,data,harnessHome,env);
+  assert.equal(enabled.configurationStatus,'configured');
+  assert.equal(enabled.runtimeObserved,false);
+  assert.deepEqual(JSON.parse(readFileSync(configPath,'utf8')).plugin,['unrelated-package@1.2.3',['other',{keep:true}],entry]);
+  assert.equal(pluginStatus(data,harnessHome,env)[0]?.hostStates.opencode.registration,'configured');
+  assert.throws(()=>restoreWiring(staged.transaction,data,harnessHome),/still configured/);
+  assert.ok(existsSync(join(target,'review-tools','index.ts')));
+  const disabled=setPluginEnabled(plugin.id,'opencode',false,data,harnessHome,env);
+  assert.equal(disabled.configurationStatus,'not-configured');
+  assert.deepEqual(JSON.parse(readFileSync(configPath,'utf8')).plugin,['unrelated-package@1.2.3',['other',{keep:true}]]);
+  const beforeDynamicRollback=readFileSync(configPath,'utf8');
+  const dynamicRollback=JSON.stringify({plugin:[],unrelated:'{env:HB_PLUGIN_REF}'});
+  writeFileSync(configPath,dynamicRollback);
+  assert.throws(()=>restoreWiring(disabled.transaction!,data,harnessHome),/dynamic configuration/);
+  assert.equal(readFileSync(configPath,'utf8'),dynamicRollback);
+  writeFileSync(configPath,beforeDynamicRollback);
+  const revoked=readRegistry(data);revoked.capabilities.find(item=>item.id===plugin.id)!.runtimeTrust='untrusted';writeRegistry(revoked,data);
+  const disabledBytes=readFileSync(configPath,'utf8');
+  assert.throws(()=>restoreWiring(disabled.transaction!,data,harnessHome),/current exact trust/);
+  assert.equal(readFileSync(configPath,'utf8'),disabledBytes);
+  trustCapability(plugin.id,data);approveCapabilityActivation(plugin.id,data);
+  const oldHome=process.env.HOME, oldSchema=process.env.HARNESS_BUDDY_OPENCODE_SCHEMA;
+  try {
+    process.env.HOME=harnessHome;process.env.HARNESS_BUDDY_OPENCODE_SCHEMA='v2';
+    assert.throws(()=>restoreWiring(disabled.transaction!,data,harnessHome),/schema conflicts/);
+    assert.equal(readFileSync(configPath,'utf8'),disabledBytes);
+  } finally {
+    if(oldHome===undefined) delete process.env.HOME; else process.env.HOME=oldHome;
+    if(oldSchema===undefined) delete process.env.HARNESS_BUDDY_OPENCODE_SCHEMA; else process.env.HARNESS_BUDDY_OPENCODE_SCHEMA=oldSchema;
+  }
+  restoreWiring(disabled.transaction!,data,harnessHome);
+  assert.equal(pluginStatus(data,harnessHome,env)[0]?.hostStates.opencode.registration,'configured');
+  restoreWiring(enabled.transaction!,data,harnessHome);
+  assert.equal(readFileSync(configPath,'utf8'),original);
+  const alias=join(harnessHome,'alias.ts');
+  symlinkSync(join(target,'review-tools','index.ts'),alias);
+  for(const other of [{'{env:HB_PLUGIN_KEY}':[entry]},{model:'{env:HB_UNRELATED}',plugin:[]},{unrelated:'{file:authored-private.txt}',plugin:[]},{plugin:['{env:HB_PLUGIN_REF}']},{plugin:['{file:authored-private.txt}']},{plugin:[pathToFileURL(alias).href]},{plugins:['old']},{plugin:[[entry,{owner:true}]]},{plugin:[entry,entry]},{mcp:{servers:{}},plugin:[]}]) {
+    const bytes=JSON.stringify(other);writeFileSync(configPath,bytes);
+    assert.throws(()=>setPluginEnabled(plugin.id,'opencode',true,data,harnessHome,env),/legacy|reference|duplicated|V2|dynamic|linked/);
+    assert.equal(readFileSync(configPath,'utf8'),bytes);
+    if(!Object.hasOwn(other,'mcp')) {
+      assert.throws(()=>restoreWiring(staged.transaction,data,harnessHome),/plugin|reference|configuration/i);
+      assert.equal(readFileSync(configPath,'utf8'),bytes);
+      assert.equal(readFileSync(join(target,'review-tools','index.ts'),'utf8'),'export const plugin = () => ({})');
+    }
+  }
+  writeFileSync(configPath,original);
+  const jsonc=join(dirname(configPath),'opencode.jsonc');
+  const comment='// {env:HB_PLUGIN_COMMENT}\n{}\n';
+  writeFileSync(jsonc,comment);
+  assert.throws(()=>restoreWiring(staged.transaction,data,harnessHome),/dynamic configuration/);
+  assert.equal(readFileSync(jsonc,'utf8'),comment);
+  assert.equal(readFileSync(configPath,'utf8'),original);
+  rmSync(jsonc);
+  writeFileSync(join(target,'review-tools','index.ts'),'changed');
+  assert.throws(()=>setPluginEnabled(plugin.id,'opencode',true,data,harnessHome,env),/exact host/);
+  assert.equal(readFileSync(configPath,'utf8'),original);
 });
 
 test('generic capability sync approval is separate from runtime trust and is not inherited by portable restoration', () => {

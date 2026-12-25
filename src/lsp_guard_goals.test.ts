@@ -24,6 +24,7 @@ import {
   approveLspServer,
   detectProjectLsp,
   listLspServers,
+  mergeNativeLspConfig,
   queryLspServer,
   registerLspPreset,
   registerLspServer,
@@ -213,7 +214,8 @@ test('LSP: language detection, preset registration, native multi-harness wiring 
           command: 'typescript-language-server',
           args: ['--stdio'],
           extensions: ['.ts', '.tsx'],
-          env: { TS_TOKEN: '${TS_LSP_TOKEN}' }
+          env: { TS_TOKEN: '${TS_LSP_TOKEN}' },
+          initializationOptions: { authored: true }
         }
       }
     }, null, 2));
@@ -230,17 +232,39 @@ test('LSP: language detection, preset registration, native multi-harness wiring 
     assert.equal(claudeCfg.tsserver?.extensionToLanguage['.ts'], 'ts');
 
     writeFileSync(join(project, '.opencode/opencode.json'), (() => { mkdirSync(join(project, '.opencode'), { recursive: true }); return JSON.stringify({ theme: 'dark' }); })());
+    const ocPath = join(project, '.opencode/opencode.json');
+    const disabled = '{"lsp":false,"theme":"dark"}\n';
+    writeFileSync(ocPath, disabled);
+    assert.throws(() => wireCapability(cap.id, 'opencode', project, home, 'project'), /explicitly disabled/);
+    assert.equal(readFileSync(ocPath, 'utf8'), disabled);
+    const enabled = '{"lsp":true,"theme":"dark"}\n';
+    writeFileSync(ocPath, enabled);
+    const refusedDefinitions = [
+      { name: 'file-refusal', input: { lspServers: { 'authored-refused': { command: 'node', extensions: ['.hb'], initialization: { nested: ['{file:authored-private.txt}'] } } } }, error: /file substitutions/ },
+      { name: 'alias-refusal', input: { lsp: false, lspServers: { 'authored-refused': { command: 'node', extensions: ['.hb'] } } }, error: /ambiguous/i }
+    ];
+    for (const { name, input, error } of refusedDefinitions) {
+      const rejectedPackage = join(root, name);
+      mkdirSync(rejectedPackage);
+      writeFileSync(join(rejectedPackage, 'lsp.json'), JSON.stringify(input));
+      const rejectedCap = importCapability('lsp', rejectedPackage, { name, description: 'Authored refusal', home });
+      trustCapability(rejectedCap.id, home);
+      approveCapabilityActivation(rejectedCap.id, home);
+      assert.throws(() => wireCapability(rejectedCap.id, 'opencode', project, home, 'project'), error);
+      assert.equal(readFileSync(ocPath, 'utf8'), enabled);
+    }
     const ocWire = wireCapability(cap.id, 'opencode', project, home, 'project');
     const ocCfg = JSON.parse(readFileSync(join(project, '.opencode/opencode.json'), 'utf8')) as { theme: string; lsp: Record<string, { command: string[]; env: Record<string, string> }> };
     assert.equal(ocCfg.theme, 'dark');
     assert.deepEqual(ocCfg.lsp.tsserver?.command, ['typescript-language-server', '--stdio']);
     assert.equal(ocCfg.lsp.tsserver?.env.TS_TOKEN, '{env:TS_LSP_TOKEN}');
+    assert.deepEqual((ocCfg.lsp.tsserver as { initialization?: unknown })?.initialization, { authored: true });
 
     restoreWiring(agyWire.transaction, home, fakeUserHome);
     assert.equal(existsSync(join(fakeUserHome, '.gemini/config/lsp_config.json')), false);
     restoreWiring(claudeWire.transaction, home, project);
     restoreWiring(ocWire.transaction, home, project);
-    assert.equal(JSON.parse(readFileSync(join(project, '.opencode/opencode.json'), 'utf8')).lsp, undefined);
+    assert.equal(readFileSync(ocPath, 'utf8'), enabled);
 
     // 4. Online/local pack auto-discovery of lsp.json
     writeFileSync(join(packDir, 'lsp.json'), JSON.stringify({ lspServers: { pyright: { command: 'pyright-langserver', args: ['--stdio'], extensions: ['.py'] } } }));
@@ -251,6 +275,46 @@ test('LSP: language detection, preset registration, native multi-harness wiring 
     assert.equal(removeLspServer('typescript', home), true);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('OpenCode V1 native LSP preserves explicit disabled authority and reviewed initialization', () => {
+  const definition = { lspServers: { 'authored-lsp': { command: 'node', args: ['fixture.js'], extensions: ['.hb'], env: { TOKEN: '${HB_TEST_TOKEN}' }, initializationOptions: { authored: true, nested: { depth: 2 } } } } };
+  const existing = { lsp: { typescript: { disabled: true } }, theme: 'dark' };
+  const merged = mergeNativeLspConfig('opencode', existing, definition);
+  assert.deepEqual(merged, { ...existing, lsp: { ...existing.lsp, 'authored-lsp': { command: ['node', 'fixture.js'], extensions: ['.hb'], env: { TOKEN: '{env:HB_TEST_TOKEN}' }, initialization: { authored: true, nested: { depth: 2 } } } } });
+  assert.deepEqual(existing.lsp, { typescript: { disabled: true } });
+  assert.deepEqual(mergeNativeLspConfig('opencode', merged, definition), merged);
+  assert.deepEqual(mergeNativeLspConfig('opencode', { lsp: true }, definition).lsp, { 'authored-lsp': (merged.lsp as Record<string, unknown>)['authored-lsp'] });
+  for (const lsp of [false, null, [], 'invalid', 0]) {
+    const source = { lsp, theme: 'dark' };
+    const before = JSON.stringify(source);
+    assert.throws(() => mergeNativeLspConfig('opencode', source, definition), /disabled|malformed/);
+    assert.equal(JSON.stringify(source), before);
+  }
+  for (const row of [{ disabled: true }, { disabled: 'false' }, { initialization: [] }, { initialization: { conflicting: true } }]) {
+    assert.throws(() => mergeNativeLspConfig('opencode', {}, { servers: { server: { ...definition.lspServers['authored-lsp'], ...row } } }), /disabled|initialization/i);
+  }
+  assert.throws(() => mergeNativeLspConfig('opencode', { lsp: { 'authored-lsp': { disabled: true } } }, definition), /already exists/);
+  assert.throws(() => mergeNativeLspConfig('opencode', {}, { servers: { server: { ...definition.lspServers['authored-lsp'], initializationOptions: { nested: { API_KEY: 'opaque-key' } } } } }), /secret|credential/i);
+  const server = definition.lspServers['authored-lsp'];
+  for (const row of [
+    { initializationOptions: { nested: [{ '{file:fixture.txt}': true }] } },
+    { initializationOptions: { nested: ['prefix {file:fixture.txt} suffix'] } },
+    { args: ['{file:fixture.txt}'] },
+    { env: { TOKEN: '{file:fixture.txt}' } },
+    { env: { TOKEN: '{env:BAD-NAME}' } },
+    { env: { '{env:HB_TEST_TOKEN}': 'value' } },
+    { initializationOptions: { nested: ['{env:HB_TEST_TOKEN}'] } },
+    { initializationOptions: { nested: ['${HB_TEST_TOKEN}'] } }
+  ]) {
+    assert.throws(() => mergeNativeLspConfig('opencode', {}, { servers: { server: { ...server, ...row } } }), /substitution|secret|credential/i);
+  }
+  assert.deepEqual(mergeNativeLspConfig('opencode', {}, { servers: { server: { ...server, env: { TOKEN: '{env:HB_TEST_TOKEN}' } } } }), { lsp: { server: { command: ['node', 'fixture.js'], extensions: ['.hb'], env: { TOKEN: '{env:HB_TEST_TOKEN}' }, initialization: { authored: true, nested: { depth: 2 } } } } });
+  for (const packageConfig of [{ lsp: false, ...definition }, { lsp: null, ...definition }, { servers: { server }, ...definition }, { lsp: false }]) {
+    const before = JSON.stringify(packageConfig);
+    assert.throws(() => mergeNativeLspConfig('opencode', existing, packageConfig), /ambiguous|disabled|malformed/i);
+    assert.equal(JSON.stringify(packageConfig), before);
   }
 });
 

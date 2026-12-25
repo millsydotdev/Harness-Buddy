@@ -723,7 +723,7 @@ export function impliedPermissionsForKind(kind: CapabilityKind, harness?: string
     case 'lsp':
       return ['executable:language-server-protocol-process'];
     case 'plugin':
-      return ['bundle:native-plugin-assets-and-declared-hooks-or-mcp'];
+      return ['bundle:native-plugin-assets-and-declared-hooks-or-mcp', ...(harness===undefined||harness==='opencode' ? ['executable:opencode-native-plugin-module-on-host-start'] : [])];
     case 'agent':
     case 'subagent':
       return ['disabled-by-policy:delegation-not-permitted'];
@@ -732,7 +732,7 @@ export function impliedPermissionsForKind(kind: CapabilityKind, harness?: string
 
 /** Version the exact conservative permission contract independently of package bytes. An old prompt-only approval cannot authorize newly supported native execution. */
 export function workflowActivationPermissionsHash(kind:CapabilityKind,harness?:string):string|undefined {
-  if(kind!=='workflow'&&kind!=='prompt-command') return undefined;
+  if(kind!=='workflow'&&kind!=='prompt-command'&&kind!=='plugin') return undefined;
   // Preserve the explicitly disclosed all-harness contract. A bundle only
   // reviews one harness, so its digest also binds that exact host.
   const contract=harness===undefined
@@ -747,7 +747,7 @@ export function capabilityActivationCurrent(capability:Pick<CapabilityRecord,'ki
   if(harness===undefined) return false;
   // Legacy prompt-only approvals preserve their pre-existing non-execution
   // routes, but new scoped approvals never grant a different host.
-  if(capability.activationPermissionsHash===undefined) return !nativeWorkflowDefinitionPath(capability.kind,'fixture',harness);
+  if(capability.activationPermissionsHash===undefined) return capability.kind==='plugin' ? harness!=='opencode' : !nativeWorkflowDefinitionPath(capability.kind,'fixture',harness);
   return capability.activationPermissionsHash===workflowActivationPermissionsHash(capability.kind,harness);
 }
 

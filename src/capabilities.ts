@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { assertNativeWriter, markNativeWriterMutation, withNativeWriter, type NativeWriterToken } from './native_writer.js';
 import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 import { closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, opendirSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync, type BigIntStats } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { dataHome, isExecutableResource, readRegistry, skillPermissions, writeRegistry } from './store.js';
@@ -495,7 +496,7 @@ export function capabilitySupport(kind: CapabilityKind, harness: NativeHarness, 
   return capabilitySupportInfo(kind, harness, scope, allowDeclarativeAgents).support;
 }
 
-type WiringSnapshot = { version: 1; id: string; kind: CapabilityKind; harness: NativeHarness; scope?: WiringScope; homeDir: string; target: string; createdAt: string; operation?: 'plugin-state'; publicationManifest?: { path: string; previous?: string; previousSha256?: string; afterSha256: string; legacyPath?: string; legacyPrevious?: string; legacyPreviousSha256?: string }; files: { path: string; existed: boolean; content?: string; mode?: number; afterSha256: string; afterExists?: boolean }[] };
+type WiringSnapshot = { version: 1; id: string; kind: CapabilityKind; harness: NativeHarness; scope?: WiringScope; homeDir: string; target: string; createdAt: string; operation?: 'plugin-state'; pluginRegistration?:{entry:string;configured:boolean;packageSha256:string}; publicationManifest?: { path: string; previous?: string; previousSha256?: string; afterSha256: string; legacyPath?: string; legacyPrevious?: string; legacyPreviousSha256?: string }; files: { path: string; existed: boolean; content?: string; mode?: number; afterSha256: string; afterExists?: boolean }[] };
 type ManagedSkillPublication = { version: 1; id: string; contentHash: string; harness: NativeHarness; homeDir: string; target: string; transaction: string; permissions: { supportingResources: boolean; executableResources: boolean }; files: { path: string; sha256: string }[] } | { version: 2; id: string; contentHash: string; homeDir: string; target: string; transaction: string; permissions: { supportingResources: boolean; executableResources: boolean }; files: { path: string; sha256: string }[] };
 
 function publicationManifestPath(id: string, _harness: NativeHarness, target: string, home: string): string {
@@ -1026,6 +1027,10 @@ export function previewCapabilityWiring(id: string, harness: NativeHarness, home
 type NativeMissingRepair = { path:string; sha256:string; transaction:string; receiptSha256:string; inventorySha256:string; authority:ResolvedNativeDriftAuthority; };
 export function wireCapability(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome(), scope: WiringScope = 'global', allowDeclarativeAgents = false, writer?: NativeWriterToken, missingRepair?:NativeMissingRepair): { transaction: string; harness: NativeHarness; scope: WiringScope; id: string; target: string; support: string; health: NativeConfigHealthReport } {
   if (missingRepair) assertNativeRepairInventoryCurrent(missingRepair,home,id,harness,scope,homeDir);
+  if (!writer && harness==='opencode' && readRegistry(home,true).capabilities.some(item=>item.id===id&&item.kind==='plugin')) {
+    const target=openCodePluginLeaseTarget(homeDir,scope);
+    return withNativeWriter(home,target,'wire-opencode-staged-plugin',lease=>wireCapability(id,harness,homeDir,home,scope,allowDeclarativeAgents,lease,missingRepair));
+  }
   if (!writer && readRegistry(home,true).skills.some(skill => skill.id === id)) {
     const target = nativeCapabilityTarget('skill', harness, homeDir, scope);
     if (!target) throw new Error('Unsupported native skill target.');
@@ -1055,7 +1060,13 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
   const relativeRoot = rootsForScope(scope)[harness][capability.kind];
   if (!relativeRoot || support !== 'native') throw new Error(`${capability.kind} wiring is not implemented for ${harness} (${scope}); support is ${support}.`);
   if (!target) throw new Error(`${capability.kind} wiring is not implemented for ${harness}.`);
-  if (capability.kind === 'skill') assertNativeWriter(writer,home,target);
+  const openCodeStagedPlugin=capability.kind==='plugin'&&harness==='opencode';
+  const leaseTarget=openCodeStagedPlugin?openCodePluginLeaseTarget(homeDir,scope):target;
+  if (capability.kind === 'skill'||openCodeStagedPlugin) assertNativeWriter(writer,home,leaseTarget);
+  if(openCodeStagedPlugin) {
+    assertGooseRuleDirectory(target,'OpenCode staged plugin');
+    assertOpenCodeStagedPluginUnregistered({id,target,homeDir:resolve(homeDir),scope});
+  }
   const authority = isPiPrompt(capability.kind, harness) ? piPromptAuthority(homeDir, scope) : isGooseRule(capability.kind, harness) ? gooseRuleAuthority(homeDir, scope) : isNativeWorkflow(capability.kind,harness) ? workflowAuthority(harness,homeDir,scope) : resolve(homeDir);
   if (target !== authority && !target.startsWith(`${authority}${sep}`)) throw new Error('Harness target escapes the target directory.');
   if (isPiPrompt(capability.kind, harness)) assertPiPromptDirectory(target);
@@ -1164,7 +1175,11 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
   if (missingRepair) assertNativeRepairInventoryCurrent(missingRepair,home,id,harness,scope,homeDir);
   const backup = join(backupDir, `capability-wire-${transaction}.json`);
   writeFileSync(backup, `${JSON.stringify(snapshot, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
-  if (capability.kind === 'skill') { assertNativeWriter(writer,home,target); markNativeWriterMutation(writer); }
+  if (capability.kind === 'skill'||openCodeStagedPlugin) {
+    assertNativeWriter(writer,home,leaseTarget);
+    if(openCodeStagedPlugin) assertOpenCodeStagedPluginUnregistered({id,target,homeDir:resolve(homeDir),scope});
+    markNativeWriterMutation(writer);
+  }
   const checkedSingleFile = isCheckedSingleFile(capability.kind, harness);
   try {
     for (const payload of payloads) {
@@ -1674,11 +1689,16 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
   const legacyGeminiSkillTarget = snapshot.harness === 'gemini' && snapshot.kind === 'skill' ? resolve(snapshot.homeDir, '.gemini/skills') : undefined;
   const expectedPluginStateFile = snapshot.harness === 'antigravity' ? 'config.json' : snapshot.harness === 'codex' ? 'config.toml' : 'opencode.json';
   if (snapshot.version !== 1 || typeof snapshot.target !== 'string' || typeof snapshot.homeDir !== 'string' || resolve(snapshot.homeDir) !== resolve(homeDir) || !expectedTarget || resolve(snapshot.target) !== expectedTarget && resolve(snapshot.target) !== legacyGeminiSkillTarget || !Array.isArray(snapshot.files) || snapshot.operation === 'plugin-state' && (snapshot.files.length !== 1 || snapshot.files[0]?.path !== expectedPluginStateFile)) throw new Error('Invalid wiring backup.');
-  if (snapshot.kind === 'skill') {
-    const target = resolve(snapshot.target);
-    if (!writer) return withNativeWriter(home,target,'restore-skill',lease=>restoreWiring(transaction,home,homeDir,lease));
+  const openCodePluginState=snapshot.kind==='plugin'&&snapshot.harness==='opencode'&&snapshot.operation==='plugin-state';
+  const openCodeStagedPlugin=snapshot.kind==='plugin'&&snapshot.harness==='opencode'&&snapshot.operation===undefined;
+  const restoreLeaseTarget=openCodeStagedPlugin||openCodePluginState?openCodePluginLeaseTarget(snapshot.homeDir,snapshotScope):resolve(snapshot.target);
+  if (snapshot.kind === 'skill'||openCodePluginState||openCodeStagedPlugin) {
+    const target = restoreLeaseTarget;
+    if (!writer) return withNativeWriter(home,target,openCodePluginState?'restore-opencode-plugin-state':openCodeStagedPlugin?'restore-opencode-staged-plugin':'restore-skill',lease=>restoreWiring(transaction,home,homeDir,lease));
     assertNativeWriter(writer,home,target);
   }
+  if (openCodePluginState) assertOpenCodePluginStateRollback(snapshot,home);
+  if (openCodeStagedPlugin) assertOpenCodeStagedPluginUnregistered(snapshot);
   if (isPiPrompt(snapshot.kind, snapshot.harness)) {
     const name = /^(?:prompt-command|workflow)--([a-z0-9]+(?:-[a-z0-9]+)*)--[a-f0-9]{16}$/.exec(snapshot.id)?.[1];
     if (!name || snapshot.files.length !== 1 || snapshot.files[0]?.path !== name + '.md') throw new Error('Invalid Pi prompt rollback record.');
@@ -1735,7 +1755,7 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
     if (isPiPrompt(snapshot.kind, snapshot.harness) && (lstatSync(target).nlink !== 1 || realpathSync(target) !== target)) throw new Error('Pi prompt identity changed after activation; rollback stopped.');
     if (isGooseRule(snapshot.kind, snapshot.harness)) readGooseHints(target);
     if (lstatSync(target).isSymbolicLink() || !statSync(target).isFile()) throw new Error(`Harness file changed after activation; rollback stopped: ${target}`);
-    const currentBytes = isCheckedSingleFile(snapshot.kind,snapshot.harness) ? readGooseHints(target, 'Native managed definition') : readFileSync(target);
+    const currentBytes = isCheckedSingleFile(snapshot.kind,snapshot.harness)||openCodePluginState ? readGooseHints(target, 'Native managed definition') : readFileSync(target);
     if (!currentBytes) throw new Error('Native definition disappeared before rollback.');
     const actual = createHash('sha256').update(currentBytes).digest('hex');
     if (actual !== file.afterSha256) {
@@ -1750,10 +1770,15 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
     }
     restoreFiles.push(file);
   }
-  if (snapshot.kind === 'skill') { assertNativeWriter(writer,home,snapshot.target); markNativeWriterMutation(writer); }
+  if (snapshot.kind === 'skill'||openCodePluginState||openCodeStagedPlugin) { assertNativeWriter(writer,home,restoreLeaseTarget); if(openCodeStagedPlugin) assertOpenCodeStagedPluginUnregistered(snapshot); if(openCodePluginState) assertOpenCodePluginStateRollback(snapshot,home); markNativeWriterMutation(writer); }
   for (const file of restoreFiles) {
     const target = resolve(snapshot.target, file.path);
-    if (isGooseRule(snapshot.kind, snapshot.harness) || isOpenCodeRule(snapshot.kind, snapshot.harness)) {
+    if (openCodePluginState) {
+      const current=readGooseHints(target,'OpenCode plugin configuration');
+      if(!current||createHash('sha256').update(current).digest('hex')!==file.afterSha256) throw new Error('OpenCode plugin configuration changed; rollback refused.');
+      if(file.existed) writeGooseHints(target,current,Buffer.from(file.content??'','base64'),file.mode??0o600,'OpenCode plugin configuration');
+      else { verifyGooseHints(target,current,'OpenCode plugin configuration'); unlinkSync(target); }
+    } else if (isGooseRule(snapshot.kind, snapshot.harness) || isOpenCodeRule(snapshot.kind, snapshot.harness)) {
       const label = snapshot.harness === 'goose' ? 'Goose hints' : 'OpenCode instructions';
       if (snapshot.harness === 'opencode' && file.path !== openCodeRuleDestination(resolve(snapshot.homeDir), snapshotScope)) throw new Error('OpenCode rule rollback target changed.');
       const current = readGooseHints(target, label);
@@ -1820,28 +1845,160 @@ export function searchCapabilities(query: string, registry: Registry = readRegis
   });
 }
 
-export function pluginStatus(home = dataHome(), homeDir = process.env.HOME ?? process.cwd()): { id: string; name: string; trusted: boolean; activationApproved: boolean; installed: boolean; integrity: 'valid' | 'changed' | 'not-installed'; targets: Record<NativeHarness, string> }[] {
-  const registry = readRegistry(home);
-  return registry.capabilities.filter(item => item.kind === 'plugin').map(item => {
-    let installed = false;
-    let integrity: 'valid' | 'changed' | 'not-installed' = 'not-installed';
-    for (const harness of ['claude', 'gemini', 'opencode', 'antigravity', 'codex', 'cursor', 'pi', 'goose'] as const) {
-      const root = join(resolve(homeDir), nativeRoots[harness].plugin!, item.name);
-      if (!existsSync(root)) continue;
-      try {
-        if (item.packageFormatVersion===2 && packageFiles(root,2).sha256 === item.sha256) { installed = true; integrity = 'valid'; break; }
-        integrity = 'changed';
-      } catch { integrity = 'changed'; }
+type PluginPackageIntegrity = 'valid' | 'changed' | 'not-installed';
+type PluginRegistration = 'configured' | 'not-configured' | 'not-qualified';
+function pluginPackageIntegrity(item: CapabilityRecord, harness: NativeHarness, homeDir: string): PluginPackageIntegrity {
+  const relativeRoot = nativeRoots[harness].plugin;
+  if (!relativeRoot) return 'not-installed';
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(item.name)) return 'changed';
+  const root = join(resolve(homeDir),relativeRoot,item.name);
+  try {
+    const stat=lstatSync(root);
+    if (!stat.isDirectory()||stat.isSymbolicLink()||realpathSync(root)!==root) return 'changed';
+    return item.packageFormatVersion===2&&packageFiles(root,2).sha256===item.sha256?'valid':'changed';
+  } catch(error) { return (error as NodeJS.ErrnoException).code==='ENOENT'?'not-installed':'changed'; }
+}
+
+// V1 local plugins use the singular plugin array. A nested staged module is
+// not auto-discovered by the host's immediate-file glob.
+function openCodePluginLeaseTarget(homeDir:string,scope:WiringScope='global'):string {
+  return resolve(homeDir,scope==='project'?'.opencode':'.config/opencode');
+}
+function assertStaticOpenCodePluginConfig(source:string):void {
+  // Native V1 substitutes over the full raw config before JSON parsing,
+  // including unescaped environment expansion in unrelated fields or keys.
+  // Do not query environment values or open referenced files.
+  if(source.includes('{env:')||source.includes('{file:')) throw new Error('OpenCode dynamic configuration cannot be safely qualified for local plugin changes; explicit owner review is required.');
+}
+function checkedOpenCodePluginReference(spec:unknown,configDirectory:string):{name:string;path?:string} {
+  const name=typeof spec==='string'?spec:Array.isArray(spec)&&spec.length===2&&typeof spec[0]==='string'&&spec[1]&&typeof spec[1]==='object'&&!Array.isArray(spec[1])?spec[0]:undefined;
+  if(name===undefined||!name.trim()) throw new Error('OpenCode plugin reference is malformed.');
+  // The host substitutes native tokens before parsing. Do not query their
+  // environment values or open their file targets, even in unrelated options.
+  const text=JSON.stringify(spec);
+  if(text.includes('{env:')||text.includes('{file:')||text.includes('${')) throw new Error('OpenCode dynamic plugin reference cannot be safely resolved; explicit owner review is required.');
+  if(!(name.startsWith('file://')||name.startsWith('.')||isAbsolute(name)||/^[A-Za-z]:[\\/]/.test(name))) return {name};
+  let path:string;
+  try {
+    if(/^[A-Za-z]:[\\/]/.test(name)&&!isAbsolute(name)) throw new Error('foreign absolute path');
+    path=name.startsWith('file://')?resolve(fileURLToPath(name)):resolve(configDirectory,name);
+  } catch { throw new Error('OpenCode local plugin reference is malformed or unresolved.'); }
+  try {
+    assertGooseRuleDirectory(dirname(path),'OpenCode local plugin reference');
+    const row=lstatSync(path);
+    if(!row.isFile()||row.isSymbolicLink()||row.nlink!==1||realpathSync(path)!==path) throw new Error('linked or unresolved');
+  } catch { throw new Error('OpenCode local plugin reference is linked, ambiguous or unresolved; explicit owner review is required.'); }
+  return {name,path};
+}
+function openCodeV1PluginAuthority(item:CapabilityRecord,homeDir:string,env:NodeJS.ProcessEnv) {
+  if(env.HARNESS_BUDDY_OPENCODE_SCHEMA!=='v1') throw new Error('OpenCode plugin registration requires explicit V1 schema selection.');
+  if(env.OPENCODE_CONFIG||env.OPENCODE_CONFIG_DIR||env.OPENCODE_CONFIG_CONTENT!==undefined||
+    (env.XDG_CONFIG_HOME&&resolve(env.XDG_CONFIG_HOME)!==resolve(homeDir,'.config'))) throw new Error('OpenCode custom configuration is not supported by this local plugin registration.');
+  const target=openCodePluginLeaseTarget(homeDir);
+  assertGooseRuleDirectory(target,'OpenCode plugin configuration');
+  const root=join(target,'plugins',item.name);
+  assertGooseRuleDirectory(root,'OpenCode plugin package');
+  const file=item.files.length===1?item.files[0]:undefined;
+  if(!file||!/^index\.(?:js|ts)$/.test(file.path)||readdirSync(root).length!==1||pluginPackageIntegrity(item,'opencode',homeDir)!=='valid') throw new Error('OpenCode local plugin requires one exact approved index.js or index.ts module.');
+  const modulePath=join(root,file.path);
+  if(createHash('sha256').update(readBoundedCapabilityFile(modulePath,true).contents).digest('hex')!==file.sha256) throw new Error('OpenCode local plugin module changed.');
+  for(const alternate of ['opencode.jsonc','config.json']) {
+    try { lstatSync(join(target,alternate)); } catch(error) { if((error as NodeJS.ErrnoException).code==='ENOENT') continue; throw error; }
+    throw new Error('OpenCode alternative configuration exists; local plugin registration requires explicit review.');
+  }
+  const configPath=join(target,'opencode.json');
+  const previous=readGooseHints(configPath,'OpenCode plugin configuration');
+  const source=previous===undefined?'{}':new TextDecoder('utf-8',{fatal:true}).decode(previous);
+  assertStaticOpenCodePluginConfig(source);
+  let data:Record<string,unknown>;
+  try { JSON.parse(source); data=parseJsoncObject(source,'OpenCode V1 plugin'); } catch { throw new Error('OpenCode plugin configuration is malformed.'); }
+  if(data.mcp&&typeof data.mcp==='object'&&Object.hasOwn(data.mcp,'servers')) throw new Error('OpenCode V2 nested configuration cannot be edited by the V1 plugin adapter.');
+  if(Object.hasOwn(data,'plugins')) throw new Error('OpenCode legacy plural plugin configuration is unsupported; no automatic migration was performed.');
+  const specs=Object.hasOwn(data,'plugin')?data.plugin:[];
+  if(!Array.isArray(specs)||specs.some(spec=>!(typeof spec==='string'||(Array.isArray(spec)&&spec.length===2&&typeof spec[0]==='string'&&spec[1]&&typeof spec[1]==='object'&&!Array.isArray(spec[1]))))) throw new Error('OpenCode V1 plugin list is malformed.');
+  const entry=pathToFileURL(modulePath).href;
+  let configured=false;
+  for(const spec of specs) {
+    const reference=checkedOpenCodePluginReference(spec,target);
+    const name=reference.name;
+    const alias=reference.path===modulePath;
+    if(name===entry&&typeof spec==='string') {
+      if(configured) throw new Error('OpenCode local plugin reference is duplicated.');
+      configured=true;
+    } else if(alias) throw new Error('OpenCode plugin uses another reference or options for the exact module; explicit owner review is required.');
+  }
+  return {target,configPath,entry,previous,specs:specs as unknown[],configured,mode:previous===undefined?0o600:lstatSync(configPath).mode&0o777};
+}
+// Check the known selected config only, never infer effective host runtime
+// from it. Custom config/alternative authority requires explicit review.
+function assertOpenCodeStagedPluginUnregistered(snapshot:Pick<WiringSnapshot,'id'|'target'|'homeDir'|'scope'>):void {
+  const match=/^plugin--([a-z0-9]+(?:-[a-z0-9]+)*)--[a-f0-9]{16}$/.exec(snapshot.id);
+  if(!match) throw new Error('OpenCode plugin rollback owner is malformed.');
+  const scope=snapshot.scope==='project'?'project':'global';
+  const base=resolve(snapshot.homeDir);
+  const env=selectedHostEnvironment(base);
+  if(env.OPENCODE_CONFIG||env.OPENCODE_CONFIG_DIR||env.OPENCODE_CONFIG_CONTENT!==undefined||
+    (env.XDG_CONFIG_HOME&&resolve(env.XDG_CONFIG_HOME)!==resolve(base,'.config'))) throw new Error('OpenCode custom configuration needs explicit review before staged plugin rollback.');
+  const root=join(snapshot.target,match[1]!);
+  const configRoot=scope==='project'?resolve(base,'.opencode'):resolve(base,'.config/opencode');
+  const configPaths=scope==='project'?[join(base,'opencode.json'),join(base,'opencode.jsonc'),join(configRoot,'opencode.json'),join(configRoot,'opencode.jsonc')]:[join(configRoot,'opencode.json'),join(configRoot,'opencode.jsonc'),join(configRoot,'config.json')];
+  for(const path of configPaths) {
+    const bytes=readGooseHints(path,'OpenCode plugin configuration');
+    if(!bytes) continue;
+    const source=new TextDecoder('utf-8',{fatal:true}).decode(bytes);
+    assertStaticOpenCodePluginConfig(source);
+    let config:Record<string,unknown>;
+    try { if(path.endsWith('.json')) JSON.parse(source); config=parseJsoncObject(source,'OpenCode plugin'); } catch { throw new Error('OpenCode plugin configuration is malformed; staged rollback refused.'); }
+    if(Object.hasOwn(config,'plugins')) throw new Error('OpenCode alternate plugin configuration must be reviewed before staged rollback.');
+    const specs=Object.hasOwn(config,'plugin')?config.plugin:[];
+    if(!Array.isArray(specs)) throw new Error('OpenCode plugin list is malformed; staged rollback refused.');
+    for(const spec of specs) {
+      const candidate=checkedOpenCodePluginReference(spec,dirname(path)).path;
+      if(candidate===root||candidate?.startsWith(root+sep)) throw new Error('OpenCode plugin is still configured; remove the exact registration before rolling back its staged package.');
     }
-    return {
-      id: item.id,
-      name: item.name,
-      trusted: item.packageFormatVersion===2 && item.runtimeTrust === 'trusted' && item.trustHash === item.sha256,
-      activationApproved: item.packageFormatVersion===2 && item.activationHash === item.sha256,
-      installed,
-      integrity,
-      targets: Object.fromEntries((Object.keys(nativeRoots) as NativeHarness[]).map(harness => [harness, capabilitySupport('plugin', harness)])) as Record<NativeHarness, string>
-    };
+  }
+}
+
+function assertOpenCodePluginStateRollback(snapshot:WiringSnapshot,home:string):void {
+  const registration=snapshot.pluginRegistration;
+  const file=snapshot.files[0];
+  const item=readRegistry(home,true).capabilities.find(row=>row.id===snapshot.id);
+  if(!registration||!file||!item||item.kind!=='plugin'||item.sha256!==registration.packageSha256||typeof registration.configured!=='boolean'||!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(item.name)||item.files.length!==1||!/^index\.(?:js|ts)$/.test(item.files[0]!.path)) throw new Error('OpenCode legacy or changed plugin rollback authority needs explicit review.');
+  const expected=pathToFileURL(join(snapshot.target,'plugins',item.name,item.files[0]!.path)).href;
+  if(registration.entry!==expected) throw new Error('OpenCode plugin rollback entry is not the exact staged module.');
+  const priorSource=file.existed?new TextDecoder('utf-8',{fatal:true}).decode(Buffer.from(file.content??'','base64')):'{}';
+  assertStaticOpenCodePluginConfig(priorSource);
+  const prior=parseJsoncObject(priorSource,'OpenCode plugin rollback');
+  const specs=prior.plugin??[];
+  if(!Array.isArray(specs)||Object.hasOwn(prior,'plugins')||specs.filter(spec=>spec===expected).length!==(registration.configured?0:1)) throw new Error('OpenCode plugin rollback prior declaration is not the recorded opposite state.');
+  // A rollback of disable would activate executable code again. Recheck
+  // exact current trust, permission contract and native staged bytes.
+  if(!registration.configured) {
+    const verified=inspectCapability(item.id,home,true).capability;
+    if(verified.runtimeTrust!=='trusted'||verified.trustHash!==verified.sha256||!capabilityActivationCurrent(verified,'opencode')||pluginPackageIntegrity(verified,'opencode',snapshot.homeDir)!=='valid') throw new Error('OpenCode plugin reactivation rollback needs current exact trust, permission approval and staged bytes.');
+    // Check linked/extra staged files, explicit alternate config and native
+    // declaration again. The saved V1 receipt identifies this config schema,
+    // not the installed host version or execution.
+    const env=selectedHostEnvironment(snapshot.homeDir);
+    if(env.HARNESS_BUDDY_OPENCODE_SCHEMA!==undefined&&env.HARNESS_BUDDY_OPENCODE_SCHEMA!=='v1') throw new Error('OpenCode current explicit schema conflicts with the V1 rollback receipt.');
+    openCodeV1PluginAuthority(verified,snapshot.homeDir,{...env,HARNESS_BUDDY_OPENCODE_SCHEMA:'v1'});
+  }
+}
+
+type PluginHostState={packageIntegrity:PluginPackageIntegrity; registration:PluginRegistration; activationApproved:boolean; runtimeObserved:false};
+export function pluginStatus(home=dataHome(),homeDir=process.env.HOME??process.cwd(),env:NodeJS.ProcessEnv=selectedHostEnvironment(homeDir)): {id:string;name:string;trusted:boolean;activationApproved:boolean;installed:boolean;integrity:PluginPackageIntegrity;targets:Record<NativeHarness,string>;hostStates:Record<NativeHarness,PluginHostState>}[] {
+  return readRegistry(home).capabilities.filter(item=>item.kind==='plugin').map(item=>{
+    const hostStates=Object.fromEntries((Object.keys(nativeRoots) as NativeHarness[]).map(harness=>{
+      const packageIntegrity=pluginPackageIntegrity(item,harness,homeDir);
+      let registration:PluginRegistration='not-qualified';
+      if(harness==='opencode'&&packageIntegrity==='valid') {
+        try { registration=openCodeV1PluginAuthority(item,homeDir,env).configured?'configured':'not-configured'; } catch { /* No inferred registration or runtime. */ }
+      }
+      return [harness,{packageIntegrity,registration,activationApproved:capabilityActivationCurrent(item,harness),runtimeObserved:false}];
+    })) as Record<NativeHarness,PluginHostState>;
+    const installed=Object.values(hostStates).some(state=>state.packageIntegrity==='valid');
+    const integrity:PluginPackageIntegrity=installed?'valid':Object.values(hostStates).some(state=>state.packageIntegrity==='changed')?'changed':'not-installed';
+    return {id:item.id,name:item.name,trusted:item.packageFormatVersion===2&&item.runtimeTrust==='trusted'&&item.trustHash===item.sha256,activationApproved:item.packageFormatVersion===2&&capabilityActivationCurrent(item),installed,integrity,hostStates,targets:Object.fromEntries((Object.keys(nativeRoots) as NativeHarness[]).map(harness=>[harness,capabilitySupport('plugin',harness)])) as Record<NativeHarness,string>};
   });
 }
 
@@ -1865,40 +2022,42 @@ export function discoverPlugins(home = dataHome(), homeDir = process.env.HOME ??
   return result;
 }
 
-export function setPluginEnabled(id: string, harness: NativeHarness, enabled: boolean, home = dataHome(), homeDir = process.env.HOME ?? process.cwd(), env: NodeJS.ProcessEnv = process.env, cliPath: string = harness): { id: string; harness: NativeHarness; enabled: boolean; output: string; transaction?: string } {
+export function setPluginEnabled(id: string, harness: NativeHarness, enabled: boolean, home = dataHome(), homeDir = process.env.HOME ?? process.cwd(), env: NodeJS.ProcessEnv = process.env, cliPath: string = harness): { id: string; harness: NativeHarness; enabled: boolean; output: string; transaction?: string; configurationStatus?: 'configured'|'not-configured'; runtimeObserved?: false } {
   const { capability } = inspectCapability(id, home);
   if (capability.kind !== 'plugin') throw new Error('Plugin lifecycle actions require a plugin capability.');
-  const status = pluginStatus(home, homeDir).find(item => item.id === id);
-  if (!status?.installed || status.integrity !== 'valid') throw new Error('Plugin must be wired with matching content before changing its enabled state.');
-  if (enabled && (capability.runtimeTrust !== 'trusted' || capability.trustHash !== capability.sha256 || capability.activationHash !== capability.sha256)) throw new Error('Enabling a plugin requires exact-hash trust and activation approval.');
+  if (!harnessAdapterEnabled(harness) || pluginPackageIntegrity(capability,harness,homeDir)!=='valid') throw new Error('Plugin must be wired with matching content for this exact host before changing its enabled state.');
+  if (enabled && (capability.runtimeTrust !== 'trusted' || capability.trustHash !== capability.sha256 || !capabilityActivationCurrent(capability,harness))) throw new Error('Enabling a plugin requires exact-hash trust and activation approval.');
   const action = enabled ? 'enable' : 'disable';
   if (harness === 'opencode') {
-    if (existsSync(join(homeDir, '.config/opencode/opencode.jsonc'))) throw new Error('OpenCode JSONC plugin config needs a manual edit; no config was changed.');
-    const target = resolve(homeDir, '.config/opencode');
-    assertNoSymlinkPath(resolve(homeDir), target);
-    const configPath = join(target, 'opencode.json');
-    const current = readJsonObject(configPath);
-    const plugins = current.plugins ?? [];
-    if (!Array.isArray(plugins) || plugins.some(item => typeof item !== 'string' && (!item || typeof item !== 'object' || Array.isArray(item)))) throw new Error('Invalid OpenCode plugin configuration.');
-    const entry = enabled ? capability.name : `-${capability.name}`;
-    current.plugins = [...plugins.filter(item => item !== capability.name && item !== `-${capability.name}`), entry];
-    const content = `${JSON.stringify(current, null, 2)}\n`;
-    const transaction = randomUUID();
-    const backupDir = join(home, 'backups');
-    mkdirSync(backupDir, { recursive: true, mode: 0o700 });
-    const snapshot: WiringSnapshot = {
-      version: 1, id, kind: 'plugin', harness, homeDir: resolve(homeDir), target, createdAt: new Date().toISOString(), operation: 'plugin-state',
-      files: [{ path: 'opencode.json', existed: existsSync(configPath), ...(existsSync(configPath) ? { content: readFileSync(configPath).toString('base64'), mode: statSync(configPath).mode & 0o777 } : {}), afterSha256: createHash('sha256').update(content).digest('hex') }]
-    };
-    writeFileSync(join(backupDir, `capability-wire-${transaction}.json`), `${JSON.stringify(snapshot, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
-    try {
-      mkdirSync(target, { recursive: true, mode: 0o700 });
-      writeFileSync(configPath, content, { mode: 0o600 });
-    } catch (error) {
-      restoreWiring(transaction, home, resolve(homeDir));
-      throw error;
-    }
-    return { id, harness, enabled, output: `Updated ${configPath}`, transaction };
+    const target=openCodePluginLeaseTarget(homeDir);
+    // Validate before taking an absolute-path lease or creating any parent.
+    openCodeV1PluginAuthority(capability,homeDir,env);
+    return withNativeWriter(home,target,'opencode-v1-plugin-state',writer=>{
+      const current=inspectCapability(id,home,true).capability;
+      if(enabled&&(current.runtimeTrust!=='trusted'||current.trustHash!==current.sha256||!capabilityActivationCurrent(current,harness))) throw new Error('Enabling a plugin requires exact-hash trust and activation approval.');
+      const authority=openCodeV1PluginAuthority(current,homeDir,env);
+      const result={id,harness:'opencode' as const,enabled,configurationStatus:enabled?'configured' as const:'not-configured' as const,runtimeObserved:false as const};
+      if(authority.configured===enabled) return {...result,output:'Exact local OpenCode V1 registration unchanged; runtime not observed.'};
+      const next=enabled?[...authority.specs,authority.entry]:authority.specs.filter(spec=>spec!==authority.entry);
+      const text=patchJsoncTopLevelKey(authority.previous?.toString('utf8')??'{}','plugin',next);
+      JSON.parse(text);
+      const content=Buffer.from(text.endsWith('\n')?text:text+'\n');
+      const transaction=randomUUID();
+      const backupDir=join(home,'backups');
+      assertGooseRuleDirectory(backupDir,'OpenCode plugin backup');
+      mkdirSync(backupDir,{recursive:true,mode:0o700});
+      const snapshot:WiringSnapshot={version:1,id,kind:'plugin',harness,homeDir:resolve(homeDir),target,createdAt:new Date().toISOString(),operation:'plugin-state',pluginRegistration:{entry:authority.entry,configured:enabled,packageSha256:current.sha256},
+        files:[{path:'opencode.json',existed:authority.previous!==undefined,...(authority.previous===undefined?{}:{content:authority.previous.toString('base64'),mode:authority.mode}),afterSha256:createHash('sha256').update(content).digest('hex')}]};
+      writeFileSync(join(backupDir,'capability-wire-'+transaction+'.json'),JSON.stringify(snapshot,null,2)+'\n',{mode:0o600,flag:'wx'});
+      const fresh=openCodeV1PluginAuthority(current,homeDir,env);
+      const sameBytes=authority.previous===undefined?fresh.previous===undefined:fresh.previous?.equals(authority.previous);
+      if(fresh.entry!==authority.entry||fresh.configured!==authority.configured||!sameBytes) throw new Error('OpenCode plugin configuration changed after preview.');
+      markNativeWriterMutation(writer);
+      writeGooseHints(authority.configPath,authority.previous,content,authority.mode,'OpenCode plugin configuration');
+      const verified=openCodeV1PluginAuthority(current,homeDir,env);
+      if(verified.configured!==enabled||!verified.previous?.equals(content)) throw new Error('OpenCode native registration readback failed.');
+      return {...result,output:'Exact local OpenCode V1 registration updated; runtime not observed.',transaction};
+    });
   }
   if (harness === 'antigravity') {
     const target = resolve(homeDir, '.gemini/config');
