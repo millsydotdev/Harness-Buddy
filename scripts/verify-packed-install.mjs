@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, constants, copyFileSync, cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -88,7 +88,7 @@ try {
   const installedBundle=verifyBundleReceipt(canonicalLock,canonicalShrinkwrap,bundledRoot);
   assert.deepEqual(installedBundle,canonicalBundle,'Installed bundled bytes differ from independently clean canonical package tree.');
   assert.deepEqual(readFileSync(join(bundledRoot,'licenses','third-party','production-bundle.json')),readFileSync(join(root,'licenses','third-party','production-bundle.json')));
-  const packageReceipt={ consumerDependencyGraph:dependencyGraph, bundledFiles:installedBundle.totalFiles, packBytes:pack.size, unpackedBytes:pack.unpackedSize, packEntries:pack.entryCount, packIntegrity:pack.integrity, shrinkwrapSha256:createHash('sha256').update(canonicalShrinkwrap).digest('hex') };
+  const packageReceipt={ consumerDependencyGraph:dependencyGraph, bundledFiles:installedBundle.totalFiles, packBytes:pack.size, unpackedBytes:pack.unpackedSize, packEntries:pack.entryCount, packIntegrity:pack.integrity, packSha256:createHash('sha256').update(readFileSync(join(temp,pack.filename))).digest('hex'), shrinkwrapSha256:createHash('sha256').update(canonicalShrinkwrap).digest('hex') };
   console.log(JSON.stringify(packageReceipt));
   assert.equal(serialized.includes('@openai/codex-sdk'), false, 'core install unexpectedly contains the optional SDK');
   const cli = join(prefix, 'node_modules', 'harness-buddy', 'dist', 'cli.js');
@@ -713,5 +713,12 @@ process.stdin.setEncoding('utf8').on('data', chunk => {
   assert.equal(JSON.parse(failedSourceRead.stdout).error.code, 'UNSUPPORTED_SCHEMA');
   assert.equal(readFileSync(sourcePath, 'utf8'), unsupportedSource, 'unsupported source registry was modified');
   assert.ok(readFileSync(join(prefix, 'node_modules', 'harness-buddy', 'dist', 'core.js'), 'utf8'));
+  // Retain only the exact archive that completed every installed-package assertion.
+  // The caller chooses a private path; never overwrite a previously approved archive.
+  const retainedPath = process.env.HB_VERIFIED_PACKAGE_PATH;
+  if (retainedPath) {
+    copyFileSync(join(temp,pack.filename),retainedPath,constants.COPYFILE_EXCL);
+    assert.equal(createHash('sha256').update(readFileSync(retainedPath)).digest('hex'),packageReceipt.packSha256,'Retained verified archive differs from installed package.');
+  }
   console.log(JSON.stringify({ packedInstall: pack.filename, buildId: JSON.parse(versionJson.stdout).buildId, ...packageReceipt, productionDependencyContainsCodexSdk: serialized.includes('@openai/codex-sdk'), packageCount: importedPackages.packages.length, dependencyClosure: resolved.packages.length, managedRetrievalWorkflow, workerGuidance, updateVersions: versionsAfter.length, recoveryJournalPreserved: true, referenceRuntime: process.version, environment: `${process.platform}-${process.arch}`, timings, workflowElapsedMs: Date.now() - workflowStarted }));
 } finally { rmSync(temp, { recursive: true, force: true }); }

@@ -12,9 +12,8 @@ From a reviewed checkout, run:
     npm run build
     npm test
     npm run test:package
-    npm pack
 
-Do not install an unreviewed archive. Verify the SHA-256 of the intended package out of band. The package is built with the canonical npm-shrinkwrap and four bundled production roots, not a required Codex SDK. The isolated package gate verifies exact installed dependency versions, registry tarball integrities, all bundled file digests and original notices. On Linux, after replacing the two variables with the verified archive path and digest:
+For a hosted build, use the `hb-verified-*` artifact from the successful CI job matching the intended server platform and runtime. It contains the exact archive exercised by the installed-package gate, not a later repack, and a receipt binding the SHA-256 to the full commit, run ID and attempt. Require every supported-runtime job and the aggregate `test-linux` check to pass on that same commit before using the archive; an individual successful job is not release approval. If locally building, set `HB_VERIFIED_PACKAGE_PATH` to an unused private absolute path before running `npm run test:package` and retain that actual tested archive; do not substitute the later `npm pack` output. Do not install an unreviewed archive. Verify the SHA-256 of the intended package out of band. The package is built with the canonical npm-shrinkwrap and four bundled production roots, not a required Codex SDK. The isolated package gate verifies exact installed dependency versions, registry tarball integrities, all bundled file digests and original notices. On Linux, after replacing the two variables with the verified archive path and digest:
 
     printf '%s  %s\n' "$PINNED_PACKAGE_SHA256" "$REVIEWED_PACKAGE" | sha256sum -c -
     npm install --global --prefix "$HOME/.local/harness-buddy" --ignore-scripts --offline --no-audit --no-fund "$REVIEWED_PACKAGE"
