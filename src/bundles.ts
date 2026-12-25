@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import semver from 'semver';
-import { approveCapabilityActivation, capabilitySupportInfo, importCapability, nativeCapabilityTarget, previewOpenCodeBundleDefinition, previewOpenCodeBundleConfig, previewCapabilityWiring, restoreWiring, trustCapability, wireCapability, type CapabilitySupport, type NativeHarness, type WiringScope } from './capabilities.js';
+import { approveCapabilityActivation, capabilitySupportInfo, importCapability, nativeCapabilityTarget, previewOpenCodeBundleDefinition, previewOpenCodeBundleConfig, previewCursorBundleRule, readCursorBundleRuleSource, previewCapabilityWiring, restoreWiring, trustCapability, wireCapability, type CapabilitySupport, type NativeHarness, type WiringScope } from './capabilities.js';
 import { assertNoRawSecrets, impliedPermissionsForKind, workflowDefinitionFormatIssue, workflowProjectedFilename } from './native_config.js';
 import { importSkills, scanSkills, trustSkill } from './skills.js';
 import { dataHome } from './store.js';
@@ -124,7 +124,7 @@ function writeBundleState(state: BundleStateFile, home: string): void {
   writeFileSync(bundleStatePath(home), `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
 }
 
-function hashDirectorySafe(rootDir: string, relPath: string): { fullPath: string; sha256: string; referencedCredentials: string[]; files: string[]; singleContent?: Buffer } {
+function hashDirectorySafe(rootDir: string, relPath: string, cursorRule=false): { fullPath: string; sha256: string; referencedCredentials: string[]; files: string[]; singleContent?: Buffer; cursorPackageSha256?:string } {
   const base = realpathSync(resolve(rootDir));
   const candidate = resolve(base, relPath);
   if (candidate !== base && !candidate.startsWith(`${base}${sep}`)) {
@@ -136,6 +136,16 @@ function hashDirectorySafe(rootDir: string, relPath: string): { fullPath: string
   const physical = realpathSync(candidate);
   if (physical !== base && !physical.startsWith(`${base}${sep}`)) {
     throw new Error(`Bundle component path resolves outside bundle root: ${relPath}`);
+  }
+  if(cursorRule){
+    if(physical!==candidate)throw new Error('Cursor bundle source must be canonical.');
+    const entries=readdirSync(physical,{withFileTypes:true});
+    const entry=entries[0];
+    if(entries.length!==1||!entry?.isFile()||entry.isSymbolicLink())throw new Error('Cursor bundle rule requires one ordinary direct file.');
+    const {bytes,mode,packageSha256}=readCursorBundleRuleSource(join(physical,entry.name),entry.name);
+    const referencedCredentials=assertNoRawSecrets(bytes.toString('utf8'),'Cursor bundle rule');
+    const digest=createHash('sha256').update(bytes).digest('hex');
+    return {fullPath:physical,sha256:createHash('sha256').update(`${entry.name}\0${digest}\0${bytes.length}\0${mode}`).digest('hex'),referencedCredentials:[...referencedCredentials].sort(),files:[entry.name],singleContent:bytes,cursorPackageSha256:packageSha256};
   }
   const files: { rel: string; sha256: string; size: number; mode: number }[] = [];
   const referenced = new Set<string>();
@@ -172,7 +182,7 @@ function projectedDefinitionPath(kind: CapabilityKind, name: string, harness: Na
   const sourcePath = files[0]!;
   const sourceExtension = sourcePath.slice(sourcePath.lastIndexOf('.')).toLowerCase();
   if (kind === 'agent' || kind === 'subagent') return `${name}.${harness === 'codex' ? 'toml' : sourceExtension.slice(1)}`;
-  if (kind === 'rule') return `${name}${harness === 'cursor' && sourceExtension === '.mdc' ? '.mdc' : '.md'}`;
+  if (kind === 'rule') return `${name}${harness === 'cursor' ? '.mdc' : '.md'}`;
   return `${name}${sourceExtension}`;
 }
 
@@ -265,7 +275,7 @@ function buildBundlePlan(
     let files: string[] = [];
     let singleContent:Buffer|undefined;
     try {
-      const hashed = hashDirectorySafe(physicalBundleDir, component.path);
+      const hashed = hashDirectorySafe(physicalBundleDir,component.path,harness==='cursor'&&component.kind==='rule');
       sha256 = hashed.sha256;
       referencedCredentials = hashed.referencedCredentials;
       files = hashed.files;
@@ -275,7 +285,7 @@ function buildBundlePlan(
       issues.push(error instanceof Error ? error.message : 'Component validation failed.');
     }
 
-    const formatIssue=sha256&&adapterSupport==='native'?(workflowDefinitionFormatIssue(component.kind,harness,files)??(harness==='opencode'?previewOpenCodeBundleDefinition(component.kind,component.name,files,singleContent,homeDir,scope):undefined)):undefined;
+    const formatIssue=sha256&&adapterSupport==='native'?(workflowDefinitionFormatIssue(component.kind,harness,files)??(harness==='opencode'?previewOpenCodeBundleDefinition(component.kind,component.name,files,singleContent,homeDir,scope):harness==='cursor'&&component.kind==='rule'?previewCursorBundleRule(component.name,files,singleContent,homeDir,scope):undefined)):undefined;
     const rawSupport=formatIssue?'unsupported' as const:adapterSupport;
     if(formatIssue) issues.push(formatIssue);
     let selected: boolean;
@@ -343,7 +353,7 @@ function buildBundlePlan(
   for (const preview of previews) {
     if (!preview.selected || preview.support !== 'native' || !preview.sha256) continue;
     const manifestComponent = componentMap.get(preview.id)!;
-    const hash = hashDirectorySafe(physicalBundleDir, manifestComponent.path);
+    const hash = hashDirectorySafe(physicalBundleDir,manifestComponent.path,harness==='cursor'&&preview.kind==='rule');
     const relativePath = projectedDefinitionPath(preview.kind, preview.name, harness, hash.files);
     if (!relativePath || !preview.destination) continue;
     // Native standalone .js/.ts tools share a logical basename. Commands
@@ -444,15 +454,20 @@ export function applyBundlePlan(
 
   // Verify explicit per-component exact-hash approval (zero trust inheritance) and re-check disk bytes before any write.
   const verifiedPaths = new Map<string, string>();
+  const cursorPackageDigests=new Map<string,string>();
   for (const component of selected) {
     if (options.approveComponentHashes[component.id] !== component.sha256) {
       throw new Error(`Component "${component.id}" requires explicit exact-hash approval (${component.sha256}); trust is never inherited across a bundle.`);
     }
-    const fresh = hashDirectorySafe(plan.bundleDir, component.path);
+    const fresh = hashDirectorySafe(plan.bundleDir,component.path,plan.harness==='cursor'&&component.kind==='rule');
     if (fresh.sha256 !== component.sha256) {
       throw new Error(`Bundle component "${component.id}" changed on disk after preview; re-run preview before applying.`);
     }
     verifiedPaths.set(component.id, fresh.fullPath);
+    if(plan.harness==='cursor'&&component.kind==='rule'){
+      if(!fresh.cursorPackageSha256)throw new Error('Exact reviewed Cursor rule package digest unavailable.');
+      cursorPackageDigests.set(component.id,fresh.cursorPackageSha256);
+    }
   }
 
   // Re-evaluate manifest, all selected and unselected components, permissions, support and destinations
@@ -502,7 +517,8 @@ export function applyBundlePlan(
           home,
           name: component.name,
           description: `${plan.bundleName}@${plan.bundleVersion} component ${component.id}`,
-          allowDeclarativeAgents: allowAgents
+          allowDeclarativeAgents: allowAgents,
+          ...(plan.harness==='cursor'&&component.kind==='rule'?{expectedPackageSha256:cursorPackageDigests.get(component.id)!,strictCursorRuleSource:true,refuseRegistryRecovery:true}: {})
         });
         trustCapability(imported.id, home);
         approveCapabilityActivation(imported.id, home, plan.harness);

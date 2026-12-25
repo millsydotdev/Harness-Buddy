@@ -33,14 +33,17 @@ test('Phase 6: native renderers wire Cursor .mdc/skills, Codex AGENTS.md, Gemini
     trustCapability(wfCap.id, home);
     approveCapabilityActivation(wfCap.id, home);
 
-    assert.equal(capabilitySupport('rule', 'cursor'), 'native');
+    assert.equal(capabilitySupport('rule', 'cursor'), 'preview-only');
+    assert.equal(capabilitySupport('rule','cursor','project'),'native');
+    assert.throws(()=>wireCapability(ruleCap.id,'cursor',hostHome,home),/not implemented/);
+    assert.equal(existsSync(join(hostHome,'.cursor')),false);
     assert.equal(capabilitySupport('skill', 'cursor'), 'native');
     assert.equal(capabilitySupport('rule', 'codex'), 'native');
     assert.equal(capabilitySupport('rule', 'gemini'), 'native');
     assert.equal(capabilitySupport('workflow', 'goose'), 'native');
 
     // 1. Cursor .mdc rule
-    const curWire = wireCapability(ruleCap.id, 'cursor', hostHome, home);
+    const curWire = wireCapability(ruleCap.id, 'cursor', hostHome, home,'project');
     const mdcPath = join(hostHome, '.cursor/rules/strict-ts.mdc');
     assert.ok(existsSync(mdcPath));
     const mdc = readFileSync(mdcPath, 'utf8');

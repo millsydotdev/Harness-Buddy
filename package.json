@@ -58,6 +58,7 @@
     "dist/guidance.js",
     "dist/gemini_command.js",
     "dist/gemini_subagent.js",
+    "dist/gemini_skill_namespace.js",
     "dist/pi_prompt.js",
     "dist/antigravity_rule.js",
     "dist/goose_rule.js",

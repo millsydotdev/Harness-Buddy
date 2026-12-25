@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { approveCapabilityActivation, inspectCapability, previewCapabilityWiring, trustCapability, wireCapability } from './capabilities.js';
+import { approveCapabilityActivation, importCapability, inspectCapability, previewCapabilityWiring, restoreWiring, trustCapability, wireCapability } from './capabilities.js';
 import { applyGithubRule, applyGithubRuleBatch, discoverGithubRules, previewGithubRule, previewGithubRuleBatch } from './github_rule_intake.js';
 import type { HttpsTransport } from './sources.js';
 
 test('pinned GitHub rule previews without writes and imports exact bytes and license as untrusted', async () => {
-  const home = mkdtempSync(join(tmpdir(), 'hb-github-rule-'));
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'hb-github-rule-')));
   const original = process.env.HARNESS_BUDDY_TESTING;
   process.env.HARNESS_BUDDY_TESTING = '1';
   try {
@@ -82,15 +82,39 @@ test('pinned GitHub rule previews without writes and imports exact bytes and lic
     assert.deepEqual(readFileSync(join(verified.path,'LICENSE')),license);
     assert.equal((await applyGithubRule({...selection,planId,home})).id,applied.id);
     const host = join(home,'disposable-host');
-    assert.throws(() => wireCapability(applied.id,'cursor',host,home),/trust|approval/i);
+    mkdirSync(host);
+    assert.throws(() => wireCapability(applied.id,'cursor',host,home,'project'),/trust|approval/i);
     trustCapability(applied.id,home);
     approveCapabilityActivation(applied.id,home);
-    const wiring=previewCapabilityWiring(applied.id,'cursor',host,home);
+    // Reviewing the exact imported Copilot-style rule does not authorize
+    // automatic translation of foreign source applicability into Cursor MDC.
+    assert.throws(()=>previewCapabilityWiring(applied.id,'cursor',host,home,'global'),/preview-only/);
+    assert.throws(()=>wireCapability(applied.id,'cursor',host,home,'global'),/preview-only/);
+    assert.throws(()=>previewCapabilityWiring(applied.id,'cursor',host,home,'project'),/foreign source applicability/);
+    assert.throws(()=>wireCapability(applied.id,'cursor',host,home,'project'),/foreign source applicability/);
+    assert.equal(existsSync(join(host,'.cursor')),false);
+    assert.deepEqual(readFileSync(join(verified.path,entry.path)),rule);
+    assert.deepEqual(readFileSync(join(verified.path,'LICENSE')),license);
+
+    // Independently authored native Cursor rule, with an explicit activation
+    // mode and separate exact trust/approval, not a conversion by import.
+    const nativeSource=join(home,'authored-native');
+    mkdirSync(nativeSource);
+    const native=Buffer.from('---\ndescription: Authored native fixture\nalwaysApply: false\n---\n\nReview this explicit local fixture.\n');
+    writeFileSync(join(nativeSource,'clean-code.mdc'),native);
+    const nativeRule=importCapability('rule',nativeSource,{name:'clean-code',home});
+    assert.notEqual(nativeRule.id,applied.id);
+    assert.throws(()=>wireCapability(nativeRule.id,'cursor',host,home,'project'),/trust|approval/i);
+    trustCapability(nativeRule.id,home);
+    approveCapabilityActivation(nativeRule.id,home,'cursor');
+    const wiring=previewCapabilityWiring(nativeRule.id,'cursor',host,home,'project');
     assert.equal(wiring.destinations.length,1);
-    assert.match(wiring.destinations[0]!.path,/clean-code\.mdc$/);
-    const wired=wireCapability(applied.id,'cursor',host,home);
-    assert.match(readFileSync(join(wired.target,'clean-code.mdc'),'utf8'),/Run the approved tests/);
+    assert.equal(wiring.destinations[0]!.path,'clean-code.mdc');
+    const wired=wireCapability(nativeRule.id,'cursor',host,home,'project');
+    assert.deepEqual(readFileSync(join(wired.target,'clean-code.mdc')),native);
     assert.equal(existsSync(join(wired.target,'LICENSE')),false);
+    restoreWiring(wired.transaction,home,host);
+    assert.equal(existsSync(join(wired.target,'clean-code.mdc')),false);
 
     const reviewedBatch=await previewGithubRuleBatch({...scope,paths:[path,'instructions/'+other.path,'instructions/'+copy.path]});
     await assert.rejects(applyGithubRuleBatch({manifest:reviewedBatch.manifest,batchId:'f'.repeat(64),home,transport}),/digest/);

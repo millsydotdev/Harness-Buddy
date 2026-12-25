@@ -647,9 +647,37 @@ export function mergeManagedRuleBlock(existingText: string, ruleName: string, ru
 /**
  * Renders a standard Markdown rule into Cursor `.mdc` format (adding YAML frontmatter if absent).
  */
+/** Conservative literal subset of Cursor project MDC metadata. No
+ * cross-host rule activation fields are interpreted or silently dropped. */
+export function parseCursorMdcRule(source:string):void {
+  if(Buffer.byteLength(source,'utf8')>128*1024||/\r(?!\n)/.test(source)||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\uFEFF]/u.test(source))throw new Error('Unsupported Cursor rule text.');
+  const lines=source.split(/\r?\n/);
+  if(!/^---[ \t]*$/.test(lines[0]??''))throw new Error('Cursor project rule requires literal MDC metadata.');
+  const end=lines.findIndex((line,index)=>index>0&&/^---[ \t]*$/.test(line));
+  if(end<0||end>128||!lines.slice(end+1).join('\n').trim())throw new Error('Invalid Cursor rule frontmatter or empty body.');
+  const header=lines.slice(1,end).join('\n');
+  if(Buffer.byteLength(header,'utf8')>8192)throw new Error('Cursor rule metadata exceeds limit.');
+  const doc=parseDocument(header,{strict:true,uniqueKeys:true,schema:'core'});
+  if(doc.errors.length||doc.warnings.length||!isMap(doc.contents)||doc.contents.anchor||doc.contents.tag)throw new Error('Cursor rule metadata is ambiguous.');
+  let alwaysApply:boolean|undefined,globs:string|undefined;
+  for(const pair of doc.contents.items){
+    if(!isScalar(pair.key)||pair.key.anchor||pair.key.tag||typeof pair.key.value!=='string'||!isScalar(pair.value)||pair.value.anchor||pair.value.tag)throw new Error('Cursor rule metadata requires literal scalar fields.');
+    const key=pair.key.value,value=pair.value.value;
+    if(key==='alwaysApply'&&typeof value==='boolean')alwaysApply=value;
+    else if((key==='description'||key==='globs')&&typeof value==='string'&&value.length<=2048&&!/[\r\n\u0000-\u001f]/u.test(value)){
+      if(key==='globs')globs=value;
+    }else throw new Error('Unsupported Cursor rule metadata field or value.');
+  }
+  if(alwaysApply===undefined||alwaysApply&&globs?.trim())throw new Error('Cursor rule requires an explicit, unambiguous activation mode.');
+  assertNoRawSecrets(source,'Cursor project rule');
+}
 export function renderCursorMdcRule(markdown: string, ruleName: string, globs?: string[]): string {
   assertNoRawSecrets(markdown, `cursor.rule.${ruleName}`);
-  if (/^---\s*\n[\s\S]*?\n---\s*\n/.test(markdown)) return markdown;
+  if(!markdown.trim()||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\uFEFF]/u.test(markdown))throw new Error('Unsupported Cursor rule text.');
+  if(/^\s*---/.test(markdown)){
+    parseCursorMdcRule(markdown);
+    return markdown;
+  }
   const frontmatterLines = [
     '---',
     `description: ${JSON.stringify(`Managed rule: ${ruleName}`)}`,
@@ -657,7 +685,9 @@ export function renderCursorMdcRule(markdown: string, ruleName: string, globs?: 
     '---',
     ''
   ];
-  return `${frontmatterLines.join('\n')}${markdown.trim()}\n`;
+  const rendered=`${frontmatterLines.join('\n')}${markdown.trim()}\n`;
+  parseCursorMdcRule(rendered);
+  return rendered;
 }
 
 /**
@@ -986,6 +1016,16 @@ export function verifyNativeConfigHealth(
       } catch {
         checks.push({ check: 'pi-prompt-schema:' + normalizedPath, passed: false, detail: 'Invalid, unsupported or unsafe Pi prompt template.' });
       }
+      continue;
+    }
+    if(harness==='cursor'&&kind==='rule'){
+      try{
+        if(!/^[a-z0-9]+(?:-[a-z0-9]+)*\.mdc$/.test(normalizedPath))throw new Error('Cursor rule must target a direct MDC file.');
+        const source=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(payload.content);
+        parseCursorMdcRule(source);
+        for(const ref of assertNoRawSecrets(source,normalizedPath))referencedCredentials.add(ref);
+        checks.push({check:'cursor-project-rule:'+normalizedPath,passed:true,detail:'Literal Cursor project MDC metadata and content; native host consumption not observed.'});
+      }catch{checks.push({check:'cursor-project-rule:'+normalizedPath,passed:false,detail:'Invalid or unsupported Cursor project rule.'});}
       continue;
     }
     if (harness === 'antigravity' && kind === 'rule') {

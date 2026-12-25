@@ -54,7 +54,7 @@ export type CompanionSyncItemPreview = {
 };
 
 export type CompanionSyncPlan = {
-  schemaVersion: 1;
+  schemaVersion: 2;
   planId: string;
   createdAt: string;
   scope: WiringScope;
@@ -264,6 +264,11 @@ export function previewCompanionSync(options: {
     blockers.push(openCodeMixedExpansionReason);
   }
 
+  const cursorDestinations=new Set<string>();
+  for(const item of items.filter(item=>item.harness==='cursor'&&item.kind==='rule'&&item.action==='wire-native')){
+    if(!item.destination||cursorDestinations.has(item.destination))blockers.push('Cursor project rule destination collision; choose a single approved rule per name.');
+    else cursorDestinations.add(item.destination);
+  }
   const centralTrustedSkills = registry.skills.filter(s => runtimeEligibility(registry, s).eligible);
   const centralTrustedCapabilities = registry.capabilities.filter(c => !isReviewedRuleReference(c)&&c.runtimeTrust === 'trusted' && c.trustHash === c.sha256);
   const projectedSet = new Set(profile.nativeProjections);
@@ -272,16 +277,9 @@ export function previewCompanionSync(options: {
   const estimatedPromptTokensSavedPerTurn = offPromptSkills.reduce((sum, s) => sum + estimateTokens(`- ${s.name}: ${s.description}`), 0)
     + offPromptCaps.reduce((sum, c) => sum + estimateTokens(`- ${c.kind}/${c.name}: ${c.description}`), 0);
 
-  const planId = `companion-plan--${createHash('sha256').update(JSON.stringify({
-    scope: options.scope,
-    targetRoot,
-    harnesses,
-    items: items.filter(i => i.action === 'wire-native').map(i => `${i.harness}:${i.id}:${i.destination}`)
-  })).digest('hex').slice(0, 16)}`;
-
   const plan: CompanionSyncPlan = {
-    schemaVersion: 1,
-    planId,
+    schemaVersion: 2,
+    planId:'',
     createdAt: new Date().toISOString(),
     scope: options.scope,
     ...(options.scope === 'project' && options.projectPath ? { projectKey: projectHash(options.projectPath) } : {}),
@@ -300,11 +298,21 @@ export function previewCompanionSync(options: {
     }
   };
 
+  plan.planId=companionPlanIdentity(plan);
   mkdirSync(plansDir(home), { recursive: true, mode: 0o700 });
-  writeFileSync(join(plansDir(home), `${planId}.json`), `${JSON.stringify(plan, null, 2)}\n`, { mode: 0o600 });
+  writeFileSync(join(plansDir(home), `${plan.planId}.json`), `${JSON.stringify(plan, null, 2)}\n`, { mode: 0o600 });
   return plan;
 }
 
+/** Exact saved preview identity, not a signature against a same-user attacker.
+ * The caller's plan ID is bound to the reviewed target, selection and authority. */
+function companionPlanIdentity(plan:CompanionSyncPlan):string{
+  return 'companion-plan--'+createHash('sha256').update(JSON.stringify({
+    schemaVersion:plan.schemaVersion,scope:plan.scope,targetRoot:plan.targetRoot,projectKey:plan.projectKey??null,
+    harnesses:plan.harnesses,allowDeclarativeAgents:plan.allowDeclarativeAgents===true,items:plan.items,
+    valid:plan.valid,blockers:plan.blockers
+  })).digest('hex').slice(0,16);
+}
 export function applyCompanionSync(
   planId: string,
   options: { home?: string; failAtStep?: number } = {}
@@ -314,12 +322,30 @@ export function applyCompanionSync(
   const planFile = join(plansDir(home), `${planId}.json`);
   if (!existsSync(planFile)) throw new Error(`Companion sync plan not found: ${planId}`);
   const plan = JSON.parse(readFileSync(planFile, 'utf8')) as CompanionSyncPlan;
+  if(plan.schemaVersion!==2||plan.planId!==planId||companionPlanIdentity(plan)!==planId)throw new Error('Legacy or altered Companion sync plan; re-preview exact target and selection.');
   if (!plan.valid || plan.blockers.length) throw new Error(`Cannot apply blocked Companion sync plan: ${plan.blockers.join('; ')}`);
 
   const toWire = plan.items.filter(item => item.action === 'wire-native');
   // Re-evaluate the exact prospective config bytes as well as current named
   // command authority before any native write, including for previously saved
   // plans. Do not rely on a stale preview flag or reorder conflicting projections.
+  // Preflight every selected Cursor rule before any native side effects,
+  // including saved plans whose registry or destination has since changed.
+  const cursorItems=toWire.filter(item=>item.harness==='cursor');
+  if(cursorItems.length){
+    const registry=readRegistry(home,true),destinations=new Set<string>();
+    for(const item of cursorItems){
+      const record=registry.capabilities.find(cap=>cap.id===item.id);
+      const actual=record?.kind??(registry.skills.some(skill=>skill.id===item.id)?'skill':undefined);
+      if(actual!==item.kind)throw new Error('Current Cursor projection kind changed; re-preview Companion sync.');
+      if(item.kind!=='rule')continue;
+      if(!record||record.kind!=='rule'||record.runtimeTrust!=='trusted'||record.trustHash!==record.sha256||!capabilityActivationCurrent(record,'cursor')||isReviewedRuleReference(record))throw new Error('Current Cursor project rule approval changed; re-preview Companion sync.');
+      const current=previewCapabilityWiring(item.id,'cursor',plan.targetRoot,home,plan.scope,plan.allowDeclarativeAgents===true);
+      const destination=current.destinations.map(d=>relative(plan.targetRoot,resolve(current.target,d.path))).join(', ');
+      if(!current.health.ok||current.kind!=='rule'||!destination||destination!==item.destination||destinations.has(destination))throw new Error('Current Cursor project rule destination changed or collides; re-preview Companion sync.');
+      destinations.add(destination);
+    }
+  }
   const openCodeItems=toWire.filter(item=>item.harness==='opencode');
   if(openCodeItems.length){
     const registry=readRegistry(home,true);

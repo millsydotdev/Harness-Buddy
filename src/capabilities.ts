@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { dataHome, isExecutableResource, readRegistry, skillPermissions, writeRegistry } from './store.js';
 import { classifySkillFile, getSkill, skillResourcePathsForPermissions, trustedSkillResourcePaths } from './skills.js';
 import { runtimeEligibility } from './lifecycle-state.js';
-import { assertNoRawSecrets, assertSafeMcpDefinition, capabilityActivationCurrent, impliedPermissionsForKind, nativeWorkflowDefinitionPath, workflowActivationPermissionsHash, mergeAntigravityHooks, mergeCodexTomlMcp, mergeGooseYamlMcp, mergeManagedRuleBlock, parseJsoncObject, parseOpenCodeNamedCommand, parseMcpConfigText, patchJsoncTopLevelKey, redactSecretsInText, renderCursorMdcRule, renderGooseYamlRecipe, renderMarkdownAgentToCodexToml, toggleCodexTomlPlugin, verifyNativeConfigHealth, type NativeConfigHealthReport } from './native_config.js';
+import { assertNoRawSecrets, assertSafeMcpDefinition, capabilityActivationCurrent, impliedPermissionsForKind, nativeWorkflowDefinitionPath, workflowActivationPermissionsHash, mergeAntigravityHooks, mergeCodexTomlMcp, mergeGooseYamlMcp, mergeManagedRuleBlock, parseJsoncObject, parseOpenCodeNamedCommand, parseCursorMdcRule, parseMcpConfigText, patchJsoncTopLevelKey, redactSecretsInText, renderCursorMdcRule, renderGooseYamlRecipe, renderMarkdownAgentToCodexToml, toggleCodexTomlPlugin, verifyNativeConfigHealth, type NativeConfigHealthReport } from './native_config.js';
 import { renderGeminiCommand } from './gemini_command.js';
 import { piAgentDirectory } from './host_config_paths.js';
 import { renderPiPrompt } from './pi_prompt.js';
@@ -17,6 +17,7 @@ import { activeGooseConfigDirectory } from './host_config_paths.js';
 import { mergeGooseHintsRule, validateManagedRuleBoundaries, containsManagedInstructionMarker } from './goose_rule.js';
 import { mergeNativeLspConfig } from './lsp.js';
 import { renderGeminiSubagent } from './gemini_subagent.js';
+import { assertGeminiSkillManifestName,assertGeminiSkillNamespace } from './gemini_skill_namespace.js';
 import { parseClaudeWorkflow, inspectClaudePluginWorkflows } from './claude_workflow.js';
 import { parseGooseRecipe } from './goose_recipe.js';
 import { recordAuditEvent } from './security_guard.js';
@@ -35,7 +36,7 @@ const skippedDirs = new Set(['.git', 'node_modules', '.cache', '__pycache__']);
 const sensitivePath = /(^|\/)(\.env(?:\..*)?|credentials?(?:\..*)?|secrets?(?:\..*)?|id_(?:rsa|ed25519)|[^/]*(?:private[-_]?key|token|secret)[^/]*)$/i;
 const sensitiveContent = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{24,}|AKIA[0-9A-Z]{16})\b|["'](?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|client[_-]?secret|secret|token|authorization|x-api-key)["']\s*:\s*["'](?!\$\{)[^"']{8,}["']/i;
 
-type CapabilityOptions = { name?: string; description?: string; home?: string; allowDeclarativeAgents?: boolean; pinnedSourceUrl?: string; expectedPackageSha256?: string; expectedRevision?: string | null; refuseRegistryRecovery?: boolean; reviewedSource?: { url: string; manifestSha256: string }; reviewedRuleAdmission?:object };
+type CapabilityOptions = { name?: string; description?: string; home?: string; allowDeclarativeAgents?: boolean; pinnedSourceUrl?: string; expectedPackageSha256?: string; expectedRevision?: string | null; refuseRegistryRecovery?: boolean; reviewedSource?: { url: string; manifestSha256: string }; reviewedRuleAdmission?:object; strictCursorRuleSource?:boolean };
 
 const MAX_CAPABILITY_DEPTH=16;
 const MAX_CAPABILITY_ENTRIES=2048;
@@ -45,8 +46,9 @@ const MAX_CAPABILITY_BYTES=8*1024*1024;
 
 /** Read a fixed-size regular file; never follow symlinks or let a growing
  * source allocate arbitrary memory after the initial stat. */
-function readBoundedCapabilityFile(path:string, singleLink=false,maxBytes=MAX_CAPABILITY_FILE_BYTES,expectedIdentity?:NamedFileIdentity):{contents:Buffer;mode:number}{
+function readBoundedCapabilityFile(path:string, singleLink=false,maxBytes=MAX_CAPABILITY_FILE_BYTES,expectedIdentity?:NamedFileIdentity):{contents:Buffer;mode:number;nativeMode:number}{
   if(realpathSync(path)!==path)throw new Error('Capability package path changed or is a symlink.');
+  if(singleLink){const owner=lstatSync(path);if(!owner.isFile()||owner.isSymbolicLink()||owner.size>maxBytes)throw new Error('Capability file exceeds its size limit or is not a regular file.');if(owner.nlink!==1)throw new Error('Capability file is not uniquely linked.');}
   const fd=openSync(path,constants.O_RDONLY|(constants.O_NOFOLLOW??0)|(constants.O_NONBLOCK??0));
   try {
     const before=fstatSync(fd);
@@ -65,11 +67,11 @@ function readBoundedCapabilityFile(path:string, singleLink=false,maxBytes=MAX_CA
         after.mtimeMs!==before.mtimeMs||after.ctimeMs!==before.ctimeMs||
         current.ino!==before.ino||current.dev!==before.dev||current.mtimeMs!==before.mtimeMs||
         current.ctimeMs!==before.ctimeMs||(singleLink&&(after.nlink!==1||current.nlink!==1))||current.isSymbolicLink())throw new Error('Capability file changed during import.');
-    return {contents,mode:before.mode&0o111?1:0};
+    return {contents,mode:before.mode&0o111?1:0,nativeMode:before.mode&0o777};
   }finally{closeSync(fd);}
 }
 
-function packageFiles(root: string, formatVersion?: 2): { files: SkillFile[]; contents: Map<string, Buffer>; sha256: string } {
+function packageFiles(root: string, formatVersion?: 2, singleLink=false): { files: SkillFile[]; contents: Map<string, Buffer>; sha256: string } {
   if(lstatSync(root).isSymbolicLink())throw new Error('Capability root cannot be a symbolic link.');
   const physicalRoot = realpathSync(root);
   const rows: SkillFile[] = [];
@@ -89,7 +91,7 @@ function packageFiles(root: string, formatVersion?: 2): { files: SkillFile[]; co
         if(rows.length>=MAX_CAPABILITY_FILES)throw new Error('Capability package exceeds file-count limit.');
         const rel = relative(physicalRoot, path).split(sep).join('/');
         if (sensitivePath.test(rel)||/[\0\r\n\\]/.test(rel)) throw new Error('Credential-like or invalid capability file path excluded.');
-        const {contents:bytes,mode}=readBoundedCapabilityFile(path);
+        const {contents:bytes,mode}=readBoundedCapabilityFile(path,singleLink);
         total+=bytes.byteLength;
         if(total>MAX_CAPABILITY_BYTES)throw new Error('Capability package exceeds aggregate size limit.');
         if (sensitiveContent.test(bytes.toString('utf8'))) throw new Error(`Credential-like content excluded from capability package: ${rel}`);
@@ -128,7 +130,8 @@ export function importCapability(kind: CapabilityKind, source: string, options: 
     throw new Error('Invalid pinned GitHub rule provenance.');
   const reviewed=options.reviewedSource;
   if(reviewed&&(pinned||!/^https:\/\/github\.com\/[a-z0-9_.-]+\/[a-z0-9_.-]+\/blob\/[a-f0-9]{40}\/[A-Za-z0-9._/-]+$/.test(reviewed.url)||! /^[a-f0-9]{64}$/.test(reviewed.manifestSha256)||! /^[a-f0-9]{64}$/.test(options.expectedPackageSha256??'')||options.expectedRevision===undefined))throw new Error('Invalid exact reviewed capability provenance.');
-  const tree = packageFiles(root,2);
+  if(options.strictCursorRuleSource&&(kind!=='rule'||!options.expectedPackageSha256||!/^[a-f0-9]{64}$/.test(options.expectedPackageSha256)))throw new Error('Strict Cursor rule import requires an exact reviewed rule package digest.');
+  const tree = options.strictCursorRuleSource?readStrictCursorRulePackage(root):packageFiles(root,2);
   const referenceOnly=hasReviewedRuleReferenceMarker(tree.files);
   if(referenceOnly){
     const markers=tree.files.filter(file=>hasReviewedRuleReferenceMarker([file]));
@@ -142,7 +145,7 @@ export function importCapability(kind: CapabilityKind, source: string, options: 
   const registry = readRegistry(home, options.refuseRegistryRecovery === true);
   const existing = registry.capabilities.find(item => item.id === id);
   if (existing) {
-    readVerifiedCapability(existing.id,home, options.refuseRegistryRecovery === true);
+    readVerifiedCapability(existing.id,home, options.refuseRegistryRecovery === true,options.strictCursorRuleSource===true);
     if(referenceOnly)throw new Error('Standalone rule reference already exists; use exact reviewed intake deduplication.');
     if (existing.sources.some(sourceRecord => sourceRecord.path === provenance.path)) return existing;
     existing.sources.push(provenance);
@@ -165,7 +168,7 @@ export function importCapability(kind: CapabilityKind, source: string, options: 
       mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
       writeFileSync(target, tree.contents.get(file.path)!, { mode: file.mode ? 0o700 : 0o600, flag: 'wx' });
     }
-    const staged=packageFiles(packageRoot,2);
+    const staged=options.strictCursorRuleSource?readStrictCursorRulePackage(packageRoot):packageFiles(packageRoot,2);
     if(staged.sha256!==tree.sha256||JSON.stringify(staged.files)!==JSON.stringify(tree.files))throw new Error('Staged capability integrity check failed.');
   }catch(error){
     // Before handing off to the registry transaction, we own this staging root.
@@ -177,7 +180,7 @@ export function importCapability(kind: CapabilityKind, source: string, options: 
   return record;
 }
 
-function readVerifiedCapability(id: string, home: string, refuseRegistryRecovery = false): { capability: CapabilityRecord; path: string; contents: Map<string, Buffer> } {
+function readVerifiedCapability(id: string, home: string, refuseRegistryRecovery = false, strictCursorRule=false): { capability: CapabilityRecord; path: string; contents: Map<string, Buffer> } {
   const capability = readRegistry(home, refuseRegistryRecovery).capabilities.find(item => item.id === id);
   if (!capability) throw new Error(`Unknown capability id: ${id}`);
   const path = join(home, 'library', 'capabilities', id, capability.name);
@@ -185,7 +188,7 @@ function readVerifiedCapability(id: string, home: string, refuseRegistryRecovery
   const physicalLibrary=realpathSync(join(home,'library','capabilities'));
   const physicalPath=realpathSync(path);
   if(physicalPath!==join(physicalLibrary,id,capability.name))throw new Error('Capability package escaped its exact library owner.');
-  const actual = packageFiles(path,capability.packageFormatVersion);
+  const actual = packageFiles(path,capability.packageFormatVersion,strictCursorRule&&capability.kind==='rule');
   if (actual.sha256 !== capability.sha256 || JSON.stringify(actual.files) !== JSON.stringify(capability.files)) throw new Error(`Capability package integrity check failed: ${id}`);
   assertReviewedRuleReferenceRecord(capability);
   return { capability, path, contents: actual.contents };
@@ -395,11 +398,12 @@ function workflowAuthority(harness: NativeHarness, baseDir: string, scope: Wirin
   if (configured && !isAbsolute(configured)) throw new Error('Claude workflow config directory must be absolute.');
   return resolve(configured || join(baseDir,'.claude'));
 }
+function isCursorRule(kind:CapabilityKind,harness:NativeHarness):boolean{return kind==='rule'&&harness==='cursor';}
 function namedLabel(harness: NativeHarness): string {
-  return harness === 'pi' ? 'Pi prompt' : harness === 'antigravity' ? 'Antigravity rule' : harness === 'claude' ? 'Claude workflow' : harness === 'goose' ? 'Goose recipe' : harness==='opencode' ? 'OpenCode native definition' : 'Gemini named definition';
+  return harness==='cursor'?'Cursor project rule':harness === 'pi' ? 'Pi prompt' : harness === 'antigravity' ? 'Antigravity rule' : harness === 'claude' ? 'Claude workflow' : harness === 'goose' ? 'Goose recipe' : harness==='opencode' ? 'OpenCode native definition' : 'Gemini named definition';
 }
 function isNamedExclusive(kind: CapabilityKind, harness: NativeHarness): boolean {
-  return isGeminiNamed(kind,harness) || isPiPrompt(kind,harness) || isNativeWorkflow(kind,harness) || isOpenCodeNamed(kind,harness) || (kind === 'rule' && harness === 'antigravity');
+  return isGeminiNamed(kind,harness) || isPiPrompt(kind,harness) || isNativeWorkflow(kind,harness) || isOpenCodeNamed(kind,harness) || (kind === 'rule' && harness === 'antigravity')||isCursorRule(kind,harness);
 }
 function isSharedProjectInstructions(kind:CapabilityKind,harness:NativeHarness,scope:WiringScope):boolean {
   return kind==='rule'&&scope==='project'&&['codex','opencode','freebuff','pi'].includes(harness);
@@ -431,7 +435,7 @@ function isCheckedSingleFile(kind: CapabilityKind, harness: NativeHarness, scope
 function isDoctorRepairableSingleFile(kind:CapabilityKind,harness:NativeHarness):boolean {
   // New OpenCode standalone named kinds have checked IO and rollback, but
   // no separately qualified missing-file doctor repair contract yet.
-  return (isNamedExclusive(kind,harness)&&!isOpenCodeNamed(kind,harness))||isOpenCodeRule(kind,harness)||isGooseRule(kind,harness)||isPiRule(kind,harness);
+  return (isNamedExclusive(kind,harness)&&!isOpenCodeNamed(kind,harness)&&!isCursorRule(kind,harness))||isOpenCodeRule(kind,harness)||isGooseRule(kind,harness)||isPiRule(kind,harness);
 }
 function isOpenCodeRule(kind: CapabilityKind, harness: NativeHarness): boolean {
   return harness === 'opencode' && kind === 'rule';
@@ -499,6 +503,16 @@ function assertNativeDestinationAbsent(path:string,label:string):void {
   }
   throw new Error(label + ' already exists; doctor will not overwrite or read owner bytes.');
 }
+function readGeminiManagedSkillFile(path:string):{contents:Buffer;mode:number;nativeMode:number}|undefined{
+  assertGooseRuleDirectory(dirname(path),'Gemini managed skill');
+  try{const row=lstatSync(path);if(!row.isFile()||row.isSymbolicLink()||row.nlink!==1||realpathSync(path)!==path)throw new Error('Gemini managed skill file is not an ordinary canonical uniquely linked file.');}
+  catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return undefined;throw error;}
+  return readBoundedCapabilityFile(path,true);
+}
+function assertGeminiManagedSkillBytes(path:string,expected:Buffer|undefined,nativeMode?:number):void{
+  const actual=readGeminiManagedSkillFile(path);
+  if(expected===undefined?actual!==undefined:!actual||!actual.contents.equals(expected)||nativeMode!==undefined&&actual.nativeMode!==nativeMode)throw new Error('Gemini managed skill owner bytes or mode changed; refusing mutation.');
+}
 function readNativeDefinitionForMerge(path:string,label:string,missingOnly=false):Buffer|undefined {
   if (missingOnly) { assertNativeDestinationAbsent(path,label); return undefined; }
   return readGooseHints(path,label);
@@ -559,6 +573,7 @@ function writeGooseHints(path: string, expected: Buffer | undefined, bytes: Buff
   return identity;
 }
 export function nativeCapabilityTarget(kind: CapabilityKind, harness: NativeHarness, baseDir = process.env.HOME ?? process.cwd(), scope: WiringScope = 'global'): string | undefined {
+  if(isCursorRule(kind,harness)&&scope!=='project')return undefined;
   if (isPiPrompt(kind, harness)) return scope === 'global' ? join(piPromptAuthority(baseDir, scope), 'prompts') : resolve(baseDir, '.pi/prompts');
   if (isPiRule(kind,harness)) return piRuleAuthority(baseDir,scope);
   if (isGooseRule(kind, harness)) return gooseRuleAuthority(baseDir, scope);
@@ -608,7 +623,7 @@ export function capabilitySupportInfo(kind: CapabilityKind, harness: NativeHarne
     return { support: 'native', evidence: 'official-contract', reason: 'Managed-block Markdown rule renderer merges idempotently into GEMINI.md without altering user prose.' };
   }
   if (harness === 'cursor' && kind === 'rule') {
-    return { support: 'native', evidence: 'official-contract', reason: 'Cursor .mdc rule renderer emits frontmatter-formatted rules into .cursor/rules/.' };
+    return scope==='project'?{support:'native',evidence:'official-contract',reason:'Cursor project MDC rules use .cursor/rules; checked exclusive publication, native consumption unobserved.'}:{support:'preview-only',evidence:'official-contract',reason:'Cursor User Rules have no established pinned global file loader. Use project scope or configure manually.'};
   }
   if (harness === 'antigravity' && kind === 'workflow') {
     return { support: 'native', evidence: 'official-contract', reason: 'Antigravity legacy Markdown workflows remain discoverable but are deprecated in favor of Agent Skills.' };
@@ -631,6 +646,7 @@ export function capabilitySupportInfo(kind: CapabilityKind, harness: NativeHarne
   if (harness === 'goose' && ['agent', 'subagent'].includes(kind)) {
     return { support: 'unsupported', evidence: 'official-contract', reason: 'Goose uses AGENTS.md guidance and YAML recipes; this capability kind has no standalone Goose file adapter.' };
   }
+  if(kind==='skill'&&harness==='gemini')return {support:'native',evidence:'official-contract',reason:'Gemini CLI loads .gemini/skills then .agents/skills by declared metadata name; checked selected-scope publication refuses conflicting local aliases. Workspace trust, built-in/extension and effective host discovery remain host-controlled.'};
   if (kind === 'skill' && ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'goose', 'pi', 'cursor', 'freebuff'].includes(harness)) {
     return { support: 'native', evidence: 'official-contract', reason: 'Agent Skills package format and harness discovery path are documented.' };
   }
@@ -682,7 +698,7 @@ export function capabilitySupport(kind: CapabilityKind, harness: NativeHarness, 
   return capabilitySupportInfo(kind, harness, scope, allowDeclarativeAgents).support;
 }
 
-type WiringSnapshot = { version: 1; id: string; kind: CapabilityKind; harness: NativeHarness; scope?: WiringScope; homeDir: string; target: string; createdAt: string; operation?: 'plugin-state'; pluginRegistration?:{entry:string;configured:boolean;packageSha256:string}; publicationManifest?: { path: string; previous?: string; previousSha256?: string; afterSha256: string; legacyPath?: string; legacyPrevious?: string; legacyPreviousSha256?: string }; files: { path: string; existed: boolean; content?: string; mode?: number; afterSha256: string; afterExists?: boolean }[] };
+type WiringSnapshot = { version: 1; id: string; kind: CapabilityKind; harness: NativeHarness; scope?: WiringScope; homeDir: string; target: string; createdAt: string; operation?: 'plugin-state'; pluginRegistration?:{entry:string;configured:boolean;packageSha256:string}; publicationManifest?: { path: string; previous?: string; previousSha256?: string; afterSha256: string; legacyPath?: string; legacyPrevious?: string; legacyPreviousSha256?: string }; files: { path: string; existed: boolean; content?: string; mode?: number; afterSha256: string; afterExists?: boolean; afterMode?:number }[] };
 type ManagedSkillPublication = { version: 1; id: string; contentHash: string; harness: NativeHarness; homeDir: string; target: string; transaction: string; permissions: { supportingResources: boolean; executableResources: boolean }; files: { path: string; sha256: string }[] } | { version: 2; id: string; contentHash: string; homeDir: string; target: string; transaction: string; permissions: { supportingResources: boolean; executableResources: boolean }; files: { path: string; sha256: string }[] };
 
 function publicationManifestPath(id: string, _harness: NativeHarness, target: string, home: string): string {
@@ -844,7 +860,52 @@ function managedRuleLeaseTarget(harness:NativeHarness,baseDir:string,scope:Wirin
   return physicalParent;
 }
 
-function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness, homeDir: string, packageRoot: string, scope: WiringScope = 'global', skillResourcePaths?: Set<string>, missingOnly=false): { path: string; content: Buffer; mode?: number }[] {
+/** Exact hashed source and canonical project authority; never claim an existing owner file. */
+function cursorRulePayload(name:string,files:readonly string[],bytes:Buffer|undefined,base:string,scope:WiringScope):{path:string;content:Buffer}{
+  if(scope!=='project'||!bytes||files.length!==1||!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)||!/\.(?:md|mdc)$/i.test(files[0]!)||/\.instructions\.md$/i.test(files[0]!))throw new Error('Cursor project rules require one plain Markdown or native MDC definition.');
+  const raw=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes);
+  if(files[0]!.toLowerCase().endsWith('.mdc'))parseCursorMdcRule(raw);
+  const content=Buffer.from(renderCursorMdcRule(raw,name),'utf8');
+  const path=name+'.mdc',project=resolve(base),target=resolve(project,'.cursor/rules');
+  if(!lstatSync(project).isDirectory()||realpathSync(project)!==project)throw new Error('Cursor project root must be an existing ordinary canonical directory.');
+  assertGooseRuleDirectory(target,'Cursor project rule');
+  try{lstatSync(join(target,path));}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return {path,content};throw error;}
+  throw new Error('Cursor project rule destination already exists; refusing to claim or overwrite it. Explicit verified rollback or owner review is required.');
+}
+/** Bounded descriptor read of the exact reviewed one-file rule package.
+ * Return both bundle raw mode and capability v2 digest from the same bytes. */
+export function readCursorBundleRuleSource(path:string,relativePath:string):{bytes:Buffer;mode:number;packageSha256:string}{
+  if(sensitivePath.test(relativePath)||/[\0\r\n]/.test(relativePath)||!/^[^/\\]+\.(?:md|mdc)$/i.test(relativePath)||relativePath.toLowerCase().endsWith('.instructions.md'))throw new Error('Cursor bundle requires one ordinary non-executable direct rule file.');
+  assertGooseRuleDirectory(dirname(path),'Cursor bundle source');
+  const row=lstatSync(path);
+  if(!row.isFile()||row.isSymbolicLink()||row.nlink!==1||row.size>128*1024||(row.mode&0o111)!==0||realpathSync(path)!==path)throw new Error('Cursor bundle source is not an ordinary, canonical, uniquely linked non-executable rule file.');
+  const {contents:bytes,mode,nativeMode}=readBoundedCapabilityFile(path,true,128*1024);
+  if(mode!==0)throw new Error('Cursor bundle source became executable.');
+  if(sensitiveContent.test(bytes.toString('utf8')))throw new Error('Credential-like Cursor rule content excluded.');
+  const digest=createHash('sha256').update(bytes).digest('hex');
+  const classification=classifySkillFile(relativePath,mode);
+  return {bytes,mode:nativeMode,packageSha256:createHash('sha256').update(`${relativePath}\0${digest}\0${bytes.length}\0${mode}\0${classification}`).digest('hex')};
+}
+function readStrictCursorRulePackage(root:string):{files:SkillFile[];contents:Map<string,Buffer>;sha256:string}{
+  assertGooseRuleDirectory(root,'Cursor bundle source');
+  if(!lstatSync(root).isDirectory()||realpathSync(root)!==root)throw new Error('Cursor bundle source root is not an ordinary canonical directory.');
+  const handle=opendirSync(root);
+  let name:string;
+  try{
+    if(realpathSync(root)!==root)throw new Error('Cursor bundle source root changed before enumeration.');
+    const first=handle.readSync();
+    if(!first?.isFile()||first.isSymbolicLink()||handle.readSync()!==null)throw new Error('Cursor bundle requires exactly one ordinary direct rule file.');
+    name=first.name;
+  }finally{handle.closeSync();}
+  const {bytes,packageSha256}=readCursorBundleRuleSource(join(root,name),name);
+  const sha256=createHash('sha256').update(bytes).digest('hex');
+  return {files:[{path:name,sha256,size:bytes.length,mode:0,classification:classifySkillFile(name,0)}],contents:new Map([[name,bytes]]),sha256:packageSha256};
+}
+export function previewCursorBundleRule(name:string,files:readonly string[],bytes:Buffer|undefined,base:string,scope:WiringScope):string|undefined{
+  try{const payload=cursorRulePayload(name,files,bytes,base,scope);if(!verifyNativeConfigHealth('cursor','rule',[payload]).ok)return 'Invalid Cursor project rule.';return undefined;}
+  catch{return 'Cursor project rule source or destination is not safely qualified; no component can be imported.';}
+}
+function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness, homeDir: string, packageRoot: string, scope: WiringScope = 'global', skillResourcePaths?: Set<string>, missingOnly=false, verifiedContents?:ReadonlyMap<string,Buffer>): { path: string; content: Buffer; mode?: number }[] {
   if (capability.kind === 'plugin' && harness === 'claude') {
     const manifestPath = join(packageRoot, '.claude-plugin', 'plugin.json');
     if (!existsSync(manifestPath)) throw new Error('Claude plugin packages require .claude-plugin/plugin.json.');
@@ -881,6 +942,12 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
       assertNoRawSecrets(parsedMcp, 'mcp_config.json');
     }
   }
+  if(isCursorRule(capability.kind,harness)){
+    if(capability.sources.some(source=>source.harness==='pinned GitHub rule'||source.harness.toLowerCase().includes('standalone rule')))throw new Error('Cursor project rule does not reinterpret foreign source applicability.');
+    const file=capability.files[0],bytes=file&&verifiedContents?.get(file.path);
+    if(capability.files.length!==1||!file||file.mode!==0||!bytes||bytes.length!==file.size||createHash('sha256').update(bytes).digest('hex')!==file.sha256)throw new Error('Cursor project rule requires exact verified non-executable registered bytes.');
+    return [cursorRulePayload(capability.name,[file.path],bytes,homeDir,scope)];
+  }
   if (capability.kind !== 'mcp' && capability.kind !== 'hook' && capability.kind !== 'lsp') {
     let payloadFiles = capability.files;
     if (capability.kind === 'rule' && capability.sources.some(source => source.harness === 'pinned GitHub rule')) {
@@ -891,7 +958,16 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
       payloadFiles = capability.files.filter(file => file.path === `${capability.name}.instructions.md`);
     }
     return payloadFiles.filter(file => capability.kind !== 'skill' || file.path === 'SKILL.md' || !skillResourcePaths || skillResourcePaths.has(file.path)).map(file => {
-      if (capability.kind === 'skill') return { path: join(capability.name, file.path), content: readFileSync(join(packageRoot, file.path)), ...(file.mode === undefined ? {} : { mode: file.mode }) };
+      if (capability.kind === 'skill') {
+        if(harness==='gemini'){
+          const {contents,mode}=readBoundedCapabilityFile(join(packageRoot,file.path),true);
+          if(file.mode===undefined)throw new Error('Legacy Gemini skill lacks exact mode authority; re-import and explicitly review the package.');
+          if(contents.length!==file.size||createHash('sha256').update(contents).digest('hex')!==file.sha256||file.mode!==mode)throw new Error('Gemini native skill requires exact verified package bytes and mode.');
+          if(file.path==='SKILL.md'){if(mode!==0)throw new Error('Gemini SKILL.md must be non-executable.');assertGeminiSkillManifestName(contents,capability.name);}
+          return {path:join(capability.name,file.path),content:contents,mode};
+        }
+        return { path: join(capability.name, file.path), content: readFileSync(join(packageRoot, file.path)), ...(file.mode === undefined ? {} : { mode: file.mode }) };
+      }
       if (capability.kind === 'rule') {
         if (payloadFiles.length !== 1 || !/\.(?:md|mdc)$/i.test(file.path)) throw new Error('Rule wiring requires one Markdown rule file.');
         const rawText = readFileSync(join(packageRoot, file.path), 'utf8');
@@ -943,10 +1019,6 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
           const destination=join(nativeCapabilityTarget('rule',harness,homeDir,scope)!,path);
           if (missingOnly) assertNativeDestinationAbsent(destination,'Antigravity rule'); else assertAntigravityRulePath(destination,rendered);
           return { path, content: rendered };
-        }
-        if (harness === 'cursor') {
-          const rendered = renderCursorMdcRule(rawText, capability.name);
-          return { path: `${capability.name}.mdc`, content: Buffer.from(rendered, 'utf8') };
         }
         return { path: `${capability.name}.md`, content: Buffer.from(rawText, 'utf8') };
       }
@@ -1249,9 +1321,10 @@ export function previewOpenCodeBundleConfig(kind:'mcp'|'lsp',sourceFiles:readonl
 export function previewCapabilityWiring(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome(), scope: WiringScope = 'global', allowDeclarativeAgents = false): { harness: NativeHarness; scope: WiringScope; id: string; kind: CapabilityKind; name: string; support: string; target: string; destinations: { path: string; existed: boolean; bytes: number }[]; permissions: string[]; health: NativeConfigHealthReport; openCodeConfigUsesRawSubstitutions?:boolean } {
   let capability: CapabilityRecord;
   let packageRoot: string;
-  try { ({ capability, path: packageRoot } = inspectCapability(id, home, harness==='opencode')); }
+  let verifiedContents:ReadonlyMap<string,Buffer>|undefined;
+  try { ({ capability, path: packageRoot, contents:verifiedContents } = readVerifiedCapability(id,home,harness==='opencode'||harness==='cursor',harness==='cursor')); }
   catch (error) {
-    const skill = readRegistry(home,harness==='opencode').skills.find(item => item.id === id);
+    const skill = readRegistry(home,harness==='opencode'||harness==='cursor').skills.find(item => item.id === id);
     if (!skill) throw error;
     const verified = getSkill(id, home);
     capability = { ...skill, kind: 'skill' };
@@ -1262,7 +1335,8 @@ export function previewCapabilityWiring(id: string, harness: NativeHarness, home
   const support = capabilitySupport(capability.kind, harness, scope, allowDeclarativeAgents);
   const target = nativeCapabilityTarget(capability.kind, harness, homeDir, scope);
   if (!rootsForScope(scope)[harness][capability.kind] || support !== 'native' || !target) throw new Error(`${capability.kind} wiring is not implemented for ${harness} (${scope}); support is ${support}.`);
-  const payloads = capabilityPayloads(capability, harness, resolve(homeDir), packageRoot, scope);
+  if(capability.kind==='skill'&&harness==='gemini')assertGeminiSkillNamespace(homeDir,capability.name);
+  const payloads = capabilityPayloads(capability, harness, resolve(homeDir), packageRoot, scope,undefined,false,verifiedContents);
   if(isOpenCodeNamed(capability.kind,harness))for(const payload of payloads)assertOpenCodeNamedDestination(capability.kind,homeDir,scope,target,payload.path,payload.content);
   const health = verifyNativeConfigHealth(harness, capability.kind, payloads);
   return {
@@ -1301,16 +1375,22 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
   if (!writer && readRegistry(home,true).skills.some(skill => skill.id === id)) {
     const target = nativeCapabilityTarget('skill', harness, homeDir, scope);
     if (!target) throw new Error('Unsupported native skill target.');
+    if(harness==='gemini'){
+      const registry=readRegistry(home,true),verified=getSkill(id,home,registry);
+      if(!harnessAdapterEnabled(harness)||!runtimeEligibility(registry,verified.skill).eligible||!skillPermissions(verified.skill,home).instructionLoading)throw new Error('Gemini native skill activation requires current runtime eligibility.');
+      assertGeminiSkillNamespace(homeDir,verified.skill.name);
+    }
     return withNativeWriter(home, target, 'wire-skill', lease => wireCapability(id,harness,homeDir,home,scope,allowDeclarativeAgents,lease,missingRepair));
   }
   if (!harnessAdapterEnabled(harness)) throw new Error(`The ${harness} adapter is disabled.`);
   let capability: CapabilityRecord;
   let packageRoot: string;
+  let verifiedContents:ReadonlyMap<string,Buffer>|undefined;
   let skillResourcePaths: Set<string> | undefined;
   let skillPermissionsAtPublish: ReturnType<typeof skillPermissions> | undefined;
-  try { ({ capability, path: packageRoot } = inspectCapability(id, home, harness==='opencode')); }
+  try { ({ capability, path: packageRoot, contents:verifiedContents } = readVerifiedCapability(id,home,harness==='opencode'||harness==='cursor',harness==='cursor')); }
   catch (error) {
-    const skill = readRegistry(home,harness==='opencode').skills.find(item => item.id === id);
+    const skill = readRegistry(home,harness==='opencode'||harness==='cursor').skills.find(item => item.id === id);
     if (!skill) throw error;
     const verified = getSkill(id, home);
     const permissions = skillPermissions(skill, home);
@@ -1330,17 +1410,18 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
   if (!target) throw new Error(`${capability.kind} wiring is not implemented for ${harness}.`);
   const openCodeStagedPlugin=capability.kind==='plugin'&&harness==='opencode';
   const openCodeNamed=isOpenCodeNamed(capability.kind,harness);
+  const cursorRule=isCursorRule(capability.kind,harness);
   const leaseTarget=openCodeStagedPlugin?openCodePluginLeaseTarget(homeDir,scope):openCodeNamed?openCodeDefinitionAuthority(homeDir,scope):isSharedInstructionWriter(capability.kind,harness,scope)?managedRuleLeaseTarget(harness,homeDir,scope,target):target;
   if(openCodeNamed&&missingRepair&&!isDoctorRepairableSingleFile(capability.kind,harness))throw new Error('OpenCode standalone native definition requires explicit reviewed re-wiring; doctor repair is not yet qualified.');
-  if(openCodeNamed&&!writer){
+  if((openCodeNamed||cursorRule)&&!writer){
     // Refuse malformed/disabled/untrusted/stale scope before acquiring any
     // lease that may prepare authority parents. Then repeat inside the lease.
-    const preflight=capabilityPayloads(capability,harness,resolve(homeDir),packageRoot,scope,skillResourcePaths,Boolean(missingRepair));
-    for(const payload of preflight)assertOpenCodeNamedDestination(capability.kind,homeDir,scope,target,payload.path,payload.content,Boolean(missingRepair));
+    const preflight=capabilityPayloads(capability,harness,resolve(homeDir),packageRoot,scope,skillResourcePaths,Boolean(missingRepair),verifiedContents);
+    if(openCodeNamed)for(const payload of preflight)assertOpenCodeNamedDestination(capability.kind,homeDir,scope,target,payload.path,payload.content,Boolean(missingRepair));
     if(!verifyNativeConfigHealth(harness,capability.kind,preflight).ok)throw new Error('Native configuration health check failed before apply.');
-    return withNativeWriter(home,leaseTarget,'wire-opencode-named-definition',lease=>wireCapability(id,harness,homeDir,home,scope,allowDeclarativeAgents,lease,missingRepair));
+    return withNativeWriter(home,leaseTarget,cursorRule?'wire-cursor-project-rule':'wire-opencode-named-definition',lease=>wireCapability(id,harness,homeDir,home,scope,allowDeclarativeAgents,lease,missingRepair));
   }
-  if (capability.kind === 'skill'||openCodeStagedPlugin||openCodeNamed||isSharedInstructionWriter(capability.kind,harness,scope)) assertNativeWriter(writer,home,leaseTarget);
+  if (capability.kind === 'skill'||openCodeStagedPlugin||openCodeNamed||cursorRule||isSharedInstructionWriter(capability.kind,harness,scope)) assertNativeWriter(writer,home,leaseTarget);
   if(openCodeStagedPlugin) {
     assertGooseRuleDirectory(target,'OpenCode staged plugin');
     assertOpenCodeStagedPluginUnregistered({id,target,homeDir:resolve(homeDir),scope});
@@ -1351,11 +1432,12 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
   else if (isPiRule(capability.kind,harness)) { if(piRuleAuthority(homeDir,scope)!==target)throw new Error('Pi context rule target changed.'); piRuleDestination(homeDir,scope); }
   else if(isSharedProjectInstructions(capability.kind,harness,scope))assertGooseRuleDirectory(target,managedRuleLabel(harness));
   else if (isGooseRule(capability.kind, harness)) assertGooseRuleDirectory(target);
-  else if (isNativeWorkflow(capability.kind,harness)||isOpenCodeNamed(capability.kind,harness)) assertGooseRuleDirectory(target,namedLabel(harness));
+  else if (isNativeWorkflow(capability.kind,harness)||isOpenCodeNamed(capability.kind,harness)||cursorRule) assertGooseRuleDirectory(target,namedLabel(harness));
   else assertNoSymlinkPath(authority, target);
   if (existsSync(target) && lstatSync(target).isSymbolicLink()) throw new Error(`Refusing to replace a symlinked harness target: ${target}`);
   if (missingRepair && !isDoctorRepairableSingleFile(capability.kind,harness)) throw new Error('Doctor missing-only repair requires an explicitly repairable checked native definition.');
-  const payloads = capabilityPayloads(capability, harness, resolve(homeDir), packageRoot, scope, skillResourcePaths,Boolean(missingRepair));
+  if(capability.kind==='skill'&&harness==='gemini')assertGeminiSkillNamespace(homeDir,capability.name);
+  const payloads = capabilityPayloads(capability, harness, resolve(homeDir), packageRoot, scope, skillResourcePaths,Boolean(missingRepair),verifiedContents);
   if(isOpenCodeNamed(capability.kind,harness))for(const payload of payloads)assertOpenCodeNamedDestination(capability.kind,homeDir,scope,target,payload.path,payload.content,Boolean(missingRepair));
   if (missingRepair && (payloads.length!==1 || resolve(target,payloads[0]!.path)!==missingRepair.path || createHash('sha256').update(payloads[0]!.content).digest('hex')!==missingRepair.sha256)) throw new Error('Native repair payload no longer matches the confirmed publication.');
   const health = verifyNativeConfigHealth(harness, capability.kind, payloads);
@@ -1386,7 +1468,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
     const previous = canonicalPrevious.value ? canonicalPrevious : legacyPrevious;
     priorPublication = previous.value;
     previousManifest = canonicalPrevious.raw;
-    if (previous.value) assertHistoricalPublicationInventory(previous.value, getSkill(id, home));
+    const historical=previous.value?assertHistoricalPublicationInventory(previous.value,getSkill(id,home)):undefined;
     const oldFiles = new Map((previous.value?.files ?? []).map(file => [file.path, file.sha256]));
     const desired = new Map(payloads.map(payload => [payload.path, createHash('sha256').update(payload.content).digest('hex')]));
     const skillRoot = join(target, capability.name);
@@ -1395,7 +1477,10 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
       const destination = resolve(target, path);
       if (!destination.startsWith(`${resolve(skillRoot)}${sep}`)) throw new Error('Managed publication record contains a path outside its skill directory.');
       assertNoSymlinkPath(target, destination);
-      if (existsSync(destination)) {
+      if(harness==='gemini'){
+        const current=readGeminiManagedSkillFile(destination);
+        if(current&&(createHash('sha256').update(current.contents).digest('hex')!==oldHash||historical?.get(path)?.mode!==current.mode))throw new Error('Gemini managed skill historical bytes or mode changed.');
+      }else if (existsSync(destination)) {
         if (lstatSync(destination).isSymbolicLink() || !statSync(destination).isFile() || createHash('sha256').update(readFileSync(destination)).digest('hex') !== oldHash) throw new Error(`Managed native file was modified; refusing to overwrite or remove it: ${path}`);
       }
     }
@@ -1404,12 +1489,25 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
       if (!destination.startsWith(`${resolve(skillRoot)}${sep}`)) throw new Error('Capability file path escapes the skill target.');
       assertNoSymlinkPath(target, destination);
       const oldHash = oldFiles.get(payload.path);
+      if(harness==='gemini'){
+        if(publicationRecordPresent(destination)&&!oldHash)throw new Error('Gemini native skill file is not manager-owned; refusing to read or overwrite it.');
+        const current=readGeminiManagedSkillFile(destination);
+        if(current&&(createHash('sha256').update(current.contents).digest('hex')!==oldHash||historical?.get(payload.path)?.mode!==current.mode))throw new Error('Gemini managed skill historical bytes or mode changed.');
+        const afterMode=process.platform==='win32'?{}:{afterMode:payload.mode?0o700:0o600};
+        snapshot.files.push(current?{path:payload.path,existed:true,content:current.contents.toString('base64'),mode:current.nativeMode,afterSha256:desired.get(payload.path)!,...afterMode}:{path:payload.path,existed:false,afterSha256:desired.get(payload.path)!,...afterMode});
+        continue;
+      }
       if (existsSync(destination) && !oldHash) throw new Error(`Native skill file is not manager-owned; refusing to overwrite it: ${payload.path}`);
       if (existsSync(destination)) snapshot.files.push({ path: payload.path, existed: true, content: readFileSync(destination).toString('base64'), mode: statSync(destination).mode & 0o777, afterSha256: desired.get(payload.path)! });
       else snapshot.files.push({ path: payload.path, existed: false, afterSha256: desired.get(payload.path)! });
     }
     for (const [path, oldHash] of oldFiles) if (!desired.has(path)) {
       const destination = resolve(target, path);
+      if(harness==='gemini'){
+        const current=readGeminiManagedSkillFile(destination);
+        if(current&&(createHash('sha256').update(current.contents).digest('hex')!==oldHash||historical?.get(path)?.mode!==current.mode))throw new Error('Gemini managed skill historical bytes or mode changed.');
+        snapshot.files.push(current?{path,existed:true,content:current.contents.toString('base64'),mode:current.nativeMode,afterSha256:oldHash,afterExists:false}:{path,existed:false,afterSha256:oldHash,afterExists:false});continue;
+      }
       if (existsSync(destination)) snapshot.files.push({ path, existed: true, content: readFileSync(destination).toString('base64'), mode: statSync(destination).mode & 0o777, afterSha256: oldHash, afterExists: false });
       else snapshot.files.push({ path, existed: false, afterSha256: oldHash, afterExists: false });
     }
@@ -1439,11 +1537,11 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
     }
     if (isNamedExclusive(capability.kind, harness)) {
       const label = namedLabel(harness);
-      if (missingRepair) assertNativeDestinationAbsent(destination,label);
+      if (missingRepair||cursorRule) assertNativeDestinationAbsent(destination,label);
       else if(isOpenCodeNamed(capability.kind,harness))assertOpenCodeNamedDestination(capability.kind,homeDir,scope,target,payload.path,payload.content);
       else if (harness === 'pi') assertPiPromptDestination(destination, payload.content);
       else assertAntigravityRulePath(destination, payload.content, label, harness === 'antigravity' ? 24000 : MAX_CAPABILITY_FILE_BYTES);
-      const existing = readNativeDefinitionForMerge(destination,label,Boolean(missingRepair));
+      const existing = readNativeDefinitionForMerge(destination,label,Boolean(missingRepair)||cursorRule);
       if (existing && !existing.equals(payload.content)) throw new Error(label + ' changed before checked publication.');
       if (existing) confirmedNamedIdentity = checkedNamedIdentity(destination,createHash('sha256').update(payload.content).digest('hex'));
       snapshot.files.push(existing === undefined
@@ -1459,7 +1557,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
   if (missingRepair) assertNativeRepairInventoryCurrent(missingRepair,home,id,harness,scope,homeDir);
   const backup = join(backupDir, `capability-wire-${transaction}.json`);
   writeFileSync(backup, `${JSON.stringify(snapshot, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
-  if (capability.kind === 'skill'||openCodeStagedPlugin||openCodeNamed||isSharedInstructionWriter(capability.kind,harness,scope)) {
+  if (capability.kind === 'skill'||openCodeStagedPlugin||openCodeNamed||cursorRule||isSharedInstructionWriter(capability.kind,harness,scope)) {
     assertNativeWriter(writer,home,leaseTarget);
     if(isSharedProjectInstructions(capability.kind,harness,scope)&&(target!==resolve(homeDir)||snapshot.files[0]?.path!=='AGENTS.md'))throw new Error('Shared project instruction target changed before publication.');
     if(isSharedInstructionWriter(capability.kind,harness,scope)){
@@ -1469,12 +1567,28 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
       if(!harnessAdapterEnabled(harness)||fresh.kind!=='rule'||fresh.sha256!==capability.sha256||fresh.runtimeTrust!=='trusted'||fresh.trustHash!==fresh.sha256||!capabilityActivationCurrent(fresh,harness))throw new Error('Shared instruction approval changed before publication.');
     }
     if(isPiRule(capability.kind,harness)&&(piRuleAuthority(homeDir,scope)!==target||piRuleDestination(homeDir,scope)!==snapshot.files[0]?.path))throw new Error('Pi context rule target changed before publication.');
-    if(openCodeNamed){
-      const current=inspectCapability(id,home,true);
-      if(!harnessAdapterEnabled(harness)||current.path!==packageRoot||current.capability.sha256!==capability.sha256||current.capability.kind!==capability.kind||current.capability.runtimeTrust!=='trusted'||current.capability.trustHash!==capability.sha256||!capabilityActivationCurrent(current.capability,harness)||nativeCapabilityTarget(current.capability.kind,harness,homeDir,scope)!==target)throw new Error('OpenCode checked definition approval or target changed before publication.');
-      for(const payload of payloads)assertOpenCodeNamedDestination(capability.kind,homeDir,scope,target,payload.path,payload.content,Boolean(missingRepair));
+    if(openCodeNamed||cursorRule){
+      const current=readVerifiedCapability(id,home,true,cursorRule);
+      if(!harnessAdapterEnabled(harness)||current.path!==packageRoot||current.capability.sha256!==capability.sha256||current.capability.kind!==capability.kind||current.capability.runtimeTrust!=='trusted'||current.capability.trustHash!==capability.sha256||!capabilityActivationCurrent(current.capability,harness)||nativeCapabilityTarget(current.capability.kind,harness,homeDir,scope)!==target)throw new Error(cursorRule?'Cursor project rule approval or target changed before publication.':'OpenCode checked definition approval or target changed before publication.');
+      if(cursorRule){
+        if(scope!=='project'||payloads.length!==1)throw new Error('Invalid Cursor rule scope or payload.');
+        assertNotReviewedRuleReference(current.capability);
+        const fresh=capabilityPayloads(current.capability,harness,resolve(homeDir),current.path,scope,undefined,false,current.contents);
+        if(fresh.length!==1||fresh[0]?.path!==payloads[0]!.path||!fresh[0]!.content.equals(payloads[0]!.content))throw new Error('Cursor rule verified payload changed before native publication.');
+        assertNativeDestinationAbsent(join(target,payloads[0]!.path),'Cursor project rule');
+      }
+      else for(const payload of payloads)assertOpenCodeNamedDestination(capability.kind,homeDir,scope,target,payload.path,payload.content,Boolean(missingRepair));
     }
     if(openCodeStagedPlugin) assertOpenCodeStagedPluginUnregistered({id,target,homeDir:resolve(homeDir),scope});
+    if(capability.kind==='skill'&&harness==='gemini'){
+      const registry=readRegistry(home,true),verified=getSkill(id,home,registry);
+      const current=skillPermissions(verified.skill,home,registry.trustPolicy??{version:1,skills:{}});
+      if(!harnessAdapterEnabled(harness)||verified.path!==packageRoot||verified.skill.sha256!==capability.sha256||!runtimeEligibility(registry,verified.skill).eligible||!current.instructionLoading||!skillPermissionsAtPublish||current.supportingResources!==skillPermissionsAtPublish.supportingResources||current.executableResources!==skillPermissionsAtPublish.executableResources)throw new Error('Gemini native skill approval changed before publication.');
+      const currentPaths=new Set(skillResourcePathsForPermissions(verified,current));
+      const fresh=capabilityPayloads({...verified.skill,kind:'skill'},harness,resolve(homeDir),verified.path,scope,currentPaths);
+      if(fresh.length!==payloads.length||fresh.some((item,index)=>item.path!==payloads[index]?.path||item.mode!==payloads[index]?.mode||!item.content.equals(payloads[index]!.content)))throw new Error('Gemini native skill permitted payload changed before publication.');
+      assertGeminiSkillNamespace(homeDir,capability.name);
+    }
     markNativeWriterMutation(writer);
   }
   const checkedSingleFile = isCheckedSingleFile(capability.kind,harness,scope);
@@ -1494,18 +1608,19 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
         }
         if (!missingRepair) assertPiPromptDestination(destination, payload.content);
         if (!existsSync(destination)) throw new Error('Pi prompt publication could not be verified.');
-      } else if ((harness === 'antigravity' && capability.kind === 'rule') || isGeminiNamed(capability.kind, harness) || isNativeWorkflow(capability.kind,harness) || isOpenCodeNamed(capability.kind,harness)) {
+      } else if ((harness === 'antigravity' && capability.kind === 'rule') || isGeminiNamed(capability.kind, harness) || isNativeWorkflow(capability.kind,harness) || isOpenCodeNamed(capability.kind,harness)||cursorRule) {
         const label = namedLabel(harness);
+        if(cursorRule)assertNativeWriter(writer,home,leaseTarget);
         const limit = harness === 'antigravity' ? 24000 : MAX_CAPABILITY_FILE_BYTES;
         if (isOpenCodeNamed(capability.kind,harness)){assertNativeWriter(writer,home,leaseTarget);assertOpenCodeNamedDestination(capability.kind,homeDir,scope,target,payload.path,payload.content,Boolean(missingRepair));}
         if (isNativeWorkflow(capability.kind,harness) && nativeCapabilityTarget(capability.kind,harness,homeDir,scope) !== target) throw new Error(label + ' target changed before publication.');
-        if (missingRepair) assertNativeDestinationAbsent(destination,label); else assertAntigravityRulePath(destination, payload.content, label, limit);
+        if (missingRepair||cursorRule) assertNativeDestinationAbsent(destination,label); else assertAntigravityRulePath(destination, payload.content, label, limit);
         const prior = snapshot.files.find(file => file.path === payload.path)!;
         if (prior.existed) {
           if (!existsSync(destination)) throw new Error('Existing ' + label + ' disappeared before publication.');
         } else {
           mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
-          if (missingRepair) assertNativeDestinationAbsent(destination,label); else assertAntigravityRulePath(destination, payload.content, label, limit);
+          if (missingRepair||cursorRule) assertNativeDestinationAbsent(destination,label); else assertAntigravityRulePath(destination, payload.content, label, limit);
           confirmedNamedIdentity = writeGooseHints(destination, undefined, payload.content, 0o600, label, true,Boolean(missingRepair));
         }
         if (!missingRepair) assertAntigravityRulePath(destination, payload.content, label, limit);
@@ -1518,6 +1633,12 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
         const prior = snapshot.files.find(file => file.path === payload.path)!;
         const identity=writeGooseHints(destination, prior.existed ? Buffer.from(prior.content ?? '', 'base64') : undefined, payload.content, prior.mode ?? 0o600, label,false,Boolean(missingRepair));
         if (missingRepair) confirmedNamedIdentity=identity;
+      } else if(capability.kind==='skill'&&harness==='gemini'){
+        assertNativeWriter(writer,home,leaseTarget);
+        const prior=snapshot.files.find(file=>file.path===payload.path)!;
+        const expected=prior.existed?Buffer.from(prior.content??'','base64'):undefined;
+        assertGeminiManagedSkillBytes(destination,expected,prior.mode);
+        writeGooseHints(destination,expected,payload.content,payload.mode?0o700:0o600,'Gemini managed skill');
       } else {
         mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
         writeFileSync(destination, payload.content, { mode: payload.mode ? 0o700 : 0o600 });
@@ -1530,6 +1651,12 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
         if (!bytes) throw new Error('Native definition disappeared before readback.');
         return { path: p.path, content: bytes };
       }
+      if(capability.kind==='skill'&&harness==='gemini'){
+        const actual=readGeminiManagedSkillFile(destination);
+        const afterMode=snapshot.files.find(file=>file.path===p.path)?.afterMode;
+        if(!actual||afterMode!==undefined&&actual.nativeMode!==afterMode)throw new Error('Gemini managed skill file or mode changed before readback.');
+        return {path:p.path,content:actual.contents};
+      }
       return { path: p.path, content: readFileSync(destination) };
     });
     if (isPiPrompt(capability.kind, harness) && postWritePayloads.some((written, index) => !written.content.equals(payloads[index]!.content))) throw new Error('Pi prompt publication changed before readback.');
@@ -1538,11 +1665,17 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
     if (checkedSingleFile && postWritePayloads.some((written,index)=>!written.content.equals(payloads[index]!.content))) throw new Error('Native definition changed before readback.');
     const postHealth = verifyNativeConfigHealth(harness, capability.kind, postWritePayloads);
     if (!postHealth.ok) throw new Error('Post-write native configuration health verification failed.');
+    if(capability.kind==='skill'&&harness==='gemini'){assertNativeWriter(writer,home,leaseTarget);assertGeminiSkillNamespace(homeDir,capability.name);if(postWritePayloads.some((written,index)=>!written.content.equals(payloads[index]!.content)))throw new Error('Gemini native skill publication changed before readback.');}
     if (publication) {
       const desired = new Set(publication.files.map(file => file.path));
       for (const prior of priorPublication?.files ?? []) if (!desired.has(prior.path)) {
         const stale = resolve(target, prior.path);
-        if (existsSync(stale)) rmSync(stale);
+        if(harness==='gemini'){
+          const priorFile=snapshot.files.find(file=>file.path===prior.path)!;
+          const expected=priorFile.existed?Buffer.from(priorFile.content??'','base64'):undefined;
+          assertGeminiManagedSkillBytes(stale,expected,priorFile.mode);
+          if(expected!==undefined)unlinkSync(stale);
+        }else if (existsSync(stale)) rmSync(stale);
         let parent = dirname(stale);
         while (parent.startsWith(`${resolve(join(target, capability.name))}${sep}`)) { try { rmdirSync(parent); } catch { break; } parent = dirname(parent); }
       }
@@ -1551,7 +1684,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
       if (snapshot.publicationManifest?.legacyPath) rmSync(snapshot.publicationManifest.legacyPath, { force: true });
     }
     {
-      if(openCodeNamed)assertNativeWriter(writer,home,leaseTarget);
+      if(openCodeNamed||cursorRule)assertNativeWriter(writer,home,leaseTarget);
       const snapshotSha256 = createHash('sha256').update(readFileSync(backup)).digest('hex');
       let confirmed = snapshotSha256;
       if (isNamedExclusive(capability.kind,harness)) {
@@ -1631,12 +1764,22 @@ export function nativeSkillLinked(id: string, harness: NativeHarness, homeDir = 
     const manifest = readPublicationManifest(publicationManifestPath(id, harness, target, home), id, harness, target, resolve(homeDir)).value
       ?? readPublicationManifest(legacyPublicationManifestPath(id, harness, target, home), id, harness, target, resolve(homeDir)).value;
     if (!manifest || manifest.contentHash !== skill.sha256) return false;
+    if(harness==='gemini')assertGeminiSkillNamespace(homeDir,skill.name);
     const trusted = getSkill(id, home);
     const verified = trusted.skill;
     const allowed = new Set(trustedSkillResourcePaths(trusted, home));
     const expected = verified.files.filter(file => file.path === 'SKILL.md' || allowed.has(file.path));
-    const actual = packageFiles(join(target, verified.name), verified.packageFormatVersion);
-    return JSON.stringify(actual.files) === JSON.stringify(expected);
+    if(harness==='gemini'&&verified.packageFormatVersion!==2)return false;
+    const actual = packageFiles(join(target, verified.name), verified.packageFormatVersion,harness==='gemini');
+    if(JSON.stringify(actual.files)!==JSON.stringify(expected))return false;
+    if(harness==='gemini'){
+      // An older/shared publication receipt proves bytes, not pinned native
+      // name interpretation. Qualify the exact owned installed manifest, too.
+      const manifest=actual.contents.get('SKILL.md');
+      if(!manifest||actual.files.find(file=>file.path==='SKILL.md')?.mode!==0)return false;
+      assertGeminiSkillManifestName(manifest,verified.name);
+    }
+    return true;
   } catch { return false; }
 }
 
@@ -1691,14 +1834,20 @@ export function unpublishNativeSkill(id: string, harness: NativeHarness, homeDir
     const destination = resolve(target, file.path);
     if (!destination.startsWith(`${skillRoot}${sep}`)) throw new Error('Managed publication record contains a path outside its skill directory.');
     assertNoSymlinkPath(target, destination);
-    if (publicationRecordPresent(destination) && (lstatSync(destination).isSymbolicLink() || !statSync(destination).isFile() || createHash('sha256').update(readFileSync(destination)).digest('hex') !== file.sha256 || process.platform !== 'win32' && skill.packageFormatVersion === 2 && Boolean(statSync(destination).mode & 0o111) !== Boolean(expected.get(file.path)?.mode))) throw new Error(`Managed native file was modified; refusing to remove it: ${file.path}`);
+    if(harness==='gemini'){
+      const current=readGeminiManagedSkillFile(destination);
+      if(current&&(createHash('sha256').update(current.contents).digest('hex')!==file.sha256||expected.get(file.path)?.mode!==current.mode))throw new Error('Gemini managed skill historical bytes or mode changed.');
+    }else if (publicationRecordPresent(destination) && (lstatSync(destination).isSymbolicLink() || !statSync(destination).isFile() || createHash('sha256').update(readFileSync(destination)).digest('hex') !== file.sha256 || process.platform !== 'win32' && skill.packageFormatVersion === 2 && Boolean(statSync(destination).mode & 0o111) !== Boolean(expected.get(file.path)?.mode))) throw new Error(`Managed native file was modified; refusing to remove it: ${file.path}`);
   }
   if (dryRun) return publication.files.filter(file => publicationRecordPresent(resolve(target, file.path))).length;
   assertNativeWriter(writer,home,target); markNativeWriterMutation(writer);
   let removed = 0;
   for (const file of publication.files) {
     const destination = resolve(target, file.path);
-    if (existsSync(destination)) { unlinkSync(destination); removed++; }
+    if(harness==='gemini'){
+      const current=readGeminiManagedSkillFile(destination);
+      if(current){if(createHash('sha256').update(current.contents).digest('hex')!==file.sha256||expected.get(file.path)?.mode!==current.mode)throw new Error('Gemini managed skill changed before unlink.');unlinkSync(destination);removed++;}
+    }else if (existsSync(destination)) { unlinkSync(destination); removed++; }
     let parent = dirname(destination);
     while (parent.startsWith(`${skillRoot}${sep}`)) { try { rmdirSync(parent); } catch { break; } parent = dirname(parent); }
   }
@@ -1998,6 +2147,12 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
   const sharedInstruction=isSharedInstructionWriter(snapshot.kind,snapshot.harness,snapshotScope);
   if(sharedInstruction&&(!/^rule--[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(snapshot.id)||snapshot.files.length!==1||snapshot.files[0]?.path!==managedRuleRelativePath(snapshot.harness,snapshot.homeDir,snapshotScope)))throw new Error('Invalid or changed managed instruction rollback target.');
   const openCodeNamed=isOpenCodeNamed(snapshot.kind,snapshot.harness);
+  const cursorRule=isCursorRule(snapshot.kind,snapshot.harness);
+  if(cursorRule){
+    const name=/^rule--([a-z0-9]+(?:-[a-z0-9]+)*)--[a-f0-9]{16}$/.exec(snapshot.id)?.[1];
+    if(snapshotScope!=='project'||!name||!confirmedNamedIdentity||snapshot.files.length!==1||snapshot.files[0]?.path!==name+'.mdc'||snapshot.files[0]?.existed!==false)throw new Error('Legacy or invalid Cursor project rule rollback; physical owner is unverified.');
+    assertGooseRuleDirectory(snapshot.target,'Cursor project rule');
+  }
   if(openCodeNamed){
     const name= new RegExp('^'+snapshot.kind+'--([a-z0-9]+(?:-[a-z0-9]+)*)--[a-f0-9]{16}$').exec(snapshot.id)?.[1];
     const paths=name?(snapshot.kind==='tool'?[name+'.ts',name+'.js']:[name+'.md']):[];
@@ -2005,9 +2160,9 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
     assertOpenCodeNamedDestination(snapshot.kind,snapshot.homeDir,snapshotScope,snapshot.target,snapshot.files[0]!.path);
   }
   const restoreLeaseTarget=openCodeStagedPlugin||openCodePluginState?openCodePluginLeaseTarget(snapshot.homeDir,snapshotScope):openCodeNamed?openCodeDefinitionAuthority(snapshot.homeDir,snapshotScope):sharedInstruction?managedRuleLeaseTarget(snapshot.harness,snapshot.homeDir,snapshotScope,snapshot.target):resolve(snapshot.target);
-  if (snapshot.kind === 'skill'||openCodePluginState||openCodeStagedPlugin||openCodeNamed||sharedInstruction) {
+  if (snapshot.kind === 'skill'||openCodePluginState||openCodeStagedPlugin||openCodeNamed||cursorRule||sharedInstruction) {
     const target = restoreLeaseTarget;
-    if (!writer) return withNativeWriter(home,target,openCodePluginState?'restore-opencode-plugin-state':openCodeStagedPlugin?'restore-opencode-staged-plugin':openCodeNamed?'restore-opencode-named-definition':sharedInstruction?'restore-shared-instruction-rule':'restore-skill',lease=>restoreWiring(transaction,home,homeDir,lease));
+    if (!writer) return withNativeWriter(home,target,openCodePluginState?'restore-opencode-plugin-state':openCodeStagedPlugin?'restore-opencode-staged-plugin':openCodeNamed?'restore-opencode-named-definition':cursorRule?'restore-cursor-project-rule':sharedInstruction?'restore-shared-instruction-rule':'restore-skill',lease=>restoreWiring(transaction,home,homeDir,lease));
     assertNativeWriter(writer,home,target);
   }
   if (openCodePluginState) assertOpenCodePluginStateRollback(snapshot,home);
@@ -2071,6 +2226,12 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
       assertAntigravityRulePath(target);
     }
     if (confirmedNamedIdentity) assertNamedIdentity(target,file.afterSha256,confirmedNamedIdentity);
+    const geminiOwned=snapshot.kind==='skill'&&snapshot.harness==='gemini'?readGeminiManagedSkillFile(target):undefined;
+    if(snapshot.kind==='skill'&&snapshot.harness==='gemini'&&geminiOwned){
+      if(file.existed&&geminiOwned.contents.equals(Buffer.from(file.content??'','base64'))&&geminiOwned.nativeMode===file.mode)continue;
+      if(file.afterExists===false){if(file.existed&&geminiOwned.contents.equals(Buffer.from(file.content??'','base64'))&&geminiOwned.nativeMode===file.mode)continue;throw new Error('Gemini removed skill file reappeared with different owner bytes.');}
+      if(file.afterMode!==undefined&&geminiOwned.nativeMode!==file.afterMode)throw new Error('Gemini managed skill mode changed after activation.');
+    }
     if (!existsSync(target)) {
       if (file.afterExists === false) { if (file.existed) restoreFiles.push(file); continue; }
       if (file.existed) throw new Error(`Harness file changed after activation; rollback stopped: ${target}`);
@@ -2079,7 +2240,7 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
     if (isPiPrompt(snapshot.kind, snapshot.harness) && (lstatSync(target).nlink !== 1 || realpathSync(target) !== target)) throw new Error('Pi prompt identity changed after activation; rollback stopped.');
     if (isGooseRule(snapshot.kind, snapshot.harness)) readGooseHints(target);
     if (lstatSync(target).isSymbolicLink() || !statSync(target).isFile()) throw new Error(`Harness file changed after activation; rollback stopped: ${target}`);
-    const currentBytes = isCheckedSingleFile(snapshot.kind,snapshot.harness,snapshotScope)||openCodePluginState ? readGooseHints(target, 'Native managed definition') : readFileSync(target);
+    const currentBytes = snapshot.kind==='skill'&&snapshot.harness==='gemini'?geminiOwned?.contents:isCheckedSingleFile(snapshot.kind,snapshot.harness,snapshotScope)||openCodePluginState ? readGooseHints(target, 'Native managed definition') : readFileSync(target);
     if (!currentBytes) throw new Error('Native definition disappeared before rollback.');
     const actual = createHash('sha256').update(currentBytes).digest('hex');
     if (actual !== file.afterSha256) {
@@ -2094,10 +2255,18 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
     }
     restoreFiles.push(file);
   }
-  if (snapshot.kind === 'skill'||openCodePluginState||openCodeStagedPlugin||openCodeNamed||isSharedInstructionWriter(snapshot.kind,snapshot.harness,snapshotScope)) { assertNativeWriter(writer,home,restoreLeaseTarget); if(sharedInstruction&&(managedRuleLeaseTarget(snapshot.harness,snapshot.homeDir,snapshotScope,snapshot.target)!==restoreLeaseTarget||managedRuleRelativePath(snapshot.harness,snapshot.homeDir,snapshotScope)!==snapshot.files[0]?.path))throw new Error('Managed instruction rollback destination changed.'); if(isSharedProjectInstructions(snapshot.kind,snapshot.harness,snapshotScope)&&(snapshot.target!==resolve(snapshot.homeDir)||snapshot.files[0]?.path!=='AGENTS.md'))throw new Error('Shared project instruction rollback target changed.'); if(isPiRule(snapshot.kind,snapshot.harness)&&(piRuleAuthority(snapshot.homeDir,snapshotScope)!==snapshot.target||piRuleDestination(snapshot.homeDir,snapshotScope)!==snapshot.files[0]?.path))throw new Error('Pi context rule rollback target changed.'); if(openCodeStagedPlugin) assertOpenCodeStagedPluginUnregistered(snapshot); if(openCodePluginState) assertOpenCodePluginStateRollback(snapshot,home); markNativeWriterMutation(writer); }
+  if (snapshot.kind === 'skill'||openCodePluginState||openCodeStagedPlugin||openCodeNamed||cursorRule||isSharedInstructionWriter(snapshot.kind,snapshot.harness,snapshotScope)) { assertNativeWriter(writer,home,restoreLeaseTarget); if(sharedInstruction&&(managedRuleLeaseTarget(snapshot.harness,snapshot.homeDir,snapshotScope,snapshot.target)!==restoreLeaseTarget||managedRuleRelativePath(snapshot.harness,snapshot.homeDir,snapshotScope)!==snapshot.files[0]?.path))throw new Error('Managed instruction rollback destination changed.'); if(isSharedProjectInstructions(snapshot.kind,snapshot.harness,snapshotScope)&&(snapshot.target!==resolve(snapshot.homeDir)||snapshot.files[0]?.path!=='AGENTS.md'))throw new Error('Shared project instruction rollback target changed.'); if(isPiRule(snapshot.kind,snapshot.harness)&&(piRuleAuthority(snapshot.homeDir,snapshotScope)!==snapshot.target||piRuleDestination(snapshot.homeDir,snapshotScope)!==snapshot.files[0]?.path))throw new Error('Pi context rule rollback target changed.'); if(openCodeStagedPlugin) assertOpenCodeStagedPluginUnregistered(snapshot); if(openCodePluginState) assertOpenCodePluginStateRollback(snapshot,home); markNativeWriterMutation(writer); }
   for (const file of restoreFiles) {
     const target = resolve(snapshot.target, file.path);
-    if (openCodePluginState) {
+    if(snapshot.kind==='skill'&&snapshot.harness==='gemini'){
+      assertNativeWriter(writer,home,restoreLeaseTarget);
+      const current=readGeminiManagedSkillFile(target);
+      if(file.afterExists===false){if(current)throw new Error('Gemini removed skill file reappeared before rollback.');if(file.existed)writeGooseHints(target,undefined,Buffer.from(file.content??'','base64'),file.mode??0o600,'Gemini managed skill');}
+      else{
+        if(!current||createHash('sha256').update(current.contents).digest('hex')!==file.afterSha256||file.afterMode!==undefined&&current.nativeMode!==file.afterMode)throw new Error('Gemini skill owner bytes or mode changed before rollback.');
+        if(file.existed)writeGooseHints(target,current.contents,Buffer.from(file.content??'','base64'),file.mode??0o600,'Gemini managed skill');else{assertGeminiManagedSkillBytes(target,current.contents,current.nativeMode);unlinkSync(target);}
+      }
+    }else if (openCodePluginState) {
       const current=readGooseHints(target,'OpenCode plugin configuration');
       if(!current||createHash('sha256').update(current).digest('hex')!==file.afterSha256) throw new Error('OpenCode plugin configuration changed; rollback refused.');
       if(file.existed) writeGooseHints(target,current,Buffer.from(file.content??'','base64'),file.mode??0o600,'OpenCode plugin configuration');
@@ -2113,6 +2282,7 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
       else { verifyGooseHints(target, current, label); unlinkSync(target); }
     } else if (isNamedExclusive(snapshot.kind, snapshot.harness)) {
       const label = namedLabel(snapshot.harness);
+      if(cursorRule){assertNativeWriter(writer,home,restoreLeaseTarget);assertGooseRuleDirectory(snapshot.target,'Cursor project rule');}
       if(isOpenCodeNamed(snapshot.kind,snapshot.harness)){assertNativeWriter(writer,home,restoreLeaseTarget);assertOpenCodeNamedDestination(snapshot.kind,snapshot.homeDir,snapshotScope,snapshot.target,file.path);}
       if (isNativeWorkflow(snapshot.kind,snapshot.harness) && nativeCapabilityTarget(snapshot.kind,snapshot.harness,resolve(snapshot.homeDir),snapshotScope) !== snapshot.target) throw new Error(label + ' rollback target changed.');
       if (snapshot.harness === 'pi') {
