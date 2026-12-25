@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve, sep } from 'node:path';
+import { dirname, parse, resolve, sep } from 'node:path';
 import { gunzipSync, inflateRawSync } from 'node:zlib';
 
 const maxFiles = 500;
@@ -11,12 +11,24 @@ const maxExpandedSize = 100_000_000;
 function safePath(name: string): string {
   if (!name || name.includes('\\') || name.startsWith('/') || /^[A-Za-z]:/.test(name) || /[\0\r\n]/.test(name)) throw new Error('Archive contains an unsafe path.');
   const parts = name.replace(/\/$/, '').split('/');
-  if (!parts.length || parts.some(part => !part || part === '.' || part === '..')) throw new Error('Archive contains an unsafe path.');
-  return parts.join(sep);
+  if (!parts.length || parts.some(part => !part || part === '.' || part === '..' ||
+      /[<>:"|?*\x00-\x1f]/.test(part) || /[. ]$/.test(part) ||
+      /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³]) *(?:\.|$)/i.test(part))) throw new Error('Archive contains an unsafe path.');
+  return parts.join('/');
 }
 
-function writeEntry(root: string, relativePath: string, bytes?: Buffer): void {
-  const target = resolve(root, relativePath);
+function writeEntry(root: string, relativePath: string, paths: Map<string, string>, bytes?: Buffer): void {
+  // Archive names are portable slash paths. Refuse ambiguous case aliases
+  // (including implicit parent directories) before any filesystem write.
+  const parts=relativePath.split('/');
+  for(let i=1;i<=parts.length;i++){
+    const exact=parts.slice(0,i).join('/');
+    const key=exact.toUpperCase();
+    const previous=paths.get(key);
+    if(previous!==undefined && previous!==exact)throw new Error('Archive contains an unsafe path alias.');
+    paths.set(key,exact);
+  }
+  const target = resolve(root, ...parts);
   if (!target.startsWith(`${resolve(root)}${sep}`)) throw new Error('Archive entry escapes its extraction directory.');
   if (bytes) {
     mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
@@ -58,6 +70,7 @@ function untar(input: Buffer, root: string): void {
   let files = 0;
   let total = 0;
   let pendingPath: string | undefined;
+  const paths = new Map<string,string>();
   while (offset + 512 <= input.length) {
     const header = input.subarray(offset, offset + 512);
     if (header.every(byte => byte === 0)) return;
@@ -86,10 +99,10 @@ function untar(input: Buffer, root: string): void {
     if (size > maxFileSize || !['0', '5'].includes(type)) throw new Error('Archive contains an unsupported entry or exceeds its size limit.');
     if (type === '5') {
       if (size !== 0) throw new Error('Archive directory entry has unexpected content.');
-      writeEntry(root, path);
+      writeEntry(root, path, paths);
     } else {
       if (++files > maxFiles || (total += size) > maxTotalSize) throw new Error('Archive exceeds its file-count or total-size limit.');
-      writeEntry(root, path, input.subarray(dataStart, dataEnd));
+      writeEntry(root, path, paths, input.subarray(dataStart, dataEnd));
     }
     offset = dataStart + Math.ceil(size / 512) * 512;
   }
@@ -119,6 +132,7 @@ function unzip(input: Buffer, root: string): void {
   let offset = directoryStart;
   let total = 0;
   const names = new Set<string>();
+  const paths = new Map<string,string>();
   for (let index = 0; index < count; index++) {
     if (input.readUInt32LE(offset) !== 0x02014b50) throw new Error('ZIP central directory is invalid.');
     const flags = input.readUInt16LE(offset + 8);
@@ -142,7 +156,7 @@ function unzip(input: Buffer, root: string): void {
     names.add(path);
     if (directory) {
       if (size !== 0) throw new Error('ZIP directory entry has unexpected content.');
-      writeEntry(root, name);
+      writeEntry(root, path, paths);
     } else {
       if ((total += size) > maxTotalSize || input.readUInt32LE(localOffset) !== 0x04034b50) throw new Error('ZIP exceeds its total-size limit or has an invalid local header.');
       const localNameLength = input.readUInt16LE(localOffset + 26);
@@ -154,14 +168,14 @@ function unzip(input: Buffer, root: string): void {
       const packed = input.subarray(dataStart, dataEnd);
       const content = method === 0 ? packed : inflateRawSync(packed, { maxOutputLength: maxFileSize });
       if (content.byteLength !== size || crc32(content) !== checksum) throw new Error('ZIP entry integrity check failed.');
-      writeEntry(root, name, content);
+      writeEntry(root, path, paths, content);
     }
     offset += 46 + nameLength + extraLength + commentLength;
   }
 }
 
 export function unpackSkillArchive(archive: Buffer, destination: string): void {
-  if (!archive.length || archive.byteLength > maxTotalSize || resolve(destination) === resolve('/')) throw new Error('Archive is empty, too large, or has an invalid destination.');
+  if (!archive.length || archive.byteLength > maxTotalSize || resolve(destination) === parse(resolve(destination)).root) throw new Error('Archive is empty, too large, or has an invalid destination.');
   mkdirSync(destination, { recursive: true, mode: 0o700 });
   const expanded = archive[0] === 0x1f && archive[1] === 0x8b ? gunzipSync(archive, { maxOutputLength: maxExpandedSize }) : archive;
   if (expanded.byteLength > maxExpandedSize) throw new Error('Expanded archive exceeds its size limit.');

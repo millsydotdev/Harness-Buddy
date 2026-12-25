@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { assertHardTermination } from './test_hard_termination.test-helper.js';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -97,7 +98,7 @@ test('real child termination during corrupt untrusted purge recovers the committ
   const lifecycleUrl = JSON.stringify(new URL('./lifecycle.js', import.meta.url).href);
   const code = `import {applyUntrustedRemoval} from ${lifecycleUrl}; applyUntrustedRemoval(${JSON.stringify(plan.planId)},process.env.HARNESS_BUDDY_HOME);`;
   const killed = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOME: home, HARNESS_BUDDY_TESTING: '1', HARNESS_BUDDY_TEST_FAULT: 'after-original-moved', HARNESS_BUDDY_TEST_FAULT_MODE: 'kill' } });
-  assert.equal(killed.signal, 'SIGKILL');
+  assertHardTermination(killed, 'after-original-moved');
   const recovered = readRegistry(home);
   assert.equal(recovered.skills.some(item => item.id === record.id), false);
   assert.equal(recovered.packageVersions.some(item => item.contentId === record.id), false);

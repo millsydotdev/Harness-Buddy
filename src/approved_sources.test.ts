@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -371,8 +371,12 @@ test('planned candidate diff is read-only, exact, bounded, and path-private', as
   assert.equal(files.some(file => file.path === 'added.md' && file.status === 'added'), true);
   assert.equal(files.some(file => file.path === 'asset.png' && file.status === 'modified' && !file.textDiff), true);
   assert.equal(files.some(file => file.path === 'large.txt' && file.status === 'modified' && !file.textDiff), true);
-  assert.equal(files.some(file => file.path === 'tool.txt' && file.status === 'modified' && !file.before?.executable && file.after?.executable), true);
-  assert.equal((diff.summary as { changedExecutableClassification: number }).changedExecutableClassification, 1);
+  // A Windows chmod cannot toggle a POSIX execute bit. Do not invent a
+  // changed executable classification for an unchanged physical file.
+  const windows=process.platform==='win32';
+  assert.equal(Boolean(statSync(join(skillPath,'tool.txt')).mode & 0o111),!windows);
+  assert.equal(files.some(file => file.path === 'tool.txt' && file.status === 'modified' && !file.before?.executable && file.after?.executable), !windows);
+  assert.equal((diff.summary as { changedExecutableClassification: number }).changedExecutableClassification, windows?0:1);
   const page = await diffApprovedUpdateCandidate(plan.planId, { home, offset: 1, limit: 2 });
   assert.equal(page.offset, 1);
   assert.equal(page.files instanceof Array && page.files.length, 2);

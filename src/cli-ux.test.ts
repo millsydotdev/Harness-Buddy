@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { authoredNativeHostFixture, fixtureHostPath } from './test_native_host_fixture.test-helper.js';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
 
 function fixture() {
@@ -314,40 +315,41 @@ test('guided project setup fails closed before touching the library when AGENTS.
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-function statefulCodexFixture(path: string, state: string): void {
-  writeFileSync(state, '[]');
-  writeFileSync(path, `#!${process.execPath}\nconst fs=require('node:fs');const p=${JSON.stringify(state)};const a=process.argv.slice(2);let rows=JSON.parse(fs.readFileSync(p,'utf8'));if(a[0]==='mcp'&&a[1]==='list'){process.stdout.write(JSON.stringify(rows));}else if(a[0]==='mcp'&&a[1]==='add'){const i=a.indexOf('--'), pair=a[a.indexOf('--env')+1].split('=');rows.push({name:a[2],enabled:true,transport:{type:'stdio',command:a[i+1],args:a.slice(i+2),env:{[pair[0]]:pair.slice(1).join('=')}}});fs.writeFileSync(p,JSON.stringify(rows));}else if(a[0]==='mcp'&&a[1]==='remove'){fs.writeFileSync(p,JSON.stringify(rows.filter(row=>row.name!==a[2])));}else process.exit(2);\n`);
-  chmodSync(path, 0o755);
+function statefulCodexFixture(path:string,state:string):string{
+  writeFileSync(state,'[]');
+  return authoredNativeHostFixture(dirname(path),'codex',`const fs=require('node:fs');const p=${JSON.stringify(state)};const a=process.argv.slice(2);let rows=JSON.parse(fs.readFileSync(p,'utf8'));if(a[0]==='mcp'&&a[1]==='list'){process.stdout.write(JSON.stringify(rows));}else if(a[0]==='mcp'&&a[1]==='add'){const i=a.indexOf('--'), pair=a[a.indexOf('--env')+1].split('=');rows.push({name:a[2],enabled:true,transport:{type:'stdio',command:a[i+1],args:a.slice(i+2),env:{[pair[0]]:pair.slice(1).join('=')}}});fs.writeFileSync(p,JSON.stringify(rows));}else if(a[0]==='mcp'&&a[1]==='remove'){fs.writeFileSync(p,JSON.stringify(rows.filter(row=>row.name!==a[2])));}else process.exit(2);`);
 }
 
 test('guided setup reports a Codex MCP failure after completed steps and supports a fresh safe retry', () => {
-  if (process.platform === 'win32') return;
   const { home, runWithEnv } = fixture();
   try {
     const bin = join(home, 'fault-bin');
     const codexHome = join(home, 'fault-codex');
     mkdirSync(bin);
     mkdirSync(codexHome);
-    const fakeCodex = join(bin, 'codex');
-    writeFileSync(fakeCodex, '#!/bin/sh\nif [ "$1 $2" = "mcp list" ]; then printf "[]"; exit 0; fi\nif [ "$1 $2" = "mcp add" ]; then exit 73; fi\nexit 0\n');
-    chmodSync(fakeCodex, 0o755);
-    const env = { HOME: home, CODEX_HOME: codexHome, PATH: bin };
+    const host=authoredNativeHostFixture(bin,'codex','const a=process.argv.slice(2);if(a[0]==="mcp"&&a[1]==="list")process.stdout.write("[]");else if(a[0]==="mcp"&&a[1]==="add"){process.stdout.write("AUTHORED-HOST-PRIVATE-SENTINEL");process.stderr.write("AUTHORED-HOST-PRIVATE-SENTINEL");process.exit(73);}');
+    let env={HOME:home,USERPROFILE:home,CODEX_HOME:codexHome,CODEX_CLI_PATH:host,PATH:fixtureHostPath(host)};
     const preview = JSON.parse(runWithEnv(env, 'setup', '--guided', '--harness', 'codex').stdout);
     const first = runWithEnv(env, 'setup', '--guided', '--harness', 'codex', '--apply', '--plan-id', preview.planId);
     assert.equal(first.status, 1, `${first.stdout}\n${first.stderr}`);
+    assert.doesNotMatch(first.stdout+first.stderr,/AUTHORED-HOST-PRIVATE-SENTINEL/);
+    const audit=join(home,'audit.sqlite');if(existsSync(audit))assert.ok(!readFileSync(audit).includes(Buffer.from('AUTHORED-HOST-PRIVATE-SENTINEL')));
     const failure = JSON.parse(first.stdout);
+    assert.match(failure.error,/exit 73/);
     assert.deepEqual(failure.completed, ['initialize data home', 'connect Codex gateway']);
     assert.deepEqual(failure.incomplete, ['configure Codex MCP', 'install native Harness Buddy skills']);
     assert.equal(failure.failedOperation, 'configure Codex MCP');
     assert.equal(failure.trustChanges, 0);
     assert.equal(existsSync(join(codexHome, 'AGENTS.md')), true);
     assert.equal(existsSync(join(home, 'AGENTS.md')), false, 'unselected project config should remain untouched');
-    writeFileSync(fakeCodex, '#!/bin/sh\nif [ "$1 $2" = "mcp list" ]; then printf "[]"; exit 0; fi\nexit 0\n');
+    const noopHost=authoredNativeHostFixture(bin,'codex','const a=process.argv.slice(2);if(a[0]==="mcp"&&a[1]==="list")process.stdout.write("[]");');
+    env={...env,CODEX_CLI_PATH:noopHost,PATH:fixtureHostPath(noopHost)};
     const noOpPlan = JSON.parse(runWithEnv(env, 'setup', '--guided', '--harness', 'codex').stdout);
     const noOp = runWithEnv(env, 'setup', '--guided', '--harness', 'codex', '--apply', '--plan-id', noOpPlan.planId);
     assert.equal(noOp.status, 1);
     assert.equal(JSON.parse(noOp.stdout).failedOperation, 'configure Codex MCP');
-    statefulCodexFixture(fakeCodex, join(home, 'codex-servers.json'));
+    const retryHost=statefulCodexFixture(join(bin,'codex'), join(home,'codex-servers.json'));
+    env={...env,CODEX_CLI_PATH:retryHost,PATH:fixtureHostPath(retryHost)};
     const retryPlan = JSON.parse(runWithEnv(env, 'setup', '--guided', '--harness', 'codex').stdout);
     const retry = runWithEnv(env, 'setup', '--guided', '--harness', 'codex', '--apply', '--plan-id', retryPlan.planId);
     assert.equal(retry.status, 0, retry.stderr);
@@ -405,9 +407,8 @@ test('guided setup configures only an explicitly selected harness in isolated st
     mkdirSync(bin);
     mkdirSync(codexHome);
     writeFileSync(join(codexHome, 'config.toml'), 'theme = "dark"\n');
-    const fakeCodex = join(bin, 'codex');
-    statefulCodexFixture(fakeCodex, join(home, 'codex-servers.json'));
-    const environment = { HOME: home, CODEX_HOME: codexHome, PATH: bin };
+    const fakeCodex=statefulCodexFixture(join(bin,'codex'),join(home,'codex-servers.json'));
+    const environment={HOME:home,USERPROFILE:home,CODEX_HOME:codexHome,CODEX_CLI_PATH:fakeCodex,PATH:fixtureHostPath(fakeCodex)};
     const preview = runWithEnv(environment, 'setup', '--guided', '--harness', 'codex');
     assert.equal(preview.status, 0, preview.stderr);
     const plan = JSON.parse(preview.stdout);

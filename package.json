@@ -3,6 +3,17 @@
   "version": "1.0.0",
   "description": "Harness Buddy: local-first manager for AI harness resources",
   "type": "module",
+  "private": true,
+  "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/millsydotdev/Harness-Buddy.git"
+  },
+  "homepage": "https://github.com/millsydotdev/Harness-Buddy#readme",
+  "bugs": {
+    "url": "https://github.com/millsydotdev/Harness-Buddy/issues"
+  },
+  "keywords": ["agent-skills", "mcp", "ai-harness", "local-first"],
   "exports": {
     ".": "./dist/core.js"
   },
@@ -82,6 +93,7 @@
     "dist/native_catalogue.js",
     "dist/native_config.js",
     "dist/native_writer.js",
+    "dist/native_host_process.js",
     "scripts/verify-native-host-discovery.mjs",
     "dist/opencode_setup.js",
     "dist/onboard.js",
@@ -133,7 +145,7 @@
     "!docs/INVENTORY.md",
     "!docs/MIGRATION.md",
     "examples",
-    "skills"
+    "skills/harness-buddy/SKILL.md"
   ],
   "engines": {
     "node": "^24.15.0 || ^26.0.0"

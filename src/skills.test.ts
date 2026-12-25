@@ -1,13 +1,14 @@
 import { activeGooseConfigDirectory } from './host_config_paths.js';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { authoredNativeHostFixture, fixtureHostPath } from './test_native_host_fixture.test-helper.js';
 import { DatabaseSync } from 'node:sqlite';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { chmodSync, cpSync, existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { afterEach, test } from 'node:test';
 import { parse as parseYaml } from 'yaml';
@@ -29,6 +30,7 @@ import { applyPackageLifecycle, planPackageLifecycle, applyUntrustedRemoval, pla
 import { withNativeWriter, markNativeWriterMutation } from './native_writer.js';
 import { dynamicToolDefinitions, dynamicToolNames, runtimeToolNames, tools } from './tool_catalog.js';
 import { retrievalWorkflow } from './guidance.js';
+import { assertHardTermination } from './test_hard_termination.test-helper.js';
 import { SkillRetrievalService } from './retrieval_service.js';
 import { createDependencyCatalog } from './dependency_service.js';
 
@@ -276,7 +278,7 @@ test('imports complete packages, deduplicates identical content, rebuilds FTS, a
   assert.equal(repeated.imported, 0);
   assert.equal(repeated.duplicated, 1);
   assert.equal(repeated.skills[0]?.sources.length, 2);
-  assert.equal(one.split('/').at(-1), two.split('/').at(-1));
+  assert.equal(basename(one), basename(two));
 });
 
 test('keeps one package identity for identical harness-root copies and hides legacy local duplicates from resolve', () => {
@@ -759,18 +761,23 @@ test('aggregate scan limits report incomplete discovery separately from invalid 
 
 test('new package identity binds executable mode and keeps its read permission separate', () => {
   const root = temp();
-  const dir = createSkill(root, 'mode-bound-skill', 'mode-bound-skill', 'A mode-bound package.', { 'references/run.txt': 'read as inert text' });
+  const dir = createSkill(root, 'mode-bound-skill', 'mode-bound-skill', 'A mode-bound package.', { 'references/run.txt': 'read as inert text', 'scripts/native.cmd': '@rem inert fixture; never execute' });
   chmodSync(join(dir, 'references/run.txt'), 0o700);
   const home = join(temp(), 'mode-bound-home');
   const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
   assert.equal(skill.packageFormatVersion, 2);
-  assert.equal(skill.files.find(file => file.path === 'references/run.txt')?.classification, 'executable');
+  const windows=process.platform==='win32';
+  const nativeMode=statSync(join(dir,'references/run.txt')).mode & 0o111;
+  assert.equal(Boolean(nativeMode),!windows,'actual filesystem executable mode must match platform contract');
+  assert.equal(skill.files.find(file => file.path === 'references/run.txt')?.classification, windows?'text-reference':'executable');
+  assert.equal(skill.files.find(file => file.path === 'scripts/native.cmd')?.classification, 'executable');
   trustSkill(skill.id, home);
   setSkillPermission(skill.id, 'supportingResources', true, home);
-  assert.deepEqual(loadTrustedSkill(skill.id, home).resourcePaths, []);
+  assert.deepEqual(loadTrustedSkill(skill.id, home).resourcePaths, windows?['references/run.txt']:[]);
   setSkillPermission(skill.id, 'executableResources', true, home);
-  assert.deepEqual(loadTrustedSkill(skill.id, home).resourcePaths, ['references/run.txt']);
-  chmodSync(join(home, 'library', skill.id, skill.name, 'references/run.txt'), 0o600);
+  assert.deepEqual(loadTrustedSkill(skill.id, home).resourcePaths, ['references/run.txt','scripts/native.cmd']);
+  if(windows)writeFileSync(join(home,'library',skill.id,skill.name,'scripts/native.cmd'),'changed native executable bytes');
+  else chmodSync(join(home, 'library', skill.id, skill.name, 'references/run.txt'), 0o600);
   assert.throws(() => getSkill(skill.id, home), /integrity check failed/);
 });
 
@@ -833,7 +840,7 @@ test('real import process termination recovers each add-publication boundary', (
     const home = join(temp(), `add-${point}`);
     writeRegistry({ version: 4, skills: [], capabilities: [], packageVersions: [] }, home);
     const child = spawnSync(process.execPath, ['--input-type=module', '-e', importScript], { encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOME: home, FIXTURE_ROOT: fixture, HARNESS_BUDDY_TESTING: '1', HARNESS_BUDDY_TEST_FAULT: point, HARNESS_BUDDY_TEST_FAULT_MODE: 'kill' } });
-    assert.equal(child.signal, 'SIGKILL', `${point}: ${child.stderr}`);
+    assertHardTermination(child, point);
     if (point === 'after-staging') assert.equal(transactionDiagnostics(home).suspectedOrphanStages.length, 1);
     const restarted = spawnSync(process.execPath, ['--input-type=module', '-e', restartScript], { encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOME: home } });
     assert.equal(restarted.status, 0, `${point}: ${restarted.stderr}`);
@@ -896,7 +903,7 @@ test('real replacement and removal termination recover registry, package trees, 
     const skill = importSkills(scanSkills(source, [{ path: source, harness: 'fixture' }]), home).skills[0]!;
     trustSkill(skill.id, home);
     const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOME: home, PACKAGE_ID: skill.id, PACKAGE_TEXT: readFileSync(join(home, 'library', skill.id, skill.name, 'SKILL.md'), 'utf8'), OP_KIND: kind, HARNESS_BUDDY_TESTING: '1', HARNESS_BUDDY_TEST_FAULT: point, HARNESS_BUDDY_TEST_FAULT_MODE: 'kill' } });
-    assert.equal(child.signal, 'SIGKILL', `${kind}/${point}: ${child.stderr}`);
+    assertHardTermination(child, point);
     const registry = readRegistry(home);
     if (['after-staging', 'after-journal-publication'].includes(point)) {
       assert.equal(registry.skills[0]?.id, skill.id, `${point} prepared registry`);
@@ -937,7 +944,7 @@ test('portable pull and repair recover real process termination without transfer
   for (const point of pullPoints) {
     const pullHome = join(temp(), `portable-pull-${point}`);
     const child = spawnSync(process.execPath, ['--input-type=module', '-e', pull], { encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOME: pullHome, REPOSITORY: repository, PORTABLE: JSON.stringify(portable), HARNESS_BUDDY_TESTING: '1', HARNESS_BUDDY_TEST_FAULT: point, HARNESS_BUDDY_TEST_FAULT_MODE: 'kill' } });
-    assert.equal(child.signal, 'SIGKILL', `${point}: ${child.stderr}`);
+    assertHardTermination(child, point);
     const recovered = spawnSync(process.execPath, ['--input-type=module', '-e', restart], { encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOME: pullHome } });
     assert.equal(recovered.status, 0, `${point}: ${recovered.stderr}`);
     const expectedIds = ['after-staging', 'after-journal-publication'].includes(point) ? [] : [skill.id];
@@ -956,7 +963,7 @@ test('portable pull and repair recover real process termination without transfer
     approveSkill(installed.id, home);
     writeFileSync(join(home, 'library', installed.id, installed.name, 'SKILL.md'), 'local damage');
     const repair = spawnSync(process.execPath, ['--input-type=module', '-e', repairScript], { encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOME: home, REPOSITORY: repository, PORTABLE: JSON.stringify(portable), HARNESS_BUDDY_TESTING: '1', HARNESS_BUDDY_TEST_FAULT: point, HARNESS_BUDDY_TEST_FAULT_MODE: 'kill' } });
-    assert.equal(repair.signal, 'SIGKILL', `${point}: ${repair.stderr}`);
+    assertHardTermination(repair, point);
     const final = readRegistry(home).skills[0]!;
     assert.equal(final.runtimeTrust, 'trusted', `${point} runtime trust`);
     assert.equal(final.trustHash, final.sha256, `${point} trust hash`);
@@ -1006,12 +1013,12 @@ test('pending journals reject stale writers and independent processes retain bot
   createSkill(abandonedRoot, 'abandoned', 'abandoned', 'Interrupted import fixture.');
   const importScript = `import {scanSkills,importSkills} from ${JSON.stringify(new URL('./skills.js', import.meta.url).href)}; importSkills(scanSkills(process.env.FIXTURE_ROOT,[{path:process.env.FIXTURE_ROOT,harness:'fixture'}]),process.env.HARNESS_BUDDY_HOME);`;
   const abandoned = spawnSync(process.execPath, ['--input-type=module', '-e', importScript], { encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOME: home, FIXTURE_ROOT: abandonedRoot, HARNESS_BUDDY_TESTING: '1', HARNESS_BUDDY_TEST_FAULT: 'after-journal-publication', HARNESS_BUDDY_TEST_FAULT_MODE: 'kill' } });
-  assert.equal(abandoned.signal, 'SIGKILL', abandoned.stderr);
+  assertHardTermination(abandoned, 'after-journal-publication');
   assert.equal(transactionDiagnostics(home).pendingRecovery, true);
   assert.throws(() => writeRegistry(stale, home), /pending recovery/);
   const recoveryScript = `import {readRegistry} from ${JSON.stringify(new URL('./store.js', import.meta.url).href)}; readRegistry(process.env.HARNESS_BUDDY_HOME);`;
   const interruptedRecovery = spawnSync(process.execPath, ['--input-type=module', '-e', recoveryScript], { encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOME: home, HARNESS_BUDDY_TESTING: '1', HARNESS_BUDDY_TEST_FAULT: 'during-restart-recovery', HARNESS_BUDDY_TEST_FAULT_MODE: 'kill' } });
-  assert.equal(interruptedRecovery.signal, 'SIGKILL', interruptedRecovery.stderr);
+  assertHardTermination(interruptedRecovery, 'during-restart-recovery');
   assert.equal(transactionDiagnostics(home).pendingRecovery, true);
   const recoveryWriter = spawnSync(process.execPath, ['--input-type=module', '-e', importScript], { encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOME: home, FIXTURE_ROOT: abandonedRoot } });
   assert.equal(recoveryWriter.status, 0, recoveryWriter.stderr);
@@ -2830,7 +2837,7 @@ test('registry v3 migration recovers after process termination during transactio
   writeFileSync(join(home, 'registry.json'), JSON.stringify({ version: 3, skills: [], capabilities: [] }));
   const script = `import {readRegistry} from ${JSON.stringify(new URL('./store.js', import.meta.url).href)}; readRegistry(process.env.HARNESS_BUDDY_HOME);`;
   const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOME: home, HARNESS_BUDDY_TESTING: '1', HARNESS_BUDDY_TEST_FAULT: 'after-registry-publication', HARNESS_BUDDY_TEST_FAULT_MODE: 'kill' } });
-  assert.equal(child.signal, 'SIGKILL', child.stderr);
+  assertHardTermination(child, 'after-registry-publication');
   assert.equal(existsSync(join(home, 'registry-transaction.json')), true);
   assert.equal(readRegistry(home).version, 4);
   assert.equal(existsSync(join(home, 'registry-transaction.json')), false);
@@ -3455,13 +3462,13 @@ test('Claude plugins are discovered, wired, and toggled only after hash approval
   const bin = join(temp(), 'bin');
   mkdirSync(bin);
   const capture = join(temp(), 'args.txt');
-  const cli = join(bin, 'claude');
-  writeFileSync(cli, '#!/bin/sh\nprintf "%s\\n" "$*" > "$PLUGIN_ARGS_CAPTURE"\n');
-  chmodSync(cli, 0o700);
-  const env = { ...process.env, HOME: harnessHome, PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`, PLUGIN_ARGS_CAPTURE: capture };
-  assert.equal(setPluginEnabled(plugin.id, 'claude', false, data, harnessHome, env, cli).enabled, false);
+  const cli=authoredNativeHostFixture(bin,'claude','require("node:fs").writeFileSync(process.env.PLUGIN_ARGS_CAPTURE,process.argv.slice(2).join(" ")+"\\n")');
+  const env={...Object.fromEntries(Object.entries(process.env).filter(([key])=>key.toLowerCase()!=='path')),HOME:harnessHome,USERPROFILE:harnessHome,PATH:fixtureHostPath(cli,process.env.PATH??''),PLUGIN_ARGS_CAPTURE:capture};
+  const disabledResult=setPluginEnabled(plugin.id,'claude',false,data,harnessHome,env,cli);
+  assert.equal(disabledResult.enabled,false);assert.equal(disabledResult.runtimeObserved,false);
   assert.equal(readFileSync(capture, 'utf8').trim(), 'plugin disable helper@skills-dir --scope user');
-  assert.equal(setPluginEnabled(plugin.id, 'claude', true, data, harnessHome, env, cli).enabled, true);
+  const enabledResult=setPluginEnabled(plugin.id,'claude',true,data,harnessHome,env,cli);
+  assert.equal(enabledResult.enabled,true);assert.equal(enabledResult.runtimeObserved,false);
   assert.equal(readFileSync(capture, 'utf8').trim(), 'plugin enable helper@skills-dir --scope user');
   restoreWiring(transaction.transaction, data, harnessHome);
 });
@@ -3739,17 +3746,12 @@ test('gateway installation is idempotent and disconnect removes only its managed
 test('Codex MCP setup is preflighted and disconnect removes only the exact manager-owned server', () => {
   const root = temp(); const bin = join(root, 'bin'); mkdirSync(bin);
   const state = join(root, 'servers.json'); writeFileSync(state, '[]');
-  const fake = join(bin, 'codex');
-  const manager = join(bin, 'harness-buddy');
-  writeFileSync(fake, `#!/usr/bin/env node\nconst fs=require('node:fs'); const p=process.env.CODEX_TEST_STATE; const a=process.argv.slice(2); let rows=JSON.parse(fs.readFileSync(p,'utf8')); if(a[0]==='mcp'&&a[1]==='list') process.stdout.write(JSON.stringify(rows)); else if(a[0]==='mcp'&&a[1]==='add') { const i=a.indexOf('--'); const e=a.indexOf('--env'); const pair=e>=0?a[e+1].split('='):[]; const env=pair.length>1?{[pair[0]]:pair.slice(1).join('=')}:{}; rows.push({name:a[2],enabled:true,transport:{type:'stdio',command:a[i+1],args:a.slice(i+2),env}}); fs.writeFileSync(p,JSON.stringify(rows)); if(process.env.CODEX_FAIL_ADD) process.exit(9); } else if(a[0]==='mcp'&&a[1]==='remove') { rows=rows.filter(row=>row.name!==a[2]); fs.writeFileSync(p,JSON.stringify(rows)); } else process.exit(2);\n`);
-  chmodSync(fake, 0o755);
-  writeFileSync(manager, '#!/bin/sh\nexit 0\n');
-  chmodSync(manager, 0o755);
-  const oldPath = process.env.PATH; const oldState = process.env.CODEX_TEST_STATE; const oldFailure = process.env.CODEX_FAIL_ADD;
-  process.env.PATH = `${bin}:${oldPath ?? ''}`; process.env.CODEX_TEST_STATE = state;
+  const fake=authoredNativeHostFixture(bin,'codex',`const fs=require('node:fs'); const p=process.env.CODEX_TEST_STATE; const a=process.argv.slice(2); let rows=JSON.parse(fs.readFileSync(p,'utf8')); if(a[0]==='mcp'&&a[1]==='list') process.stdout.write(JSON.stringify(rows)); else if(a[0]==='mcp'&&a[1]==='add') { const i=a.indexOf('--'); const e=a.indexOf('--env'); const pair=e>=0?a[e+1].split('='):[]; const env=pair.length>1?{[pair[0]]:pair.slice(1).join('=')}:{}; rows.push({name:a[2],enabled:true,transport:{type:'stdio',command:a[i+1],args:a.slice(i+2),env}}); fs.writeFileSync(p,JSON.stringify(rows)); if(process.env.CODEX_FAIL_ADD){process.stdout.write('AUTHORED-HOST-PRIVATE-SENTINEL');process.stderr.write('AUTHORED-HOST-PRIVATE-SENTINEL');process.exit(9);} } else if(a[0]==='mcp'&&a[1]==='remove') { rows=rows.filter(row=>row.name!==a[2]); fs.writeFileSync(p,JSON.stringify(rows)); } else process.exit(2);`);
+  const oldPath = process.env.PATH; const oldState = process.env.CODEX_TEST_STATE; const oldFailure = process.env.CODEX_FAIL_ADD; const oldCli=process.env.CODEX_CLI_PATH;
+  process.env.PATH=fixtureHostPath(fake,oldPath??''); process.env.CODEX_CLI_PATH=fake; process.env.CODEX_TEST_STATE=state;
   try {
     process.env.CODEX_FAIL_ADD = '1';
-    assert.throws(() => connectCodexMcp());
+    assert.throws(() => connectCodexMcp(),error=>{assert.ok(error instanceof Error);assert.match(error.message,/exit 9/);assert.doesNotMatch(String(error),/AUTHORED-HOST-PRIVATE-SENTINEL/);assert.equal(error.cause,undefined);return true;});
     assert.deepEqual(JSON.parse(readFileSync(state, 'utf8')), []);
     delete process.env.CODEX_FAIL_ADD;
     writeFileSync(state, JSON.stringify([{name:'harness-buddy',enabled:true,transport:{type:'stdio',command:process.execPath,args:[runtimeLaunchDescriptor().entryPoint,'mcp','serve'],env:{HARNESS_BUDDY_HOME: runtimeLaunchDescriptor().env.HARNESS_BUDDY_HOME}}}]));
@@ -3767,6 +3769,7 @@ test('Codex MCP setup is preflighted and disconnect removes only the exact manag
     if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;
     if (oldState === undefined) delete process.env.CODEX_TEST_STATE; else process.env.CODEX_TEST_STATE = oldState;
     if (oldFailure === undefined) delete process.env.CODEX_FAIL_ADD; else process.env.CODEX_FAIL_ADD = oldFailure;
+    if(oldCli===undefined)delete process.env.CODEX_CLI_PATH;else process.env.CODEX_CLI_PATH=oldCli;
   }
 });
 
@@ -3868,13 +3871,11 @@ test('harness connect --all installs the canonical gateway and is idempotent', (
   writeFileSync(join(codexHome, 'AGENTS.md'), 'Personal guidance.\n\n<!-- harness-buddy:begin -->\nOld stale gateway prompt.\n<!-- harness-buddy:end -->\n');
   writeFileSync(join(codexHome, 'hooks.json'), JSON.stringify({ hooks: { UserPromptSubmit: [{ hooks: [{ type: 'command', command: '/some/path/harness-buddy hook prompt' }] }] } }));
   const state = join(home, 'mcp.json'); writeFileSync(state, '[]');
-  const fakeCodex = join(bin, 'codex');
-  writeFileSync(fakeCodex, `#!/usr/bin/env node\nconst fs=require('node:fs'); const p=process.env.CODEX_TEST_STATE; const a=process.argv.slice(2); let rows=JSON.parse(fs.readFileSync(p,'utf8')); if(a[0]==='mcp'&&a[1]==='list') process.stdout.write(JSON.stringify(rows)); else if(a[0]==='mcp'&&a[1]==='add') { const i=a.indexOf('--'); const e=a.indexOf('--env'); const pair=e>=0?a[e+1].split('='):[]; const env=pair.length>1?{[pair[0]]:pair.slice(1).join('=')}:{}; rows.push({name:a[2],enabled:true,transport:{type:'stdio',command:a[i+1],args:a.slice(i+2),env}}); fs.writeFileSync(p,JSON.stringify(rows)); } else if(a[0]==='mcp'&&a[1]==='remove') { rows=rows.filter(row=>row.name!==a[2]); fs.writeFileSync(p,JSON.stringify(rows)); } else process.exit(2);\n`);
-  chmodSync(fakeCodex, 0o755);
+  const fakeCodex=authoredNativeHostFixture(bin,'codex',`const fs=require('node:fs'); const p=process.env.CODEX_TEST_STATE; const a=process.argv.slice(2); let rows=JSON.parse(fs.readFileSync(p,'utf8')); if(a[0]==='mcp'&&a[1]==='list') process.stdout.write(JSON.stringify(rows)); else if(a[0]==='mcp'&&a[1]==='add') { const i=a.indexOf('--'); const e=a.indexOf('--env'); const pair=e>=0?a[e+1].split('='):[]; const env=pair.length>1?{[pair[0]]:pair.slice(1).join('=')}:{}; rows.push({name:a[2],enabled:true,transport:{type:'stdio',command:a[i+1],args:a.slice(i+2),env}}); fs.writeFileSync(p,JSON.stringify(rows)); } else if(a[0]==='mcp'&&a[1]==='remove') { rows=rows.filter(row=>row.name!==a[2]); fs.writeFileSync(p,JSON.stringify(rows)); } else process.exit(2);`);
   const library = join(home, 'library');
-  const env = { ...process.env, HOME: harnessHome, CODEX_HOME: join(harnessHome, '.codex'), HARNESS_BUDDY_HOME: library,
-    XDG_CONFIG_HOME: join(harnessHome, '.config'), GOOSE_PATH_ROOT: undefined, PI_CODING_AGENT_DIR: join(harnessHome, '.pi/agent'), CLAUDE_CONFIG_DIR: join(harnessHome, '.claude'),
-    OPENCODE_CONFIG: undefined, OPENCODE_CONFIG_DIR: undefined, OPENCODE_CONFIG_CONTENT: undefined, CODEX_TEST_STATE: state, PATH: `${bin}:${process.env.PATH ?? ''}` };
+  const env = { ...process.env, HOME: harnessHome, USERPROFILE:harnessHome, CODEX_HOME: join(harnessHome, '.codex'), CODEX_CLI_PATH:fakeCodex,HARNESS_BUDDY_HOME: library,
+    XDG_CONFIG_HOME: join(harnessHome, '.config'), APPDATA:join(harnessHome,'AppData','Roaming'), GOOSE_PATH_ROOT: undefined, PI_CODING_AGENT_DIR: join(harnessHome, '.pi/agent'), CLAUDE_CONFIG_DIR: join(harnessHome, '.claude'),
+    OPENCODE_CONFIG: undefined, OPENCODE_CONFIG_DIR: undefined, OPENCODE_CONFIG_CONTENT: undefined, CODEX_TEST_STATE: state, PATH:fixtureHostPath(fakeCodex,process.env.PATH??'') };
   const run = () => spawnSync(process.execPath, ['dist/cli.js', 'harness', 'connect', '--all', '--json'], { encoding: 'utf8', env });
   const first = run(); assert.equal(first.status, 0, first.stderr);
   const firstResult = JSON.parse(first.stdout) as {nativeLinks:{id:string;links:{harness:string;state:string}[]}};
@@ -4061,9 +4062,12 @@ test('supporting-resource access omits executable files unless separately approv
   setSkillPermission(skill.id, 'supportingResources', true, home);
   const result = resolvePromptContext('Run the parser workflow checks and inspect its supporting files in detail.', home);
   assert.ok(result);
-  assert.match(result.context, /references\/guide\.md/);
-  assert.doesNotMatch(result.context, /references\/archive\.dat|assets\/photo\.png/);
-  assert.doesNotMatch(result.context, /scripts\/check\.py/);
+  const admittedDirectory=join(home,'library',skill.id,skill.name);
+  assert.ok(result.context.includes(join(admittedDirectory,'references','guide.md')));
+  for(const path of ['references/archive.dat','assets/photo.png','scripts/check.py']){
+    assert.ok(!result.context.includes(join(admittedDirectory,path)),`withheld native resource leaked: ${path}`);
+    assert.ok(!result.context.includes(path),`withheld portable resource leaked: ${path}`);
+  }
   assert.doesNotMatch(result.context, /Verified package directory/);
   assert.deepEqual(permittedResourcePaths(trustedSkill(skill.id, home), home), [join(home, 'library', skill.id, skill.name, 'references/guide.md')]);
 });

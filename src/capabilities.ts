@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { assertNativeWriter, markNativeWriterMutation, withNativeWriter, type NativeWriterToken } from './native_writer.js';
-import { execFileSync } from 'node:child_process';
+import { runNativeHostMutation } from './native_host_process.js';
 import { homedir } from 'node:os';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, opendirSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync, type BigIntStats } from 'node:fs';
@@ -2616,6 +2616,6 @@ export function setPluginEnabled(id: string, harness: NativeHarness, enabled: bo
       ? ['extensions', action, capability.name, '--scope', 'user']
       : undefined;
   if (!args) throw new Error(`Native plugin ${action} is not implemented for ${harness}.`);
-  const output = execFileSync(cliPath, args, { encoding: 'utf8', env });
-  return { id, harness, enabled, output: output.trim() };
+  runNativeHostMutation(cliPath,args,env);
+  return {id,harness,enabled,output:'Native plugin '+action+' command completed; host runtime observation not established.',runtimeObserved:false};
 }

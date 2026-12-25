@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { chmodSync, constants, copyFileSync, cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, delimiter } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { createHash, randomBytes } from 'node:crypto';
@@ -13,7 +14,7 @@ const npmCli = process.env.npm_execpath;
 assert.ok(npmCli, 'run this verifier with npm run');
 const inheritedEnv = { ...process.env };
 for (const key of Object.keys(inheritedEnv)) if (/^npm_config_/i.test(key) || /(?:API_KEY|TOKEN|SECRET|CREDENTIAL)/i.test(key)) delete inheritedEnv[key];
-const env = { ...inheritedEnv, HOME: temp, USERPROFILE: temp, HARNESS_BUDDY_HOME: join(temp, 'data'), HARNESS_BUDDY_SKILL_ROOTS: join(temp, 'empty-skills'), OPENAI_API_KEY: '', CODEX_API_KEY: '', CODEX_HOME: join(temp, 'no-codex'), PATH: join(temp, 'empty-path'), npm_config_userconfig: join(temp, 'npmrc'), npm_config_globalconfig: join(temp, 'global-npmrc') };
+const env = { ...inheritedEnv, HOME: temp, USERPROFILE: temp, APPDATA: join(temp,'appdata'), LOCALAPPDATA: join(temp,'localappdata'), XDG_CONFIG_HOME: join(temp,'xdg-config'), XDG_DATA_HOME: join(temp,'xdg-data'), HARNESS_BUDDY_HOME: join(temp, 'data'), HARNESS_BUDDY_SKILL_ROOTS: join(temp, 'empty-skills'), OPENAI_API_KEY: '', CODEX_API_KEY: '', CODEX_HOME: join(temp, 'no-codex'), PATH: join(temp, 'empty-path'), npm_config_userconfig: join(temp, 'npmrc'), npm_config_globalconfig: join(temp, 'global-npmrc') };
 mkdirSync(env.PATH);
 mkdirSync(env.HARNESS_BUDDY_SKILL_ROOTS);
 mkdirSync(env.HARNESS_BUDDY_HOME, { recursive: true });
@@ -25,6 +26,28 @@ const run = (args, options = {}) => {
   assert.equal(result.status, 0, `${args.join(' ')} failed\n${result.stderr}`);
   return result.stdout.trim();
 };
+
+// Authored dependency-free native host fixture. On Win32 use npm's actual
+// installed .cmd output, not a POSIX shebang mislabeled as a batch file.
+const nativeHostFixture=(parent,name,body)=>{
+  mkdirSync(parent,{recursive:true});
+  if(process.platform!=='win32'){
+    const entry=join(parent,name);
+    writeFileSync(entry,`#!${process.execPath}\n${body}\n`,{mode:0o755});
+    chmodSync(entry,0o755);
+    return entry;
+  }
+  const scope=realpathSync(mkdtempSync(join(parent,'native-fixture-')));
+  const source=join(scope,'source'),prefix=join(scope,'prefix');
+  mkdirSync(source);mkdirSync(prefix);
+  writeFileSync(join(source,'package.json'),JSON.stringify({name:'hb-native-host-fixture',version:'1.0.0',bin:{[name]:'entry.cjs'}}));
+  writeFileSync(join(source,'entry.cjs'),`#!/usr/bin/env node\n${body}\n`);
+  const packed=JSON.parse(run(['pack','--offline','--ignore-scripts','--json','--pack-destination',scope],{cwd:source}))[0];
+  assert.equal(packed.filename,'hb-native-host-fixture-1.0.0.tgz');
+  run(['install','--offline','--ignore-scripts','--no-audit','--no-fund','--prefix',prefix,join(scope,packed.filename)],{cwd:scope});
+  return realpathSync(join(prefix,'node_modules','.bin',name+'.cmd'));
+};
+const fixtureEnv=(base,command)=>({...Object.fromEntries(Object.entries(base).filter(([key])=>key.toLowerCase()!=='path')),PATH:[dirname(command),dirname(process.execPath)].join(delimiter),CODEX_CLI_PATH:command});
 
 const assertWorkerGuidance = (text) => {
   assert.match(text, /native discovery and activation tools first/);
@@ -69,12 +92,16 @@ try {
   assertCanonicalProductionTree(canonicalLock,JSON.parse(readFileSync(join(stage,'node_modules','.package-lock.json'),'utf8')));
   const canonicalBundle=verifyBundleReceipt(canonicalLock,canonicalShrinkwrap,stage);
   const pack = JSON.parse(run(['pack', '--ignore-scripts', '--pack-destination', temp, '--json'],{cwd:stage}))[0];
+  const testOnlyHelpers=['dist/test_hard_termination.test-helper.js','dist/test_native_host_fixture.test-helper.js'];
+  for(const helper of testOnlyHelpers)assert.ok(!pack.files.some(file=>file.path===helper),'packed archive included test-only helper: '+helper);
   assert.ok(pack.files.some(file => file.path === 'npm-shrinkwrap.json'), 'packed archive omitted canonical npm-shrinkwrap');
   assert.ok(pack.files.some(file => file.path === 'dist/native_writer.js'), 'packed archive omitted native writer authority implementation');
+  assert.ok(pack.files.some(file => file.path === 'dist/native_host_process.js'), 'packed archive omitted native host process authority implementation');
   assert.ok(pack.files.some(file => file.path === 'dist/gemini_skill_namespace.js'), 'packed archive omitted Gemini skill namespace authority implementation');
   assert.ok(pack.files.some(file=>file.path==='scripts/verify-native-host-discovery.mjs'),'packed archive omitted explicit native host qualification operator');
   assert.ok(pack.files.some(file=>file.path==='licenses/third-party/yoga-layout-3.2.1-LICENSE.txt'),'packed archive omitted supplemental Yoga notice');
   assert.ok(pack.files.some(file=>file.path==='licenses/third-party/production-bundle.json'),'packed archive omitted production receipt');
+  assert.deepEqual(pack.files.filter(file=>file.path.startsWith('skills/')).map(file=>file.path),['skills/harness-buddy/SKILL.md'],'Packed archive included unexpected skill content.');
   const prefix = join(temp, 'prefix');
   mkdirSync(prefix);
   const workflowStarted = Date.now();
@@ -88,7 +115,12 @@ try {
   assert.deepEqual(readFileSync(installedShrinkwrap),canonicalShrinkwrap,'installed shrinkwrap bytes differ');
   const dependencyGraph=assertInstalledProductionGraph(canonicalLock,JSON.parse(readFileSync(join(prefix,'node_modules','.package-lock.json'),'utf8')),'harness-buddy');
   const bundledRoot=join(prefix,'node_modules','harness-buddy');
+  const installedManifest=JSON.parse(readFileSync(join(bundledRoot,'package.json'),'utf8'));
+  for(const field of ['name','version','private','license','repository','homepage','bugs','exports','bin','engines'])assert.deepEqual(installedManifest[field],manifest[field],'Installed package metadata differs: '+field);
+  assert.equal(installedManifest.private,true,'Packed installation must retain the current npm publication fence.');
+  for(const helper of testOnlyHelpers)assert.ok(!existsSync(join(bundledRoot,helper)),'installed archive included test-only helper: '+helper);
   assert.deepEqual(readFileSync(join(bundledRoot,'dist','native_writer.js')),readFileSync(join(root,'dist','native_writer.js')),'installed native writer bytes differ from the qualified build');
+  assert.deepEqual(readFileSync(join(bundledRoot,'dist','native_host_process.js')),readFileSync(join(root,'dist','native_host_process.js')),'installed native host process bytes differ from the qualified build');
   assert.deepEqual(readFileSync(join(bundledRoot,'dist','gemini_skill_namespace.js')),readFileSync(join(root,'dist','gemini_skill_namespace.js')),'installed Gemini skill namespace bytes differ from the qualified build');
   const nativeOperator=join(bundledRoot,'scripts','verify-native-host-discovery.mjs');
   assert.deepEqual(readFileSync(nativeOperator),readFileSync(join(root,'scripts','verify-native-host-discovery.mjs')),'installed native host operator bytes differ');
@@ -121,12 +153,32 @@ try {
   assert.equal(versionJson.status, 0, versionJson.stderr);
   const packedVersion = JSON.parse(versionJson.stdout);
   assert.equal(typeof packedVersion.buildId, 'string');
-  for (const commandName of ['harness-buddy']) {
-    const commandPath = join(prefix, 'node_modules', '.bin', process.platform === 'win32' ? `${commandName}.cmd` : commandName);
-    const command = process.platform === 'win32' ? process.execPath : commandPath;
-    const args = process.platform === 'win32' ? [cli, '--version', '--json'] : ['--version', '--json'];
-    const commandEnv = process.platform === 'win32' ? env : { ...env, PATH: dirname(process.execPath) };
-    const result = spawnSync(command, args, { encoding: 'utf8', env: commandEnv });
+  let windowsNativeLaunchers;
+  const commandName = 'harness-buddy';
+  const commandPath = join(prefix, 'node_modules', '.bin', process.platform === 'win32' ? `${commandName}.cmd` : commandName);
+  if (process.platform === 'win32') {
+    // Execute the actual npm-installed native launchers, not cli.js in their
+    // place. Fixed relative names/flags from the disposable .bin directory;
+    // no user data is interpolated into a shell command.
+    const windowsRoot = process.env.SystemRoot;
+    assert.ok(windowsRoot && /^([a-z]:[\\/])/i.test(windowsRoot), 'Missing native Windows system root');
+    const system = join(windowsRoot, 'System32');
+    const commandEnv = Object.fromEntries(Object.entries(env).filter(([key]) => key.toLowerCase() !== 'path'));
+    commandEnv.PATH = dirname(process.execPath);
+    const launchers = [
+      { name: 'Command Prompt', program: join(system, 'cmd.exe'), args: ['/d', '/v:off', '/s', '/c', '.\\harness-buddy.cmd --version --json'] },
+      { name: 'PowerShell', program: join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe'), args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-File', '.\\harness-buddy.ps1', '--version', '--json'] },
+    ];
+    assert.ok(existsSync(join(dirname(commandPath), 'harness-buddy.ps1')), 'npm omitted native PowerShell launcher');
+    for (const launcher of launchers) {
+      const result = spawnSync(launcher.program, launcher.args, { cwd: dirname(commandPath), encoding: 'utf8', env: commandEnv, windowsHide: true, timeout: 30_000, killSignal: 'SIGKILL', shell: false });
+      if (result.error) throw result.error;
+      assert.equal(result.status, 0, `${launcher.name} installed launcher failed\n${result.stderr}`);
+      assert.equal(JSON.parse(result.stdout).buildId, packedVersion.buildId, `${launcher.name} resolved a different build`);
+    }
+    windowsNativeLaunchers = { commandPrompt: true, powershell: true };
+  } else {
+    const result = spawnSync(commandPath, ['--version', '--json'], { encoding: 'utf8', env: { ...env, PATH: dirname(process.execPath) }, timeout: 30_000 });
     assert.equal(result.status, 0, `${commandName} executable failed\n${result.stderr}`);
     assert.equal(JSON.parse(result.stdout).buildId, packedVersion.buildId, `${commandName} executable resolved a different build`);
   }
@@ -447,10 +499,8 @@ try {
   const exactAlternative = spawnSync(process.execPath, [cli, 'get', alternativeIds[0], '--logical-id', sameNameCandidates.find(item => item.contentId === alternativeIds[0]).logicalId, '--json'], { encoding: 'utf8', env: alternativesEnv });
   assert.equal(exactAlternative.status, 0, exactAlternative.stderr);
   assert.match(JSON.parse(exactAlternative.stdout).content, /alpha-specific guidance/);
-  const fakeAppServer = join(temp, 'fake-codex-app-server');
   const expectedIdentities = JSON.stringify(sameNameCandidates.map(item => ({ logicalId: item.logicalId, contentId: item.contentId, namespace: item.namespace })).sort((a, b) => a.logicalId.localeCompare(b.logicalId)));
-  writeFileSync(fakeAppServer, `#!${process.execPath}
-const expected = ${JSON.stringify(expectedIdentities)};
+  const fakeAppServer=nativeHostFixture(join(temp,'app-server-fixture'),'codex',`const expected = ${JSON.stringify(expectedIdentities)};
 let buffer = '', turnStartId;
 const reply = value => process.stdout.write(JSON.stringify(value) + '\\n');
 process.stdin.setEncoding('utf8').on('data', chunk => {
@@ -478,9 +528,8 @@ process.stdin.setEncoding('utf8').on('data', chunk => {
     }
   }
 });
-`, { mode: 0o755 });
-  chmodSync(fakeAppServer, 0o755);
-  const codexDynamic = spawnSync(process.execPath, ['--input-type=module', '-e', `import { CodexAdapter } from ${JSON.stringify(join(prefix, 'node_modules/harness-buddy/dist/codex.js'))}; const result = await new CodexAdapter().runWithDynamicTools('Find the same name source identity guidance.'); console.log(JSON.stringify({ response: result.response, toolCalls: result.toolCalls, successfulCalls: result.toolTrace.filter(item => item.success).length }));`], { encoding: 'utf8', env: { ...alternativesEnv, CODEX_CLI_PATH: fakeAppServer }, timeout: 30_000 });
+`);
+  const codexDynamic = spawnSync(process.execPath, ['--input-type=module', '-e', `import { CodexAdapter } from ${JSON.stringify(pathToFileURL(join(prefix, 'node_modules/harness-buddy/dist/codex.js')).href)}; const result = await new CodexAdapter().runWithDynamicTools('Find the same name source identity guidance.'); console.log(JSON.stringify({ response: result.response, toolCalls: result.toolCalls, successfulCalls: result.toolTrace.filter(item => item.success).length }));`], { encoding: 'utf8', env: fixtureEnv(alternativesEnv,fakeAppServer), timeout: 30_000 });
   assert.equal(codexDynamic.status, 0, codexDynamic.stderr);
   assert.deepEqual(JSON.parse(codexDynamic.stdout), { response: 'fixture response', toolCalls: ['skill_resolve', 'skill_load_v1'], successfulCalls: 2 });
   managedRetrievalWorkflow.sameNameAlternatives = sameNameCandidates.length;
@@ -648,12 +697,11 @@ process.stdin.setEncoding('utf8').on('data', chunk => {
   mkdirSync(codexHome);
   mkdirSync(codexBin);
   writeFileSync(join(codexHome, 'config.toml'), 'theme = "synthetic"\n');
-  const fakeCodex = join(codexBin, process.platform === 'win32' ? 'codex.cmd' : 'codex');
   const codexState = join(temp, 'selected-codex-servers.json');
-  const codexEnv = { ...env, HOME: temp, CODEX_HOME: codexHome, PATH: codexBin };
+  const noopHost=nativeHostFixture(codexBin,'codex','const a=process.argv.slice(2);if(a[0]==="mcp"&&a[1]==="list")process.stdout.write("[]");');
+  let codexEnv=fixtureEnv({...env,HOME:temp,CODEX_HOME:codexHome},noopHost);
   // Authored process fixture, not evidence that a third-party host connected.
   // A no-op executable must not make guided setup falsely report a connection.
-  writeFileSync(fakeCodex, '#!/bin/sh\nif [ "$1 $2" = "mcp list" ]; then printf "[]"; fi\n', { mode: 0o755 });
   const noopPreview = spawnSync(process.execPath, [cli, 'setup', '--guided', '--harness', 'codex'], { encoding: 'utf8', env: codexEnv });
   assert.equal(noopPreview.status, 0, noopPreview.stderr);
   const noopApply = spawnSync(process.execPath, [cli, 'setup', '--guided', '--harness', 'codex', '--apply', '--plan-id', JSON.parse(noopPreview.stdout).planId], { encoding: 'utf8', env: codexEnv });
@@ -661,7 +709,8 @@ process.stdin.setEncoding('utf8').on('data', chunk => {
   assert.equal(JSON.parse(noopApply.stdout).failedOperation, 'configure Codex MCP');
   assert.equal(existsSync(join(codexHome, 'hooks.json')), false);
   writeFileSync(codexState, '[]');
-  writeFileSync(fakeCodex, `#!${process.execPath}\nconst fs=require('node:fs');const p=${JSON.stringify(codexState)};const a=process.argv.slice(2);let rows=JSON.parse(fs.readFileSync(p,'utf8'));if(a[0]==='mcp'&&a[1]==='list'){process.stdout.write(JSON.stringify(rows));}else if(a[0]==='mcp'&&a[1]==='add'){const i=a.indexOf('--'), pair=a[a.indexOf('--env')+1].split('=');rows.push({name:a[2],enabled:true,transport:{type:'stdio',command:a[i+1],args:a.slice(i+2),env:{[pair[0]]:pair.slice(1).join('=')}}});fs.writeFileSync(p,JSON.stringify(rows));}else if(a[0]==='mcp'&&a[1]==='remove'){fs.writeFileSync(p,JSON.stringify(rows.filter(row=>row.name!==a[2])));}else process.exit(2);\n`, { mode: 0o755 });
+  const fakeCodex=nativeHostFixture(codexBin,'codex',`const fs=require('node:fs');const p=${JSON.stringify(codexState)};const a=process.argv.slice(2);let rows=JSON.parse(fs.readFileSync(p,'utf8'));if(a[0]==='mcp'&&a[1]==='list'){process.stdout.write(JSON.stringify(rows));}else if(a[0]==='mcp'&&a[1]==='add'){const i=a.indexOf('--'), pair=a[a.indexOf('--env')+1].split('=');rows.push({name:a[2],enabled:true,transport:{type:'stdio',command:a[i+1],args:a.slice(i+2),env:{[pair[0]]:pair.slice(1).join('=')}}});fs.writeFileSync(p,JSON.stringify(rows));}else if(a[0]==='mcp'&&a[1]==='remove'){fs.writeFileSync(p,JSON.stringify(rows.filter(row=>row.name!==a[2])));}else process.exit(2);`);
+  codexEnv=fixtureEnv({...env,HOME:temp,CODEX_HOME:codexHome},fakeCodex);
   const codexPreview = spawnSync(process.execPath, [cli, 'setup', '--guided', '--harness', 'codex'], { encoding: 'utf8', env: codexEnv });
   assert.equal(codexPreview.status, 0, codexPreview.stderr);
   const codexPlan = JSON.parse(codexPreview.stdout);
@@ -756,5 +805,5 @@ process.stdin.setEncoding('utf8').on('data', chunk => {
     copyFileSync(join(temp,pack.filename),retainedPath,constants.COPYFILE_EXCL);
     assert.equal(createHash('sha256').update(readFileSync(retainedPath)).digest('hex'),packageReceipt.packSha256,'Retained verified archive differs from installed package.');
   }
-  console.log(JSON.stringify({ packedInstall: pack.filename, buildId: JSON.parse(versionJson.stdout).buildId, ...packageReceipt, productionDependencyContainsCodexSdk: serialized.includes('@openai/codex-sdk'), packageCount: importedPackages.packages.length, dependencyClosure: resolved.packages.length, managedRetrievalWorkflow, workerGuidance, updateVersions: versionsAfter.length, recoveryJournalPreserved: true, referenceRuntime: process.version, environment: `${process.platform}-${process.arch}`, timings, workflowElapsedMs: Date.now() - workflowStarted }));
+  console.log(JSON.stringify({ packedInstall: pack.filename, buildId: JSON.parse(versionJson.stdout).buildId, ...packageReceipt, productionDependencyContainsCodexSdk: serialized.includes('@openai/codex-sdk'), packageCount: importedPackages.packages.length, dependencyClosure: resolved.packages.length, managedRetrievalWorkflow, workerGuidance, ...(windowsNativeLaunchers ? { windowsNativeLaunchers } : {}), updateVersions: versionsAfter.length, recoveryJournalPreserved: true, referenceRuntime: process.version, environment: `${process.platform}-${process.arch}`, timings, workflowElapsedMs: Date.now() - workflowStarted }));
 } finally { rmSync(temp, { recursive: true, force: true }); }

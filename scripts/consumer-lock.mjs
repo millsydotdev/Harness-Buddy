@@ -26,7 +26,7 @@ function graphRow(path, entry) {
 export function assertBundleManifest(manifest, lock) {
   const canonical=lock.packages?.[''];
   assert.ok(canonical,'Missing canonical root package.');
-  for (const field of ['name','version','engines','dependencies','devDependencies','optionalDependencies','peerDependencies','peerDependenciesMeta','bundleDependencies']) {
+  for (const field of ['name','version','license','bin','engines','dependencies','devDependencies','optionalDependencies','peerDependencies','peerDependenciesMeta','bundleDependencies']) {
     assert.deepEqual(manifest[field],canonical[field],'Package manifest differs from canonical shrinkwrap: '+field);
   }
   assert.deepEqual(Object.keys(manifest.dependencies ?? {}).sort(),[...(manifest.bundleDependencies ?? [])].sort(),'Every direct production dependency must be an explicitly locked bundle root.');

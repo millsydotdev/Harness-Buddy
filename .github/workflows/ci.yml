@@ -52,11 +52,14 @@ jobs:
           - { id: linux-x64, os: ubuntu-24.04, node-platform: linux, arch: x64 }
           - { id: macos-arm64, os: macos-15, node-platform: darwin, arch: arm64 }
           - { id: macos-x64, os: macos-15-intel, node-platform: darwin, arch: x64 }
+          - { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
         node:
           - { id: '24', range: '>=24.15.0 <25', major: '24' }
           - { id: '26', range: '26.x', major: '26' }
         include:
           - platform: { id: linux-x64, os: ubuntu-24.04, node-platform: linux, arch: x64 }
+            node: { id: '24.15.0 minimum', range: '24.15.0', major: '24' }
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
             node: { id: '24.15.0 minimum', range: '24.15.0', major: '24' }
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 35
@@ -65,6 +68,7 @@ jobs:
       EXPECTED_PLATFORM: ${{ matrix.platform.node-platform }}
       EXPECTED_ARCH: ${{ matrix.platform.arch }}
       EXPECTED_NODE_MAJOR: ${{ matrix.node.major }}
+      EXPECTED_NODE_EXACT: ${{ matrix.node.id == '24.15.0 minimum' && '24.15.0' || '' }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -77,9 +81,7 @@ jobs:
           cache: npm
           cache-dependency-path: npm-shrinkwrap.json
       - name: Verify runner and checkout identity
-        run: |
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          node -e 'const a = require("node:assert/strict"); a.equal(process.platform, process.env.EXPECTED_PLATFORM); a.equal(process.arch, process.env.EXPECTED_ARCH); a.equal(process.versions.node.split(".")[0], process.env.EXPECTED_NODE_MAJOR);'
+        run: node scripts/verify-hosted-identity.mjs
       - run: npm ci
       - run: npm test
       - name: Companion governance gate
@@ -88,7 +90,8 @@ jobs:
       - name: Verify locked bundle source before ignoring pack lifecycle scripts
         run: node scripts/verify-bundle-source.mjs
       - run: npm pack --ignore-scripts --dry-run --json
-      - name: Isolated package CLI, core API and MCP smoke
+      - name: Isolated package CLI, core API and MCP smoke (POSIX)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
@@ -96,30 +99,20 @@ jobs:
           mkdir -m 700 "$verified"
           export HB_VERIFIED_PACKAGE_PATH="$verified/harness-buddy.tgz"
           npm run test:package | tee "$RUNNER_TEMP/packed-install.log"
-          node --input-type=module -e '
-            import assert from "node:assert/strict";
-            import { readFileSync, writeFileSync } from "node:fs";
-            import { createHash } from "node:crypto";
-            const log = readFileSync(process.argv[1], "utf8").trim().split(/\r?\n/);
-            const receipt = JSON.parse(log.at(-1));
-            const { buildId } = JSON.parse(readFileSync("dist/build-info.json", "utf8"));
-            assert.equal(receipt.buildId, buildId);
-            assert.ok(buildId.startsWith(process.env.GITHUB_SHA.slice(0, 12) + "-"));
-            assert.equal(receipt.consumerDependencyGraph.actual, receipt.consumerDependencyGraph.expected);
-            assert.ok(receipt.consumerDependencyGraph.actual > 0);
-            assert.ok(receipt.bundledFiles > receipt.consumerDependencyGraph.actual);
-            assert.ok(receipt.packIntegrity);
-            assert.match(receipt.packSha256, /^[a-f0-9]{64}$/);
-            assert.equal(createHash("sha256").update(readFileSync(process.env.HB_VERIFIED_PACKAGE_PATH)).digest("hex"), receipt.packSha256);
-            for (const name of ["packedSkill","liveRuntimeAndAdminInstructions","packedCodexGuidance","projectRegistration","unrelatedProjectBytesPreserved","idempotentProjectPreview","explicitAuthorizedDelegation","noAutonomousDispatch","minimalCategoryNoRawPrompt"]) {
-              assert.equal(receipt.workerGuidance?.[name], true, "Missing packed worker guidance proof: " + name);
-            }
-            assert.equal(receipt.referenceRuntime, process.version);
-            assert.equal(receipt.environment, process.platform + "-" + process.arch);
-            const bound = { commit: process.env.GITHUB_SHA, runId: process.env.GITHUB_RUN_ID, runAttempt: process.env.GITHUB_RUN_ATTEMPT, receipt };
-            writeFileSync(process.argv[2], JSON.stringify(bound, null, 2) + "\n", { flag: "wx", mode: 0o600 });
-            console.log(JSON.stringify(bound));
-          ' "$RUNNER_TEMP/packed-install.log" "$verified/receipt.json"
+          node scripts/verify-hosted-package-receipt.mjs "$RUNNER_TEMP/packed-install.log" "$verified/receipt.json"
+      - name: Isolated package CLI, core API and MCP smoke (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $verified = Join-Path $env:RUNNER_TEMP 'hb-verified'
+          New-Item -ItemType Directory -Path $verified -ErrorAction Stop | Out-Null
+          $env:HB_VERIFIED_PACKAGE_PATH = Join-Path $verified 'harness-buddy.tgz'
+          $log = Join-Path $env:RUNNER_TEMP 'packed-install.log'
+          npm.cmd run test:package | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/verify-hosted-package-receipt.mjs $log (Join-Path $verified 'receipt.json')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Retain verified exact archive and receipt
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

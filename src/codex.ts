@@ -1,3 +1,4 @@
+import { nativeHostProcess } from './native_host_process.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { loadTrustedCapability, resolveTrustedCapabilities } from './capabilities.js';
 import type { CapabilityKind } from './types.js';
@@ -88,9 +89,10 @@ async function loadCodexSdk(): Promise<typeof import('@openai/codex-sdk')> {
 }
 
 async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: ChildProcessWithoutNullStreams, waitNotification: WaitNotification) => Promise<T>, signal?: AbortSignal, toolLimits?: ToolLimits): Promise<T> {
-  const child = spawn(process.env.CODEX_CLI_PATH ?? 'codex', ['app-server', '--stdio'], { cwd, stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, HARNESS_BUDDY_SKIP_PROMPT_HOOK: '1' } });
+  const env={ ...process.env, HARNESS_BUDDY_SKIP_PROMPT_HOOK:'1' };
+  const launch=nativeHostProcess(process.env.CODEX_CLI_PATH??'codex',['app-server','--stdio'],env);
+  const child = spawn(launch.command, launch.args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], env, windowsHide:true });
   let buffer = '';
-  let stderr = '';
   let nextId = 1;
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; timer: NodeJS.Timeout }>();
   const waiters = new Set<{ method: string; threadId: string; resolve(params: Record<string, unknown>): void; reject(error: Error): void; timer: NodeJS.Timeout }>();
@@ -104,7 +106,7 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
     for (const waiter of waiters) { clearTimeout(waiter.timer); waiter.reject(error); }
     waiters.clear();
   };
-  child.stderr.setEncoding('utf8').on('data', chunk => { stderr = `${stderr}${chunk}`.slice(-4000); });
+  child.stderr.resume(); // Drain private vendor diagnostics; never surface raw transport stderr.
   child.stdout.setEncoding('utf8').on('data', chunk => {
     buffer += chunk;
     for (let newline; (newline = buffer.indexOf('\n')) >= 0;) {
@@ -118,12 +120,12 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
           error => send({ id: message.id, result: { contentItems: [{ type: 'inputText', text: error instanceof Error ? error.message : 'Skill tool failed.' }], success: false } })
         );
       } else if (message.method === 'error') {
-        failAll(new Error(typeof message.params?.message === 'string' ? message.params.message : 'Codex App Server reported an error.'));
+        failAll(new Error('Codex App Server reported an error.'));
       } else if (typeof message.id === 'number') {
         const request = pending.get(message.id);
         if (!request) continue;
         pending.delete(message.id); clearTimeout(request.timer);
-        if (message.error) request.reject(new Error(message.error.message ?? 'Codex App Server request failed.'));
+        if (message.error) request.reject(new Error('Codex App Server request failed.'));
         else request.resolve(message.result);
       } else if (message.method && message.params) {
         for (const waiter of waiters) if (waiter.method === message.method && message.params.threadId === waiter.threadId) {
@@ -132,8 +134,8 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
       }
     }
   });
-  child.once('error', error => failAll(error));
-  child.once('exit', (code, reason) => failAll(new Error(`Codex App Server exited (${code ?? reason ?? 'unknown'}): ${stderr.trim()}`)));
+  child.once('error', () => failAll(new Error('Codex App Server transport failed.')));
+  child.once('exit', (code, reason) => failAll(new Error('Codex App Server exited ('+(code ?? reason ?? 'unknown')+').')));
   const abort = (): void => { child.kill('SIGTERM'); failAll(new Error('Codex App Server operation cancelled.')); };
   signal?.addEventListener('abort', abort, { once: true });
   const call: ServerCall = (method, params, timeoutMs = 30_000) => new Promise((resolvePromise, reject) => {
@@ -345,7 +347,7 @@ export class CodexAdapter {
       catch (error) { throw new Error(`Codex App Server turn/start failed: ${error instanceof Error ? error.message : 'invalid request'}`); }
       const notification = await completion;
       const turn = notification.turn as { id?: string; status?: string; error?: { message?: string } } | undefined;
-      if (!turn || turn.status === 'failed') throw new Error(turn?.error?.message ?? 'Codex App Server turn failed.');
+      if (!turn || turn.status === 'failed') throw new Error('Codex App Server turn failed.');
       const listed = await call('thread/turns/list', { threadId, limit: 1, sortDirection: 'desc', itemsView: 'full' }) as { data?: { id?: string; items?: { type?: string; text?: string; tool?: string }[] }[] };
       const finished = listed.data?.[0] ?? notification.turn as { items?: { type?: string; text?: string; tool?: string }[] };
       const response = finished.items?.filter(item => item.type === 'agentMessage').at(-1)?.text ?? '';

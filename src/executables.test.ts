@@ -10,9 +10,10 @@ test('portable executable lookup handles PATH entries and filenames containing s
   try {
     const bin = join(root, 'bin with spaces');
     mkdirSync(bin);
-    const command = join(bin, 'codex');
-    writeFileSync(command, '#!/bin/sh\nexit 0\n');
-    chmodSync(command, 0o755);
+    const nativeWindows=process.platform==='win32';
+    const command = join(bin, nativeWindows?'codex.cmd':'codex');
+    writeFileSync(command, nativeWindows?'@echo off\r\nexit /b 0\r\n':'#!/bin/sh\nexit 0\n');
+    if(!nativeWindows)chmodSync(command, 0o755);
     assert.equal(findExecutable('codex', { PATH: bin }, process.platform), command);
     assert.equal(findExecutable('missing-codex', { PATH: bin }, process.platform), undefined);
     const configured = join(root, 'configured codex');

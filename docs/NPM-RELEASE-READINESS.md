@@ -1,0 +1,17 @@
+# Npm release readiness (not published)
+
+The current package is the ESM `harness-buddy` CLI and JavaScript core export. Name, version, bin and Node engine range are unchanged. The source repository and issue tracker are the actual [Harness Buddy GitHub repository](https://github.com/millsydotdev/Harness-Buddy) and its [issues](https://github.com/millsydotdev/Harness-Buddy/issues). This is not a claim that the unscoped npm name or any version is available, owned or published.
+
+## Safety gate
+
+The source has no approved first-party license file. The third-party dependency notices do not grant rights to the manager itself. The manifest uses npm’s `UNLICENSED` sentinel, not an invented SPDX license, and `private: true`, npm’s built-in publication refusal. Local tarball pack/install remains the supported distribution rehearsal. Neither this note nor a successful local package gate authorizes registry publication. Do not remove the fence or substitute a license without the owner’s explicit decision and actual license review.
+
+Before a future public npm release:
+
+1. Owner chooses the first-party license and authorizes public distribution; record the exact license file and matching SPDX expression after checking applicable dependencies, notices, authored code and examples. Imported third-party catalogue resources, user data, credentials, private prompts and registry state stay private; only the one first-party worker guidance file is allowed under the package skill directory.
+2. Independently confirm the exact npm package identity, namespace/name availability and actual owner/publisher rights. A public lookup or a missing search result is not ownership evidence. Do not rebrand, reserve a name or modify registry state without explicit approval.
+3. Choose the exact SemVer release version, keep the canonical shrinkwrap root and product metadata consistent, and verify that the version is available to the authorized publisher. A source build or commit is not a published registry version. No automatic update fetch/install is enabled; retain the [existing upgrade procedure](UPGRADE-AND-COMPATIBILITY.md) and verified reversible data-home migration.
+4. Require the exact commit’s full local ordinary, security, native platform (including intended Windows support), and packed installed-package gates, as well as mandatory hosted matrix and aggregate checks. Retain the exact tested tarball SHA-256, dependency and notice receipts, build ID and full source commit. Verify the archive and installed package metadata/bytes; never substitute a later untested repack. The package exports the existing JavaScript ESM API; TypeScript declaration files are not currently emitted or shipped, so no `types` entry or typed SDK contract is claimed.
+5. Keep registry publication separate from normal development/CI. Only an explicitly authorized release operation, using the owner-approved npm account and appropriately restricted publishing authority, may remove the fence and publish the exact independently qualified archive. If using [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/), configure and verify the actual repository/workflow and provenance separately; this package metadata does not create that trust or confer registry permissions. No publish, staging, tag or access change is part of the current preparation.
+
+See npm’s [package manifest documentation](https://docs.npmjs.com/files/package.json/) and [registry documentation](https://docs.npmjs.com/using-npm/registry/) for the publication fence and license convention.

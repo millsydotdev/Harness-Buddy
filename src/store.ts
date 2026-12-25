@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { REVIEWED_RULE_REFERENCE_MARKER,hasReviewedRuleReferenceMarker,assertReviewedRuleReferenceRecord } from './types.js';
@@ -23,7 +23,12 @@ function transactionFault(point: string): void {
     if (Number.isSafeInteger(delay) && delay > 0 && delay <= 5_000) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
   }
   if (process.env.HARNESS_BUDDY_TEST_FAULT !== point) return;
-  if (process.env.HARNESS_BUDDY_TEST_FAULT_MODE === 'kill') process.kill(process.pid, 'SIGKILL');
+  if (process.env.HARNESS_BUDDY_TEST_FAULT_MODE === 'kill') {
+    // Synchronous test-only evidence: distinguish reaching the requested
+    // transaction boundary from an unrelated exit with the same status on Win32.
+    writeSync(2, `HB_TEST_HARD_TERMINATION:${point}\n`);
+    process.kill(process.pid, 'SIGKILL');
+  }
   throw new Error(`Injected transaction fault at ${point}.`);
 }
 

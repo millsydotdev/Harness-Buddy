@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "canonicalLockSha256": "567ddc28cc111786aa348599fb7bb0ee775a5bc41d45c2f1e4d3a5274448c380",
+  "canonicalLockSha256": "d28ce69a3604700497decf1f29fe0c5ad416545838da0db290b0d236272a0325",
   "roots": [
     "ink",
     "react",

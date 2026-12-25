@@ -54,10 +54,12 @@ test('exact bundled file and license receipt detects actual file tampering or mi
 });
 
 test('release packaging refuses manifest/version/dependency drift and new unbundled runtime roots',()=>{
-  const manifest={name:'harness-buddy',version:'1.0.0',dependencies:{ink:'^8'},bundleDependencies:['ink']};
+  const manifest={name:'harness-buddy',version:'1.0.0',license:'UNLICENSED',bin:{'harness-buddy':'dist/cli.js'},dependencies:{ink:'^8'},bundleDependencies:['ink']};
   const lock={packages:{'':{...manifest}}};
   assert.doesNotThrow(()=>assertBundleManifest(manifest,lock));
   assert.throws(()=>assertBundleManifest({...manifest,version:'1.0.1'},lock),/manifest differs.*version/);
+  assert.throws(()=>assertBundleManifest({...manifest,license:'MIT'},lock),/manifest differs.*license/);
+  assert.throws(()=>assertBundleManifest({...manifest,bin:{'harness-buddy':'dist/other.js'}},lock),/manifest differs.*bin/);
   assert.throws(()=>assertBundleManifest({...manifest,dependencies:{ink:'^9'}},lock),/manifest differs.*dependencies/);
   const changed={...manifest,dependencies:{ink:'^8',unbundled:'1'}};
   assert.throws(()=>assertBundleManifest(changed,{packages:{'':changed}}),/Every direct production dependency/);

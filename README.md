@@ -1,6 +1,6 @@
 # Harness Buddy
 
-Local-first infrastructure for managing Agent Skills packages. Harness Buddy handles package storage, deterministic discovery, integrity, trust policy, and retrieval; the consuming harness supplies reasoning and task execution. Core package-management flows do not require a model, AI service, or installed harness. Canonical package files and source provenance live under `~/.local/share/harness-buddy`; the Git repository contains the manager itself. Imported skills are not added to Git until reviewed and approved. See [Project Direction](docs/PROJECT-DIRECTION.md).
+Local-first infrastructure for managing Agent Skills packages. Harness Buddy handles package storage, deterministic discovery, integrity, trust policy, and retrieval; the consuming harness supplies reasoning and task execution. Core package-management flows do not require a model, AI service, or installed harness. Canonical package files and source provenance live under `~/.local/share/harness-buddy`; the Git repository contains the manager itself. Collected third-party resources and private user data are kept in the authorized local or cloud registry, never in the software repository or distributable package. Only Harness Buddy’s own worker guidance is included. See [Project Direction](docs/PROJECT-DIRECTION.md).
 
 New users should start with [Getting Started](docs/GETTING-STARTED.md), the [CLI User Guide](docs/CLI-USER-GUIDE.md), and [Troubleshooting](docs/TROUBLESHOOTING.md). The current implementation ledger is the [Feature Matrix](docs/FEATURE-MATRIX.md), with usability acceptance in [Phase 6UX.1.1](docs/PHASE-6UX.1.1.md), lifecycle evidence in [Phase 6C.2A](docs/PHASE-6C.2A.md), findings in the [Full Project Audit](docs/FULL-PROJECT-AUDIT.md), and remaining work in the [Roadmap](docs/ROADMAP.md). Earlier phase reports are historical.
 
@@ -17,7 +17,7 @@ The supported runtime minimum is Node.js 24.15.0. See [the tested OS/Node matrix
 
 ## Start
 
-For a stable per-user install from this checkout, build and pack the tested version, then install the archive globally. The single authoritative npm-shrinkwrap.json is included in the package and all four production roots are bundled from the exact lock. The isolated package gate checks installed production versions, integrities, file hashes, and licenses against an independently clean npm-ci tree. Update that lock deliberately; do not create a separate package-lock.json.
+For a stable per-user install from this checkout, build and pack the tested version, then install the archive globally. Public npm publication is intentionally fenced while the first-party license and release authority are pending; see [Npm release readiness](docs/NPM-RELEASE-READINESS.md). The single authoritative npm-shrinkwrap.json is included in the package and all four production roots are bundled from the exact lock. The isolated package gate checks installed production versions, integrities, file hashes, and licenses against an independently clean npm-ci tree. Update that lock deliberately; do not create a separate package-lock.json.
 
 ```sh
 npm ci

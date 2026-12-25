@@ -1,5 +1,5 @@
 import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
+import { runNativeHostText, runNativeHostMutation } from './native_host_process.js';
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
@@ -126,7 +126,7 @@ export function preflightCodexMcp(): { codex: string; cli: string; args: string[
   const launch = runtimeCommand('mcp', 'serve');
   let servers: { name?: string; enabled?: boolean; transport?: { type?: string; command?: string; args?: string[]; env?: Record<string, string> } }[];
   try {
-    servers = JSON.parse(execFileSync(codex, ['mcp', 'list', '--json'], { encoding: 'utf8', timeout: 10000, maxBuffer: 256 * 1024, stdio: ['ignore', 'pipe', 'pipe'] })) as typeof servers;
+    servers = JSON.parse(runNativeHostText(codex, ['mcp', 'list', '--json'])) as typeof servers;
   } catch {
     throw new Error('Cannot inspect Codex MCP configuration: Codex CLI did not return valid bounded configuration metadata.');
   }
@@ -149,14 +149,14 @@ export function connectCodexMcp(): { connected: boolean; name?: string; alreadyC
   if ('connected' in preflight) return preflight;
   if (!preflight.alreadyConfigured) {
     try {
-      execFileSync(preflight.codex, ['mcp', 'add', 'harness-buddy', '--env', `HARNESS_BUDDY_HOME=${preflight.env.HARNESS_BUDDY_HOME}`, '--', preflight.cli, ...preflight.args], { stdio: 'ignore', timeout: 10000 });
+      runNativeHostMutation(preflight.codex, ['mcp', 'add', 'harness-buddy', '--env', `HARNESS_BUDDY_HOME=${preflight.env.HARNESS_BUDDY_HOME}`, '--', preflight.cli, ...preflight.args]);
       const confirmed = preflightCodexMcp();
       if ('connected' in confirmed || !confirmed.alreadyConfigured) throw new Error('Codex did not confirm the exact Harness Buddy configuration.');
     }
     catch (error) {
       try {
         const rollback = preflightCodexMcp();
-        if (!('connected' in rollback) && rollback.alreadyConfigured) execFileSync(rollback.codex, ['mcp', 'remove', 'harness-buddy'], { stdio: 'ignore', timeout: 10000 });
+        if (!('connected' in rollback) && rollback.alreadyConfigured) runNativeHostMutation(rollback.codex, ['mcp', 'remove', 'harness-buddy']);
       } catch { /* Keep the original setup error; conflicting configuration remains untouched. */ }
       throw error;
     }
@@ -168,7 +168,7 @@ export function disconnectCodexMcp(): { disconnected: boolean; name?: string; al
   const preflight = preflightCodexMcp();
   if ('connected' in preflight) return { disconnected: false, reason: preflight.reason };
   if (!preflight.alreadyConfigured) return { disconnected: true, name: 'harness-buddy', alreadyAbsent: true };
-  execFileSync(preflight.codex, ['mcp', 'remove', 'harness-buddy'], { stdio: 'ignore', timeout: 10000 });
+  runNativeHostMutation(preflight.codex, ['mcp', 'remove', 'harness-buddy']);
   const confirmed = preflightCodexMcp();
   if ('connected' in confirmed || confirmed.alreadyConfigured) return { disconnected: false, reason: 'Codex did not confirm removal of the exact managed server.' };
   return { disconnected: true, name: 'harness-buddy' };

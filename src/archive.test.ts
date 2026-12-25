@@ -86,3 +86,16 @@ test('npm SHA-512 integrity is checked against exact archive bytes', () => {
   assert.equal(verifyNpmIntegrity(bytes, valid), true);
   assert.equal(verifyNpmIntegrity(Buffer.from('changed'), valid), false);
 });
+
+test('portable archive extraction refuses Windows aliases and unsafe names on every actual platform', () => {
+  const root=temp();
+  for(const [index,name] of ['package/SKILL.md:extra','package/AUX.txt','package/COM¹.txt','package/CONIN$.txt','package/CONOUT$','package/NUL .txt','package/aux  .extension','package/dir./file','package/dir /file','package/bad?name','package/a:b/file'].entries()){
+    assert.throws(()=>unpackSkillArchive(zip(name,'inert'),join(root,'zip-'+index)),/unsafe path/);
+    assert.throws(()=>unpackSkillArchive(tar(name,'inert'),join(root,'tar-'+index)),/unsafe path/);
+  }
+  const alias=Buffer.concat([tar('package/Folder/guide.md','first').subarray(0,-1024),tar('package/folder/second.md','second')]);
+  const out=join(root,'alias');
+  assert.throws(()=>unpackSkillArchive(alias,out),/unsafe path alias/);
+  assert.equal(readFileSync(join(out,'package','Folder','guide.md'),'utf8'),'first');
+  assert.equal(existsSync(join(out,'package','folder','second.md')),false);
+});
