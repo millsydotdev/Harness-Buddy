@@ -199,8 +199,20 @@ function withPromptHook(value: Record<string, unknown>, enabled: boolean): Recor
   return { ...value, hooks: events };
 }
 
-export function codexGatewayConnected(path = codexGatewayPath()): boolean {
-  try { const content = readFileSync(path, 'utf8'); return content.includes(start) && content.includes(end); } catch { return false; }
+export function codexGatewayConnected(path?: string): boolean {
+  // Discovery/status is independent of one host's unavailable or ambiguous
+  // configuration. Resolve the default inside the refusal boundary, and
+  // use the same bounded canonical read as actual gateway setup. Selected
+  // connect/disconnect still require the strict path and writer authority.
+  try {
+    let connected=false;
+    editNativeInstruction(path??codexGatewayPath(),true,'inspect-codex-gateway',content=>{
+      validateManagedRuleBoundaries(content,'Codex gateway');
+      connected=content.includes(start)&&content.includes(end);
+      return content;
+    });
+    return connected;
+  }catch{return false}
 }
 
 export function codexPromptHookConnected(path = join(codexHome(), 'hooks.json')): boolean {

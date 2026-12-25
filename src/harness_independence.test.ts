@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -10,7 +10,7 @@ import { harnessCapabilityMatrix } from './harness.js';
 import { resolveSkills } from './resolver.js';
 import { readRegistry, writeRegistry } from './store.js';
 
-const temp = (): string => mkdtempSync(join(tmpdir(), 'harness-independent-'));
+const temp = (): string => realpathSync(mkdtempSync(join(tmpdir(), 'harness-independent-')));
 
 test('active harness detection leaves unknown and multi-harness environments unselected', () => {
   assert.equal(detectActiveHarness({}), undefined);
@@ -230,4 +230,27 @@ test('scoped matrix distinguishes wiring contracts from observed component loadi
       assert.equal(matrix.project.support.workflow, 'preview-only');
     }
   }
+});
+
+test('guided unrelated manual setup remains available when unselected Codex has a linked authority',()=>{
+  if(process.platform==='win32')return;
+  const root=temp();
+  try{
+  const home=join(root,'user'),actual=join(root,'actual-codex'),alias=join(root,'linked-codex'),data=join(root,'data');
+  mkdirSync(home);mkdirSync(actual);symlinkSync(actual,alias);
+  const owner=join(actual,'AGENTS.override.md');
+  const bytes='Authored linked owner bytes.\n';writeFileSync(owner,bytes);
+  const cli=join(process.cwd(),'dist/cli.js');
+  const env={...process.env,HOME:home,USERPROFILE:home,CODEX_HOME:alias,CODEX_CLI_PATH:join(root,'absent-codex'),HARNESS_BUDDY_HOME:data,PATH:''};
+  const preview=spawnSync(process.execPath,[cli,'setup','--guided','--harness','aider','--json'],{cwd:root,env,encoding:'utf8'});
+  assert.equal(preview.status,0,preview.stderr+preview.stdout);
+  const plan=JSON.parse(preview.stdout);
+  assert.deepEqual(plan.harnesses,['aider']);assert.equal(plan.harnessChecks.aider.automaticClientConfiguration,false);
+  const refused=spawnSync(process.execPath,[cli,'setup','--guided','--harness','codex','--json'],{cwd:root,env,encoding:'utf8'});
+  assert.notEqual(refused.status,0);
+  assert.match(refused.stdout+refused.stderr,/canonical directory/);
+  assert.equal(existsSync(data),false);
+  assert.equal(readFileSync(owner,'utf8'),bytes);
+  assert.equal(existsSync(join(actual,'AGENTS.md')),false);
+  }finally{rmSync(root,{recursive:true,force:true})}
 });

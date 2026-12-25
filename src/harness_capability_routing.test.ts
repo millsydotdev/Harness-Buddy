@@ -1,14 +1,14 @@
 import { activeGooseConfigDirectory } from './host_config_paths.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { importCapability, loadTrustedCapability, trustCapability } from './capabilities.js';
 import { resolvePromptCapabilities } from './capability_routing.js';
-import { connectCodex, connectUserGateways, HOOK_CONTEXT_BUDGET, resolvePromptContext } from './harness.js';
+import { codexGatewayConnected, connectCodex, connectUserGateways, HOOK_CONTEXT_BUDGET, resolvePromptContext } from './harness.js';
 import { retrievalWorkflow } from './guidance.js';
 import { dynamicToolNames, runtimeToolNames } from './tool_catalog.js';
 
@@ -116,7 +116,7 @@ test('capability loading returns only the bytes verified against the trusted has
 });
 
 test('native gateways preserve existing instructions and avoid overwriting unrelated skills', () => {
-  const root = mkdtempSync(join(tmpdir(), 'hb-gateways-'));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'hb-gateways-')));
   const previous = process.env.CODEX_HOME;
   try {
     const codex = join(root, '.codex');
@@ -152,4 +152,51 @@ test('runtime and Codex dynamic guidance expose capability lookup only when supp
     assert.match(retrievalWorkflow(tools), /capability_resolve.*capability_load/);
   }
   assert.doesNotMatch(retrievalWorkflow(['skill_resolve']), /capability_resolve|capability_load/);
+});
+
+test('Codex read-only gateway status refuses linked or unavailable authority without opening owner bytes, selected write still refuses',()=>{
+  if(process.platform==='win32')return;
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-gateway-status-')));
+  const previous=process.env.CODEX_HOME;
+  const owner=join(root,'actual'),alias=join(root,'alias');mkdirSync(owner);symlinkSync(owner,alias);
+  const bytes='Owner guidance.\n\n<!-- harness-buddy:begin -->\nExisting gateway.\n<!-- harness-buddy:end -->\n';
+  const file=join(owner,'AGENTS.md'),override=join(owner,'AGENTS.override.md');
+  writeFileSync(file,bytes);writeFileSync(override,bytes);
+  const original=fs.openSync;const forbidden=new Set([file,override,join(alias,'AGENTS.md'),join(alias,'AGENTS.override.md')]);
+  const opened:string[]=[];
+  try{
+   try{
+    process.env.CODEX_HOME=alias;
+    fs.openSync=(path:fs.PathLike,flags:fs.OpenMode,mode?:fs.Mode|null)=>{
+      if(typeof path==='string'&&forbidden.has(path)){opened.push(path);throw new Error('Forbidden authored owner read')}
+      return original(path,flags,mode);
+    };
+    syncBuiltinESMExports();
+    assert.equal(codexGatewayConnected(),false);
+    assert.equal(codexGatewayConnected(join(alias,'AGENTS.md')),false);
+    assert.throws(()=>connectCodex(undefined,false),/canonical directory/);
+    assert.throws(()=>connectCodex(join(alias,'AGENTS.md'),false),/canonical directory/);
+   }finally{
+    fs.openSync=original;syncBuiltinESMExports();
+   }
+    assert.deepEqual(opened,[]);
+    assert.equal(readFileSync(file,'utf8'),bytes);assert.equal(readFileSync(override,'utf8'),bytes);
+    const chosen=join(root,'chosen');mkdirSync(chosen);
+    const linked=join(chosen,'AGENTS.override.md');symlinkSync(override,linked);
+    writeFileSync(join(chosen,'AGENTS.md'),'Unrelated fallback remains.\n');
+    process.env.CODEX_HOME=chosen;
+    assert.equal(codexGatewayConnected(),false);
+    assert.throws(()=>connectCodex(undefined,false),/regular file|single-link/);
+    assert.equal(readFileSync(join(chosen,'AGENTS.md'),'utf8'),'Unrelated fallback remains.\n');
+    assert.equal(readFileSync(override,'utf8'),bytes);
+    process.env.CODEX_HOME=owner;
+    assert.equal(codexGatewayConnected(),true);
+    writeFileSync(override,'<!-- harness-buddy:begin -->\nUnterminated.');
+    assert.equal(codexGatewayConnected(),false);
+    assert.throws(()=>connectCodex(undefined,false),/boundaries conflict/);
+    assert.equal(readFileSync(override,'utf8'),'<!-- harness-buddy:begin -->\nUnterminated.');
+  }finally{
+    if(previous===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=previous;
+    rmSync(root,{recursive:true,force:true});
+  }
 });

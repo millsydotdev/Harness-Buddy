@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
@@ -9,7 +9,7 @@ import { readRegistry, rebuildIndex, writeRegistry } from './store.js';
 import { skillGapReport, skillImportPlan, skillInventoryReport, watchSkillInventory } from './skill_inventory.js';
 
 const homes: string[] = [];
-const temp = () => { const path = mkdtempSync(join(tmpdir(), 'skill-inventory-')); homes.push(path); return path; };
+const temp = () => { const path = realpathSync(mkdtempSync(join(tmpdir(), 'skill-inventory-'))); homes.push(path); return path; };
 afterEach(() => { for (const path of homes.splice(0)) rmSync(path, { recursive: true, force: true }); });
 
 function discovered(name: string, sha256: string, valid = true): DiscoveredSkill {
@@ -117,7 +117,10 @@ test('CLI candidate import rejects stale content and imports exact content witho
   const manifest = '---\nname: new-skill\ndescription: A test package.\n---\n\nInstructions.\n';
   const manifestPath = join(skillDir, 'SKILL.md');
   writeFileSync(manifestPath, manifest);
-  const env = { ...process.env, HOME: home, USERPROFILE: home, HARNESS_BUDDY_HOME: data, HARNESS_BUDDY_SKILL_ROOTS: join(root, 'skills') };
+  const codexActual=join(root,'codex-actual'),codexAlias=join(root,'codex-alias');
+  mkdirSync(codexActual);writeFileSync(join(codexActual,'AGENTS.override.md'),'Unselected authored owner.\n');
+  if(process.platform!=='win32')symlinkSync(codexActual,codexAlias);
+  const env = { ...process.env, HOME: home, USERPROFILE: home, CODEX_HOME:process.platform==='win32'?codexActual:codexAlias, HARNESS_BUDDY_HOME: data, HARNESS_BUDDY_SKILL_ROOTS: join(root, 'skills') };
   const cli = join(process.cwd(), 'dist/cli.js');
   const run = (args: string[]) => {
     const result = spawnSync(process.execPath, [cli, ...args], { cwd, env, encoding: 'utf8' });
@@ -147,4 +150,5 @@ test('CLI candidate import rejects stale content and imports exact content witho
   const status = JSON.parse(run(['status', '--skills', '--json'])) as { skillInventory: { schemaVersion: number }; skillGaps: { areas: unknown[] } };
   assert.equal(status.skillInventory.schemaVersion, 1);
   assert.equal(status.skillGaps.areas.length, 10);
+  assert.equal(readFileSync(join(codexActual,'AGENTS.override.md'),'utf8'),'Unselected authored owner.\n');
 });
