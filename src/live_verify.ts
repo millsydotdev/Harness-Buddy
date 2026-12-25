@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { findExecutable } from './harness.js';
+import { findCursorAgentExecutable, findExecutable } from './harness.js';
 import { BUILD_ID, PRODUCT_VERSION } from './product.js';
 
 
@@ -24,7 +24,7 @@ const harnessBinaries: { harness: string; binary: string; versionArgs: string[] 
   { harness: 'gemini', binary: 'gemini', versionArgs: ['--version'] },
   { harness: 'codex', binary: 'codex', versionArgs: ['--version'] },
   { harness: 'opencode', binary: 'opencode', versionArgs: ['--version'] },
-  { harness: 'cursor', binary: 'cursor', versionArgs: ['--version'] },
+  { harness: 'cursor', binary: 'cursor-agent', versionArgs: ['--version'] },
   { harness: 'goose', binary: 'goose', versionArgs: ['--version'] },
   { harness: 'pi', binary: 'pi', versionArgs: ['--version'] },
   { harness: 'antigravity', binary: 'agy', versionArgs: ['--version'] },
@@ -90,7 +90,7 @@ export function verifyLiveHarnesses(options: {
   const targets = filter ? harnessBinaries.filter(h => filter.has(h.harness)) : harnessBinaries;
 
   const harnesses: LiveHarnessCheck[] = targets.map(spec => {
-    const resolvedBin = findExecutable(spec.binary) ?? (spec.harness === 'cursor' ? findExecutable('cursor-agent') : spec.harness === 'antigravity' ? findExecutable('antigravity') : undefined);
+    const resolvedBin = spec.harness === 'cursor' ? findCursorAgentExecutable() : findExecutable(spec.binary);
     if (!resolvedBin) {
       return {
         harness: spec.harness,

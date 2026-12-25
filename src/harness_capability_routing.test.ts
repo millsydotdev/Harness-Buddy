@@ -1,3 +1,4 @@
+import { activeGooseConfigDirectory } from './host_config_paths.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -126,7 +127,8 @@ test('native gateways preserve existing instructions and avoid overwriting unrel
     assert.equal(connected.path, join(codex, 'AGENTS.override.md'));
     assert.match(readFileSync(connected.path, 'utf8'), /^Personal override\n/);
     assert.match(readFileSync(connected.path, 'utf8'), /capability_resolve/);
-    for (const dir of ['.config/opencode', '.pi/agent', '.config/goose', '.cursor/skills/harness-buddy']) mkdirSync(join(root, dir), { recursive: true });
+    for (const dir of ['.config/opencode', '.pi/agent', '.cursor/skills/harness-buddy']) mkdirSync(join(root, dir), { recursive: true });
+    mkdirSync(activeGooseConfigDirectory(root), { recursive: true });
     const cursorSkill = join(root, '.cursor/skills/harness-buddy/SKILL.md');
     writeFileSync(cursorSkill, 'Unrelated user skill');
     writeFileSync(join(root, '.pi/agent/CLAUDE.md'), 'Existing Pi fallback\n');

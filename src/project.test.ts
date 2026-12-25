@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
@@ -8,11 +8,23 @@ import { initializeProject } from './project.js';
 
 const temporaryDirectories: string[] = [];
 const temp = (): string => {
-  const path = mkdtempSync(join(tmpdir(), 'harness-buddy-project-test-'));
+  const path = realpathSync(mkdtempSync(join(tmpdir(), 'harness-buddy-project-test-')));
   temporaryDirectories.push(path);
   return path;
 };
 afterEach(() => { for (const path of temporaryDirectories.splice(0)) rmSync(path, { recursive: true, force: true }); });
+// This fixture intentionally tests HB configuration without accessing the real
+// account or launching any actual external host binary.
+function isolatedHostEnvironment(harnessHome: string, codexHome: string, library: string, skillRoot: string): NodeJS.ProcessEnv {
+  return { ...process.env, HOME: harnessHome, USERPROFILE: harnessHome, HARNESS_BUDDY_HOME: library,
+    HARNESS_BUDDY_SKILL_ROOTS: skillRoot, CODEX_HOME: codexHome, CODEX_CLI_PATH: join(codexHome, 'missing-fixture-codex'),
+    CLAUDE_CONFIG_DIR: undefined, XDG_CONFIG_HOME: join(harnessHome, '.config'), APPDATA: join(harnessHome, 'AppData/Roaming'),
+    GOOSE_PATH_ROOT: undefined, PI_CODING_AGENT_DIR: join(harnessHome, '.pi/agent'),
+    OPENCODE_CONFIG: undefined, OPENCODE_CONFIG_DIR: undefined, OPENCODE_CONFIG_CONTENT: undefined, HARNESS_BUDDY_OPENCODE_SCHEMA: undefined,
+    FREEBUFF_APP_VERSION: undefined, FREEBUFF_GIT_DIR: undefined, FREEBUFF_BUN: undefined, FREEBUFF_DESKTOP_STATE_PATH: undefined,
+    CLAUDECODE: undefined, CLAUDE_CODE_ENTRYPOINT: undefined, GEMINI_CLI: undefined, CODEX_ACTIVE: undefined, HARNESS_BUDDY_DISABLED_ADAPTERS: undefined };
+}
+
 
 test('project init preserves AGENTS.md, supports dry-run, and updates idempotently', () => {
   const root = temp();
@@ -66,7 +78,7 @@ test('init configures only the active Freebuff harness and leaves Codex, Claude,
   const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', cli, 'init', '--json'], {
     cwd: root,
     encoding: 'utf8',
-    env: { ...process.env, HOME: harnessHome, HARNESS_BUDDY_HOME: library, CODEX_HOME: codexHome, FREEBUFF_APP_VERSION: '0.0.211' }
+    env: { ...isolatedHostEnvironment(harnessHome, codexHome, library, temp()), FREEBUFF_APP_VERSION: '0.0.211' }
   });
   assert.equal(result.status, 0, result.stderr);
   const output = JSON.parse(result.stdout) as { activeHarness: string; codexMcp: { connected: boolean }; harnessMcp: { harness: string }[]; userGateways: unknown[]; promptHooks: unknown[] };
@@ -99,7 +111,7 @@ test('project init initializes the shared library on first use and dry-run leave
   const run = (...args: string[]) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', cli, 'init', '--project', ...args, '--json'], {
     cwd: root,
     encoding: 'utf8',
-    env: { ...process.env, HOME: harnessHome, HARNESS_BUDDY_HOME: home, HARNESS_BUDDY_SKILL_ROOTS: sourceRoot, CODEX_HOME: codexHome }
+    env: isolatedHostEnvironment(harnessHome, codexHome, home, sourceRoot)
   });
 
   const preview = run('--dry-run', '--all');
@@ -107,7 +119,7 @@ test('project init initializes the shared library on first use and dry-run leave
   const previewJson = JSON.parse(preview.stdout);
   assert.equal(previewJson.action, 'create');
   assert.equal(previewJson.skills.discovered, 1);
-  assert.equal(previewJson.harnessMcp.find((item: {harness:string}) => item.harness === 'claude').action, 'added');
+  assert.equal(previewJson.harnessMcp.find((item: {harness:string}) => item.harness === 'claude').action, 'would-add');
   assert.ok(previewJson.harnessMcp.some((item: {harness:string}) => item.harness === 'freebuff'));
   assert.equal(existsSync(join(harnessHome, '.claude.json')), false);
   assert.equal(existsSync(home), false);
@@ -120,7 +132,10 @@ test('project init initializes the shared library on first use and dry-run leave
   assert.equal(appliedJson.libraryInitialized, true);
   assert.equal(appliedJson.imported, 1);
   assert.ok(appliedJson.userGateways.some((item: {harness:string}) => item.harness === 'claude'));
-  assert.deepEqual(appliedJson.promptHooks.map((item: {harness:string}) => item.harness), ['claude', 'gemini']);
+  assert.deepEqual(appliedJson.promptHooks, []);
+  assert.equal(appliedJson.hooksRequested, false);
+  assert.equal(existsSync(join(harnessHome, '.claude/settings.json')), false);
+  assert.equal(existsSync(join(codexHome, 'hooks.json')), false);
   assert.deepEqual(appliedJson.harnessMcp.map((item: {harness:string}) => item.harness), ['antigravity', 'gemini', 'claude', 'cursor', 'pi', 'opencode', 'freebuff', 'goose']);
   assert.equal(typeof appliedJson.codexGateway.connected, 'boolean');
   const codexMcp = appliedJson.codexMcp;
@@ -131,7 +146,7 @@ test('project init initializes the shared library on first use and dry-run leave
   const mcp = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', cli, 'mcp', 'serve', '--admin'], {
     cwd: root, encoding: 'utf8',
     input: `${JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18'}})}\n${JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'})}\n${JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/list'})}\n`,
-    env: { ...process.env, HOME: harnessHome, HARNESS_BUDDY_HOME: home }
+    env: isolatedHostEnvironment(harnessHome, codexHome, home, sourceRoot)
   });
   const mcpReply = JSON.parse(mcp.stdout.trim().split('\n').at(-1)!) as {result:{tools:{name:string}[]}};
   assert.ok(mcpReply.result.tools.some(tool => tool.name === 'skill_create'));
@@ -141,4 +156,11 @@ test('project init initializes the shared library on first use and dry-run leave
   const rerun = JSON.parse(run('--all').stdout);
   assert.equal(rerun.action, 'unchanged');
   if (codexMcp.connected) assert.equal(rerun.codexMcp.alreadyConfigured, true);
+  const opted = run('--all', '--enable-hooks');
+  assert.equal(opted.status, 0, opted.stderr);
+  const optedJson = JSON.parse(opted.stdout);
+  assert.equal(optedJson.hooksRequested, true);
+  assert.deepEqual(optedJson.promptHooks.map((item: {harness:string}) => item.harness), ['claude', 'gemini']);
+  assert.ok(JSON.parse(readFileSync(join(harnessHome, '.claude/settings.json'), 'utf8')).hooks.UserPromptSubmit);
+  assert.ok(JSON.parse(readFileSync(join(codexHome, 'hooks.json'), 'utf8')).hooks.UserPromptSubmit);
 });

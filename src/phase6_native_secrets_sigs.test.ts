@@ -1,3 +1,4 @@
+import { activeGooseConfigDirectory } from './host_config_paths.js';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -111,9 +112,10 @@ test('Phase 6: comment-preserving JSONC patcher preserves // and /* */ comments 
 test('Phase 6: guard hooks install idempotently and cleanly uninstall across all 7 non-Antigravity harnesses', () => {
   const hostHome = tempDir('guards-host');
   try {
-    for (const dir of ['.claude', '.gemini', '.codex', '.cursor', '.pi/agent', '.config/opencode', '.config/goose']) {
+    for (const dir of ['.claude', '.gemini', '.codex', '.cursor', '.pi/agent', '.config/opencode']) {
       mkdirSync(join(hostHome, dir), { recursive: true });
     }
+    mkdirSync(activeGooseConfigDirectory(hostHome), { recursive: true });
     const prevClaude = process.env.CLAUDE_CONFIG_DIR;
     const prevPi = process.env.PI_CODING_AGENT_DIR;
     delete process.env.CLAUDE_CONFIG_DIR;
@@ -133,7 +135,7 @@ test('Phase 6: guard hooks install idempotently and cleanly uninstall across all
 
       // OpenCode guard plugin and Goose YAML hooks exist.
       assert.ok(existsSync(join(hostHome, '.config/opencode/plugins/harness-buddy-guard.mjs')));
-      assert.ok(existsSync(join(hostHome, '.config/goose/hooks.yaml')));
+      assert.ok(existsSync(join(activeGooseConfigDirectory(hostHome), 'hooks.yaml')));
 
       // Clean uninstall removes all Companion guard hooks across all 7 harnesses.
       const removed = disconnectGuardHooksAll(hostHome);

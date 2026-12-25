@@ -109,7 +109,7 @@ function rejectDuplicateJsonKeys(source: string): void {
  * Patches or inserts one top-level key in a JSONC object string while preserving
  * `//` line comments and `/* *\/` block comments everywhere outside the patched key.
  */
-export function patchJsoncTopLevelKey(source: string, key: string, value: unknown): string {
+export function patchJsoncTopLevelKey(source: string, key: string, value: unknown, parents: readonly string[] = []): string {
   // Validate input JSONC first.
   parseJsoncObject(source, 'JSONC');
   const formattedValue = JSON.stringify(value, null, 2)
@@ -202,14 +202,18 @@ export function patchJsoncTopLevelKey(source: string, key: string, value: unknow
     hasAnyProperty = true;
     lastPropEnd = valSpan.end;
 
-    if (propName === key) {
-      const patched = `${source.slice(0, valSpan.start)}${formattedValue}${source.slice(valSpan.end)}`;
+    if (propName === (parents[0] ?? key)) {
+      const replacement = parents.length
+        ? patchJsoncTopLevelKey(source.slice(valSpan.start, valSpan.end), key, value, parents.slice(1))
+        : formattedValue;
+      const patched = `${source.slice(0, valSpan.start)}${replacement}${source.slice(valSpan.end)}`;
       parseJsoncObject(patched, 'JSONC');
       return patched;
     }
   }
 
   if (closingBraceIdx < 0) throw new Error('Unclosed root JSONC object.');
+  if (parents.length) throw new Error('Requested JSONC parent object is absent.');
   const insertedProp = `  ${JSON.stringify(key)}: ${formattedValue}\n`;
   let patched: string;
   if (!hasAnyProperty) {

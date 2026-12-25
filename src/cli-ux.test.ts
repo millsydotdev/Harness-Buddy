@@ -6,7 +6,7 @@ import { delimiter, join } from 'node:path';
 import test from 'node:test';
 
 function fixture() {
-  const home = mkdtempSync(join(tmpdir(), 'harness-buddy-cli-ux-'));
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'harness-buddy-cli-ux-')));
   const cli = join(process.cwd(), 'dist/cli.js');
   const runWithEnv = (extra: NodeJS.ProcessEnv, ...args: string[]) => spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', cli, ...args], { encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOME: home, ...extra } });
   return { home, run: (...args: string[]) => runWithEnv({}, ...args), runWithEnv };
@@ -314,6 +314,12 @@ test('guided project setup fails closed before touching the library when AGENTS.
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+function statefulCodexFixture(path: string, state: string): void {
+  writeFileSync(state, '[]');
+  writeFileSync(path, `#!${process.execPath}\nconst fs=require('node:fs');const p=${JSON.stringify(state)};const a=process.argv.slice(2);let rows=JSON.parse(fs.readFileSync(p,'utf8'));if(a[0]==='mcp'&&a[1]==='list'){process.stdout.write(JSON.stringify(rows));}else if(a[0]==='mcp'&&a[1]==='add'){const i=a.indexOf('--'), pair=a[a.indexOf('--env')+1].split('=');rows.push({name:a[2],enabled:true,transport:{type:'stdio',command:a[i+1],args:a.slice(i+2),env:{[pair[0]]:pair.slice(1).join('=')}}});fs.writeFileSync(p,JSON.stringify(rows));}else if(a[0]==='mcp'&&a[1]==='remove'){fs.writeFileSync(p,JSON.stringify(rows.filter(row=>row.name!==a[2])));}else process.exit(2);\n`);
+  chmodSync(path, 0o755);
+}
+
 test('guided setup reports a Codex MCP failure after completed steps and supports a fresh safe retry', () => {
   if (process.platform === 'win32') return;
   const { home, runWithEnv } = fixture();
@@ -337,6 +343,11 @@ test('guided setup reports a Codex MCP failure after completed steps and support
     assert.equal(existsSync(join(codexHome, 'AGENTS.md')), true);
     assert.equal(existsSync(join(home, 'AGENTS.md')), false, 'unselected project config should remain untouched');
     writeFileSync(fakeCodex, '#!/bin/sh\nif [ "$1 $2" = "mcp list" ]; then printf "[]"; exit 0; fi\nexit 0\n');
+    const noOpPlan = JSON.parse(runWithEnv(env, 'setup', '--guided', '--harness', 'codex').stdout);
+    const noOp = runWithEnv(env, 'setup', '--guided', '--harness', 'codex', '--apply', '--plan-id', noOpPlan.planId);
+    assert.equal(noOp.status, 1);
+    assert.equal(JSON.parse(noOp.stdout).failedOperation, 'configure Codex MCP');
+    statefulCodexFixture(fakeCodex, join(home, 'codex-servers.json'));
     const retryPlan = JSON.parse(runWithEnv(env, 'setup', '--guided', '--harness', 'codex').stdout);
     const retry = runWithEnv(env, 'setup', '--guided', '--harness', 'codex', '--apply', '--plan-id', retryPlan.planId);
     assert.equal(retry.status, 0, retry.stderr);
@@ -395,8 +406,7 @@ test('guided setup configures only an explicitly selected harness in isolated st
     mkdirSync(codexHome);
     writeFileSync(join(codexHome, 'config.toml'), 'theme = "dark"\n');
     const fakeCodex = join(bin, 'codex');
-    writeFileSync(fakeCodex, '#!/bin/sh\nif [ "$1 $2" = "mcp list" ]; then printf "[]"; fi\n');
-    chmodSync(fakeCodex, 0o755);
+    statefulCodexFixture(fakeCodex, join(home, 'codex-servers.json'));
     const environment = { HOME: home, CODEX_HOME: codexHome, PATH: bin };
     const preview = runWithEnv(environment, 'setup', '--guided', '--harness', 'codex');
     assert.equal(preview.status, 0, preview.stderr);
@@ -413,7 +423,81 @@ test('guided setup configures only an explicitly selected harness in isolated st
     assert.equal(apply.status, 0, apply.stderr);
     assert.equal(JSON.parse(apply.stdout).applied, true);
     assert.equal(existsSync(join(codexHome, 'AGENTS.md')), true);
-    assert.equal(existsSync(join(codexHome, 'hooks.json')), true);
+    assert.equal(existsSync(join(codexHome, 'hooks.json')), false);
     assert.equal(readFileSync(join(codexHome, 'config.toml'), 'utf8'), 'theme = "updated by owner"\n');
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+
+test('guided setup refuses selected skipped or conflicting integration and binds hook opt-in', () => {
+  const { home, runWithEnv } = fixture();
+  try {
+    const user = join(home, 'isolated-user');
+    mkdirSync(user);
+    const env = { HOME: user, CLAUDE_CONFIG_DIR: undefined, CODEX_HOME: join(home, 'absent-codex') };
+    let plan = JSON.parse(runWithEnv(env, 'setup', '--guided', '--harness', 'claude').stdout);
+    assert.ok(plan.blockedIntegrations.length > 0);
+    let response = runWithEnv(env, 'setup', '--guided', '--harness', 'claude', '--apply', '--plan-id', plan.planId);
+    assert.notEqual(response.status, 0);
+    assert.equal(existsSync(join(home, 'registry.json')), false);
+    mkdirSync(join(user, '.claude'));
+    writeFileSync(join(user, '.claude.json'), '{"mcpServers":{"harness-buddy":{"command":"foreign"}}}');
+    plan = JSON.parse(runWithEnv(env, 'setup', '--guided', '--harness', 'claude').stdout);
+    assert.ok(plan.blockedIntegrations.length > 0);
+    response = runWithEnv(env, 'setup', '--guided', '--harness', 'claude', '--apply', '--plan-id', plan.planId);
+    assert.notEqual(response.status, 0);
+    assert.equal(existsSync(join(home, 'registry.json')), false);
+    assert.match(readFileSync(join(user, '.claude.json'), 'utf8'), /foreign/);
+    rmSync(join(user, '.claude.json'));
+    plan = JSON.parse(runWithEnv(env, 'setup', '--guided', '--harness', 'claude').stdout);
+    const optIn = JSON.parse(runWithEnv(env, 'setup', '--guided', '--harness', 'claude', '--enable-hooks').stdout);
+    assert.equal(plan.hooksRequested, false);
+    assert.equal(optIn.hooksRequested, true);
+    assert.notEqual(plan.planId, optIn.planId);
+    response = runWithEnv(env, 'setup', '--guided', '--harness', 'claude', '--apply', '--plan-id', optIn.planId);
+    assert.notEqual(response.status, 0);
+    assert.equal(existsSync(join(home, 'registry.json')), false);
+    response = runWithEnv(env, 'setup', '--guided', '--harness', 'claude', '--apply', '--plan-id', plan.planId);
+    assert.equal(response.status, 0, response.stderr);
+    assert.equal(JSON.parse(response.stdout).hostHandshakesVerified, 0);
+    assert.equal(existsSync(join(user, 'settings.json')), false);
+    assert.equal(existsSync(join(user, '.claude/settings.json')), false);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test('direct Gemini connect installs only selected native configuration and hooks are explicit', () => {
+  const { home, runWithEnv } = fixture();
+  try {
+    const host = join(home, 'host');
+    const claude = join(host, '.claude');
+    const gemini = join(host, '.gemini');
+    const project = join(home, 'project');
+    for (const dir of [claude, gemini, project]) mkdirSync(dir, { recursive: true });
+    const peer = join(claude, 'settings.json');
+    const peerBytes = '{"hooks":{"PreToolUse":[]}}';
+    writeFileSync(peer, peerBytes);
+    const settings = join(gemini, 'settings.json');
+    const env = { HOME: host, USERPROFILE: host, CLAUDE_CONFIG_DIR: claude, XDG_CONFIG_HOME: join(host, '.config'), GOOSE_PATH_ROOT: undefined, PI_CODING_AGENT_DIR: undefined, HARNESS_BUDDY_DISABLED_ADAPTERS: undefined };
+    const connect = (...flags: string[]) => runWithEnv(env, 'harness', 'connect', 'gemini', '--json', ...flags);
+    const preview = connect('--dry-run');
+    assert.equal(preview.status, 0, preview.stderr);
+    assert.equal(JSON.parse(preview.stdout).configured, false);
+    assert.equal(existsSync(settings), false);
+    const first = connect();
+    assert.equal(first.status, 0, first.stderr);
+    const result = JSON.parse(first.stdout);
+    assert.equal(result.configured, true);
+    assert.equal(result.hostHandshake, 'not-observed');
+    assert.deepEqual(result.guardHooks, []);
+    assert.equal(JSON.parse(readFileSync(settings, 'utf8')).hooks, undefined);
+    assert.equal(readFileSync(peer, 'utf8'), peerBytes);
+    const second = connect('--enable-hooks');
+    assert.equal(second.status, 0, second.stderr);
+    const after = JSON.parse(readFileSync(settings, 'utf8'));
+    assert.ok(after.hooks.BeforeAgent);
+    assert.ok(after.hooks.BeforeTool);
+    assert.equal(readFileSync(peer, 'utf8'), peerBytes);
+    const disabled = runWithEnv({ ...env, HARNESS_BUDDY_DISABLED_ADAPTERS: 'gemini' }, 'harness', 'connect', 'gemini', '--json');
+    assert.notEqual(disabled.status, 0);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });

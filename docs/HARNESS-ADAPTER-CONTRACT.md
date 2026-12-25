@@ -11,7 +11,7 @@ This is an implementation inventory, not a claim that each current harness relea
 | Pi | MCP configuration and native skill target | Local fixture only; actual client discovery/version not verified. |
 | Goose | Shared native skills target and generic MCP status where discoverable | Connector connection is not inspected as live protocol evidence. |
 | Cursor | MCP configuration and native skills | Local fixture only; user/project scope precedence and current support not verified. |
-| Antigravity | MCP configuration variants and native skills | Local fixture only; actual CLI/client discovery not verified. |
+| Antigravity | MCP configuration variants and native skills | agy CLI 1.6.4 native add/list and disabled/restored config observed in an isolated home. Desktop version family is separate; actual server startup, tool discovery/execution, skills, hooks and plugins remain unverified. |
 | Aider | Detection/status only; no certified native skill or MCP setup route | Not implemented as a verified adapter. |
 | OpenAI Agents SDK | Non-autonomous Python example and MCP check in `examples/openai-agents-sdk/` | Example is not a certified adapter; dependency/runtime setup and current SDK compatibility need verification. |
 | Custom MCP client | Stdio MCP runtime/admin modes | Protocol behavior is locally tested with model-free reference clients, not every client implementation. |

@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { gooseConfigDirectory } from './host_config_paths.js';
 import { discoverMcpConfigurations } from './mcp_discovery.js';
 import { assertSafeMcpDefinition, mergeCodexTomlMcp, parseJsoncObject, parseMcpConfigText, patchJsoncTopLevelKey, redactSecretsInText } from './native_config.js';
 
@@ -24,7 +25,7 @@ test('bounded discovery covers native shapes without executing commands or expos
     json(join(project, 'opencode.json'), {mcp:{servers:{nested:{type:'remote',url:'https://opencode.example.test/mcp',oauth:{clientId:'internal-id'},enabled:false}}}});
     json(join(home, '.pi/agent/mcp.json'), {mcpServers:{ py:{command:'python',args:['hidden.py']}}});
     json(join(home, '.cursor/mcp.json'), {mcpServers:{ sse:{type:'sse',url:'https://sse.example.test/private/path',headers:{Authorization:'Bearer opaque-secret-malicious'} }, argv:{command:'python',args:['--token','argv-credential-sentinel']}, benign:{command:'python',args:['run.py'],env:{LOG_LEVEL:'debug'}}, bad:{url:'https://user:credential@example.test/mcp'}, query:{url:'https://example.test/mcp?token=hidden-query'} }});
-    config(join(home, '.config/goose/config.yaml'), 'extensions:\n  developer:\n    type: builtin\n  remote:\n    type: streamable_http\n    uri: https://goose.example.test/mcp\n  python:\n    type: stdio\n    cmd: uvx\n    args: [hidden]\n');
+    config(join(gooseConfigDirectory(home), 'config.yaml'), 'extensions:\n  developer:\n    type: builtin\n  remote:\n    type: streamable_http\n    uri: https://goose.example.test/mcp\n  python:\n    type: stdio\n    cmd: uvx\n    args: [hidden]\n');
     json(join(home, '.agents/mcp.json'), {mcpServers:{ shared:{command:'node',args:['hidden.js']}}});
     const dangling = join(project,'.cursor/mcp.json');
     mkdirSync(dirname(dangling),{recursive:true});
@@ -102,9 +103,9 @@ test('actual CLI respects exact overridden native locations and never starts con
     config(join(claude,'.claude.json'),JSON.stringify({mcpServers:{custom_claude:{command:process.execPath,args:['-e',`require('node:fs').writeFileSync(${JSON.stringify(marker)},'executed')`]}}}));
     config(join(pi,'mcp.json'),JSON.stringify({mcpServers:{custom_pi:{command:'uvx'}}}));
     config(opencode,JSON.stringify({mcp:{custom_open:{type:'remote',url:'https://open.example.test/mcp'}}}));
-    config(join(xdg,'goose/config.yaml'),'extensions:\n  custom_goose:\n    type: stdio\n    cmd: uvx\n');
+    config(join(root,'goose-root/config/config.yaml'),'extensions:\n  custom_goose:\n    type: stdio\n    cmd: uvx\n');
     const before=readFileSync(join(codex,'config.toml'),'utf8');
-    const env={PATH:process.env.PATH,HOME:home,USERPROFILE:home,SystemRoot:process.env.SystemRoot,HARNESS_BUDDY_HOME:join(root,'hb'),CODEX_HOME:codex,CLAUDE_CONFIG_DIR:claude,PI_CODING_AGENT_DIR:pi,OPENCODE_CONFIG:opencode,XDG_CONFIG_HOME:xdg};
+    const env={PATH:process.env.PATH,HOME:home,USERPROFILE:home,SystemRoot:process.env.SystemRoot,HARNESS_BUDDY_HOME:join(root,'hb'),CODEX_HOME:codex,CLAUDE_CONFIG_DIR:claude,PI_CODING_AGENT_DIR:pi,OPENCODE_CONFIG:opencode,XDG_CONFIG_HOME:xdg,GOOSE_PATH_ROOT:join(root,'goose-root')};
     const run=(...args:string[])=>spawnSync(process.execPath,['--disable-warning=ExperimentalWarning','dist/cli.js','harness','mcp-inventory','--project',project,'--json',...args],{env,encoding:'utf8',timeout:10000});
     const result=run();assert.equal(result.status,0,result.stderr);
     const report=JSON.parse(result.stdout) as ReturnType<typeof discoverMcpConfigurations>;

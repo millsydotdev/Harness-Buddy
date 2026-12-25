@@ -392,7 +392,7 @@ export function ContextualInspector(props: { title: string; item?: TuiItem | und
 export function HomeDashboard(props: { model: TuiDashboardModel; columns: number; rows: number; mode: TuiLayoutMode; unicode: boolean }): ReactElement {
   if (props.mode === 'minimal') {
     const resourceTotal = props.model.resources.length.toLocaleString();
-    const ready = props.model.harnesses.filter(row => row.verified || row.connected === true).length;
+    const ready = props.model.harnesses.filter(row => row.verified).length;
     const reviewCount = props.model.resources.filter(resource => resource.trust === 'Needs review').length;
     return h(Box, { flexDirection: 'column', width: props.columns, height: props.rows, overflow: 'hidden' },
       h(Text, { color: theme.text, bold: true, wrap: 'truncate' }, 'Your AI workspace'),

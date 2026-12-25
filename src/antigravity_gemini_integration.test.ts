@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -29,7 +29,8 @@ import {
   formatAntigravitySessionStart,
   harnessCapabilityMatrix,
   HOOK_CONTEXT_BUDGET,
-  restoreAntigravityConsolidation
+  restoreAntigravityConsolidation,
+  runtimeLaunchDescriptor
 } from './harness.js';
 import { approveMemory, proposeMemory } from './memory.js';
 import { assertNoRawSecrets, redactSecretsInText } from './native_config.js';
@@ -37,7 +38,7 @@ import { importSkills, scanSkills, trustSkill } from './skills.js';
 import { estimateTokens } from './store.js';
 
 function temp(prefix = 'harness-buddy-agy-'): string {
-  return mkdtempSync(join(tmpdir(), prefix));
+  return realpathSync(mkdtempSync(join(tmpdir(), prefix)));
 }
 
 test('Rank 4: supported-harness capability matrix declares support, floors, verification, and no private paths', () => {
@@ -46,7 +47,8 @@ test('Rank 4: supported-harness capability matrix declares support, floors, veri
     const fakeHome = join(base, 'home');
     const library = join(base, 'library');
     mkdirSync(join(fakeHome, '.gemini/config'), { recursive: true });
-    writeFileSync(join(fakeHome, '.gemini/config/mcp_config.json'), JSON.stringify({ mcpServers: { 'harness-buddy': { command: 'harness-buddy', args: ['mcp', 'serve'] } } }));
+    const launch = runtimeLaunchDescriptor(undefined, library);
+    writeFileSync(join(fakeHome, '.gemini/config/mcp_config.json'), JSON.stringify({ mcpServers: { 'harness-buddy': { command: launch.node, args: [launch.entryPoint, 'mcp', 'serve'], env: launch.env } } }));
 
     const matrix = harnessCapabilityMatrix(fakeHome, base, library);
     assert.equal(matrix.schemaVersion, 1);
@@ -55,7 +57,10 @@ test('Rank 4: supported-harness capability matrix declares support, floors, veri
     const agy = matrix.harnesses.find(h => h.id === 'antigravity') as Record<string, unknown>;
     assert.ok(agy);
     assert.equal(agy.declaredSupport, 'supported');
-    assert.equal(agy.minimumVersion, '2.0.0');
+    assert.equal(agy.minimumVersion, null);
+    assert.match(String(agy.versionPolicy), /distinct version families/);
+    assert.equal(agy.hostHandshake, 'not-observed');
+    assert.equal((agy.componentHostVerification as Record<string, string>).mcp, 'unobserved');
     assert.equal(agy.mcpConfigured, true);
     assert.equal(agy.verificationStatus, 'configured-unverified');
     const agyCaps = agy.capabilities as Record<string, string>;

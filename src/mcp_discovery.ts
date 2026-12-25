@@ -3,6 +3,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { assertSafeMcpDefinition, parseJsoncObject } from './native_config.js';
 import { parseCodexMcpTables } from './mcp_config_parse.js';
+import { gooseConfigDirectory, piAgentDirectory } from './host_config_paths.js';
 import type { HarnessAdapterId } from './harness_adapters.js';
 
 type Scope = 'global' | 'project';
@@ -51,7 +52,9 @@ function serverContainers(harness: Adapter, format: ConfigFormat, source: string
   const obj = asObject(parsed);
   if (!obj) throw new Error('Invalid MCP config.');
   if (harness === 'goose') {
-    const rows = asObject(own(obj, 'extensions')) ?? {};
+    const declared = own(obj, 'extensions');
+    if (declared !== undefined && !asObject(declared)) throw new Error('Invalid Goose extensions configuration.');
+    const rows = asObject(declared) ?? {};
     return [{ servers: Object.fromEntries(Object.entries(rows).filter(([, v]) => {
       const row = asObject(v);
       return row && (['stdio', 'sse', 'streamable_http', 'streamable-http'].includes(String(row.type)) || typeof row.cmd === 'string' || typeof row.uri === 'string');
@@ -143,7 +146,7 @@ function normalize(harness: Adapter, scope: Scope, source: string, name: string,
 }
 
 /** Exact native file locations, no arbitrary directory crawling, no environment value/secret store reads. */
-export function discoverMcpConfigurations(options: { home: string; project: string; harness?: Adapter; codexHome?: string; claudeConfigDir?: string; piAgentDir?: string; opencodeConfig?: string; xdgConfigHome?: string }): McpDiscoveryReport {
+export function discoverMcpConfigurations(options: { home: string; project: string; harness?: Adapter; codexHome?: string; claudeConfigDir?: string; piAgentDir?: string; opencodeConfig?: string; xdgConfigHome?: string; goosePathRoot?: string; appData?: string }): McpDiscoveryReport {
   if (options.harness && !knownHarness.has(options.harness)) throw new Error('Unsupported MCP discovery harness.');
   const home = resolve(options.home), project = resolve(options.project);
   const targets: ConfigTarget[] = [];
@@ -159,11 +162,11 @@ export function discoverMcpConfigurations(options: { home: string; project: stri
   local('claude', '.mcp.json');
   user('gemini', '.gemini/settings.json'); local('gemini', '.gemini/settings.json');
   user('antigravity', '.gemini/config/mcp_config.json'); local('antigravity', '.agents/mcp_config.json');
-  add('pi', 'global', 'PI_CODING_AGENT_DIR/mcp.json', options.piAgentDir ?? join(home, '.pi/agent'), 'mcp.json');
+  add('pi', 'global', 'PI_CODING_AGENT_DIR/mcp.json', piAgentDirectory(home, options.piAgentDir ?? ''), 'mcp.json');
   local('pi', '.pi/mcp.json');
   user('cursor', '.cursor/mcp.json'); local('cursor', '.cursor/mcp.json');
   user('freebuff', '.agents/mcp.json'); local('freebuff', '.agents/mcp.json');
-  add('goose', 'global', 'XDG_CONFIG_HOME/goose/config.yaml', xdg, 'goose/config.yaml', 'yaml');
+  add('goose', 'global', 'Goose active config.yaml', gooseConfigDirectory(home, options), 'config.yaml', 'yaml');
   local('goose', '.goose/config.yaml', 'yaml');
   for (const file of ['opencode.json', 'opencode.jsonc']) {
     add('opencode', 'global', 'XDG_CONFIG_HOME/opencode/' + file, xdg, 'opencode/' + file);

@@ -1,21 +1,26 @@
-import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { basename, delimiter, dirname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { parse as parseYaml, parseDocument, stringify as stringifyYaml } from 'yaml';
 import { readRegistry, dataHome, estimateTokens, lastHookActivityForSession, recordHookActivity, recordSkillToolTrace, skillPermissions, type HookActivity } from './store.js';
+import { piAgentDirectory, activeGooseConfigDirectory, selectedHostEnvironment } from './host_config_paths.js';
 import { runtimeEligibility } from './lifecycle-state.js';
 import { getSkill, packageMatches, parseManifest, trustedSkill, trustedSkillResourcePaths } from './skills.js';
 import { routeSkillTask } from './routing.js';
 import { activeAssistantRule, retrievalWorkflow, runtimeToolNames } from './guidance.js';
-import { capabilitySupportInfo, type NativeHarness } from './capabilities.js';
+import { capabilitySupportInfo, nativeSkillLinked, type NativeHarness } from './capabilities.js';
+import { harnessAdapterEnabled } from './harness_adapters.js';
 import { resolvePromptCapabilities } from './capability_routing.js';
 import { searchMemories } from './memory.js';
 import { projectStatus } from './project.js';
 import { BUILD_ID, PRODUCT_VERSION } from './product.js';
 import type { CapabilityKind } from './types.js';
+import { parseJsoncObject } from './native_config.js';
+import { parseCodexMcpTables } from './mcp_config_parse.js';
+import { connectOpenCodeMcp, openCodeGlobalConfigRoot } from './opencode_setup.js';
 export { detectActiveHarness } from './harness_adapters.js';
 
 const start = '<!-- harness-buddy:begin -->';
@@ -80,6 +85,27 @@ export function findExecutable(name: string, env: NodeJS.ProcessEnv = process.en
   }
   return undefined;
 }
+// The generic agent name alone is not evidence that Cursor owns the executable.
+// An explicit operator-selected path is a candidate, not an authenticated host.
+export function findCursorAgentExecutable(env: NodeJS.ProcessEnv = process.env, platform = process.platform): string | undefined {
+  const valid = (candidate: string): string | undefined => {
+    try {
+      if (!isAbsolute(candidate) || !statSync(candidate).isFile()) return undefined;
+      if (platform !== 'win32') accessSync(candidate, constants.X_OK);
+      return candidate;
+    } catch { return undefined; }
+  };
+  if (env.HARNESS_BUDDY_CURSOR_AGENT_PATH !== undefined) return valid(env.HARNESS_BUDDY_CURSOR_AGENT_PATH);
+  const legacy = findExecutable('cursor-agent', env, platform);
+  if (legacy) return legacy;
+  const generic = findExecutable('agent', env, platform);
+  if (!generic) return undefined;
+  try {
+    // Official installs may expose agent as a symlink to the legacy CLI.
+    // Do not execute unrelated utilities found under a generic PATH name.
+    return /^cursor-agent(?:\.exe|\.cmd)?$/i.test(basename(realpathSync(generic))) ? generic : undefined;
+  } catch { return undefined; }
+}
 const executable = (name: string): string | undefined => findExecutable(name);
 const codexAdapter = async (): Promise<typeof import('./codex.js')> => import('./codex.js');
 
@@ -94,18 +120,20 @@ export function preflightCodexMcp(): { codex: string; cli: string; args: string[
   const codex = executable('codex');
   if (!codex) return { connected: false, reason: 'Codex CLI is not installed.' };
   // Preserve the established Codex MCP stanza shape and server identity.
-  const launch = { ...runtimeCommand('mcp', 'serve'), env: { HARNESS_BUDDY_HOME: dataHome() } };
+  const launch = runtimeCommand('mcp', 'serve');
   let servers: { name?: string; enabled?: boolean; transport?: { type?: string; command?: string; args?: string[]; env?: Record<string, string> } }[];
   try {
-    servers = JSON.parse(execFileSync(codex, ['mcp', 'list', '--json'], { encoding: 'utf8' })) as typeof servers;
-  } catch (error) {
-    throw new Error(`Cannot inspect Codex MCP configuration: ${error instanceof Error ? error.message : 'Codex CLI failed.'}`);
+    servers = JSON.parse(execFileSync(codex, ['mcp', 'list', '--json'], { encoding: 'utf8', timeout: 10000, maxBuffer: 256 * 1024, stdio: ['ignore', 'pipe', 'pipe'] })) as typeof servers;
+  } catch {
+    throw new Error('Cannot inspect Codex MCP configuration: Codex CLI did not return valid bounded configuration metadata.');
   }
-  if (!Array.isArray(servers)) throw new Error('Cannot inspect Codex MCP configuration: Codex returned an invalid server list.');
-  const existing = servers.find(server => server.name === 'harness-buddy');
+  if (!Array.isArray(servers) || servers.some(server => !server || typeof server !== 'object' || typeof server.name !== 'string')) throw new Error('Cannot inspect Codex MCP configuration: Codex returned an invalid server list.');
+  const matching = servers.filter(server => server.name === 'harness-buddy');
+  if (matching.length > 1) throw new Error('Codex returned duplicate Harness Buddy server entries; no settings were changed.');
+  const existing = matching[0];
   if (existing) {
     const transport = existing.transport;
-    if (existing.enabled && transport?.type === 'stdio' && transport.command === launch.command && transport.args?.join('\0') === launch.args.join('\0') && JSON.stringify(transport.env ?? {}) === JSON.stringify(launch.env)) {
+    if (existing.enabled && transport?.type === 'stdio' && transport.command === launch.command && Array.isArray(transport.args) && transport.args.length === launch.args.length && transport.args.every((arg, index) => arg === launch.args[index]) && JSON.stringify(transport.env ?? {}) === JSON.stringify(launch.env)) {
       return { codex, cli: launch.command, args: launch.args, env: launch.env, alreadyConfigured: true };
     }
     throw new Error('Codex already has an MCP server named "harness-buddy" with a different configuration; no settings were changed.');
@@ -113,27 +141,33 @@ export function preflightCodexMcp(): { codex: string; cli: string; args: string[
   return { codex, cli: launch.command, args: launch.args, env: launch.env, alreadyConfigured: false };
 }
 
-export function connectCodexMcp(): { connected: boolean; name?: string; alreadyConfigured?: boolean; reason?: string } {
+export function connectCodexMcp(): { connected: boolean; name?: string; alreadyConfigured?: boolean; reason?: string; hostHandshake?: 'not-observed' } {
   const preflight = preflightCodexMcp();
   if ('connected' in preflight) return preflight;
   if (!preflight.alreadyConfigured) {
-    try { execFileSync(preflight.codex, ['mcp', 'add', 'harness-buddy', '--env', `HARNESS_BUDDY_HOME=${preflight.env.HARNESS_BUDDY_HOME}`, '--', preflight.cli, ...preflight.args], { stdio: 'ignore' }); }
+    try {
+      execFileSync(preflight.codex, ['mcp', 'add', 'harness-buddy', '--env', `HARNESS_BUDDY_HOME=${preflight.env.HARNESS_BUDDY_HOME}`, '--', preflight.cli, ...preflight.args], { stdio: 'ignore', timeout: 10000 });
+      const confirmed = preflightCodexMcp();
+      if ('connected' in confirmed || !confirmed.alreadyConfigured) throw new Error('Codex did not confirm the exact Harness Buddy configuration.');
+    }
     catch (error) {
       try {
         const rollback = preflightCodexMcp();
-        if (!('connected' in rollback) && rollback.alreadyConfigured) execFileSync(rollback.codex, ['mcp', 'remove', 'harness-buddy'], { stdio: 'ignore' });
+        if (!('connected' in rollback) && rollback.alreadyConfigured) execFileSync(rollback.codex, ['mcp', 'remove', 'harness-buddy'], { stdio: 'ignore', timeout: 10000 });
       } catch { /* Keep the original setup error; conflicting configuration remains untouched. */ }
       throw error;
     }
   }
-  return { connected: true, name: 'harness-buddy', alreadyConfigured: preflight.alreadyConfigured };
+  return { connected: true, name: 'harness-buddy', alreadyConfigured: preflight.alreadyConfigured, hostHandshake: 'not-observed' };
 }
 
 export function disconnectCodexMcp(): { disconnected: boolean; name?: string; alreadyAbsent?: boolean; reason?: string } {
   const preflight = preflightCodexMcp();
   if ('connected' in preflight) return { disconnected: false, reason: preflight.reason };
   if (!preflight.alreadyConfigured) return { disconnected: true, name: 'harness-buddy', alreadyAbsent: true };
-  execFileSync(preflight.codex, ['mcp', 'remove', 'harness-buddy'], { stdio: 'ignore' });
+  execFileSync(preflight.codex, ['mcp', 'remove', 'harness-buddy'], { stdio: 'ignore', timeout: 10000 });
+  const confirmed = preflightCodexMcp();
+  if ('connected' in confirmed || confirmed.alreadyConfigured) return { disconnected: false, reason: 'Codex did not confirm removal of the exact managed server.' };
   return { disconnected: true, name: 'harness-buddy' };
 }
 
@@ -175,13 +209,13 @@ export function codexPromptHookConnected(path = join(codexHome(), 'hooks.json'))
   } catch { return false; }
 }
 
-export function connectCodex(path = codexGatewayPath()): { connected: boolean; path: string } {
+export function connectCodex(path = codexGatewayPath(), includePromptHook = true): { connected: boolean; path: string } {
   const root = dirname(path);
   const hooksPath = join(root, 'hooks.json');
   mkdirSync(root, { recursive: true, mode: 0o700 });
-  const nextHooks = withPromptHook(readCodexHooks(hooksPath), true);
+  const nextHooks = includePromptHook ? withPromptHook(readCodexHooks(hooksPath), true) : null;
   upsertManagedGatewayFile(path);
-  atomicWriteFile(hooksPath, `${JSON.stringify(nextHooks, null, 2)}\n`, existsSync(hooksPath) ? Number(statSync(hooksPath).mode) & 0o777 : 0o600);
+  if (nextHooks) atomicWriteFile(hooksPath, `${JSON.stringify(nextHooks, null, 2)}\n`, existsSync(hooksPath) ? Number(statSync(hooksPath).mode) & 0o777 : 0o600);
   return { connected: true, path };
 }
 
@@ -233,13 +267,20 @@ function upsertManagedGatewayFile(filePath: string, dryRun = false, content = ga
   return { path: filePath, action };
 }
 
+function gatewayParentSafe(path: string): boolean {
+  for (let dir = dirname(resolve(path)); ; dir = dirname(dir)) {
+    try {
+      const row = lstatSync(dir);
+      if (!row.isDirectory() || row.isSymbolicLink() || realpathSync(dir) !== dir) return false;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false;
+    }
+    if (dir === dirname(dir)) return true;
+  }
+}
 export function upsertGatewaySkill(path: string, dryRun: boolean): 'create' | 'update' | 'unchanged' | 'skipped' {
   const marker = '<!-- harness-buddy -->';
-  for (let dir = dirname(path); ; dir = dirname(dir)) {
-    try { if (lstatSync(dir).isSymbolicLink()) return 'skipped'; }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-    if (dir === dirname(dir)) break;
-  }
+  if (!gatewayParentSafe(path)) return 'skipped';
   try {
     const stat = lstatSync(path);
     if (!stat.isFile() || stat.isSymbolicLink() || !readFileSync(path, 'utf8').includes(marker)) return 'skipped';
@@ -255,18 +296,19 @@ export function upsertGatewaySkill(path: string, dryRun: boolean): 'create' | 'u
 
 /** Update managed blocks in native instruction files and gateway skills where supported. */
 export function connectUserGateways(home = process.env.HOME ?? homedir(), dryRun = false, only?: string[]): { harness: string; path: string; action: 'create' | 'update' | 'unchanged' | 'skipped' }[] {
-  const piDir = process.env.PI_CODING_AGENT_DIR ?? join(home, '.pi/agent');
+  const piDir = piAgentDirectory(home);
   const openCodeDir = join(home, '.config/opencode');
   const openCodeAgents = join(openCodeDir, 'AGENTS.md');
-  const claudeGlobal = join(process.env.CLAUDE_CONFIG_DIR ?? join(home, '.claude'), 'CLAUDE.md');
+  const claudeDir = process.env.CLAUDE_CONFIG_DIR ?? join(home, '.claude');
+  const claudeGlobal = join(claudeDir, 'CLAUDE.md');
   const piAgents = join(piDir, 'AGENTS.md');
   const piClaude = join(piDir, 'CLAUDE.md');
   const targets = [
     { harness: 'gemini-antigravity', names: ['gemini', 'antigravity'], dir: join(home, '.gemini'), file: join(home, '.gemini/GEMINI.md') },
-    { harness: 'claude', names: ['claude'], dir: join(home, '.claude'), file: join(home, '.claude/CLAUDE.md') },
+    { harness: 'claude', names: ['claude'], dir: claudeDir, file: claudeGlobal },
     { harness: 'opencode', names: ['opencode'], dir: openCodeDir, file: !existsSync(openCodeAgents) && existsSync(claudeGlobal) ? claudeGlobal : openCodeAgents },
     { harness: 'pi', names: ['pi'], dir: piDir, file: !existsSync(piAgents) && existsSync(piClaude) ? piClaude : piAgents },
-    { harness: 'goose', names: ['goose'], dir: join(home, '.config/goose'), file: join(home, '.config/goose/.goosehints') }
+    { harness: 'goose', names: ['goose'], dir: activeGooseConfigDirectory(home), file: join(activeGooseConfigDirectory(home), '.goosehints') }
   ].filter(target => !['opencode', 'pi', 'goose'].includes(target.harness) || existsSync(target.dir))
     .filter(target => !only || only.includes(target.harness) || target.names.some(name => only.includes(name)));
   const instructions = targets.map(target => {
@@ -377,7 +419,7 @@ function guardHookSpec(harness: JsonGuardHarness, home: string, cli?: string): {
     };
   }
   if (harness === 'pi') {
-    const piAgent = process.env.PI_CODING_AGENT_DIR ?? join(home, '.pi/agent');
+    const piAgent = piAgentDirectory(home);
     return {
       path: join(piAgent, 'hooks.json'),
       events: [
@@ -497,7 +539,7 @@ export function connectGuardHooksAll(home = process.env.HOME ?? homedir(), dryRu
   }
 
   // Goose YAML hooks (.config/goose/hooks.yaml)
-  const gooseDir = join(home, '.config/goose');
+  const gooseDir = activeGooseConfigDirectory(home);
   const gooseHooksPath = join(gooseDir, 'hooks.yaml');
   const gooseEvents = ['pre_tool_use', 'post_tool_use', 'stop'];
   if (only && !only.includes('goose')) {
@@ -584,7 +626,7 @@ export function disconnectGuardHooksAll(home = process.env.HOME ?? homedir()): {
   }
 
   // Goose YAML hooks removal
-  const gooseHooksPath = join(home, '.config/goose/hooks.yaml');
+  const gooseHooksPath = join(activeGooseConfigDirectory(home), 'hooks.yaml');
   if (existsSync(gooseHooksPath) && !lstatSync(gooseHooksPath).isSymbolicLink()) {
     const parsed = parseYaml(readFileSync(gooseHooksPath, 'utf8')) as Record<string, unknown> | null;
     const hooks = parsed?.hooks;
@@ -613,72 +655,59 @@ export function disconnectGuardHooksAll(home = process.env.HOME ?? homedir()): {
 function connectJsonMcpServer(
   filePath: string,
   launch: ReturnType<typeof runtimeCommand>,
-  serversStyle: 'mcpServers' | 'opencode',
   dryRun = false
-): { path: string; action: 'added' | 'updated' | 'would-update' | 'already-configured' | 'skipped' | 'error'; reason?: string } {
+): { path: string; action: 'added' | 'updated' | 'would-add' | 'would-update' | 'already-configured' | 'skipped' | 'error'; reason?: string } {
   const dir = dirname(filePath);
   if (!existsSync(dir)) return { path: filePath, action: 'skipped', reason: 'Harness directory not present.' };
   let mode = 0o600;
   let data: Record<string, unknown> = {};
-  if (existsSync(filePath)) {
-    const stat = lstatSync(filePath);
-    if (!stat.isFile() || stat.isSymbolicLink()) {
-      return { path: filePath, action: 'error', reason: 'Refusing to modify symlinked or non-regular MCP config file.' };
+  try {
+    if (!lstatSync(dir).isDirectory() || realpathSync(dir) !== resolve(dir)) throw new Error('Unverifiable MCP config directory.');
+    const source = boundedMcpConfig(filePath);
+    if (source !== undefined) {
+      mode = Number(lstatSync(filePath).mode) & 0o777;
+      JSON.parse(source); // Native JSON files are not JSONC.
+      data = parseJsoncObject(source, 'MCP config'); // Also reject duplicate object keys.
     }
-    mode = Number(stat.mode) & 0o777;
-    try {
-      const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as unknown;
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        return { path: filePath, action: 'error', reason: 'Existing MCP config is not a JSON object.' };
-      }
-      data = parsed as Record<string, unknown>;
-    } catch {
-      return { path: filePath, action: 'error', reason: 'Existing MCP config could not be parsed as JSON.' };
-    }
+  } catch {
+    return { path: filePath, action: 'error', reason: 'Existing MCP config could not be safely parsed as JSON.' };
   }
-
-  const container: Record<string, unknown> = serversStyle === 'opencode'
-    ? ((data.mcp && typeof data.mcp === 'object' && !Array.isArray(data.mcp)
-        ? ((data.mcp as Record<string, unknown>).servers as Record<string, unknown> | undefined)
-        : undefined) ?? {})
-    : ((data.mcpServers && typeof data.mcpServers === 'object' && !Array.isArray(data.mcpServers)
-        ? (data.mcpServers as Record<string, unknown>)
-        : undefined) ?? {});
-
-  const already = Object.entries(container).some(([name, raw]) => {
-    if (name === 'harness-buddy') return true;
-    if (!raw || typeof raw !== 'object') return false;
-    const server = raw as { command?: unknown; cmd?: unknown; args?: unknown };
-    return [server.command, server.cmd, ...(Array.isArray(server.command) ? server.command : []), ...(Array.isArray(server.args) ? server.args : [])]
-      .some(value => typeof value === 'string' && /harness-buddy/i.test(value));
-  });
-  if (already) {
-    const manager = container['harness-buddy'];
-    if (!manager || typeof manager !== 'object' || Array.isArray(manager)) {
-      return { path: filePath, action: 'error', reason: 'A same-name Harness Buddy entry is not a managed local server; remove or rename it before setup.' };
-    }
-    const value = manager as Record<string, unknown>;
-    const command = serversStyle === 'opencode' ? value.command : value.command;
-    const args = value.args;
-    const exact = serversStyle === 'opencode'
-      ? value.type === 'local' && Array.isArray(command) && command.join('\0') === [launch.command, ...launch.args].join('\0') && JSON.stringify(value.env ?? {}) === JSON.stringify(launch.env)
-      : command === launch.command && Array.isArray(args) && args.join('\0') === launch.args.join('\0') && JSON.stringify(value.env ?? {}) === JSON.stringify(launch.env);
-    return exact
+  let container: Record<string, unknown>;
+  try {
+    container = Object.hasOwn(data, 'mcpServers') ? configObject(data.mcpServers) : {};
+  } catch {
+    return { path: filePath, action: 'error', reason: 'Existing mcpServers must be a JSON object; no configuration was changed.' };
+  }
+  const exact = (raw: unknown): boolean => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+    const value = raw as Record<string, unknown>;
+    return (value.type === undefined || value.type === 'stdio') && value.command === launch.command
+      && Array.isArray(value.args) && value.args.length === launch.args.length && value.args.every((arg, index) => typeof arg === 'string' && arg === launch.args[index])
+      && value.env !== null && typeof value.env === 'object' && !Array.isArray(value.env)
+      && Object.keys(value.env).length === 1 && (value.env as Record<string, unknown>).HARNESS_BUDDY_HOME === launch.env.HARNESS_BUDDY_HOME
+      && (value.enabled === undefined || value.enabled === true) && (value.disabled === undefined || value.disabled === false)
+      && value.url === undefined && value.uri === undefined && value.httpUrl === undefined && value.serverUrl === undefined
+      && value.cwd === undefined && value.headers === undefined && value.http_headers === undefined && value.env_vars === undefined
+      && value.environment === undefined && value.cmd === undefined;
+  };
+  if (Object.hasOwn(container, 'harness-buddy')) {
+    return exact(container['harness-buddy'])
       ? { path: filePath, action: 'already-configured' }
-      : { path: filePath, action: 'error', reason: 'A same-name Harness Buddy entry points to a different runtime or data home; no configuration was changed.' };
+      : { path: filePath, action: 'error', reason: 'A same-name Harness Buddy entry is disabled, foreign or differs from the exact managed runtime/data home; no configuration was changed.' };
   }
+  // An alias referencing this launcher must not be silently duplicated.
+  if (Object.values(container).some(raw => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+    const server = raw as Record<string, unknown>;
+    return exact(server) || [server.command, server.cmd, ...(Array.isArray(server.command) ? server.command : []), ...(Array.isArray(server.args) ? server.args : [])]
+      .some(value => typeof value === 'string' && /harness-buddy/i.test(value));
+  })) return { path: filePath, action: 'error', reason: 'A foreign alias refers to Harness Buddy; review the alias before setup.' };
 
   if (!dryRun) {
-    if (serversStyle === 'opencode') {
-      const mcpObj = (data.mcp && typeof data.mcp === 'object' && !Array.isArray(data.mcp) ? { ...(data.mcp as Record<string, unknown>) } : {});
-      mcpObj.servers = { ...container, 'harness-buddy': { type: 'local', command: [launch.command, ...launch.args], env: launch.env } };
-      data = { ...data, mcp: mcpObj };
-    } else {
-      data = { ...data, mcpServers: { ...container, 'harness-buddy': { command: launch.command, args: launch.args, env: launch.env } } };
-    }
-    atomicWriteFile(filePath, `${JSON.stringify(data, null, 2)}\n`, mode);
+    data = { ...data, mcpServers: { ...container, 'harness-buddy': { command: launch.command, args: launch.args, env: launch.env } } };
+    atomicWriteFile(filePath, JSON.stringify(data, null, 2) + '\n', mode);
   }
-  return { path: filePath, action: 'added' };
+  return { path: filePath, action: dryRun ? 'would-add' : 'added' };
 }
 
 /**
@@ -688,46 +717,47 @@ function connectJsonMcpServer(
 export function connectHarnessMcpAll(home = process.env.HOME ?? homedir(), dryRun = false, only?: string[]): { harness: string; path: string; action: 'added' | 'updated' | 'would-add' | 'would-update' | 'already-configured' | 'skipped' | 'error'; reason?: string }[] {
   const launch = runtimeCommand('mcp', 'serve');
   const claudeConfig = process.env.CLAUDE_CONFIG_DIR ?? home;
-  const piAgent = process.env.PI_CODING_AGENT_DIR ?? join(home, '.pi/agent');
-  const targets: { harness: string; path: string; style: 'mcpServers' | 'opencode'; requiredDir: string }[] = [
-    { harness: 'antigravity', path: join(home, '.gemini/config/mcp_config.json'), style: 'mcpServers', requiredDir: join(home, '.gemini/config') },
-    { harness: 'gemini', path: join(home, '.gemini/settings.json'), style: 'mcpServers', requiredDir: join(home, '.gemini') },
-    { harness: 'claude', path: join(claudeConfig, '.claude.json'), style: 'mcpServers', requiredDir: join(home, '.claude') },
-    { harness: 'cursor', path: join(home, '.cursor/mcp.json'), style: 'mcpServers', requiredDir: join(home, '.cursor') },
-    { harness: 'pi', path: join(piAgent, 'mcp.json'), style: 'mcpServers', requiredDir: piAgent },
-    { harness: 'opencode', path: join(home, '.config/opencode/opencode.json'), style: 'opencode', requiredDir: join(home, '.config/opencode') },
-    { harness: 'freebuff', path: join(home, '.agents/mcp.json'), style: 'mcpServers', requiredDir: join(home, '.agents') }
+  const piAgent = piAgentDirectory(home);
+  const targets: { harness: string; path: string; requiredDir: string }[] = [
+    { harness: 'antigravity', path: join(home, '.gemini/config/mcp_config.json'), requiredDir: join(home, '.gemini/config') },
+    { harness: 'gemini', path: join(home, '.gemini/settings.json'), requiredDir: join(home, '.gemini') },
+    { harness: 'claude', path: join(claudeConfig, '.claude.json'), requiredDir: process.env.CLAUDE_CONFIG_DIR ?? join(home, '.claude') },
+    { harness: 'cursor', path: join(home, '.cursor/mcp.json'), requiredDir: join(home, '.cursor') },
+    { harness: 'pi', path: join(piAgent, 'mcp.json'), requiredDir: piAgent },
+    { harness: 'freebuff', path: join(home, '.agents/mcp.json'), requiredDir: join(home, '.agents') }
   ];
   const configured = targets.filter(target => !only || only.includes(target.harness)).map(target => {
     if (!existsSync(target.requiredDir)) {
       return { harness: target.harness, path: target.path, action: 'skipped' as const, reason: 'Harness directory not present.' };
     }
-    const result = connectJsonMcpServer(target.path, launch, target.style, dryRun);
+    const result = connectJsonMcpServer(target.path, launch, dryRun);
     return { harness: target.harness, ...result };
   });
-  const goosePath = join(home, '.config/goose/config.yaml');
+  if (!only || only.includes('opencode')) {
+    const result = { harness: 'opencode', ...connectOpenCodeMcp(home, launch, dryRun, atomicWriteFile) };
+    const freebuffIndex = configured.findIndex(item => item.harness === 'freebuff');
+    if (freebuffIndex === -1) configured.push(result);
+    else configured.splice(freebuffIndex, 0, result);
+  }
+  const goosePath = join(activeGooseConfigDirectory(home), 'config.yaml');
   if (only && !only.includes('goose')) return configured;
   if (!existsSync(dirname(goosePath))) return [...configured, { harness: 'goose', path: goosePath, action: 'skipped' as const, reason: 'Harness directory not present.' }];
   try {
-    let source = '';
-    if (existsSync(goosePath)) {
-      const stat = lstatSync(goosePath);
-      if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Refusing to modify a symlinked or non-regular Goose config file.');
-      source = readFileSync(goosePath, 'utf8');
-    }
+    if (!lstatSync(dirname(goosePath)).isDirectory() || realpathSync(dirname(goosePath)) !== resolve(dirname(goosePath))) throw new Error('Unverifiable Goose config directory.');
+    const source = boundedMcpConfig(goosePath) ?? '';
     const document = parseDocument(source);
     if (document.errors.length) throw new Error('Existing Goose config could not be parsed as YAML.');
-    const data = document.toJS() as Record<string, unknown> | null;
+    const data = document.toJS({ maxAliasCount: 0 }) as Record<string, unknown> | null;
     if (data !== null && (typeof data !== 'object' || Array.isArray(data))) throw new Error('Goose config must contain a YAML object.');
-    const extensions: Record<string, unknown> = data?.extensions && typeof data.extensions === 'object' && !Array.isArray(data.extensions) ? data.extensions as Record<string, unknown> : {};
-    if (!extensions || typeof extensions !== 'object' || Array.isArray(extensions)) throw new Error('Goose extensions config must be a YAML object.');
+    const rawExtensions = data?.extensions;
+    if (rawExtensions !== undefined && (!rawExtensions || typeof rawExtensions !== 'object' || Array.isArray(rawExtensions))) throw new Error('Goose extensions config must be a YAML object.');
+    const extensions = (rawExtensions ?? {}) as Record<string, unknown>;
     const existing = extensions['harness-buddy'];
     if (existing !== undefined) {
-      const value = existing && typeof existing === 'object' ? existing as Record<string, unknown> : {};
-      const exact = value.type === 'stdio' && value.enabled === true && value.cmd === launch.command && Array.isArray(value.args) && value.args.join('\0') === launch.args.join('\0') && JSON.stringify(value.envs ?? {}) === JSON.stringify(launch.env);
+      const exact = inspectMcpMapping({ 'harness-buddy': existing }, 'extensions', runtimeLaunchDescriptor());
       return [...configured, exact ? { harness: 'goose', path: goosePath, action: 'already-configured' as const } : { harness: 'goose', path: goosePath, action: 'error' as const, reason: 'A same-name Harness Buddy entry points to a different runtime or data home; no configuration was changed.' }];
     }
-    if (Object.entries(extensions).some(([, raw]) => raw && typeof raw === 'object' && ['cmd', 'name'].some(key => typeof (raw as Record<string, unknown>)[key] === 'string' && /harness-buddy/i.test((raw as Record<string, unknown>)[key] as string)))) return [...configured, { harness: 'goose', path: goosePath, action: 'error' as const, reason: 'A foreign extension refers to Harness Buddy; rename it before setup.' }];
+    if (Object.entries(extensions).some(([, raw]) => inspectMcpMapping({ alias: raw }, 'extensions', runtimeLaunchDescriptor()) || raw && typeof raw === 'object' && ['cmd', 'name'].some(key => typeof (raw as Record<string, unknown>)[key] === 'string' && /harness-buddy/i.test((raw as Record<string, unknown>)[key] as string)))) return [...configured, { harness: 'goose', path: goosePath, action: 'error' as const, reason: 'A foreign extension refers to Harness Buddy; rename it before setup.' }];
     if (!dryRun) {
       document.setIn(['extensions', 'harness-buddy'], { type: 'stdio', name: 'harness-buddy', enabled: true, cmd: launch.command, args: launch.args, envs: launch.env, timeout: 300 });
       atomicWriteFile(goosePath, document.toString(), 0o600);
@@ -738,15 +768,13 @@ export function connectHarnessMcpAll(home = process.env.HOME ?? homedir(), dryRu
   }
 }
 
-function codexMcpConfiguredFromConfig(home = codexHome()): boolean | null {
+function codexMcpConfiguredFromConfig(home = codexHome(), library = dataHome()): boolean | null {
   const configPath = join(home, 'config.toml');
-  if (!existsSync(configPath)) return false;
   try {
-    const source = readFileSync(configPath, 'utf8');
-    return /\[mcp_servers\.["']?harness-buddy["']?\]/i.test(source) || /\bharness-buddy\b/.test(source);
-  } catch {
-    return null;
-  }
+    const source = boundedMcpConfig(configPath);
+    if (source === undefined) return false;
+    return inspectMcpMapping(parseCodexMcpTables(source), 'mcpServers', runtimeLaunchDescriptor(undefined, library));
+  } catch { return null; }
 }
 
 export function disconnectCodex(path = codexGatewayPath()): { disconnected: boolean; path: string } {
@@ -915,65 +943,126 @@ function hasSkillPackage(root: string): boolean {
   return visit(root, 3);
 }
 
-type McpConfigFile = { path: string; format: 'json' | 'jsonc' | 'yaml'; servers: 'mcpServers' | 'opencode' | 'extensions' };
+type McpConfigFile = { path: string; format: 'json' | 'jsonc' | 'yaml'; servers: 'mcpServers' | 'opencode' | 'extensions'; claudeProject?: string };
 
-function parseJsonc(source: string): unknown {
-  let output = '';
-  let string = false;
-  let escaped = false;
-  for (let index = 0; index < source.length; index++) {
-    const char = source[index] ?? '';
-    const next = source[index + 1] ?? '';
-    if (string) {
-      output += char;
-      if (escaped) escaped = false;
-      else if (char === '\\') escaped = true;
-      else if (char === '"') string = false;
-    } else if (char === '"') { string = true; output += char; }
-    else if (char === '/' && next === '/') {
-      index += 2;
-      while (index < source.length && source[index] !== '\n') index++;
-      output += '\n';
-    } else if (char === '/' && next === '*') {
-      index += 2;
-      while (index < source.length && !(source[index] === '*' && source[index + 1] === '/')) index++;
-      if (index >= source.length) throw new Error('Unclosed JSONC comment.');
-      index++;
-      output += ' ';
-    } else output += char;
+// Status is read-only and can attest the exact local launcher declaration,
+// never a connection, authenticated host or actual tool execution.
+function boundedMcpConfig(path: string): string | undefined {
+  try {
+    const stat = lstatSync(path);
+    if (!stat.isFile() || stat.isSymbolicLink() || realpathSync(path) !== resolve(path) || stat.size > 2 * 1024 * 1024) throw new Error('Unverifiable MCP config file.');
+    const text = readFileSync(path, 'utf8');
+    if (Buffer.byteLength(text) > 2 * 1024 * 1024) throw new Error('MCP config too large.');
+    return text;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
   }
-  if (string) throw new Error('Unclosed JSONC string.');
-  return parseYaml(output);
 }
-
-function harnessBuddyMcpConfigured(files: McpConfigFile[]): boolean | null {
-  let unreadable = false;
-  for (const file of files) {
-    if (!existsSync(file.path)) continue;
-    try {
-      const source = readFileSync(file.path, 'utf8');
-      const data = (file.format === 'json' ? JSON.parse(source) : file.format === 'jsonc' ? parseJsonc(source) : parseYaml(source)) as Record<string, unknown>;
-      const root = file.servers === 'opencode' ? ((data.mcp as Record<string, unknown> | undefined)?.servers ?? data.mcp) : data[file.servers];
-      if (root && typeof root === 'object' && Object.entries(root).some(([name, raw]) => {
-        if (name === 'harness-buddy') return true;
-        if (!raw || typeof raw !== 'object') return false;
-        const server = raw as { command?: unknown; cmd?: unknown; args?: unknown; uri?: unknown; url?: unknown };
-        return [server.command, server.cmd, server.uri, server.url, ...(Array.isArray(server.command) ? server.command : []), ...(Array.isArray(server.args) ? server.args : [])].some(value => typeof value === 'string' && /harness-buddy/i.test(value));
-      })) return true;
-    } catch { unreadable = true; }
+function configObject(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('MCP mapping must be an object.');
+  return value as Record<string, unknown>;
+}
+function inspectMcpMapping(mapping: Record<string, unknown>, style: McpConfigFile['servers'], launch: ReturnType<typeof runtimeLaunchDescriptor>, openCodeV2 = false): boolean {
+  const exactArgs = [launch.entryPoint, 'mcp', 'serve'];
+  const exactStringArray = (raw: unknown, expected: string[]) => Array.isArray(raw) && raw.length === expected.length && raw.every((value, index) => typeof value === 'string' && value === expected[index]);
+  const exactEnvironment = (raw: unknown) => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+    const entries = Object.entries(raw);
+    return entries.length === 1 && entries[0]![0] === 'HARNESS_BUDDY_HOME' && entries[0]![1] === launch.env.HARNESS_BUDDY_HOME;
+  };
+  let match = false;
+  for (const [name, raw] of Object.entries(mapping)) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      if (name === 'harness-buddy') return false;
+      continue;
+    }
+    const server = raw as Record<string, unknown>;
+    const flags = style === 'opencode' ? (openCodeV2 ? server.enabled === undefined && (server.disabled === undefined || server.disabled === false) : server.disabled === undefined && (server.enabled === undefined || server.enabled === true)) : (server.enabled === undefined || server.enabled === true) && (server.disabled === undefined || server.disabled === false);
+    const safe = flags && server.url === undefined && server.uri === undefined && server.httpUrl === undefined && server.serverUrl === undefined && server.cwd === undefined && server.headers === undefined && server.http_headers === undefined && server.env_vars === undefined;
+    const exact = safe && (style === 'opencode'
+      ? server.type === 'local' && exactStringArray(server.command, [launch.node, ...exactArgs]) && exactEnvironment(server.environment) && server.env === undefined
+      : style === 'extensions'
+        ? server.type === 'stdio' && server.enabled === true && server.cmd === launch.node && exactStringArray(server.args, exactArgs) && exactEnvironment(server.envs) && server.env === undefined && server.environment === undefined && server.command === undefined
+        : (server.type === undefined || server.type === 'stdio') && server.command === launch.node && exactStringArray(server.args, exactArgs) && exactEnvironment(server.env) && server.environment === undefined && server.cmd === undefined);
+    if (name === 'harness-buddy' && !exact) return false;
+    if (exact) match = true;
   }
-  return unreadable ? null : false;
+  return match;
+}
+function exactHarnessBuddyMcpConfigured(files: McpConfigFile[], library: string): boolean | null {
+  let unreadable = false;
+  let match = false;
+  let conflict = false;
+  try {
+    const launch = runtimeLaunchDescriptor(undefined, library);
+    for (const file of files) {
+      try {
+        const source = boundedMcpConfig(file.path);
+        if (source === undefined) continue;
+        let data: Record<string, unknown>;
+        if (file.format === 'yaml') {
+          const document = parseDocument(source);
+          if (document.errors.length) throw new Error('Malformed MCP YAML.');
+          data = configObject(document.toJS({ maxAliasCount: 0 }));
+        } else {
+          if (file.format === 'json') JSON.parse(source);
+          data = parseJsoncObject(source, 'MCP config');
+        }
+        // Claude native local-scope MCP declarations belong to the exact project,
+        // not to the unrelated projects recorded in the same user config.
+        const mappings: Record<string, unknown>[] = [];
+        if (file.claudeProject !== undefined && data.projects !== undefined) {
+          const projects = configObject(data.projects);
+          const projectKey = realpathSync(file.claudeProject);
+          if (Object.hasOwn(projects, projectKey)) {
+            const local = configObject(projects[projectKey]);
+            if (local.mcpServers !== undefined) mappings.push(configObject(local.mcpServers));
+          }
+        }
+        let mapping: Record<string, unknown> | undefined;
+        let openCodeV2 = false;
+        if (file.servers === 'opencode') {
+          if (data.mcp === undefined) continue;
+          const mcp = configObject(data.mcp);
+          openCodeV2 = Object.hasOwn(mcp, 'servers');
+          mapping = openCodeV2 ? configObject(mcp.servers) : mcp;
+          if (Object.hasOwn(mcp, 'servers') && Object.entries(mcp).some(([name, value]) => name !== 'servers' && value && typeof value === 'object' && !Array.isArray(value) && ['local', 'remote'].includes(String((value as Record<string, unknown>).type)))) throw new Error('Ambiguous OpenCode MCP schema.');
+        } else {
+          if (data[file.servers] !== undefined) mapping = configObject(data[file.servers]);
+        }
+        if (mapping !== undefined) mappings.push(mapping);
+        for (const candidate of mappings) {
+          const exact = inspectMcpMapping(candidate, file.servers, launch, openCodeV2);
+          if (Object.hasOwn(candidate, 'harness-buddy') && !exact) conflict = true;
+          if (exact) match = true;
+        }
+      } catch { unreadable = true; }
+    }
+  } catch { return null; }
+  // An ambiguous or unreadable project override must not be hidden by a
+  // separately correct user-level declaration.
+  return unreadable ? null : conflict ? false : match;
 }
 
 type VerifiedHarness = 'codex' | 'claude' | 'gemini' | 'opencode' | 'antigravity' | 'pi' | 'cursor' | 'goose' | 'freebuff' | 'aider';
-type HarnessVerification = { harness: VerifiedHarness; route: 'native-skills' | 'mcp'; version: string; skillId: string; sha256: string; verifiedAt: string; permissionsVerified: boolean };
+type HarnessVerification = { harness: VerifiedHarness; route: 'native-skills' | 'mcp'; version: string; skillId: string; sha256: string; verifiedAt: string; permissionsVerified: boolean; recordedBuildId?: string; evidence?: 'self-reported' };
+type HarnessVerificationStatus = HarnessVerification & {
+  active: false;
+  evidence: 'self-reported';
+  currentBuild: boolean;
+  currentPackage: boolean;
+  routeConfigurationPresent: boolean;
+  adapterEnabled: boolean;
+  hostInstalled: boolean;
+};
 const verifiedHarnesses: VerifiedHarness[] = ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'pi', 'cursor', 'goose', 'freebuff', 'aider'];
 const harnessVerificationPath = (home: string): string => join(home, 'harness-verifications.json');
 
 function isHarnessVerification(value: unknown): value is HarnessVerification {
   if (!value || typeof value !== 'object') return false;
   const row = value as Record<string, unknown>;
-  return verifiedHarnesses.includes(row.harness as VerifiedHarness) && ['native-skills', 'mcp'].includes(String(row.route)) && typeof row.version === 'string' && row.version.length > 0 && row.version.length <= 128 && !/[\r\n\0]/.test(row.version) && typeof row.skillId === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(row.skillId) && typeof row.sha256 === 'string' && /^[a-f0-9]{64}$/.test(row.sha256) && row.skillId.endsWith(row.sha256.slice(0, 16)) && typeof row.verifiedAt === 'string' && !Number.isNaN(Date.parse(row.verifiedAt)) && typeof row.permissionsVerified === 'boolean';
+  return verifiedHarnesses.includes(row.harness as VerifiedHarness) && ['native-skills', 'mcp'].includes(String(row.route)) && typeof row.version === 'string' && row.version.length > 0 && row.version.length <= 128 && !/[\r\n\0]/.test(row.version) && typeof row.skillId === 'string' && /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(row.skillId) && typeof row.sha256 === 'string' && /^[a-f0-9]{64}$/.test(row.sha256) && row.skillId.endsWith(row.sha256.slice(0, 16)) && typeof row.verifiedAt === 'string' && !Number.isNaN(Date.parse(row.verifiedAt)) && typeof row.permissionsVerified === 'boolean' && (row.recordedBuildId === undefined || typeof row.recordedBuildId === 'string' && row.recordedBuildId.length <= 128 && !/[\r\n\0]/.test(row.recordedBuildId)) && (row.evidence === undefined || row.evidence === 'self-reported');
 }
 
 // Preserve historical SDK example receipts on disk, but never present them as a
@@ -993,7 +1082,10 @@ function readHarnessVerifications(home: string): Partial<Record<VerifiedHarness,
 }
 
 export function recordHarnessVerification(input: { harness: string; route: string; version: string; skillId: string; sha256: string; observed: boolean; permissionsVerified?: boolean }, home = dataHome()): HarnessVerification {
-  if (!input.observed || !verifiedHarnesses.includes(input.harness as VerifiedHarness) || !['native-skills', 'mcp'].includes(input.route) || typeof input.version !== 'string' || input.version.length > 128 || !input.version.trim() || /[\r\n\0]/.test(input.version) || !/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(input.skillId) || !/^[a-f0-9]{64}$/.test(input.sha256) || !input.skillId.endsWith(input.sha256.slice(0, 16))) throw new Error('A live verification requires --observed, a supported harness route, version, exact skill ID, and matching SHA-256.');
+  if (!input.observed || !verifiedHarnesses.includes(input.harness as VerifiedHarness) || !['native-skills', 'mcp'].includes(input.route) || typeof input.version !== 'string' || input.version.length > 128 || !input.version.trim() || /[\r\n\0]/.test(input.version) || !/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(input.skillId) || !/^[a-f0-9]{64}$/.test(input.sha256) || !input.skillId.endsWith(input.sha256.slice(0, 16))) throw new Error('A reported observation requires --observed, a supported harness route, version, exact skill ID, and matching SHA-256.');
+  if (input.route === 'native-skills' && !nativeHarnessIds.has(input.harness as NativeHarness)) throw new Error('This harness does not have a native skill adapter.');
+  const current = getSkill(input.skillId, home).skill;
+  if (current.sha256 !== input.sha256 || !runtimeEligibility(readRegistry(home), current, { integrityVerified: true }).eligible) throw new Error('A reported observation requires the exact currently trusted skill package.');
   let records: Partial<Record<VerifiedHarness, HarnessVerification>> = {};
   let legacyReceipts: unknown[] = [];
   try {
@@ -1003,7 +1095,7 @@ export function recordHarnessVerification(input: { harness: string; route: strin
     legacyReceipts = stored.filter(isLegacySdkReceipt);
     records = Object.fromEntries(stored.filter(isHarnessVerification).map(record => [record.harness, record]));
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-  const record: HarnessVerification = { harness: input.harness as VerifiedHarness, route: input.route as 'native-skills' | 'mcp', version: input.version.trim(), skillId: input.skillId, sha256: input.sha256, verifiedAt: new Date().toISOString(), permissionsVerified: input.permissionsVerified === true };
+  const record: HarnessVerification = { harness: input.harness as VerifiedHarness, route: input.route as 'native-skills' | 'mcp', version: input.version.trim(), skillId: input.skillId, sha256: input.sha256, verifiedAt: new Date().toISOString(), permissionsVerified: input.permissionsVerified === true, recordedBuildId: BUILD_ID, evidence: 'self-reported' };
   records[record.harness] = record;
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const target = harnessVerificationPath(home);
@@ -1015,24 +1107,34 @@ export function recordHarnessVerification(input: { harness: string; route: strin
   return record;
 }
 
-export function harnessStatus(home = process.env.HOME ?? homedir(), project = process.cwd(), library = dataHome()): { id: string; installed: boolean; detected: boolean; connected: boolean | null; mcpConfigured: boolean | null; verified: boolean; verification?: HarnessVerification & { active: boolean }; mechanism: string }[] {
+export function harnessStatus(home = process.env.HOME ?? homedir(), project = process.cwd(), library = dataHome()): { id: string; installed: boolean; detected: boolean; connected: boolean | null; mcpConfigured: boolean | null; verified: boolean; hostHandshake: 'not-observed'; nativeResourcesPresent: boolean | null; verification?: HarnessVerificationStatus; mechanism: string }[] {
+  const harnessBuddyMcpConfigured = (files: McpConfigFile[]) => exactHarnessBuddyMcpConfigured(files, library);
   const codexInstalled = Boolean(executable('codex'));
   const codexDetected = codexInstalled && existsSync(codexHome()) && [join(home, '.agents/skills'), join(codexHome(), 'skills')].some(hasSkillPackage);
   const claudeConfig = process.env.CLAUDE_CONFIG_DIR ?? home;
-  const piAgent = process.env.PI_CODING_AGENT_DIR ?? join(home, '.pi/agent');
-  const openCodeFiles: McpConfigFile[] = process.env.OPENCODE_CONFIG
-    ? [{ path: process.env.OPENCODE_CONFIG, format: process.env.OPENCODE_CONFIG.endsWith('.jsonc') ? 'jsonc' : 'json', servers: 'opencode' }]
-    : [join(home, '.config/opencode/opencode.json'), join(home, '.config/opencode/opencode.jsonc'), join(project, 'opencode.json'), join(project, 'opencode.jsonc'), join(project, '.opencode/opencode.json'), join(project, '.opencode/opencode.jsonc')].map(path => ({ path, format: path.endsWith('.jsonc') ? 'jsonc' : 'json', servers: 'opencode' }));
+  const piAgent = piAgentDirectory(home);
+  const openCodeEnv = selectedHostEnvironment(home);
+  let openCodeRoot = join(home, '.config/opencode');
+  let openCodeFiles: McpConfigFile[] | null = null;
+  try {
+    if (openCodeEnv.OPENCODE_CONFIG_CONTENT !== undefined || openCodeEnv.OPENCODE_CONFIG_DIR && !openCodeEnv.OPENCODE_CONFIG) throw new Error('Unresolved OpenCode config override.');
+    openCodeRoot = openCodeGlobalConfigRoot(home);
+    const configured = openCodeEnv.OPENCODE_CONFIG
+      ? [resolve(openCodeEnv.OPENCODE_CONFIG)] : [join(openCodeRoot, 'opencode.json'), join(openCodeRoot, 'opencode.jsonc')];
+    if (openCodeEnv.OPENCODE_CONFIG && (configured[0] !== openCodeEnv.OPENCODE_CONFIG || !/\.jsonc?$/.test(configured[0]!))) throw new Error('Unresolved OpenCode config path.');
+    openCodeFiles = [...configured, join(project, 'opencode.json'), join(project, 'opencode.jsonc'), join(project, '.opencode/opencode.json'), join(project, '.opencode/opencode.jsonc')].map(path => ({ path, format: path.endsWith('.jsonc') ? 'jsonc' : 'json', servers: 'opencode' }));
+  } catch { /* Do not claim config under unresolved override. */ }
   const freebuffDetected = Boolean(executable('freebuff')) || existsSync(join(home, '.config/Freebuff')) || existsSync(join(home, '.freebuff'));
+  const piSkills = [join(piAgent, 'skills'), join(home, '.agents/skills'), join(project, '.pi/skills'), join(project, '.agents/skills')].some(hasSkillPackage);
   const rows = [
-    { id: 'codex', installed: codexInstalled, detected: codexDetected, connected: codexGatewayConnected() && codexPromptHookConnected(), mcpConfigured: codexMcpConfiguredFromConfig(), verified: false, mechanism: 'user-level UserPromptSubmit hook and Codex App Server' },
-    { id: 'claude', installed: Boolean(executable('claude')), detected: Boolean(executable('claude')) && existsSync(join(home, '.claude')), connected: hasSkillPackage(join(home, '.claude/skills')) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(claudeConfig, '.claude.json'), format: 'json', servers: 'mcpServers' }, { path: join(project, '.mcp.json'), format: 'json', servers: 'mcpServers' }]), verified: false, mechanism: 'native skills or MCP; configuration presence is checked separately' },
+    { id: 'codex', installed: codexInstalled, detected: codexDetected, connected: codexGatewayConnected() && codexPromptHookConnected(), mcpConfigured: codexMcpConfiguredFromConfig(codexHome(), library), verified: false, mechanism: 'user-level UserPromptSubmit hook and Codex App Server' },
+    { id: 'claude', installed: Boolean(executable('claude')), detected: Boolean(executable('claude')) && existsSync(process.env.CLAUDE_CONFIG_DIR ?? join(home, '.claude')), connected: hasSkillPackage(join(process.env.CLAUDE_CONFIG_DIR ?? join(home, '.claude'), 'skills')) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(claudeConfig, '.claude.json'), format: 'json', servers: 'mcpServers', claudeProject: project }, { path: join(project, '.mcp.json'), format: 'json', servers: 'mcpServers' }]), verified: false, mechanism: 'native skills or MCP; configuration presence is checked separately' },
     { id: 'gemini', installed: Boolean(executable('gemini')), detected: Boolean(executable('gemini')) && existsSync(join(home, '.gemini')), connected: hasSkillPackage(join(home, '.agents/skills')) || hasSkillPackage(join(home, '.gemini/skills')) || hasSkillPackage(join(home, '.gemini/extensions')) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(home, '.gemini/settings.json'), format: 'json', servers: 'mcpServers' }, { path: join(project, '.gemini/settings.json'), format: 'json', servers: 'mcpServers' }]), verified: false, mechanism: 'native skills or MCP; configuration presence is checked separately' },
-    { id: 'opencode', installed: Boolean(executable('opencode')), detected: Boolean(executable('opencode')) && existsSync(join(home, '.config/opencode')), connected: hasSkillPackage(join(home, '.config/opencode/skills')) ? true : null, mcpConfigured: harnessBuddyMcpConfigured(openCodeFiles), verified: false, mechanism: 'native skills or MCP; configuration presence is checked separately' },
-    { id: 'pi', installed: Boolean(executable('pi')), detected: Boolean(executable('pi')) && (hasSkillPackage(join(home, '.pi/agent/skills')) || existsSync(join(home, '.pi/agent'))), connected: hasSkillPackage(join(home, '.pi/agent/skills')) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(piAgent, 'mcp.json'), format: 'json', servers: 'mcpServers' }, { path: join(project, '.pi/mcp.json'), format: 'json', servers: 'mcpServers' }]), verified: false, mechanism: 'native skill directory or MCP; configuration presence is checked separately' },
-    { id: 'cursor', installed: Boolean(executable('cursor') ?? executable('cursor-agent')), detected: Boolean(executable('cursor') ?? executable('cursor-agent')) && (hasSkillPackage(join(home, '.cursor/skills')) || existsSync(join(home, '.cursor'))), connected: hasSkillPackage(join(home, '.cursor/skills')) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(home, '.cursor/mcp.json'), format: 'json', servers: 'mcpServers' }, { path: join(project, '.cursor/mcp.json'), format: 'json', servers: 'mcpServers' }]), verified: false, mechanism: 'native skill directory or MCP; configuration presence is checked separately' },
-    { id: 'antigravity', installed: Boolean(executable('antigravity') ?? executable('agy')), detected: Boolean(executable('antigravity') ?? executable('agy')) && existsSync(join(home, '.gemini')), connected: ([join(home, '.gemini/config/skills'), join(home, '.gemini/antigravity-cli/skills'), join(home, '.gemini/antigravity/skills')].some(hasSkillPackage) || antigravityPromptHookConnected(home)) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(home, '.gemini/config/mcp_config.json'), format: 'json', servers: 'mcpServers' }, { path: join(project, '.agents/mcp_config.json'), format: 'json', servers: 'mcpServers' }]), verified: false, mechanism: 'native skills, hooks.json, rules, workflows, plugins, or MCP; configuration presence is checked separately' },
-    { id: 'goose', installed: Boolean(executable('goose')), detected: Boolean(executable('goose')), connected: hasSkillPackage(join(home, '.agents/skills')) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(home, '.config/goose/config.yaml'), format: 'yaml', servers: 'extensions' }]), verified: false, mechanism: 'shared Agent Skills root or configured MCP; live session is checked separately' },
+    { id: 'opencode', installed: Boolean(executable('opencode')), detected: Boolean(executable('opencode')) && existsSync(openCodeRoot), connected: hasSkillPackage(join(openCodeRoot, 'skills')) ? true : null, mcpConfigured: openCodeFiles ? harnessBuddyMcpConfigured(openCodeFiles) : null, verified: false, mechanism: 'native skills or MCP; configuration presence is checked separately' },
+    { id: 'pi', installed: Boolean(executable('pi')), detected: Boolean(executable('pi')) && (piSkills || existsSync(piAgent)), connected: piSkills ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(piAgent, 'mcp.json'), format: 'json', servers: 'mcpServers' }, { path: join(project, '.pi/mcp.json'), format: 'json', servers: 'mcpServers' }]), verified: false, mechanism: 'native skill directory or MCP; configuration presence is checked separately' },
+    { id: 'cursor', installed: Boolean(executable('cursor') ?? findCursorAgentExecutable()), detected: Boolean(executable('cursor') ?? findCursorAgentExecutable()) && (hasSkillPackage(join(home, '.cursor/skills')) || existsSync(join(home, '.cursor'))), connected: hasSkillPackage(join(home, '.cursor/skills')) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(home, '.cursor/mcp.json'), format: 'json', servers: 'mcpServers' }, { path: join(project, '.cursor/mcp.json'), format: 'json', servers: 'mcpServers' }]), verified: false, mechanism: 'native skill directory or MCP; configuration presence is checked separately' },
+    { id: 'antigravity', installed: Boolean(executable('antigravity') ?? executable('agy')), detected: Boolean(executable('antigravity') ?? executable('agy')) && existsSync(join(home, '.gemini')), connected: ([join(home, '.gemini/config/skills'), join(home, '.gemini/antigravity-cli/skills'), join(home, '.gemini/antigravity/skills')].some(hasSkillPackage) || antigravityPromptHookConnected(home)) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(home, '.gemini/config/mcp_config.json'), format: 'json', servers: 'mcpServers' }, { path: join(project, '.agents/mcp_config.json'), format: 'json', servers: 'mcpServers' }]), verified: false, mechanism: 'Antigravity Desktop or agy CLI candidate; native configuration presence is not host connection or loading' },
+    { id: 'goose', installed: Boolean(executable('goose')), detected: Boolean(executable('goose')), connected: hasSkillPackage(join(home, '.agents/skills')) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(activeGooseConfigDirectory(home), 'config.yaml'), format: 'yaml', servers: 'extensions' }]), verified: false, mechanism: 'shared Agent Skills root or configured MCP; live session is checked separately' },
     { id: 'freebuff', installed: freebuffDetected, detected: freebuffDetected, connected: (hasSkillPackage(join(project, '.agents/skills')) || hasSkillPackage(join(home, '.agents/skills'))) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(home, '.agents/mcp.json'), format: 'json', servers: 'mcpServers' }, { path: join(project, '.agents/mcp.json'), format: 'json', servers: 'mcpServers' }]), verified: false, mechanism: 'native .agents/skills, project AGENTS.md, or stdio MCP from .agents/mcp.json; Desktop approval of the server is separate' },
     { id: 'aider', installed: Boolean(executable('aider')), detected: Boolean(executable('aider')), connected: null, mcpConfigured: null, verified: false, mechanism: 'MCP server available; client configuration not inspected' },
     { id: 'custom', installed: Boolean(process.env.HARNESS_BUDDY_CUSTOM_HARNESS), detected: Boolean(process.env.HARNESS_BUDDY_CUSTOM_HARNESS), connected: false, mcpConfigured: null, verified: false, mechanism: 'unsupported adapter' }
@@ -1040,8 +1142,24 @@ export function harnessStatus(home = process.env.HOME ?? homedir(), project = pr
   const verifications = readHarnessVerifications(library);
   return rows.map(row => {
     const verification = verifications[row.id as VerifiedHarness];
-    const active = verification?.route === 'native-skills' ? row.connected === true : verification?.route === 'mcp' ? row.mcpConfigured === true : false;
-    return { ...row, verified: active, ...(verification ? { verification: { ...verification, active } } : {}) };
+    // A caller-supplied --observed flag is not an authenticated host session or
+    // an observed MCP protocol receipt. Preserve history without promoting it.
+    if (!verification) return { ...row, verified: false, hostHandshake: 'not-observed' as const, nativeResourcesPresent: row.connected };
+    const adapterEnabled = harnessAdapterEnabled(row.id);
+    let currentPackage = false;
+    let routeConfigurationPresent = false;
+    try {
+      const current = getSkill(verification.skillId, library).skill;
+      currentPackage = current.sha256 === verification.sha256 && runtimeEligibility(readRegistry(library), current, { integrityVerified: true }).eligible;
+      if (currentPackage && adapterEnabled && verification.route === 'native-skills' && nativeHarnessIds.has(row.id as NativeHarness)) {
+        routeConfigurationPresent = nativeSkillLinked(current.id, row.id as NativeHarness, home, library) || nativeSkillLinked(current.id, row.id as NativeHarness, project, library, 'project');
+      } else if (currentPackage && adapterEnabled && verification.route === 'mcp') {
+        // This is configuration evidence only; it is not tool discovery or loading.
+        routeConfigurationPresent = row.mcpConfigured === true;
+      }
+    } catch { /* Missing, changed or revoked package/publication is not evidence. */ }
+    const observation: HarnessVerificationStatus = { ...verification, active: false, evidence: 'self-reported', currentBuild: verification.recordedBuildId === BUILD_ID, currentPackage, routeConfigurationPresent, adapterEnabled, hostInstalled: row.installed };
+    return { ...row, verified: false, hostHandshake: 'not-observed' as const, nativeResourcesPresent: row.connected, verification: observation };
   });
 }
 
@@ -1187,15 +1305,16 @@ export function disconnectAntigravityHooks(home = process.env.HOME ?? homedir())
 export function connectAntigravity(
   home = process.env.HOME ?? homedir(),
   dryRun = false,
-  cliOverride?: string
+  cliOverride?: string,
+  includeHooks = true
 ): { harness: 'antigravity'; dryRun: boolean; gateway: ReturnType<typeof upsertManagedGatewayFile> | { path: string; action: 'skipped' }; mcp: ReturnType<typeof connectJsonMcpServer>; hooks: ReturnType<typeof connectAntigravityHooks> } {
   const geminiDir = join(home, '.gemini');
   const gatewayPath = join(geminiDir, 'GEMINI.md');
   const gatewayResult = existsSync(geminiDir) ? upsertManagedGatewayFile(gatewayPath, dryRun) : { path: gatewayPath, action: 'skipped' as const };
   const cli = cliOverride ?? managerExecutable();
   const launch = cliOverride ? { command: cliOverride, args: ['mcp', 'serve'], env: { HARNESS_BUDDY_HOME: dataHome() } } : runtimeCommand('mcp', 'serve');
-  const mcpResult = connectJsonMcpServer(join(antigravityConfigDir(home), 'mcp_config.json'), launch, 'mcpServers', dryRun);
-  const hooksResult = connectAntigravityHooks(home, dryRun, cli);
+  const mcpResult = connectJsonMcpServer(join(antigravityConfigDir(home), 'mcp_config.json'), launch, dryRun);
+  const hooksResult = includeHooks ? connectAntigravityHooks(home, dryRun, cli) : { harness: 'antigravity' as const, path: antigravityHooksPath(home), action: 'skipped' as const, reason: 'Optional hooks not selected.' };
   return { harness: 'antigravity', dryRun, gateway: gatewayResult, mcp: mcpResult, hooks: hooksResult };
 }
 
@@ -1233,21 +1352,105 @@ export function connectFreebuff(
   home = process.env.HOME ?? homedir(),
   dryRun = false
 ): { harness: 'freebuff'; dryRun: boolean; mcp: ReturnType<typeof connectJsonMcpServer>; skillRoot: string; gatewaySkill: ReturnType<typeof connectFreebuffGatewaySkill> } {
-  const mcp = connectJsonMcpServer(join(home, '.agents/mcp.json'), runtimeCommand('mcp', 'serve'), 'mcpServers', dryRun);
-  return { harness: 'freebuff', dryRun, mcp, skillRoot: join(home, '.agents/skills'), gatewaySkill: connectFreebuffGatewaySkill(home, dryRun) };
+  const agents = resolve(home, '.agents');
+  const mcpPath = join(agents, 'mcp.json');
+  const skillRoot = join(agents, 'skills');
+  const gatewayPath = join(skillRoot, 'harness-buddy/SKILL.md');
+  const launch = runtimeCommand('mcp', 'serve');
+  const refused = (reason: string): ReturnType<typeof connectFreebuff> => ({
+    harness: 'freebuff', dryRun, skillRoot,
+    mcp: { path: mcpPath, action: 'error', reason },
+    gatewaySkill: { path: gatewayPath, action: 'skipped', reason },
+  });
+  // All parent directories must be real. An explicit fresh setup may create
+  // .agents, but may not follow an existing symlink or manufacture host approval.
+  for (let dir = dirname(agents); ; dir = dirname(dir)) {
+    try {
+      const row = lstatSync(dir);
+      if (!row.isDirectory() || row.isSymbolicLink()) return refused('Freebuff configuration parent is not an ordinary directory.');
+    } catch { return refused('Freebuff configuration parent is unavailable.'); }
+    if (dir === dirname(dir)) break;
+  }
+  let present = false;
+  try {
+    const row = lstatSync(agents);
+    if (!row.isDirectory() || row.isSymbolicLink()) return refused('Freebuff .agents is not an ordinary directory.');
+    present = true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return refused('Freebuff configuration directory could not be inspected.');
+  }
+  if (!gatewayParentSafe(gatewayPath)) return refused('Freebuff gateway parent is not an ordinary directory.');
+  if (present) {
+    const mcpPreview = connectJsonMcpServer(mcpPath, launch, true);
+    if (mcpPreview.action === 'error' || mcpPreview.action === 'skipped') return refused(mcpPreview.reason ?? 'Freebuff MCP configuration was refused.');
+    const skillPreview = connectFreebuffGatewaySkill(home, true);
+    if (skillPreview.action === 'skipped') return refused(skillPreview.reason ?? 'Freebuff gateway was refused.');
+    if (dryRun) return { harness: 'freebuff', dryRun, mcp: mcpPreview, skillRoot, gatewaySkill: skillPreview };
+    const mcp = connectJsonMcpServer(mcpPath, launch);
+    if (mcp.action === 'error' || mcp.action === 'skipped') return refused(mcp.reason ?? 'Freebuff MCP configuration was refused.');
+    return { harness: 'freebuff', dryRun, mcp, skillRoot, gatewaySkill: connectFreebuffGatewaySkill(home) };
+  }
+  if (dryRun) return { harness: 'freebuff', dryRun, mcp: { path: mcpPath, action: 'would-add' }, skillRoot, gatewaySkill: { path: gatewayPath, action: 'would-write' } };
+  const directories: { path: string; dev: number; ino: number }[] = [];
+  const files: { path: string; dev: number; ino: number; bytes: string }[] = [];
+  const same = (path: string, entry: { dev: number; ino: number }, directory: boolean) => {
+    const current = lstatSync(path);
+    return !current.isSymbolicLink() && (directory ? current.isDirectory() : current.isFile() && current.nlink === 1) && current.dev === entry.dev && current.ino === entry.ino;
+  };
+  const createDir = (path: string) => {
+    mkdirSync(path, { mode: 0o700 }); // exclusive, never adopt a concurrent directory
+    const row = lstatSync(path);
+    if (!row.isDirectory() || row.isSymbolicLink()) throw new Error('Freebuff configuration directory changed.');
+    directories.push({ path, dev: row.dev, ino: row.ino });
+  };
+  const createFile = (path: string, bytes: string) => {
+    if (!directories.every(row => same(row.path, row, true))) throw new Error('Freebuff configuration directory changed.');
+    writeFileSync(path, bytes, { flag: 'wx', mode: 0o600 });
+    const row = lstatSync(path);
+    if (!row.isFile() || row.isSymbolicLink() || row.nlink !== 1 || readFileSync(path, 'utf8') !== bytes) throw new Error('Freebuff configuration file changed.');
+    files.push({ path, dev: row.dev, ino: row.ino, bytes });
+  };
+  try {
+    createDir(agents);
+    createDir(skillRoot);
+    createDir(dirname(gatewayPath));
+    const marker = '<!-- harness-buddy -->';
+    const frontmatter = `---\nname: harness-buddy\ndescription: Use before nontrivial tasks to find and apply relevant trusted Harness Buddy skills, rules, and workflows.\n---\n\n${marker}\n\n`;
+    createFile(gatewayPath, `${frontmatter}${skillGateway}\n`);
+    createFile(mcpPath, `${JSON.stringify({ mcpServers: { 'harness-buddy': { command: launch.command, args: launch.args, env: launch.env } } }, null, 2)}\n`);
+    return { harness: 'freebuff', dryRun, mcp: { path: mcpPath, action: 'added' }, skillRoot, gatewaySkill: { path: gatewayPath, action: 'written' } };
+  } catch {
+    // Roll back only our exact unchanged file identities, then our empty
+    // directories. Never recursively delete a concurrent file or partial write.
+    let complete = true;
+    for (const row of files.reverse()) {
+      try {
+        if (!directories.every(dir => same(dir.path, dir, true)) || !same(row.path, row, false) || readFileSync(row.path, 'utf8') !== row.bytes) throw new Error();
+        unlinkSync(row.path);
+      } catch { complete = false; }
+    }
+    for (const row of directories.reverse()) {
+      try {
+        if (!same(row.path, row, true)) throw new Error();
+        rmdirSync(row.path);
+      } catch { complete = false; }
+    }
+    return refused(complete ? 'Freebuff fresh setup failed; created files were rolled back.' : 'Freebuff fresh setup failed; automatic cleanup was incomplete. Inspect the selected configuration directory before retrying.');
+  }
 }
 
 export function connectGemini(
   home = process.env.HOME ?? homedir(),
   dryRun = false,
-  cliOverride?: string
+  cliOverride?: string,
+  includeHooks = true
 ): { harness: 'gemini'; dryRun: boolean; gateway: ReturnType<typeof upsertManagedGatewayFile> | { path: string; action: 'skipped' }; mcp: ReturnType<typeof connectJsonMcpServer>; hooks: ReturnType<typeof connectPromptHooksAll>[number] } {
   const geminiDir = join(home, '.gemini');
   const gatewayPath = join(geminiDir, 'GEMINI.md');
   const gatewayResult = existsSync(geminiDir) ? upsertManagedGatewayFile(gatewayPath, dryRun) : { path: gatewayPath, action: 'skipped' as const };
   const launch = cliOverride ? { command: cliOverride, args: ['mcp', 'serve'], env: { HARNESS_BUDDY_HOME: dataHome() } } : runtimeCommand('mcp', 'serve');
-  const mcpResult = connectJsonMcpServer(join(geminiDir, 'settings.json'), launch, 'mcpServers', dryRun);
-  const hooksResult = connectPromptHooksAll(home, dryRun, ['gemini']).find(item => item.harness === 'gemini') ?? { harness: 'gemini', path: join(geminiDir, 'settings.json'), action: 'skipped' as const, reason: 'Gemini directory not present.' };
+  const mcpResult = connectJsonMcpServer(join(geminiDir, 'settings.json'), launch, dryRun);
+  const hooksResult = includeHooks ? (connectPromptHooksAll(home, dryRun, ['gemini']).find(item => item.harness === 'gemini') ?? { harness: 'gemini', path: join(geminiDir, 'settings.json'), action: 'skipped' as const, reason: 'Gemini directory not present.' }) : { harness: 'gemini', path: join(geminiDir, 'settings.json'), action: 'skipped' as const, reason: 'Optional hooks not selected.' };
   return { harness: 'gemini', dryRun, gateway: gatewayResult, mcp: mcpResult, hooks: hooksResult };
 }
 
@@ -1530,7 +1733,7 @@ export function restoreAntigravityConsolidation(
 const matrixKinds: CapabilityKind[] = ['skill', 'rule', 'workflow', 'prompt-command', 'shell-command', 'tool', 'hook', 'mcp', 'lsp', 'plugin', 'agent', 'subagent'];
 const nativeHarnessIds = new Set<NativeHarness>(['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'pi', 'cursor', 'goose', 'freebuff']);
 const harnessContractMeta: Record<string, { declaredSupport: 'supported' | 'mcp-only' | 'unsupported'; minimumVersion: string | null; hookEvent: string | null; nativeConfigPaths: string[] }> = {
-  antigravity: { declaredSupport: 'supported', minimumVersion: '2.0.0', hookEvent: 'SessionStart + PreInvocation + PreToolUse + PostToolUse + Stop', nativeConfigPaths: ['~/.gemini/config/mcp_config.json', '~/.gemini/config/lsp_config.json', '~/.gemini/config/hooks.json', '~/.gemini/config/skills/', '~/.gemini/config/rules/', '~/.gemini/config/workflows/', '~/.gemini/config/plugins/', '~/.gemini/GEMINI.md'] },
+  antigravity: { declaredSupport: 'supported', minimumVersion: null, hookEvent: 'SessionStart + PreInvocation + PreToolUse + PostToolUse + Stop', nativeConfigPaths: ['~/.gemini/config/mcp_config.json', '~/.gemini/config/lsp_config.json', '~/.gemini/config/hooks.json', '~/.gemini/config/skills/', '~/.gemini/config/rules/', '~/.gemini/config/workflows/', '~/.gemini/config/plugins/', '~/.gemini/GEMINI.md'] },
   gemini: { declaredSupport: 'supported', minimumVersion: '0.50.0', hookEvent: 'BeforeAgent + BeforeTool + AfterTool', nativeConfigPaths: ['~/.gemini/settings.json', '~/.gemini/lsp.json', '~/.gemini/commands/', '~/.gemini/extensions/', '~/.agents/skills/', '~/.gemini/GEMINI.md'] },
   codex: { declaredSupport: 'supported', minimumVersion: '0.150.0', hookEvent: 'UserPromptSubmit', nativeConfigPaths: ['~/.codex/config.toml', '~/.codex/lsp.json', '~/.codex/hooks.json', '~/.codex/AGENTS.md', '~/.codex/prompts/', '~/.codex/agents/', '~/.agents/skills/'] },
   claude: { declaredSupport: 'supported', minimumVersion: '1.0.0', hookEvent: 'UserPromptSubmit + PreToolUse + PostToolUse + Stop', nativeConfigPaths: ['~/.claude.json', '~/.claude/lsp.json', '~/.claude/settings.json', '~/.claude/CLAUDE.md', '~/.claude/skills/', '~/.claude/rules/', '~/.claude/commands/', '~/.claude/agents/'] },
@@ -1581,9 +1784,12 @@ export function harnessCapabilityMatrix(
         id: row.id,
         declaredSupport: meta.declaredSupport,
         minimumVersion: meta.minimumVersion,
+        ...(row.id === 'antigravity' ? { versionPolicy: 'Desktop and agy CLI have distinct version families; no shared minimum established.' } : {}),
         installed: row.installed,
         detected: row.detected,
         connected: row.connected,
+        nativeResourcesPresent: row.nativeResourcesPresent,
+        hostHandshake: row.hostHandshake,
         mcpConfigured: row.mcpConfigured,
         verificationStatus,
         ...(row.verification ? { verification: row.verification } : {}),

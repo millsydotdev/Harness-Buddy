@@ -1,6 +1,10 @@
 # Antigravity (`agy`) & Gemini CLI (`gemini`) Native Integration
 
-Harness Buddy integrates natively with both **Antigravity** (`agy` / `antigravity`, `~/.gemini/config/`) and **Gemini CLI** (`gemini`, `~/.gemini/`) while keeping model inference, reasoning, tool execution, and permission enforcement inside the consuming harness.
+Harness Buddy provides native configuration adapters for both **Antigravity** (`agy` / `antigravity`, `~/.gemini/config/`) and **Gemini CLI** (`gemini`, `~/.gemini/`) while keeping model inference, reasoning, tool execution, and permission enforcement inside the consuming harness.
+
+## Host qualification boundary
+
+The Antigravity Desktop application and the agy CLI have different version families. No common minimum version is established. An isolated agy CLI 1.6.4 check verified native MCP add/list, disabled/restored configuration states, and the global mcp_config.json location; actual MCP server startup, tool cache discovery, tool execution, skill or plugin loading and hook firing were not observed. A version check or config row must never be treated as a connection. The Gemini CLI 0.74.1 native MCP health check was Connected only after an explicitly trusted disposable workspace; ordinary project trust remains a user decision. Native config fixture coverage and historical examples below do not certify every host.
 
 ## Native Capability Map
 
@@ -10,7 +14,7 @@ Harness Buddy integrates natively with both **Antigravity** (`agy` / `antigravit
 | **Rules** | `~/.gemini/config/rules/<name>.md` | Preview-only: Gemini CLI guidance uses `GEMINI.md` and policy TOML; generic Markdown rules are not merged | Data-only Markdown; Antigravity target only |
 | **Workflows / commands** | Legacy native `~/.gemini/config/workflows/<name>.md` workflow (deprecated in favor of skills) | `~/.gemini/commands/<name>.md` | Markdown command format; reversible wiring transaction |
 | **Hooks** | `~/.gemini/config/hooks.json` (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`) | `~/.gemini/settings.json` (`BeforeAgent`) | Named-hook merge preserves unrelated hooks; rejects raw secrets |
-| **MCP Servers** | `~/.gemini/config/mcp_config.json` (`mcpServers`, Stdio or Streamable HTTP `url`) | `~/.gemini/settings.json` (`mcpServers`) | Preserves unrelated servers; requires `${ENV_VAR}` references; health-verified with rollback |
+| **MCP Servers** | `~/.gemini/config/mcp_config.json` (`mcpServers`, Stdio or Streamable HTTP `url`) | `~/.gemini/settings.json` (`mcpServers`) | Preserves unrelated servers; accepts approved environment references; native declaration and runtime health are separate |
 | **Plugins** | `~/.gemini/config/plugins/<name>/` (`plugin.json`, `hooks.json`, `mcp_config.json`, `rules/`, `skills/`) & `~/.gemini/config/config.json` (`plugins.<name>.enabled`) | `~/.gemini/extensions/<name>/` (`gemini-extension.json`) | Manifest + schema verified; reversible enable/disable & uninstall |
 | **Context & Memory** | Runtime MCP `memory_search` + CLI/Admin `memory` (user / project / profile scopes) | Runtime MCP `memory_search` + CLI/Admin `memory` | Opt-in consent, provenance, secret/transcript rejection, retention expiry, disable & delete |
 | **Mixed Bundles** | `harness-buddy bundle preview\|apply\|status\|rollback --harness antigravity` | `harness-buddy bundle preview\|apply\|status\|rollback --harness gemini` | Per-component exact-hash approval, host floor check, atomic rollback on failure |
@@ -75,8 +79,8 @@ harness-buddy harness consolidate antigravity --dry-run --json
 harness-buddy harness consolidate antigravity --apply --json
 harness-buddy harness restore antigravity --json
 
-# Preview, explicitly approve, apply, and roll back mixed native bundles
-harness-buddy bundle preview ./my-bundle --harness antigravity --host-version 2.0.0 --json
+# Preview with the actual qualified host version, explicitly approve, apply, and roll back mixed native bundles
+harness-buddy bundle preview ./my-bundle --harness antigravity --host-version <actual-host-version> --json
 harness-buddy bundle apply --plan-id <plan-id> --approve <comp>=<sha256> --json
 harness-buddy bundle rollback <transaction-id> --json
 

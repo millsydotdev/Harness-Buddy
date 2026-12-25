@@ -1,3 +1,4 @@
+import { piAgentDirectory } from './host_config_paths.js';
 import { homedir } from 'node:os';
 import { discoverMcpConfigurations, MCP_DISCOVERY_HARNESSES } from './mcp_discovery.js';
 import { discoverMcpRegistryReferences, previewMcpRegistryReference, saveMcpRegistryReference } from './mcp_registry_reference.js';
@@ -13,7 +14,7 @@ import { approveSkill, checkSourceUpdates, createSkillSource, getSkill, importSk
 import { dataHome, readRegistry, rebuildIndex, writeRegistry, recentHookActivity, recentSkillToolTraces, skillPermissions, isExecutableResource, transactionDiagnostics, searchIndex, registryRevision } from './store.js';
 import { resolveSkills } from './resolver.js';
 import { approveReviewGroup, applyRuntimeTrustPlan, restoreRuntimeTrustPlan, reviewReport } from './review.js';
-import { connectGuardHooksAll, antigravityConsolidateApply, antigravityConsolidationDryRun, buildAntigravityPlugin, codexConsolidateApply, codexConsolidationDryRun, codexGatewayConnected, codexPromptHookConnected, codexHome, connectAntigravity, connectAntigravityHooks, connectCodex, connectCodexMcp, connectFreebuff, connectFreebuffGatewaySkill, connectGemini, connectHarnessMcpAll, detectActiveHarness, connectPromptHooksAll, connectUserGateways, upsertGatewaySkill, disconnectAntigravity, disconnectCodex, disconnectCodexMcp, findExecutable, formatAntigravityPreInvocation, formatAntigravitySessionStart, harnessCapabilityMatrix, harnessStatus, preflightCodexMcp, recordHarnessVerification, restoreAntigravityConsolidation, runPromptHook, restoreCodex, writeReviewSummary } from './harness.js';
+import { connectGuardHooksAll, antigravityConsolidateApply, antigravityConsolidationDryRun, buildAntigravityPlugin, codexConsolidateApply, codexConsolidationDryRun, codexGatewayConnected, codexPromptHookConnected, codexHome, codexGatewayPath, connectAntigravity, connectAntigravityHooks, connectCodex, connectCodexMcp, connectFreebuff, connectFreebuffGatewaySkill, connectGemini, connectHarnessMcpAll, detectActiveHarness, connectPromptHooksAll, connectUserGateways, upsertGatewaySkill, disconnectAntigravity, disconnectCodex, disconnectCodexMcp, findExecutable, formatAntigravityPreInvocation, formatAntigravitySessionStart, harnessCapabilityMatrix, harnessStatus, preflightCodexMcp, recordHarnessVerification, restoreAntigravityConsolidation, runPromptHook, restoreCodex, writeReviewSummary } from './harness.js';
 import { syncDryRun, syncPull, syncPush } from './remote.js';
 import { runMcpServer } from './mcp.js';
 import { initializeProject } from './project.js';
@@ -388,18 +389,19 @@ function validateLibrary(packageIds?: Set<string>): { valid: number; invalid: { 
 }
 
 const nativeHarnesses = listNativeHarnessAdapters().map(adapter => adapter.id as NativeHarness);
-function linkGatewaySkill(targets: NativeHarness[] = nativeHarnesses, dryRun = false, projectPath?: string): { id?: string; links: { harness: NativeHarness; state: 'already-linked' | 'would-link' | 'linked' | 'skipped-not-native' | 'skipped-conflict' }[]; reason?: string } {
+function linkGatewaySkill(targets: NativeHarness[] = nativeHarnesses, dryRun = false, projectPath?: string): { id?: string; links: { harness: NativeHarness; path?: string; state: 'already-linked' | 'would-link' | 'linked' | 'skipped-not-native' | 'skipped-conflict' }[]; reason?: string } {
   if (!targets.length) return { links: [], reason: 'No native harness was selected.' };
   const baseDir = projectPath ?? process.env.HOME ?? process.cwd();
   const scope = projectPath ? 'project' as const : 'global' as const;
   const links = targets.map(harness => {
     if (capabilitySupport('skill', harness) !== 'native') return { harness, state: 'skipped-not-native' as const };
-    const root = nativeCapabilityTarget('skill', harness, baseDir, scope);
+    const root = harness === 'pi' && scope === 'global' ? join(piAgentDirectory(baseDir), 'skills') : nativeCapabilityTarget('skill', harness, baseDir, scope);
     if (!root) return { harness, state: 'skipped-not-native' as const };
-    const action = upsertGatewaySkill(join(root, 'harness-buddy', 'SKILL.md'), dryRun);
-    if (action === 'skipped') return { harness, state: 'skipped-conflict' as const };
-    if (action === 'unchanged') return { harness, state: 'already-linked' as const };
-    return { harness, state: dryRun ? 'would-link' as const : 'linked' as const };
+    const path = join(root, 'harness-buddy', 'SKILL.md');
+    const action = upsertGatewaySkill(path, dryRun);
+    if (action === 'skipped') return { harness, path, state: 'skipped-conflict' as const };
+    if (action === 'unchanged') return { harness, path, state: 'already-linked' as const };
+    return { harness, path, state: dryRun ? 'would-link' as const : 'linked' as const };
   });
   return { id: 'harness-buddy', links };
 }
@@ -720,6 +722,7 @@ async function main(): Promise<void> {
     case 'init':
     case 'setup': {
       if (command === 'setup' && rest.includes('--guided')) {
+        const includeHooks = rest.includes('--enable-hooks');
         const requestedHarnesses = rest.filter((value, index) => rest[index - 1] === '--harness');
         const mcpOnlyHarnesses = listHarnessAdapters().filter(adapter => adapter.integration === 'mcp-only').map(adapter => adapter.id);
         const selectedHarnesses = rest.includes('--all') ? [...nativeHarnesses, ...mcpOnlyHarnesses] : [...new Set(requestedHarnesses)];
@@ -728,7 +731,8 @@ async function main(): Promise<void> {
         const selectedLibraries = rest.flatMap((value, index) => value === '--library' && rest[index + 1] ? [resolve(rest[index + 1]!)] : []);
         const projectArg = flagValue('--project', '');
         const projectPath = projectArg ? resolve(projectArg) : undefined;
-        if (rest.includes('--core-only') && (selectedLibraries.length || selectedHarnesses.length || projectPath)) throw new Error('--core-only cannot be combined with --library, --harness, --all, or --project.');
+        if (includeHooks && !selectedHarnesses.length) throw new Error('--enable-hooks requires explicitly selected native harnesses.');
+        if (rest.includes('--core-only') && (selectedLibraries.length || selectedHarnesses.length || projectPath || includeHooks)) throw new Error('--core-only cannot be combined with --library, --harness, --all, or --project.');
         const scan = selectedLibraries.length ? scanSkills(process.cwd(), selectedLibraries.map(path => ({ path, harness: 'local' }))) : undefined;
         const projectPlan = projectPath ? initializeProject(projectPath, true) : undefined;
         const nativeTargets = selectedHarnesses.filter(name => nativeHarnesses.includes(name as NativeHarness)) as NativeHarness[];
@@ -747,13 +751,13 @@ async function main(): Promise<void> {
         }));
         const connectorPreview = {
           nativeLinks: linkGatewaySkill(nativeTargets, true),
-          codex: nativeTargets.includes('codex') ? { gateway: { path: join(codexHome(), 'AGENTS.md'), action: codexGatewayConnected() ? 'unchanged' : 'update' }, mcp: codexPreflight } : null,
-          gemini: nativeTargets.includes('gemini') ? connectGemini(undefined, true) : null,
-          antigravity: nativeTargets.includes('antigravity') ? { ...connectAntigravity(undefined, true), hooks: connectAntigravityHooks(undefined, true) } : null,
+          codex: nativeTargets.includes('codex') ? { gateway: { path: codexGatewayPath(), action: codexGatewayConnected() ? 'unchanged' : 'update' }, mcp: codexPreflight } : null,
+          gemini: nativeTargets.includes('gemini') ? connectGemini(undefined, true, undefined, includeHooks) : null,
+          antigravity: nativeTargets.includes('antigravity') ? connectAntigravity(undefined, true, undefined, includeHooks) : null,
           freebuff: nativeTargets.includes('freebuff') ? connectFreebuff(undefined, true) : null,
           userGateways: connectUserGateways(undefined, true, genericTargets),
-          promptHooks: connectPromptHooksAll(undefined, true, genericTargets),
-          guardHooks: connectGuardHooksAll(undefined, true, undefined, genericTargets),
+          promptHooks: includeHooks ? connectPromptHooksAll(undefined, true, genericTargets) : [],
+          guardHooks: includeHooks ? connectGuardHooksAll(undefined, true, undefined, genericTargets) : [],
           harnessMcp: connectHarnessMcpAll(undefined, true, genericTargets)
         };
         const storageCompatibility = compatibilityReport(home);
@@ -762,22 +766,34 @@ async function main(): Promise<void> {
           if (Array.isArray(value)) { value.forEach(collectPaths); return; }
           if (!value || typeof value !== 'object') return;
           const row = value as Record<string, unknown>;
+          if (row.action === 'skipped' && row.reason === 'Optional hooks not selected.') return;
           if (typeof row.path === 'string') connectorPaths.add(row.path);
           if (row.path === undefined || typeof row.path !== 'string') Object.values(row).forEach(collectPaths);
         };
         collectPaths(connectorPreview);
-        if (nativeTargets.includes('codex')) for (const path of [join(codexHome(), 'AGENTS.md'), join(codexHome(), 'config.toml'), join(codexHome(), 'hooks.json')]) connectorPaths.add(path);
+        if (nativeTargets.includes('codex')) for (const path of [codexGatewayPath(), join(codexHome(), 'config.toml'), ...(includeHooks ? [join(codexHome(), 'hooks.json')] : [])]) connectorPaths.add(path);
         if (nativeTargets.includes('freebuff')) connectorPaths.add(join(process.env.HOME ?? process.cwd(), '.agents/skills/harness-buddy/SKILL.md'));
         const configurationFingerprints: [string, string][] = [
           ...(projectPath ? [[join(projectPath, 'AGENTS.md'), setupFileFingerprint(join(projectPath, 'AGENTS.md'))] as [string, string]] : []),
           ...[...connectorPaths].map(path => [path, setupFileFingerprint(path)] as [string, string])
         ];
         const configurationSafe = configurationFingerprints.every(([, fingerprint]) => typeof fingerprint === 'string' && !fingerprint.startsWith('unavailable:'));
+        const connectorProblems = (value: unknown, location: string[] = []): string[] => {
+          if (Array.isArray(value)) return value.flatMap((item, index) => connectorProblems(item, [...location, String(index)]));
+          if (!value || typeof value !== 'object') return [];
+          const row = value as Record<string, unknown>;
+          const label = typeof row.harness === 'string' ? row.harness : location.join('.');
+          const optional = row.action === 'skipped' && row.reason === 'Optional hooks not selected.';
+          if (!optional && (row.action === 'error' || row.action === 'skipped' || row.state === 'skipped-conflict' || row.state === 'skipped-not-native' || row.connected === false)) return [`${label}: selected integration ${String(row.action ?? row.state ?? 'not configured')}`];
+          return Object.entries(row).flatMap(([key, item]) => connectorProblems(item, [...location, key]));
+        };
+        const blockedIntegrations = connectorProblems(connectorPreview);
+        const manualPending = selectedHarnesses.filter(name => mcpOnlyHarnesses.includes(name));
         const planCore = {
           action: 'preview', core: { dataHome: home, initialize: !existsSync(join(home, 'registry.json')), nodeCompatible: semver.satisfies(process.versions.node, NODE_ENGINE), filesystem: 'Creates a private data home and local SQLite index on apply.' },
           storageCompatibility: { registryState: storageCompatibility.registryState, registrySchema: storageCompatibility.detectedRegistrySchema, registryCompatible: storageCompatibility.registryCompatible, migrationRequired: storageCompatibility.migrationRequired, recoveryRequired: storageCompatibility.recoveryRequired },
           libraries: selectedLibraries, discovery: scan ? { ...skillImportSummary(scan), complete: scan.complete, inaccessibleCount: scan.inaccessible.length, incompleteReasons: scan.incompleteReasons, packages: scan.skills.map(skill => ({ name: skill.name, valid: skill.valid, reasons: skill.errors })) } : null,
-          harnesses: selectedHarnesses, harnessChecks, configurationSafe, project: projectPlan ?? null,
+          harnesses: selectedHarnesses, harnessChecks, configurationSafe, blockedIntegrations, manualPending, readyToApply: configurationSafe && blockedIntegrations.length === 0 && manualPending.length === 0, hooksRequested: includeHooks, project: projectPlan ?? null,
           trustChanges: 0, proposed: { integrations: connectorPreview, project: projectPath ?? null },
           warnings: ['Applying setup may touch independent files and is not atomic across integrations. Imported packages remain untrusted.']
         };
@@ -790,6 +806,8 @@ async function main(): Promise<void> {
         if (!storageCompatibility.registryCompatible || storageCompatibility.migrationRequired || storageCompatibility.recoveryRequired) throw new Error('The data home requires compatibility review or recovery; setup stopped before changing it.');
         if (!configurationSafe) throw new Error('A selected configuration file is linked, non-regular, or over the 2 MiB setup limit; no setup changes were applied.');
         if (codexPreflight && 'connected' in codexPreflight) throw new Error(codexPreflight.reason);
+        if (blockedIntegrations.length) throw new Error(`Selected integration preflight incomplete: ${blockedIntegrations.join('; ')}. No setup changes were applied.`);
+        if (manualPending.length) throw new Error(`Manual host setup is required for ${manualPending.join(', ')}; no automatic connection was configured.`);
         const completed: string[] = [];
         const incomplete: string[] = [];
         let imported: ReturnType<typeof importSkills> | undefined;
@@ -800,27 +818,29 @@ async function main(): Promise<void> {
         const applyStep = (name: string, operation: () => void): void => {
           if (failure) { incomplete.push(name); return; }
           failedOperation = name;
-          try { operation(); completed.push(name); failedOperation = undefined; }
+          try { operation(); const problems = connectorProblems(integration); if (problems.length) throw new Error(problems.join('; ')); completed.push(name); failedOperation = undefined; }
           catch (reason) { failure = reason instanceof Error ? reason.message : 'Unknown setup failure.'; incomplete.push(name); }
         };
         applyStep('initialize data home', initializeLibrary);
         if (scan) applyStep('import selected library roots', () => { imported = importSkills(scan); if (imported.failed || !imported.complete) throw new Error(`Import incomplete: ${imported.failed} failed; scan complete=${imported.complete}.`); });
         if (projectPath) applyStep('write project guidance', () => { project = initializeProject(projectPath); });
         if (nativeTargets.includes('codex')) {
-          applyStep('connect Codex gateway', () => { integration.gateway = connectCodex(); });
+          applyStep('connect Codex gateway', () => { integration.gateway = connectCodex(codexGatewayPath(), includeHooks); });
           applyStep('configure Codex MCP', () => { preflightCodexMcp(); integration.mcp = connectCodexMcp(); });
         }
-        if (nativeTargets.includes('gemini')) applyStep('configure Gemini native integration', () => { integration.gemini = connectGemini(undefined, false); });
-        if (nativeTargets.includes('antigravity')) applyStep('configure Antigravity native integration', () => { integration.antigravity = { ...connectAntigravity(undefined, false), hooks: connectAntigravityHooks(undefined, false) }; });
+        if (nativeTargets.includes('gemini')) applyStep('configure Gemini native integration', () => { integration.gemini = connectGemini(undefined, false, undefined, includeHooks); });
+        if (nativeTargets.includes('antigravity')) applyStep('configure Antigravity native integration', () => { integration.antigravity = connectAntigravity(undefined, false, undefined, includeHooks); });
         if (nativeTargets.includes('freebuff')) applyStep('configure Freebuff native integration', () => { integration.freebuff = connectFreebuff(undefined, false); });
         if (genericTargets.length) {
           applyStep('configure selected native gateways', () => { integration.userGateways = connectUserGateways(undefined, false, genericTargets); });
-          applyStep('configure selected prompt hooks', () => { integration.promptHooks = connectPromptHooksAll(undefined, false, genericTargets); });
-          applyStep('configure selected guard hooks', () => { integration.guardHooks = connectGuardHooksAll(undefined, false, undefined, genericTargets); });
+          if (includeHooks) {
+            applyStep('configure selected prompt hooks', () => { integration.promptHooks = connectPromptHooksAll(undefined, false, genericTargets); });
+            applyStep('configure selected guard hooks', () => { integration.guardHooks = connectGuardHooksAll(undefined, false, undefined, genericTargets); });
+          }
           applyStep('configure selected native MCP clients', () => { integration.harnessMcp = connectHarnessMcpAll(undefined, false, genericTargets); });
         }
         if (nativeTargets.length) applyStep('install native Harness Buddy skills', () => { integration.nativeLinks = linkGatewaySkill(nativeTargets); });
-        output({ applied: !failure, completed, incomplete, ...(failedOperation ? { failedOperation, error: failure } : {}), core: { initialized: completed.includes('initialize data home'), dataHome: home }, imported: imported ? { imported: imported.imported, duplicated: imported.duplicated, excluded: imported.excluded, failed: imported.failed } : null, project: project ?? null, integration: Object.keys(integration).length ? integration : null, trustChanges: 0 });
+        output({ applied: !failure, completed, incomplete, ...(failedOperation ? { failedOperation, error: failure } : {}), core: { initialized: completed.includes('initialize data home'), dataHome: home }, imported: imported ? { imported: imported.imported, duplicated: imported.duplicated, excluded: imported.excluded, failed: imported.failed } : null, project: project ?? null, integration: Object.keys(integration).length ? integration : null, hooksRequested: includeHooks, hostHandshakesVerified: 0, trustChanges: 0 });
         if (failure) process.exitCode = 1;
         return;
       }
@@ -829,9 +849,11 @@ async function main(): Promise<void> {
       const projectPath = projectFlag >= 0 ? resolve(requestedPath && !requestedPath.startsWith('--') ? requestedPath : process.cwd()) : undefined;
       const dryRun = rest.includes('--dry-run');
       const allHarnesses = rest.includes('--all');
+      const includeHooks = rest.includes('--enable-hooks');
       const activeHarness = flagValue('--harness', detectActiveHarness() ?? '');
       if (!allHarnesses && activeHarness && !nativeHarnesses.includes(activeHarness as NativeHarness)) throw new Error(`Unsupported harness: ${activeHarness}. Use --all or one of: ${nativeHarnesses.join(', ')}.`);
       const targets = allHarnesses ? nativeHarnesses : activeHarness ? [activeHarness as NativeHarness] : [];
+      if (includeHooks && !targets.length) throw new Error('--enable-hooks requires a selected native harness.');
       const codexActive = targets.includes('codex');
       const freebuffActive = targets.includes('freebuff');
       const freebuffGateway = (dry: boolean) => freebuffActive
@@ -840,22 +862,22 @@ async function main(): Promise<void> {
       const projectPreview = projectPath ? initializeProject(projectPath, true) : undefined;
       const scan = scanSkills(projectPath ?? process.cwd());
       if (dryRun) {
-        output({ initialized: false, libraryInitialized: false, scope: 'user', dryRun: true, activeHarness: activeHarness || null, allHarnesses, ...projectPreview, dataHome: home, project: projectPreview, skills: skillImportSummary(scan), nativeLinks: linkGatewaySkill(targets, true), projectNativeLinks: projectPath && freebuffActive ? linkGatewaySkill(['freebuff'], true, projectPath) : [], freebuffGatewaySkill: freebuffGateway(true), userGateways: connectUserGateways(undefined, true, targets), promptHooks: connectPromptHooksAll(undefined, true, targets), harnessMcp: connectHarnessMcpAll(undefined, true, targets), imported: 0 });
+        output({ initialized: false, libraryInitialized: false, scope: 'user', dryRun: true, activeHarness: activeHarness || null, allHarnesses, ...projectPreview, dataHome: home, project: projectPreview, skills: skillImportSummary(scan), nativeLinks: linkGatewaySkill(targets, true), projectNativeLinks: projectPath && freebuffActive ? linkGatewaySkill(['freebuff'], true, projectPath) : [], freebuffGatewaySkill: freebuffGateway(true), userGateways: connectUserGateways(undefined, true, targets), promptHooks: includeHooks ? connectPromptHooksAll(undefined, true, targets) : [], hooksRequested: includeHooks, harnessMcp: connectHarnessMcpAll(undefined, true, targets), imported: 0 });
         return;
       }
       if (codexActive) preflightCodexMcp();
       initializeLibrary();
       const imported = importSkills(scan);
       const nativeLinks = linkGatewaySkill(targets);
-      const codexGateway = codexActive ? connectCodex() : { connected: false, skipped: `Active harness is ${activeHarness}.` };
+      const codexGateway = codexActive ? connectCodex(codexGatewayPath(), includeHooks) : { connected: false, skipped: `Active harness is ${activeHarness}.` };
       const codexMcp = codexActive ? connectCodexMcp() : { connected: false, skipped: `Active harness is ${activeHarness}.` };
       const userGateways = connectUserGateways(undefined, false, targets);
-      const promptHooks = connectPromptHooksAll(undefined, false, targets);
+      const promptHooks = includeHooks ? connectPromptHooksAll(undefined, false, targets) : [];
       const harnessMcp = connectHarnessMcpAll(undefined, false, targets);
       const project = projectPath ? initializeProject(projectPath) : undefined;
       const projectNativeLinks = projectPath && freebuffActive ? linkGatewaySkill(['freebuff'], false, projectPath) : [];
       const freebuffGatewaySkill = freebuffGateway(false);
-      output({ initialized: true, libraryInitialized: true, scope: 'user', activeHarness: activeHarness || null, allHarnesses, ...project, dataHome: home, project, skills: skillImportSummary(scan), imported: imported.imported, duplicated: imported.duplicated, excluded: imported.excluded, failed: imported.failed, registry: registryCounts(), nativeLinks, projectNativeLinks, freebuffGatewaySkill, codexGateway, codexMcp, userGateways, promptHooks, harnessMcp });
+      output({ initialized: true, libraryInitialized: true, scope: 'user', activeHarness: activeHarness || null, allHarnesses, ...project, dataHome: home, project, skills: skillImportSummary(scan), imported: imported.imported, duplicated: imported.duplicated, excluded: imported.excluded, failed: imported.failed, registry: registryCounts(), nativeLinks, projectNativeLinks, freebuffGatewaySkill, codexGateway, codexMcp, userGateways, promptHooks, hooksRequested: includeHooks, harnessMcp });
       return;
     }
     case 'scan': {
@@ -1324,6 +1346,8 @@ async function main(): Promise<void> {
           piAgentDir: process.env.PI_CODING_AGENT_DIR,
           opencodeConfig: process.env.OPENCODE_CONFIG,
           xdgConfigHome: process.env.XDG_CONFIG_HOME,
+          goosePathRoot: process.env.GOOSE_PATH_ROOT,
+          appData: process.env.APPDATA,
         };
         output(discoverMcpConfigurations({
           home: homedir(), project: flagValue('--project', process.cwd()),
@@ -1352,7 +1376,7 @@ async function main(): Promise<void> {
       if (action === 'list' || action === 'detect' || action === 'status') {
         const rows = harnessStatus();
         if (action === 'detect') output(rows.filter(item => item.detected));
-        else if (action === 'list') output(rows.map(item => ({ ...item, state: item.verified ? 'live-verified' : item.connected === true ? 'connected' : item.mcpConfigured === true ? 'mcp-configured' : item.connected === null && item.detected ? 'connection-unknown' : item.detected ? 'detected' : item.installed ? 'installed' : 'unsupported' })));
+        else if (action === 'list') output(rows.map(item => ({ ...item, state: item.verified ? 'live-verified' : item.mcpConfigured === true ? 'mcp-configured' : item.nativeResourcesPresent === true ? 'resources-found' : item.connected === null && item.detected ? 'connection-unknown' : item.detected ? 'detected' : item.installed ? 'installed' : 'unsupported' })));
         else output(rows);
         return;
       }
@@ -1375,28 +1399,59 @@ async function main(): Promise<void> {
       }
       if (action === 'connect') {
         const dryRun = rest.includes('--dry-run');
-        if (target === 'antigravity') {
-          output({ ...connectAntigravity(undefined, dryRun), nativeLinks: linkGatewaySkill(['antigravity'], dryRun) });
-          return;
-        }
-        if (target === 'gemini') {
-          output({ ...connectGemini(undefined, dryRun), guardHooks: connectGuardHooksAll(undefined, dryRun).filter(item => item.harness === 'gemini'), nativeLinks: linkGatewaySkill(['gemini'], dryRun) });
+        const includeHooks = rest.includes('--enable-hooks');
+        if (target === 'antigravity' || target === 'gemini') {
+          if (!harnessAdapterEnabled(target)) throw new Error('The selected adapter is disabled by HARNESS_BUDDY_DISABLED_ADAPTERS.');
+          const connect = target === 'antigravity' ? connectAntigravity : connectGemini;
+          const preview = connect(undefined, true, undefined, includeHooks);
+          const refused = (result: typeof preview) => result.mcp.action === 'error' || result.mcp.action === 'skipped' || result.gateway.action === 'skipped'
+            || includeHooks && (result.hooks.action === 'error' || result.hooks.action === 'skipped');
+          const previewGuards = target === 'gemini' && includeHooks ? connectGuardHooksAll(undefined, true, undefined, ['gemini']) : [];
+          const guardRefused = (rows: typeof previewGuards) => rows.some(row => row.action === 'error' || row.action === 'skipped');
+          const nativePreview = linkGatewaySkill([target], true);
+          const nativeRefused = nativePreview.links.some(link => link.state === 'skipped-conflict' || link.state === 'skipped-not-native');
+          if (refused(preview) || guardRefused(previewGuards) || nativeRefused) {
+            output({ ...preview, guardHooks: previewGuards, nativeLinks: nativePreview, configured: false, hostHandshake: 'not-observed' });
+            process.exitCode = 1;
+            return;
+          }
+          if (dryRun) {
+            output({ ...preview, guardHooks: previewGuards, nativeLinks: nativePreview, configured: false, hostHandshake: 'not-observed' });
+            return;
+          }
+          const configured = connect(undefined, false, undefined, includeHooks);
+          if (refused(configured)) {
+            output({ ...configured, guardHooks: [], nativeLinks: [], configured: false, hostHandshake: 'not-observed' });
+            process.exitCode = 1;
+            return;
+          }
+          const guardHooks = target === 'gemini' && includeHooks ? connectGuardHooksAll(undefined, false, undefined, ['gemini']) : [];
+          const nativeLinks = guardRefused(guardHooks) ? [] : linkGatewaySkill([target], false);
+          const complete = !guardRefused(guardHooks) && !Array.isArray(nativeLinks) && nativeLinks.links.every(link => link.state !== 'skipped-conflict' && link.state !== 'skipped-not-native');
+          output({ ...configured, guardHooks, nativeLinks, configured: complete, hostHandshake: 'not-observed' });
+          if (!complete) process.exitCode = 1;
           return;
         }
         if (target === 'freebuff') {
           const projectFlag = rest.indexOf('--project');
           const projectPath = projectFlag >= 0 ? resolve(rest[projectFlag + 1] && !rest[projectFlag + 1]!.startsWith('--') ? rest[projectFlag + 1]! : process.cwd()) : undefined;
-          output({ ...connectFreebuff(undefined, dryRun), nativeLinks: linkGatewaySkill(['freebuff'], dryRun), projectNativeLinks: projectPath ? linkGatewaySkill(['freebuff'], dryRun, projectPath) : [] });
+          const configured = connectFreebuff(undefined, dryRun);
+          if (configured.mcp.action === 'error' || configured.mcp.action === 'skipped' || configured.gatewaySkill.action === 'skipped') {
+            output({ ...configured, nativeLinks: [], projectNativeLinks: [], hostHandshake: 'not-observed' });
+            process.exitCode = 1;
+            return;
+          }
+          output({ ...configured, nativeLinks: linkGatewaySkill(['freebuff'], dryRun), projectNativeLinks: projectPath ? linkGatewaySkill(['freebuff'], dryRun, projectPath) : [], hostHandshake: 'not-observed' });
           return;
         }
-        if (!['codex', '--all'].includes(target ?? '')) throw new Error('Usage: harness-buddy harness connect codex|antigravity|gemini|freebuff [--project <path>]|--all [--dry-run]');
+        if (!['codex', '--all'].includes(target ?? '')) throw new Error('Usage: harness-buddy harness connect codex|antigravity|gemini|freebuff [--project <path>]|--all [--dry-run] [--enable-hooks]');
         if (target === 'codex' && !harnessAdapterEnabled('codex')) throw new Error('The Codex adapter is disabled by HARNESS_BUDDY_DISABLED_ADAPTERS.');
         preflightCodexMcp();
         const nativeLinks = linkGatewaySkill(target === '--all' ? nativeHarnesses : ['codex'], dryRun);
-        const codexGateway = dryRun ? { connected: codexGatewayConnected(), path: join(codexHome(), 'AGENTS.md'), dryRun: true } : connectCodex();
+        const codexGateway = dryRun ? { connected: codexGatewayConnected(), path: join(codexHome(), 'AGENTS.md'), dryRun: true } : connectCodex(codexGatewayPath(), includeHooks);
         const codexMcp = dryRun ? { dryRun: true } : connectCodexMcp();
         const userGateways = target === '--all' ? connectUserGateways(undefined, dryRun) : [];
-        const promptHooks = target === '--all' ? [...connectPromptHooksAll(undefined, dryRun), ...connectGuardHooksAll(undefined, dryRun), connectAntigravityHooks(undefined, dryRun)] : [];
+        const promptHooks = target === '--all' && includeHooks ? [...connectPromptHooksAll(undefined, dryRun), ...connectGuardHooksAll(undefined, dryRun), connectAntigravityHooks(undefined, dryRun)] : [];
         const harnessMcp = target === '--all' ? connectHarnessMcpAll(undefined, dryRun) : [];
         const mcpOnly = target === '--all' ? harnessStatus().filter(item => item.id === 'aider').map(item => ({ id: item.id, configured: item.mcpConfigured, connection: item.connected, reason: 'No client-specific MCP auto-link is implemented.' })) : [];
         output({ codex: { gateway: codexGateway, mcp: codexMcp }, nativeLinks, userGateways, promptHooks, harnessMcp, mcpOnly });

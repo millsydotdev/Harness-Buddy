@@ -11,6 +11,7 @@ import { fetchNpmArchiveWithIntegrity, fetchPublicHttps, type HttpsTransport } f
 import { dataHome, readRegistry, readRegistryReadOnly, indexedTrustedSkill, writeRegistry, rebuildIndex, readTrustPolicy, skillPermissions, isExecutableResource } from './store.js';
 import { recordAuditEvent } from './security_guard.js';
 import { syncSkillVectorIncremental } from './vector_search.js';
+import { piAgentDirectory } from './host_config_paths.js';
 import { runtimeEligibility } from './lifecycle-state.js';
 import { RetrievalError } from './retrieval_errors.js';
 import type { DiscoveredSkill, PackageProvenance, Registry, ScanResult, SkillFile, SkillRecord } from './types.js';
@@ -61,7 +62,7 @@ function rootsForScan(cwd = process.cwd()): { path: string; harness: string }[] 
     [join(home, '.gemini/config/skills'), 'Antigravity'],
     [join(home, '.gemini/antigravity-cli/skills'), 'Antigravity CLI'],
     [join(home, '.gemini/antigravity/skills'), 'Antigravity'],
-    [join(home, '.pi/agent/skills'), 'Pi'],
+    [join(piAgentDirectory(home), 'skills'), 'Pi'],
     [join(home, '.cursor/skills'), 'Cursor'],
     [join(home, '.config/opencode/skills'), 'OpenCode'],
     [join(cwd, '.agents/skills'), 'Project Agent Skills'],

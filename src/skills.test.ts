@@ -1,3 +1,4 @@
+import { activeGooseConfigDirectory } from './host_config_paths.js';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
@@ -3561,27 +3562,61 @@ test('harness inventory separates native detection, unknown MCP connections, and
   assert.equal(harnessStatus(root, process.cwd(), join(root, 'library')).find(item => item.id === 'goose')?.connected, true);
 });
 
-test('harness live verification is explicit, hash-bound, private, and requires its route to remain configured', () => {
+test('manual host observations require exact trusted content and never fabricate a live handshake', () => {
   const root = temp(); const library = join(root, 'library'); const home = join(root, 'home'); const project = join(root, 'project');
   mkdirSync(home); mkdirSync(project);
-  const sha256 = 'a'.repeat(64); const skillId = `test-probe--${sha256.slice(0, 16)}`;
-  const input = { harness: 'claude', route: 'native-skills', version: '2.1.311', skillId, sha256, observed: true };
+  const inputRoot = join(root, 'input'); mkdirSync(inputRoot);
+  createSkill(inputRoot, 'test-probe', 'test-probe', 'First-party qualification fixture; no execution.');
+  const skill = importSkills(scanSkills(inputRoot, [{ path: inputRoot, harness: 'fixture' }]), library).skills[0]!;
+  const input = { harness: 'claude', route: 'native-skills', version: '2.1.311', skillId: skill.id, sha256: skill.sha256, observed: true };
   assert.throws(() => recordHarnessVerification({ ...input, observed: false }, library), /--observed/);
   assert.throws(() => recordHarnessVerification({ ...input, sha256: 'b'.repeat(64) }, library), /matching SHA-256/);
+  assert.throws(() => recordHarnessVerification(input, library), /currently trusted/);
+  trustSkill(skill.id, library);
   const record = recordHarnessVerification(input, library);
+  assert.equal(record.evidence, 'self-reported');
   assert.equal(record.permissionsVerified, false);
-  const rowsBefore = harnessStatus(home, project, library);
-  assert.equal(rowsBefore.find(item => item.id === 'claude')?.verified, false);
-  const native = join(home, '.claude/skills/test-probe');
-  mkdirSync(native, { recursive: true });
-  writeFileSync(join(native, 'SKILL.md'), '---\nname: test-probe\ndescription: Test native route status.\n---\n');
-  const row = harnessStatus(home, project, library).find(item => item.id === 'claude')!;
-  assert.equal(row.verified, true);
-  assert.equal(row.verification?.skillId, skillId);
-  assert.equal(row.verification?.active, true);
-  assert.equal(statSync(join(library, 'harness-verifications.json')).mode & 0o777, 0o600);
-  rmSync(native, { recursive: true, force: true });
-  assert.equal(harnessStatus(home, project, library).find(item => item.id === 'claude')?.verified, false);
+  const row = () => harnessStatus(home, project, library).find(item => item.id === 'claude')!;
+  assert.equal(row().verified, false);
+  assert.equal(row().verification?.currentPackage, true);
+  assert.equal(row().verification?.routeConfigurationPresent, false);
+  const unrelated = join(home, '.claude/skills/unrelated');
+  mkdirSync(unrelated, { recursive: true });
+  writeFileSync(join(unrelated, 'SKILL.md'), '---\nname: unrelated\ndescription: Unrelated native route.\n---\n');
+  assert.equal(row().nativeResourcesPresent, true);
+  assert.equal(row().verified, false);
+  assert.equal(row().verification?.routeConfigurationPresent, false);
+  const wired = wireCapability(skill.id, 'claude', home, library);
+  assert.equal(row().verification?.routeConfigurationPresent, true);
+  assert.equal(row().verification?.currentBuild, true);
+  assert.equal(row().verification?.active, false);
+  assert.equal(row().hostHandshake, 'not-observed');
+  assert.equal(row().verified, false);
+  const nativeFile = join(wired.target, skill.name, 'SKILL.md');
+  writeFileSync(nativeFile, 'changed');
+  assert.equal(row().verification?.routeConfigurationPresent, false);
+  writeFileSync(nativeFile, getSkill(skill.id, library).content);
+  const disabled = process.env.HARNESS_BUDDY_DISABLED_ADAPTERS;
+  process.env.HARNESS_BUDDY_DISABLED_ADAPTERS = 'claude';
+  try {
+    assert.equal(row().verification?.adapterEnabled, false);
+    assert.equal(row().verification?.routeConfigurationPresent, false);
+    assert.equal(row().verified, false);
+  } finally { if (disabled === undefined) delete process.env.HARNESS_BUDDY_DISABLED_ADAPTERS; else process.env.HARNESS_BUDDY_DISABLED_ADAPTERS = disabled; }
+  setSkillPermission(skill.id, 'instructionLoading', false, library);
+  assert.equal(row().verification?.currentPackage, false);
+  assert.equal(row().verified, false);
+  trustSkill(skill.id, library);
+  const receiptPath = join(library, 'harness-verifications.json');
+  assert.equal(statSync(receiptPath).mode & 0o777, 0o600);
+  writeFileSync(receiptPath, JSON.stringify({ version: 1, records: [{ ...record, recordedBuildId: 'stale-build' }] }));
+  assert.equal(row().verification?.currentBuild, false);
+  assert.equal(row().verified, false);
+  // A legacy manual receipt with no manager identity remains historical.
+  writeFileSync(receiptPath, JSON.stringify({ version: 1, records: [{ harness: input.harness, route: input.route, version: input.version, skillId: input.skillId, sha256: input.sha256, verifiedAt: record.verifiedAt, permissionsVerified: true }] }));
+  assert.equal(row().verification?.currentBuild, false);
+  assert.equal(row().hostHandshake, 'not-observed');
+  assert.equal(row().verified, false);
 });
 
 test('harness connect --all installs the canonical gateway and is idempotent', () => {
@@ -3595,7 +3630,9 @@ test('harness connect --all installs the canonical gateway and is idempotent', (
   writeFileSync(fakeCodex, `#!/usr/bin/env node\nconst fs=require('node:fs'); const p=process.env.CODEX_TEST_STATE; const a=process.argv.slice(2); let rows=JSON.parse(fs.readFileSync(p,'utf8')); if(a[0]==='mcp'&&a[1]==='list') process.stdout.write(JSON.stringify(rows)); else if(a[0]==='mcp'&&a[1]==='add') { const i=a.indexOf('--'); const e=a.indexOf('--env'); const pair=e>=0?a[e+1].split('='):[]; const env=pair.length>1?{[pair[0]]:pair.slice(1).join('=')}:{}; rows.push({name:a[2],enabled:true,transport:{type:'stdio',command:a[i+1],args:a.slice(i+2),env}}); fs.writeFileSync(p,JSON.stringify(rows)); } else if(a[0]==='mcp'&&a[1]==='remove') { rows=rows.filter(row=>row.name!==a[2]); fs.writeFileSync(p,JSON.stringify(rows)); } else process.exit(2);\n`);
   chmodSync(fakeCodex, 0o755);
   const library = join(home, 'library');
-  const env = { ...process.env, HOME: harnessHome, CODEX_HOME: join(harnessHome, '.codex'), HARNESS_BUDDY_HOME: library, CODEX_TEST_STATE: state, PATH: `${bin}:${process.env.PATH ?? ''}` };
+  const env = { ...process.env, HOME: harnessHome, CODEX_HOME: join(harnessHome, '.codex'), HARNESS_BUDDY_HOME: library,
+    XDG_CONFIG_HOME: join(harnessHome, '.config'), GOOSE_PATH_ROOT: undefined, PI_CODING_AGENT_DIR: join(harnessHome, '.pi/agent'), CLAUDE_CONFIG_DIR: join(harnessHome, '.claude'),
+    OPENCODE_CONFIG: undefined, OPENCODE_CONFIG_DIR: undefined, OPENCODE_CONFIG_CONTENT: undefined, CODEX_TEST_STATE: state, PATH: `${bin}:${process.env.PATH ?? ''}` };
   const run = () => spawnSync(process.execPath, ['dist/cli.js', 'harness', 'connect', '--all', '--json'], { encoding: 'utf8', env });
   const first = run(); assert.equal(first.status, 0, first.stderr);
   const firstResult = JSON.parse(first.stdout) as {nativeLinks:{id:string;links:{harness:string;state:string}[]}};
@@ -3613,34 +3650,59 @@ test('harness connect --all installs the canonical gateway and is idempotent', (
   assert.equal((JSON.parse(readFileSync(state, 'utf8')) as unknown[]).length, 1);
 });
 
-test('harness inventory reports only Harness Buddy MCP config presence for Claude and Gemini', () => {
-  const root = temp(); const home = join(root, 'home'); const project = join(root, 'project');
+test('harness inventory requires exact managed MCP declaration and refuses ambiguous overrides', () => {
+  const root = temp(); const home = join(root, 'home'); const project = join(root, 'project'); const library = join(root, 'library');
   mkdirSync(home); mkdirSync(project);
   const oldConfigDir = process.env.CLAUDE_CONFIG_DIR;
   process.env.CLAUDE_CONFIG_DIR = home;
   try {
-    let rows = harnessStatus(home, project);
-    assert.equal(rows.find(item => item.id === 'claude')?.mcpConfigured, false);
-    assert.equal(rows.find(item => item.id === 'gemini')?.mcpConfigured, false);
+    const row = (id: string) => harnessStatus(home, project, library).find(item => item.id === id)!;
+    assert.equal(row('claude').mcpConfigured, false);
+    assert.equal(row('gemini').mcpConfigured, false);
     writeFileSync(join(home, '.claude.json'), JSON.stringify({ mcpServers: { 'personal-tools': { command: '/tools/harness-buddy', args: ['mcp', 'serve'], env: { API_KEY: 'hidden' } }, other: { command: 'other' } } }));
     mkdirSync(join(project, '.gemini'), { recursive: true });
     writeFileSync(join(project, '.gemini/settings.json'), JSON.stringify({ mcpServers: { 'harness-buddy': { command: 'harness-buddy' } } }));
-    rows = harnessStatus(home, project);
-    assert.equal(rows.find(item => item.id === 'claude')?.mcpConfigured, true);
-    assert.equal(rows.find(item => item.id === 'gemini')?.mcpConfigured, true);
-    assert.equal(rows.find(item => item.id === 'claude')?.connected, null);
-    assert.equal(rows.find(item => item.id === 'claude')?.verified, false);
+    assert.equal(row('claude').mcpConfigured, false);
+    assert.equal(row('gemini').mcpConfigured, false);
+    const launch = runtimeLaunchDescriptor(undefined, library);
+    const exact = { command: launch.node, args: [launch.entryPoint, 'mcp', 'serve'], env: launch.env };
+    writeFileSync(join(home, '.claude.json'), JSON.stringify({ mcpServers: { 'harness-buddy': exact } }));
+    writeFileSync(join(project, '.gemini/settings.json'), JSON.stringify({ mcpServers: { 'harness-buddy': exact } }));
+    assert.equal(row('claude').mcpConfigured, true);
+    assert.equal(row('gemini').mcpConfigured, true);
+    assert.equal(row('claude').verified, false);
+    const local = { type: 'stdio', ...exact };
+    const exactProject = realpathSync(project);
+    writeFileSync(join(home, '.claude.json'), JSON.stringify({ projects: { [join(root, 'unrelated')]: { mcpServers: { 'harness-buddy': local } } } }));
+    assert.equal(row('claude').mcpConfigured, false);
+    writeFileSync(join(home, '.claude.json'), JSON.stringify({ projects: { [exactProject]: { mcpServers: { 'harness-buddy': local } } } }));
+    assert.equal(row('claude').mcpConfigured, true);
+    assert.equal(row('claude').verified, false);
+    writeFileSync(join(home, '.claude.json'), JSON.stringify({ mcpServers: { 'harness-buddy': exact }, projects: { [exactProject]: { mcpServers: { 'harness-buddy': { ...local, env: {} } } } } }));
+    assert.equal(row('claude').mcpConfigured, false);
+    writeFileSync(join(home, '.claude.json'), JSON.stringify({ mcpServers: { 'harness-buddy': exact } }));
+    assert.equal(row('claude').mcpConfigured, true);
+    writeFileSync(join(project, '.mcp.json'), JSON.stringify({ mcpServers: { 'harness-buddy': { ...exact, enabled: false } } }));
+    assert.equal(row('claude').mcpConfigured, false);
     writeFileSync(join(project, '.mcp.json'), '{');
-    assert.equal(harnessStatus(home, project).find(item => item.id === 'claude')?.mcpConfigured, true);
-    rmSync(join(home, '.claude.json'));
-    assert.equal(harnessStatus(home, project).find(item => item.id === 'claude')?.mcpConfigured, null);
+    assert.equal(row('claude').mcpConfigured, null);
+    writeFileSync(join(project, '.mcp.json'), '{"mcpServers":{"harness-buddy":{},"harness-buddy":{}}}');
+    assert.equal(row('claude').mcpConfigured, null);
+    rmSync(join(project, '.mcp.json'));
+    assert.equal(row('claude').mcpConfigured, true);
+    writeFileSync(join(home, '.claude.json'), JSON.stringify({ mcpServers: { 'harness-buddy': { ...exact, env: { HARNESS_BUDDY_HOME: join(root, 'wrong') } } } }));
+    assert.equal(row('claude').mcpConfigured, false);
   } finally { if (oldConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = oldConfigDir; }
 });
 
 test('harness inventory reads OpenCode, Pi, Cursor, Antigravity, and Goose configs without exposing values', () => {
   const root = temp(); const home = join(root, 'home'); const project = join(root, 'project');
   mkdirSync(home); mkdirSync(project);
+  const oldHome = process.env.HOME; const oldXdg = process.env.XDG_CONFIG_HOME; const oldGoose = process.env.GOOSE_PATH_ROOT;
   const oldPiDir = process.env.PI_CODING_AGENT_DIR; const oldOpenCodeConfig = process.env.OPENCODE_CONFIG;
+  process.env.HOME = home;
+  process.env.XDG_CONFIG_HOME = join(home, '.config');
+  delete process.env.GOOSE_PATH_ROOT;
   process.env.PI_CODING_AGENT_DIR = join(home, '.pi/agent');
   delete process.env.OPENCODE_CONFIG;
   try {
@@ -3652,12 +3714,15 @@ test('harness inventory reads OpenCode, Pi, Cursor, Antigravity, and Goose confi
     writeFileSync(join(project, '.cursor/mcp.json'), JSON.stringify({ mcpServers: { 'harness-buddy': { command: 'harness-buddy', args: ['mcp', 'serve'] } } }));
     mkdirSync(join(home, '.gemini/config'), { recursive: true });
     writeFileSync(join(home, '.gemini/config/mcp_config.json'), JSON.stringify({ mcpServers: { personal: { command: 'harness-buddy', args: ['mcp', 'serve'] } } }));
-    mkdirSync(join(home, '.config/goose'), { recursive: true });
-    writeFileSync(join(home, '.config/goose/config.yaml'), 'extensions:\n  personal:\n    name: Harness Buddy\n    cmd: harness-buddy\n    args: [mcp, serve]\n    type: stdio\n    enabled: true\n');
+    mkdirSync(activeGooseConfigDirectory(home), { recursive: true });
+    writeFileSync(join(activeGooseConfigDirectory(home), 'config.yaml'), 'extensions:\n  personal:\n    name: Harness Buddy\n    cmd: harness-buddy\n    args: [mcp, serve]\n    type: stdio\n    enabled: true\n');
     const rows = harnessStatus(home, project);
-    for (const id of ['opencode', 'pi', 'cursor', 'antigravity', 'goose']) assert.equal(rows.find(item => item.id === id)?.mcpConfigured, true, id);
+    for (const id of ['opencode', 'pi', 'cursor', 'antigravity', 'goose']) assert.equal(rows.find(item => item.id === id)?.mcpConfigured, false, id);
     assert.equal(rows.find(item => item.id === 'aider')?.mcpConfigured, null);
   } finally {
+    if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
+    if (oldXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = oldXdg;
+    if (oldGoose === undefined) delete process.env.GOOSE_PATH_ROOT; else process.env.GOOSE_PATH_ROOT = oldGoose;
     if (oldPiDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = oldPiDir;
     if (oldOpenCodeConfig === undefined) delete process.env.OPENCODE_CONFIG; else process.env.OPENCODE_CONFIG = oldOpenCodeConfig;
   }
@@ -4176,6 +4241,41 @@ test('prompt hook setup preserves existing harness settings and is idempotent', 
   }
 });
 
+test('generic MCP setup refuses malformed, disabled, mixed and alias mappings without modifying bytes', () => {
+  const root = temp(); const home = join(root, 'home');
+  const dir = join(home, '.cursor'); mkdirSync(dir, { recursive: true });
+  const path = join(dir, 'mcp.json');
+  const launcher = runtimeLaunchDescriptor();
+  const exact = { command: launcher.node, args: [launcher.entryPoint, 'mcp', 'serve'], env: launcher.env };
+  const failed = [
+    JSON.stringify({ mcpServers: 'broken' }),
+    JSON.stringify({ mcpServers: null }),
+    JSON.stringify({ mcpServers: [] }),
+    '{"mcpServers":{},"mcpServers":{}}',
+    JSON.stringify({ mcpServers: { 'harness-buddy': { ...exact, enabled: false } } }),
+    JSON.stringify({ mcpServers: { 'harness-buddy': { ...exact, disabled: true } } }),
+    JSON.stringify({ mcpServers: { 'harness-buddy': { ...exact, type: 'remote', url: 'https://example.test/mcp' } } }),
+    JSON.stringify({ mcpServers: { 'harness-buddy': { ...exact, environment: {} } } }),
+    JSON.stringify({ mcpServers: { alias: exact } }),
+  ];
+  for (const source of failed) {
+    writeFileSync(path, source);
+    assert.equal(connectHarnessMcpAll(home, true, ['cursor'])[0]?.action, 'error');
+    assert.equal(connectHarnessMcpAll(home, false, ['cursor'])[0]?.action, 'error');
+    assert.equal(readFileSync(path, 'utf8'), source);
+  }
+  const source = JSON.stringify({ mcpServers: { unrelated: { command: 'other' } }, theme: 'ocean' });
+  writeFileSync(path, source);
+  assert.equal(connectHarnessMcpAll(home, true, ['cursor'])[0]?.action, 'would-add');
+  assert.equal(readFileSync(path, 'utf8'), source);
+  assert.equal(connectHarnessMcpAll(home, false, ['cursor'])[0]?.action, 'added');
+  assert.equal(connectHarnessMcpAll(home, false, ['cursor'])[0]?.action, 'already-configured');
+  const applied = JSON.parse(readFileSync(path, 'utf8'));
+  assert.equal(applied.theme, 'ocean');
+  assert.deepEqual(applied.mcpServers.unrelated, { command: 'other' });
+  assert.deepEqual(applied.mcpServers['harness-buddy'], exact);
+});
+
 test('connectUserGateways and connectHarnessMcpAll wire Antigravity, Gemini, Claude, Cursor, and OpenCode safely and idempotently', () => {
   const root = temp();
   const userHome = join(root, 'home');
@@ -4183,12 +4283,12 @@ test('connectUserGateways and connectHarnessMcpAll wire Antigravity, Gemini, Cla
   mkdirSync(join(userHome, '.claude'), { recursive: true });
   mkdirSync(join(userHome, '.cursor'), { recursive: true });
   mkdirSync(join(userHome, '.config/opencode'), { recursive: true });
-  mkdirSync(join(userHome, '.config/goose'), { recursive: true });
+  mkdirSync(activeGooseConfigDirectory(userHome), { recursive: true });
   mkdirSync(join(userHome, '.agents'), { recursive: true });
   writeFileSync(join(userHome, '.gemini/GEMINI.md'), '# Existing global rules\n');
   writeFileSync(join(userHome, '.gemini/config/mcp_config.json'), JSON.stringify({ mcpServers: { memory: { command: 'npx', args: ['-y', '@modelcontextprotocol/server-memory'] } } }, null, 2));
   writeFileSync(join(userHome, '.config/opencode/opencode.json'), JSON.stringify({ mcp: { servers: { 'harness-buddy': { command: ['/previous/harness-buddy', 'mcp', 'serve'] } } } }, null, 2));
-  writeFileSync(join(userHome, '.config/goose/config.yaml'), '# keep this comment\nextensions:\n  memory:\n    type: stdio\n    name: memory\n    cmd: memory-server\n    args: []\n');
+  writeFileSync(join(activeGooseConfigDirectory(userHome), 'config.yaml'), '# keep this comment\nextensions:\n  memory:\n    type: stdio\n    name: memory\n    cmd: memory-server\n    args: []\n');
 
   const oldClaudeDir = process.env.CLAUDE_CONFIG_DIR;
   process.env.CLAUDE_CONFIG_DIR = userHome;
@@ -4222,7 +4322,7 @@ test('connectUserGateways and connectHarnessMcpAll wire Antigravity, Gemini, Cla
     assert.ok(agConfig.mcpServers['harness-buddy'], 'registers harness-buddy MCP server');
     assert.deepEqual(agConfig.mcpServers['harness-buddy']?.args, [runtimeLaunchDescriptor().entryPoint, 'mcp', 'serve']);
     assert.equal(agConfig.mcpServers['harness-buddy']?.command, process.execPath);
-    const gooseConfigText = readFileSync(join(userHome, '.config/goose/config.yaml'), 'utf8');
+    const gooseConfigText = readFileSync(join(activeGooseConfigDirectory(userHome), 'config.yaml'), 'utf8');
     const gooseConfig = parseYaml(gooseConfigText) as { extensions: Record<string, { type: string; cmd?: string; args?: string[] }> };
     assert.match(gooseConfigText, /# keep this comment/);
     assert.equal(gooseConfig.extensions.memory?.cmd, 'memory-server');
@@ -4231,7 +4331,7 @@ test('connectUserGateways and connectHarnessMcpAll wire Antigravity, Gemini, Cla
     const freebuffConfig = JSON.parse(readFileSync(join(userHome, '.agents/mcp.json'), 'utf8')) as { mcpServers: Record<string, { command: string; args: string[] }> };
     assert.deepEqual(freebuffConfig.mcpServers['harness-buddy']?.args, [runtimeLaunchDescriptor().entryPoint, 'mcp', 'serve']);
     assert.equal(freebuffConfig.mcpServers['harness-buddy']?.command, process.execPath);
-    assert.equal(harnessStatus(userHome, process.cwd(), join(userHome, 'library')).find(item => item.id === 'freebuff')?.mcpConfigured, true);
+    assert.equal(harnessStatus(userHome, process.cwd(), runtimeLaunchDescriptor().env.HARNESS_BUDDY_HOME).find(item => item.id === 'freebuff')?.mcpConfigured, true);
 
     const mcpSecond = connectHarnessMcpAll(userHome);
     for (const h of ['antigravity', 'gemini', 'claude', 'cursor', 'opencode', 'goose', 'freebuff']) {
