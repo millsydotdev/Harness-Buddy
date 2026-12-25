@@ -90,7 +90,9 @@ function humanOutput(value: unknown): string {
         const maxCellWidth = Math.max(4, Math.floor((availableWidth - (columns.length - 1) * 2) / columns.length));
         if (rows.some(row => ['id', 'logicalId', 'contentId'].some(key => key in row) || Object.values(row).some(child => child !== null && typeof child === 'object' || typeof child === 'string' && child.length > maxCellWidth))) {
           for (const row of rows) {
-            lines.push(`${pad}  ${String(row.name ?? row.version ?? 'item')}`);
+            // Row labels can originate from invalid/untrusted package names.
+            // Apply the same control escaping and width bound as the fields.
+            wrappedLine(`${pad}  ${String(row.name ?? row.version ?? 'item')}`, `${pad}    `);
             for (const [key, child] of Object.entries(row)) if (key !== 'name') render(child, key, depth + 2);
           }
           appendTruncation(item.length, visible.length, depth, page);

@@ -837,10 +837,14 @@ export async function inspectSourceCandidate<T>(source: string, candidateId: str
 }
 
 export async function previewSource(source: string, transport?: HttpsTransport): Promise<{ discovered: number; valid: { id: string; name: string; description: string; sha256: string; files: number; reviewReasons: string[]; declaredVersion?: string; sourceRevision?: string; npmIntegrity?: string; verification?: PackageProvenance['verification'] }[]; excluded: { name: string; reasons: string[] }[]; complete: boolean; incompleteReasons: string[] }> {
+  // This is a read-only projection, not the scanner or import order. Filesystem
+  // traversal order differs across filesystems and can change the bounded CLI
+  // preview. Use locale-independent name/identity ordering for all rows.
+  const compareText = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
   return withScannedSource(source, scan => ({
     discovered: scan.skills.length,
-    valid: scan.skills.filter(skill => skill.valid).map(skill => ({ id: `${skill.name}--${skill.sha256.slice(0, 16)}`, name: skill.name, description: skill.description, sha256: skill.sha256, files: skill.files.length, reviewReasons: skill.reviewReasons, ...(skill.provenance?.declaredVersion ? { declaredVersion: skill.provenance.declaredVersion } : {}), ...(skill.provenance?.sourceRevision ? { sourceRevision: skill.provenance.sourceRevision } : {}), ...(skill.provenance?.npmIntegrity ? { npmIntegrity: skill.provenance.npmIntegrity } : {}), ...(skill.provenance?.verification ? { verification: skill.provenance.verification } : {}) })),
-    excluded: scan.skills.filter(skill => !skill.valid).map(skill => ({ name: skill.name, reasons: skill.errors })), complete: scan.complete, incompleteReasons: scan.incompleteReasons
+    valid: scan.skills.filter(skill => skill.valid).map(skill => ({ id: `${skill.name}--${skill.sha256.slice(0, 16)}`, name: skill.name, description: skill.description, sha256: skill.sha256, files: skill.files.length, reviewReasons: skill.reviewReasons, ...(skill.provenance?.declaredVersion ? { declaredVersion: skill.provenance.declaredVersion } : {}), ...(skill.provenance?.sourceRevision ? { sourceRevision: skill.provenance.sourceRevision } : {}), ...(skill.provenance?.npmIntegrity ? { npmIntegrity: skill.provenance.npmIntegrity } : {}), ...(skill.provenance?.verification ? { verification: skill.provenance.verification } : {}) })).sort((a, b) => compareText(a.name, b.name) || compareText(a.sha256, b.sha256) || compareText(JSON.stringify(a), JSON.stringify(b))),
+    excluded: scan.skills.filter(skill => !skill.valid).map(skill => ({ name: skill.name, reasons: skill.errors })).sort((a, b) => compareText(a.name, b.name) || compareText(JSON.stringify(a.reasons), JSON.stringify(b.reasons))), complete: scan.complete, incompleteReasons: scan.incompleteReasons
   }), false, undefined, transport);
 }
 

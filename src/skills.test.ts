@@ -1987,6 +1987,30 @@ test('source preview returns hashes without importing or changing trust', async 
   assert.deepEqual(readdirSync(root), ['preview-only']);
 });
 
+test('source preview orders names and distinct same-name content hashes independently of filesystem discovery order', async () => {
+  const first = temp(), second = temp();
+  const samples = [
+    ['z-skill', 'z-skill', 'Last display name.'],
+    ['z-family/same-name', 'same-name', 'Distinct content one.'],
+    ['a-family/same-name', 'same-name', 'Distinct content two.'],
+    ['a-skill', 'a-skill', 'First display name.'],
+    ['invalid-z', 'wrong-folder-name', 'Excluded Z.'],
+    ['invalid-a', 'wrong-folder-name', 'Excluded A.']
+  ] as const;
+  for (const [directory, name, description] of samples) createSkill(first, directory, name, description);
+  for (const [directory, name, description] of [...samples].reverse()) createSkill(second, directory, name, description);
+  const a = await previewSource(first), b = await previewSource(second);
+  assert.equal(a.discovered, 6);
+  assert.deepEqual(a.valid.map(row => row.name), ['a-skill', 'same-name', 'same-name', 'z-skill']);
+  const same = a.valid.filter(row => row.name === 'same-name');
+  assert.notEqual(same[0]?.sha256, same[1]?.sha256);
+  assert.ok(same[0]!.sha256 < same[1]!.sha256);
+  assert.deepEqual(a.excluded.map(row => row.name), ['invalid-a', 'invalid-z']);
+  assert.deepEqual(a.valid, b.valid);
+  assert.deepEqual(a.excluded, b.excluded);
+  assert.equal(a.complete, true); assert.equal(b.complete, true);
+});
+
 test('create CLI imports authored instructions as runtime-untrusted and refuses overwrite', () => {
   const root = temp();
   const instructions = join(root, 'instructions.md');
