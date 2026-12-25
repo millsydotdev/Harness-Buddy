@@ -5,12 +5,41 @@ on:
   pull_request:
   merge_group:
   workflow_dispatch:
+    inputs:
+      native_host:
+        description: Explicit pinned native qualification (none keeps ordinary CI)
+        type: choice
+        options: [none, goose, claude]
+        default: none
+      native_phase:
+        description: Inventory without vendor execution, or independently reviewed qualification
+        type: choice
+        options: [inventory, qualify]
+        default: inventory
+      native_expected_commit:
+        description: Full reviewed Harness Buddy commit SHA
+        type: string
+      native_archive_sha256:
+        description: Independently reviewed exact vendor archive SHA256
+        type: string
+      native_publisher_integrity:
+        description: Reviewed official Goose SHA256 or Claude npm SHA512 integrity
+        type: string
+      native_entry:
+        description: Reviewed archive-relative executable path
+        type: string
+      native_tree_sha256:
+        description: Independently reviewed complete vendor tree SHA256 (qualify only)
+        type: string
+      native_entry_sha256:
+        description: Independently reviewed executable SHA256 (qualify only)
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && (inputs.native_host == 'goose' || inputs.native_host == 'claude') && (inputs.native_phase == 'inventory' || inputs.native_phase == 'qualify') && format('-native-{0}-{1}', inputs.native_host, inputs.native_phase) || '' }}
   cancel-in-progress: true
 
 jobs:
@@ -111,3 +140,199 @@ jobs:
         env:
           MATRIX_RESULT: ${{ needs.supported-runtime.result }}
         run: test "$MATRIX_RESULT" = success
+
+
+  # Opt-in and separate from the ordinary required check. No vendor execution
+  # on push/PR/merge_group or a manual run selecting none.
+  native-host-qualification:
+    if: github.event_name == 'workflow_dispatch' && (inputs.native_host == 'goose' || inputs.native_host == 'claude') && (inputs.native_phase == 'inventory' || inputs.native_phase == 'qualify')
+    needs: supported-runtime
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    permissions:
+      contents: read
+    env:
+      HOST: ${{ inputs.native_host }}
+      PHASE: ${{ inputs.native_phase }}
+      EXPECTED_COMMIT: ${{ inputs.native_expected_commit }}
+      VENDOR_SHA256: ${{ inputs.native_archive_sha256 }}
+      PUBLISHER_INTEGRITY: ${{ inputs.native_publisher_integrity }}
+      VENDOR_ENTRY: ${{ inputs.native_entry }}
+      REVIEWED_TREE: ${{ inputs.native_tree_sha256 }}
+      REVIEWED_ENTRY: ${{ inputs.native_entry_sha256 }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # current v6 pin
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # current v7 pin
+        with:
+          node-version: '24.15.0'
+          architecture: x64
+      - name: Validate explicit inputs and runner identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$EXPECTED_COMMIT" = "$GITHUB_SHA"
+          test "$(uname -s)" = Linux
+          test "$(uname -m)" = x86_64
+          [[ "$HOST" == goose || "$HOST" == claude ]]
+          [[ "$PHASE" == inventory || "$PHASE" == qualify ]]
+          [[ "$VENDOR_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$VENDOR_ENTRY" =~ ^[A-Za-z0-9_.@+/-]+$ ]]
+          if [[ "$PHASE" == qualify ]]; then
+            [[ "$REVIEWED_TREE" =~ ^[a-f0-9]{64}$ ]]
+            [[ "$REVIEWED_ENTRY" =~ ^[a-f0-9]{64}$ ]]
+          fi
+          if [[ "$HOST" == goose ]]; then
+            test "$VENDOR_SHA256" = a0a1f491f9adf74ed78ba81c0b75465aac3d7ff41dade4ff38c818336ad36b00
+            test "$PUBLISHER_INTEGRITY" = "$VENDOR_SHA256"
+          else
+            [[ "$PUBLISHER_INTEGRITY" =~ ^sha512-[A-Za-z0-9+/]{86}==$ ]]
+          fi
+          mkdir -m 700 "$RUNNER_TEMP/native-host-receipts"
+          python3 scripts/prepare-native-host-archive.test.py
+      - name: Preflight actual no-network Linux namespace (qualification only)
+        if: inputs.native_phase == 'qualify'
+        shell: bash
+        run: |
+          set -euo pipefail
+          hold() {
+            printf '%s\n' '{"status":"held","reason":"qualified-linux-namespace-unavailable","vendorExecution":"not-observed"}' > "$RUNNER_TEMP/native-host-receipts/preflight.json"
+            exit 1
+          }
+          test -x /usr/bin/bwrap && test -x /usr/bin/node || hold
+          args=(--unshare-all --die-with-parent --new-session --clearenv --ro-bind /usr /usr --proc /proc --dev /dev --tmpfs /tmp --dir /etc)
+          for dir in /bin /lib /lib64; do
+            if [[ -d "$dir" ]]; then args+=(--ro-bind "$dir" "$dir"); fi
+          done
+          if [[ -f /etc/ld.so.cache ]]; then args+=(--ro-bind /etc/ld.so.cache /etc/ld.so.cache); fi
+          probe() { env -i PATH=/usr/bin:/bin LANG=C timeout 15s /usr/bin/bwrap "${args[@]}" -- "$@"; }
+          outer="$(/usr/bin/readlink /proc/self/ns/net)"
+          inner="$(probe /usr/bin/readlink /proc/self/ns/net)" || hold
+          [[ "$inner" =~ ^net:\[[0-9]+\]$ && "$inner" != "$outer" ]] || hold
+          routes="$(probe /usr/bin/cat /proc/net/route)" || hold
+          test "$(printf '%s\n' "$routes" | wc -l)" = 1 || hold
+          devices="$(probe /usr/bin/cat /proc/net/dev)" || hold
+          test "$(printf '%s\n' "$devices" | awk -F: 'NF>1 {gsub(/[[:space:]]/,"",$1); print $1}')" = lo || hold
+          probe /usr/bin/node --version >/dev/null || hold
+          printf '%s\n' '{"status":"passed","networkNamespaceDistinct":true,"ipv4RoutesEmpty":true,"interfaces":["lo"],"vendorExecution":"not-observed"}' > "$RUNNER_TEMP/native-host-receipts/preflight.json"
+      - name: Retrieve exact same-run tested Linux package
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # current v8 pin
+        with:
+          name: hb-verified-linux-x64-node-24-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-host-package
+      - name: Verify package and stage independently reviewed official archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          product="$(mktemp -d /tmp/hb-native-product.XXXXXX)"
+          vendors="$(mktemp -d /tmp/hb-native-vendors.XXXXXX)"
+          scratch="$(mktemp -d /tmp/hb-native-run.XXXXXX)"
+          printf 'HB_PRODUCT=%s\nHB_VENDORS=%s\nHB_SCRATCH=%s\n' "$product" "$vendors" "$scratch" >> "$GITHUB_ENV"
+          own="$RUNNER_TEMP/native-host-package"
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import {readFileSync} from "node:fs";
+            import {createHash} from "node:crypto";
+            const {commit,runId,runAttempt,receipt}=JSON.parse(readFileSync(process.argv[1],"utf8"));
+            assert.equal(commit,process.env.EXPECTED_COMMIT);
+            assert.equal(String(runId),process.env.GITHUB_RUN_ID);
+            assert.equal(String(runAttempt),process.env.GITHUB_RUN_ATTEMPT);
+            assert.equal(receipt.environment,"linux-x64");
+            assert.equal(receipt.consumerDependencyGraph.actual,receipt.consumerDependencyGraph.expected);
+            assert.ok(receipt.consumerDependencyGraph.actual>0);
+            assert.ok(receipt.bundledFiles>receipt.consumerDependencyGraph.actual);
+            assert.ok(receipt.buildId.startsWith(commit.slice(0,12)+"-"));
+            assert.equal(createHash("sha256").update(readFileSync(process.argv[2])).digest("hex"),receipt.packSha256);
+          ' "$own/receipt.json" "$own/harness-buddy.tgz"
+          tar -xzf "$own/harness-buddy.tgz" -C "$product"
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import {readFileSync,writeFileSync} from "node:fs";
+            const expected=JSON.parse(readFileSync(process.argv[1],"utf8"));
+            const actual=JSON.parse(readFileSync(process.argv[2],"utf8"));
+            assert.equal(actual.buildId,expected.receipt.buildId);
+            writeFileSync(process.argv[3],JSON.stringify({commit:expected.commit,runId:expected.runId,runAttempt:expected.runAttempt,buildId:actual.buildId,packSha256:expected.receipt.packSha256})+"\n",{flag:"wx",mode:0o600});
+          ' "$own/receipt.json" "$product/package/dist/build-info.json" "$RUNNER_TEMP/native-host-receipts/package.json"
+          if [[ "$HOST" == goose ]]; then
+            version=1.64.0
+            url=https://github.com/aaif-goose/goose/releases/download/v1.64.0/goose-x86_64-unknown-linux-gnu.tar.gz
+          else
+            version=2.1.358
+            url=https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.358.tgz
+            env -i PATH=/usr/bin:/bin /usr/bin/curl --fail --silent --show-error --proto '=https' --max-filesize 2097152 --max-time 30 --output "$scratch/claude-metadata.json" 'https://registry.npmjs.org/@anthropic-ai%2fclaude-code-linux-x64/2.1.358'
+            node --input-type=module -e 'import assert from "node:assert/strict"; import {readFileSync} from "node:fs"; const p=JSON.parse(readFileSync(process.argv[1],"utf8")); assert.equal(p.name,"@anthropic-ai/claude-code-linux-x64"); assert.equal(p.version,"2.1.358"); assert.equal(p.dist.integrity,process.env.PUBLISHER_INTEGRITY); assert.equal(p.dist.tarball,process.argv[2]);' "$scratch/claude-metadata.json" "$url"
+          fi
+          # Fixed official URLs only, public package fetch without account,
+          # arbitrary URI, provider/model or credential access.
+          env -i PATH=/usr/bin:/bin /usr/bin/curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-filesize 536870912 --max-time 180 --output "$scratch/vendor.tar.gz" "$url"
+          python3 scripts/prepare-native-host-archive.py "$HOST" "$scratch/vendor.tar.gz" "$vendors/$HOST-$version" "$VENDOR_SHA256" "$PUBLISHER_INTEGRITY" > "$RUNNER_TEMP/native-host-receipts/vendor-archive.json"
+          mkdir -m 700 "$scratch/home" "$scratch/registry"
+          node_path="$(command -v node)"
+          env -i PATH=/usr/bin:/bin HOME="$scratch/home" HARNESS_BUDDY_HOME="$scratch/registry" LANG=C "$node_path" --input-type=module -e '
+            import assert from "node:assert/strict";
+            import {pathToFileURL} from "node:url";
+            import {writeFileSync} from "node:fs";
+            const [operator,hostRoot,host,version,entry,phase,treeHash,entryHash,receiptPath,manifestPath]=process.argv.slice(1);
+            const {hostTreeIdentity,parseHostManifest}=await import(pathToFileURL(operator).href);
+            const root=hostRoot+"/"+host+"-"+version;
+            const identity=hostTreeIdentity(root,entry);
+            writeFileSync(receiptPath,JSON.stringify({host,version,entry,...identity,execution:"not-observed",reviewRequired:phase==="inventory"})+"\n",{flag:"wx",mode:0o600});
+            if(phase==="qualify"){
+              assert.equal(identity.treeSha256,treeHash);
+              assert.equal(identity.entrySha256,entryHash);
+              const manifest=parseHostManifest({schemaVersion:1,hostRoot,hosts:[{harness:host,version,root,entry,treeSha256:treeHash,entrySha256:entryHash}]});
+              writeFileSync(manifestPath,JSON.stringify(manifest)+"\n",{flag:"wx",mode:0o600});
+            }
+          ' "$product/package/scripts/verify-native-host-discovery.mjs" "$vendors" "$HOST" "$version" "$VENDOR_ENTRY" "$PHASE" "$REVIEWED_TREE" "$REVIEWED_ENTRY" "$RUNNER_TEMP/native-host-receipts/vendor-tree.json" "$scratch/manifest.json"
+      - name: Execute only qualified reviewed native discovery
+        if: inputs.native_phase == 'qualify'
+        shell: bash
+        run: |
+          set -euo pipefail
+          node_path="$(command -v node)"
+          # The same packaged operator repeats its namespace and vendor tree
+          # verification. No alternate launch, model, credentials or retry.
+          result=0
+          env -i PATH=/usr/bin:/bin HOME="$HB_SCRATCH/home" HARNESS_BUDDY_HOME="$HB_SCRATCH/registry" LANG=C "$node_path" "$HB_PRODUCT/package/scripts/verify-native-host-discovery.mjs" --manifest "$HB_SCRATCH/manifest.json" > "$HB_SCRATCH/native-report.raw" || result=$?
+          if test -s "$HB_SCRATCH/native-report.raw"; then
+            "$node_path" --input-type=module -e '
+              import assert from "node:assert/strict";
+              import {readFileSync,writeFileSync} from "node:fs";
+              const report=JSON.parse(readFileSync(process.argv[1],"utf8"));
+              const packageReceipt=JSON.parse(readFileSync(process.argv[2],"utf8"));
+              assert.equal(report.buildId,packageReceipt.buildId);
+              assert.equal(report.schemaVersion,1);
+              assert.equal(report.noModelRequested,true);
+              assert.equal(report.userHomeAndCredentialEnvNotMounted,true);
+              assert.equal(report.liveVerificationRecordsWritten,false);
+              assert.equal(report.qualificationSummary.productionReadinessNotAssessed,true);
+              assert.equal(report.hostResults.length,1);
+              const row=report.hostResults[0];
+              assert.equal(row.harness,process.env.HOST);
+              assert.equal(row.version,process.env.HOST==="goose"?"1.64.0":"2.1.358");
+              assert.equal(row.liveSkillDelivery,false);
+              assert.equal(row.modelExecution,"not-requested-or-observed");
+              if(row.status!=="held"){
+                assert.equal(row.networkNamespace,"isolated-observed");
+                assert.equal(row.treeSha256,process.env.REVIEWED_TREE);
+                assert.equal(row.entrySha256,process.env.REVIEWED_ENTRY);
+              }
+              assert.equal(report.qualificationSummary.outcome==="scoped-probes-passed",Number(process.argv[4])===0);
+              writeFileSync(process.argv[3],JSON.stringify(report,null,2)+"\n",{flag:"wx",mode:0o600});
+            ' "$HB_SCRATCH/native-report.raw" "$RUNNER_TEMP/native-host-receipts/package.json" "$RUNNER_TEMP/native-host-receipts/native-report.json" "$result"
+          else
+            printf '%s\n' '{"status":"held","reason":"native-discovery-unavailable","productionReadinessNotAssessed":true}' > "$RUNNER_TEMP/native-host-receipts/native-report.json"
+            test "$result" != 0
+          fi
+          exit "$result"
+      - name: Retain sanitized qualification receipts only
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: hb-native-${{ inputs.native_host }}-${{ inputs.native_phase }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-host-receipts/*.json
+          if-no-files-found: warn
+          retention-days: 30
