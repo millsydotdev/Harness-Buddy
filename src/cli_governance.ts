@@ -10,6 +10,7 @@ import { removePreferredPack, setPreferredPack, setPreferredSkill } from './skil
 import { clearLoopBreaker, getProjectSecurityPolicy, listAuditEvents, setProjectSecurityPolicy, type AuditCategory, type SecurityPolicyProfile } from './security_guard.js';
 import { readRegistry } from './store.js';
 import type { CapabilityKind } from './types.js';
+import { applyReviewedCandidate, previewReviewedCandidate } from './reviewed_candidate_intake.js';
 
 const nativeHarnesses: NativeHarness[] = ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'pi', 'cursor', 'goose', 'freebuff'];
 
@@ -21,6 +22,15 @@ export function handleGovernanceCliCommand(ctx: CliCommandContext): boolean {
   const { command, rest, home, flagValue, flagValues, taskText, output } = ctx;
 
   switch (command) {
+    case 'reviewed-intake': {
+      const [action,snapshot,manifest]=rest;
+      const manifestSha256=flagValue('--manifest-sha256',''),reviewReceipt=flagValue('--review-receipt',''),acquisitionReceipt=flagValue('--acquisition-receipt','');
+      if(!snapshot||!manifest||!manifestSha256||!reviewReceipt||!acquisitionReceipt)throw new Error('Usage: harness-buddy reviewed-intake preview|apply SNAPSHOT MANIFEST --manifest-sha256 SHA256 --review-receipt FILE --acquisition-receipt FILE [--allow-declarative-agents] [--apply --plan-id SHA256]');
+      const input={snapshot,manifest,manifestSha256,reviewReceipt,acquisitionReceipt,home,allowDeclarativeAgents:rest.includes('--allow-declarative-agents')};
+      if(action==='preview'){output(previewReviewedCandidate(input));return true;}
+      if(action==='apply'&&rest.includes('--apply')){output(applyReviewedCandidate({...input,planId:flagValue('--plan-id','')}));return true;}
+      throw new Error('Reviewed intake apply requires explicit --apply and exact --plan-id.');
+    }
     case 'guard': {
       const [action, sub] = rest;
       const projectPath = flagValue('--project', '') || process.cwd();

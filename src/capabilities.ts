@@ -19,7 +19,7 @@ const skippedDirs = new Set(['.git', 'node_modules', '.cache', '__pycache__']);
 const sensitivePath = /(^|\/)(\.env(?:\..*)?|credentials?(?:\..*)?|secrets?(?:\..*)?|id_(?:rsa|ed25519)|[^/]*(?:private[-_]?key|token|secret)[^/]*)$/i;
 const sensitiveContent = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{24,}|AKIA[0-9A-Z]{16})\b|["'](?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|client[_-]?secret|secret|token|authorization|x-api-key)["']\s*:\s*["'](?!\$\{)[^"']{8,}["']/i;
 
-type CapabilityOptions = { name?: string; description?: string; home?: string; allowDeclarativeAgents?: boolean; pinnedSourceUrl?: string };
+type CapabilityOptions = { name?: string; description?: string; home?: string; allowDeclarativeAgents?: boolean; pinnedSourceUrl?: string; expectedPackageSha256?: string; expectedRevision?: string | null; refuseRegistryRecovery?: boolean; reviewedSource?: { url: string; manifestSha256: string } };
 
 const MAX_CAPABILITY_DEPTH=16;
 const MAX_CAPABILITY_ENTRIES=2048;
@@ -103,22 +103,25 @@ export function importCapability(kind: CapabilityKind, source: string, options: 
   const pinned = options.pinnedSourceUrl;
   if (pinned && !/^https:\/\/github\.com\/[a-z0-9_.-]+\/[a-z0-9_.-]+\/blob\/[a-f0-9]{40}\/instructions\/[a-z0-9-]+\.instructions\.md$/.test(pinned))
     throw new Error('Invalid pinned GitHub rule provenance.');
-  const provenance = { path: pinned ?? root, harness: pinned ? 'pinned GitHub rule' : 'local import', firstSeen: new Date().toISOString() };
+  const reviewed=options.reviewedSource;
+  if(reviewed&&(pinned||!/^https:\/\/github\.com\/[a-z0-9_.-]+\/[a-z0-9_.-]+\/blob\/[a-f0-9]{40}\/[A-Za-z0-9._/-]+$/.test(reviewed.url)||! /^[a-f0-9]{64}$/.test(reviewed.manifestSha256)||! /^[a-f0-9]{64}$/.test(options.expectedPackageSha256??'')||options.expectedRevision===undefined))throw new Error('Invalid exact reviewed capability provenance.');
+  const provenance = { path: reviewed?.url ?? pinned ?? root, harness: reviewed ? 'reviewed GitHub candidate' : pinned ? 'pinned GitHub rule' : 'local import', firstSeen: new Date().toISOString() };
   const tree = packageFiles(root,2);
+  if(options.expectedPackageSha256!==undefined&&tree.sha256!==options.expectedPackageSha256)throw new Error('Reviewed capability package digest changed.');
   const id = `${kind}--${name}--${tree.sha256.slice(0, 16)}`;
-  const registry = readRegistry(home);
+  const registry = readRegistry(home, options.refuseRegistryRecovery === true);
   const existing = registry.capabilities.find(item => item.id === id);
   if (existing) {
-    readVerifiedCapability(existing.id,home);
+    readVerifiedCapability(existing.id,home, options.refuseRegistryRecovery === true);
     if (existing.sources.some(sourceRecord => sourceRecord.path === provenance.path)) return existing;
     existing.sources.push(provenance);
-    writeRegistry(registry, home);
+    writeRegistry(registry, home, options.expectedRevision);
     return existing;
   }
   const record: CapabilityRecord = {
     id, kind, name, description, sha256: tree.sha256, files: tree.files, packageFormatVersion:2,
     sources: [provenance],
-    reviewRequired: true, reviewReasons: ['New capability package requires explicit review.'],
+    reviewRequired: true, reviewReasons: ['New capability package requires explicit review.', ...(reviewed ? ['Reviewed local intake manifest: '+reviewed.manifestSha256+'; no runtime permission granted.'] : [])],
     runtimeTrust: 'untrusted', importedAt: new Date().toISOString()
   };
   const transactionId = `transaction-${randomUUID()}`;
@@ -138,12 +141,12 @@ export function importCapability(kind: CapabilityKind, source: string, options: 
     throw error;
   }
   registry.capabilities.push(record);
-  writeRegistry(registry, home, undefined, { id: transactionId, moves: [{ staged: `transactions/${transactionId}/capabilities/${id}/${name}`, target: `library/capabilities/${id}/${name}` }] });
+  writeRegistry(registry, home, options.expectedRevision, { id: transactionId, moves: [{ staged: `transactions/${transactionId}/capabilities/${id}/${name}`, target: `library/capabilities/${id}/${name}` }] });
   return record;
 }
 
-function readVerifiedCapability(id: string, home: string): { capability: CapabilityRecord; path: string; contents: Map<string, Buffer> } {
-  const capability = readRegistry(home).capabilities.find(item => item.id === id);
+function readVerifiedCapability(id: string, home: string, refuseRegistryRecovery = false): { capability: CapabilityRecord; path: string; contents: Map<string, Buffer> } {
+  const capability = readRegistry(home, refuseRegistryRecovery).capabilities.find(item => item.id === id);
   if (!capability) throw new Error(`Unknown capability id: ${id}`);
   const path = join(home, 'library', 'capabilities', id, capability.name);
   if(capability.packageFormatVersion!==2)throw new Error('Legacy capability lacks mode/classification integrity. Re-import and explicitly approve the new exact digest.');
@@ -155,8 +158,8 @@ function readVerifiedCapability(id: string, home: string): { capability: Capabil
   return { capability, path, contents: actual.contents };
 }
 
-export function inspectCapability(id: string, home = dataHome()): { capability: CapabilityRecord; path: string } {
-  const { capability, path } = readVerifiedCapability(id, home);
+export function inspectCapability(id: string, home = dataHome(), refuseRegistryRecovery = false): { capability: CapabilityRecord; path: string } {
+  const { capability, path } = readVerifiedCapability(id, home, refuseRegistryRecovery);
   return { capability, path };
 }
 

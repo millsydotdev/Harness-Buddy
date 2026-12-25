@@ -300,7 +300,13 @@ export function readRegistryReadOnly(home = dataHome()): Registry {
   return readRegistry(home);
 }
 
-export function readRegistry(home = dataHome()): Registry {
+export function readRegistry(home = dataHome(), refuseRecovery = false): Registry {
+  const assertNoPending = (): void => {
+    if (!refuseRecovery) return;
+    try { lstatSync(transactionFile(home)); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+    throw new Error('Registry has pending recovery; explicit recovery is required before reviewed intake.');
+  };
+  assertNoPending();
   const registryPath = join(home, 'registry.json');
   const unsupportedSchema = (): Error => new RetrievalError('UNSUPPORTED_SCHEMA', 'Unsupported skill registry version. Run `harness-buddy compatibility --json` and upgrade Harness Buddy before accessing this registry; stored data was not changed.');
   const assertVersion = (serialized: string | null | undefined): void => {
@@ -310,7 +316,7 @@ export function readRegistry(home = dataHome()): Registry {
       if (Number.isSafeInteger(value?.version) && ![1, 2, 3, 4].includes(value.version as number)) throw unsupportedSchema();
     } catch (error) { if (error instanceof Error && /Unsupported skill registry version/.test(error.message)) throw error; }
   };
-  if (existsSync(transactionFile(home))) {
+  if (!refuseRecovery && existsSync(transactionFile(home))) {
     try {
       const stat = statSync(registryPath);
       if (stat.size <= 16 * 1024 * 1024) assertVersion(readFileSync(registryPath, 'utf8'));
@@ -340,6 +346,7 @@ export function readRegistry(home = dataHome()): Registry {
     if (currentRegistryRevision(home) !== revisionBefore) throw new Error('Registry changed while it was being read; retry the operation.');
     if (typeof value === 'object' && value !== null && 'version' in value && 'skills' in value && Array.isArray(value.skills)) {
       const version = value.version;
+      if (refuseRecovery && version !== 4) throw new Error('Explicit registry schema migration required before reviewed intake.');
       const registry = normalizeRegistry(value as Record<string, unknown>);
       if (!Array.isArray(registry.capabilities)) throw new Error('Invalid capability registry.');
       if (registry.trustPolicy !== undefined) {
@@ -386,6 +393,7 @@ export function readRegistry(home = dataHome()): Registry {
         coveredSkills.add(item.contentId);
       }
       if (registry.skills.some(skill => !coveredSkills.has(skill.id))) throw new Error('Registry skill is missing immutable package version metadata.');
+      assertNoPending();
       if (version !== 4) writeRegistry(registry, home, revisionBefore);
       else registrySnapshots.set(registry, { home, revision: revisionBefore });
       return registry;
@@ -394,6 +402,7 @@ export function readRegistry(home = dataHome()): Registry {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
+  assertNoPending();
   const empty: Registry = { version: 4, skills: [], capabilities: [], packageVersions: [] };
   registrySnapshots.set(empty, { home, revision: revisionBefore });
   return empty;

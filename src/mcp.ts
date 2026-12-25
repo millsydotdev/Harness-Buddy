@@ -300,7 +300,7 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
           const normalized = clientName.toLowerCase().replace(/[^a-z0-9]+/g, '-');
           if (normalized === 'agy' || normalized.startsWith('agy-')) harness = 'antigravity';
           else {
-            const knownHarness = ['codex', 'claude', 'gemini', 'opencode', 'cursor', 'antigravity', 'pi', 'goose', 'freebuff'].find(name => normalized === name || normalized.startsWith(`${name}-`));
+            const knownHarness = ['codex', 'claude', 'gemini', 'opencode', 'cursor', 'antigravity', 'pi', 'goose', 'freebuff', 'aider'].find(name => normalized === name || normalized.startsWith(`${name}-`));
             if (knownHarness) harness = knownHarness;
           }
         }
@@ -454,10 +454,13 @@ async function callTool(params: Record<string, unknown>, home: string, runId: st
       throw new Error('Provide either one query or a batch of focused queries.');
     }
     if (params.name === 'skill_resolve' && typeof args.query === 'string') {
+      // Transport labels are not known host identities. Apply the same neutral
+      // policy to required and ordinary lookups without inventing Codex.
+      const host = harness && harness !== 'mcp' && harness !== 'mcp-http' ? { harness } : {};
       if (args.requiredSkills !== undefined) {
-        return result(JSON.stringify(resolveSkills(args.query, { harness: harness === 'mcp' ? 'codex' : harness, budget: 6000, maxCandidates: 5, home, requiredSkills: args.requiredSkills as import('./resolver.js').RequiredSkillSelector[] })));
+        return result(JSON.stringify(resolveSkills(args.query, { ...host, budget: 6000, maxCandidates: 5, home, requiredSkills: args.requiredSkills as import('./resolver.js').RequiredSkillSelector[] })));
       }
-      return result(compactSkillResolution(retrieval.resolve(args.query, 6000, { maxCandidates: 5, cwd: process.cwd(), ...(harness && harness !== 'mcp' ? { harness } : {}) })));
+      return result(compactSkillResolution(retrieval.resolve(args.query, 6000, { maxCandidates: 5, cwd: process.cwd(), ...host })));
     }
     if (params.name === 'skill_discover' && typeof args.requiredSkill === 'string') return result(JSON.stringify(await discoverRequiredSkill(args.requiredSkill, { home, ...(typeof args.query === 'string' ? { query: args.query } : {}), ...(typeof args.limit === 'number' ? { limit: args.limit } : {}) })));
     if (params.name === 'skill_load' && typeof args.id === 'string') {

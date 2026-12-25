@@ -56,6 +56,8 @@ export type DiscoveredSkill = {
   errors: string[];
   reviewReasons: string[];
   provenance?: PackageProvenance;
+  /** Exact stable source identity for a separately reviewed local intake; no root scan. */
+  registrationSource?: { path: string; harness: string };
 };
 
 export type ScanResult = {

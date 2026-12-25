@@ -2,6 +2,7 @@ import { homedir } from 'node:os';
 import { discoverMcpConfigurations, MCP_DISCOVERY_HARNESSES } from './mcp_discovery.js';
 import { discoverMcpRegistryReferences, previewMcpRegistryReference, saveMcpRegistryReference } from './mcp_registry_reference.js';
 import { applyGithubRule, applyGithubRuleBatch, discoverGithubRules, previewGithubRule, previewGithubRuleBatch } from './github_rule_intake.js';
+import { githubCatalogueCommand } from './github_catalogue.js';
 import { accessSync, closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, readSync, statSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -639,6 +640,12 @@ async function main(): Promise<void> {
         const path = flagValue('--out', '');
         if (source === 'save' && path && rest.includes('--apply')) { output(await saveMcpRegistryReference({ name, version, path, planId: flagValue('--plan-id', '') })); return; }
         throw new Error('MCP Registry metadata-only save requires explicit --out, --apply, and --plan-id.');
+      }
+      if (action === 'github-catalogue') {
+        const result = await githubCatalogueCommand(rest.slice(1));
+        output(result);
+        if (result.status === 'paused-rate-or-access-limit') process.exitCode = 1;
+        return;
       }
       if (action === 'github-rules') {
         const [,, repository, revision, path] = rest;

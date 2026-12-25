@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { type Stats, closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readdirSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { type Stats, chmodSync, closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readdirSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, delimiter, dirname, join, relative, resolve, sep } from 'node:path';
 import { parseDocument } from 'yaml';
 import { execFileSync, spawn } from 'node:child_process';
@@ -384,9 +384,9 @@ export function scanSkills(cwd = process.cwd(), rootOverrides?: { path: string; 
 
 function exists(path: string): boolean { try { statSync(path); return true; } catch { return false; } }
 
-export function importSkills(scan = scanSkills(), home = dataHome(), expectedRevision?: string | null): { discovered: number; imported: number; duplicated: number; excluded: number; failed: number; complete: boolean; incompleteReasons: string[]; skills: SkillRecord[] } {
+export function importSkills(scan = scanSkills(), home = dataHome(), expectedRevision?: string | null, refuseRegistryRecovery = false): { discovered: number; imported: number; duplicated: number; excluded: number; failed: number; complete: boolean; incompleteReasons: string[]; skills: SkillRecord[] } {
   const indexExisted = existsSync(join(home, 'index.sqlite'));
-  const registry = readRegistry(home);
+  const registry = readRegistry(home, refuseRegistryRecovery);
   const byHash = new Map(registry.skills.map(skill => [skill.sha256, skill]));
   const originalIds = new Set(registry.skills.map(skill => skill.id));
   let imported = 0;
@@ -414,7 +414,7 @@ export function importSkills(scan = scanSkills(), home = dataHome(), expectedRev
         } else {
           mergePackageVersion(registry.packageVersions, versionRecord);
         }
-        if (!existing.sources.some(source => source.path === item.path)) existing.sources.push({ path: item.path, ...(item.harness === 'Git install' ? {} : { rootPath: item.rootPath }), harness: item.harness, firstSeen: new Date().toISOString() });
+        if (!existing.sources.some(source => source.path === (item.registrationSource?.path ?? item.path))) existing.sources.push({ ...(item.registrationSource ?? { path: item.path, ...(item.harness === 'Git install' ? {} : { rootPath: item.rootPath }), harness: item.harness }), firstSeen: new Date().toISOString() });
         for (const reason of item.reviewReasons) if (!existing.reviewReasons.includes(reason)) existing.reviewReasons.push(reason);
         const projectSpecific = existing.sources.some(source => isProjectSpecificSource(source.path));
         existing.reviewReasons = projectSpecific ? [...new Set([...existing.reviewReasons, 'Project-specific source location.'])] : existing.reviewReasons.filter(reason => reason !== 'Project-specific source location.');
@@ -423,7 +423,7 @@ export function importSkills(scan = scanSkills(), home = dataHome(), expectedRev
       const id = `${item.name}--${item.sha256.slice(0, 16)}`;
       const record: SkillRecord = {
         id, name: item.name, description: item.description, sha256: item.sha256, packageFormatVersion: 2, files: item.files,
-        sources: [{ path: item.path, ...(item.harness === 'Git install' ? {} : { rootPath: item.rootPath }), harness: item.harness, firstSeen: new Date().toISOString() }],
+        sources: [{ ...(item.registrationSource ?? { path: item.path, ...(item.harness === 'Git install' ? {} : { rootPath: item.rootPath }), harness: item.harness }), firstSeen: new Date().toISOString() }],
         reviewRequired: true, reviewReasons: item.reviewReasons, runtimeTrust: 'untrusted', importedAt: new Date().toISOString()
       };
       const versionRecord = packageVersionFor(record, item.provenance ?? { sourceType: 'unknown', canonicalSource: `unknown:${record.id}`, contentHash: record.sha256, acquiredAt: record.importedAt, verification: 'content-hash' });
@@ -438,7 +438,11 @@ export function importSkills(scan = scanSkills(), home = dataHome(), expectedRev
         const target = join(destination, file.path);
         if (relative(destination, target).startsWith(`..${sep}`)) throw new Error('Path traversal in skill package.');
         mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
-        copyFileSync(sourceFile, target);
+        // Acquisition may be deliberately read-only. The managed private copy must
+        // support the registry transaction's r+ durability sync. Preserve only the
+        // already-captured semantic executable bit; never chmod the original source.
+        copyFileSync(sourceFile, target, constants.COPYFILE_EXCL);
+        chmodSync(target, file.mode === 1 ? 0o700 : 0o600);
       }
       if (packageHash(packageFiles(destination).files, 2) !== item.sha256) throw new Error('Copied skill package hash does not match source.');
       packageMoves.push({ staged: `transactions/${transactionId}/${id}/${item.name}`, target: `library/${id}/${item.name}` });
@@ -486,7 +490,7 @@ export function importSkills(scan = scanSkills(), home = dataHome(), expectedRev
     }
   }
   if (!publishMoves.length) rmSync(join(home, 'transactions', transactionId), { recursive: true, force: true });
-  if (!indexExisted) rebuildIndex(home);
+  if (!indexExisted && !refuseRegistryRecovery) rebuildIndex(home);
   return { discovered: scan.skills.length, imported, duplicated, excluded, failed, complete: scan.complete, incompleteReasons: scan.incompleteReasons, skills: registry.skills };
 }
 

@@ -285,6 +285,49 @@ harness-buddy sources github-rules batch-preview OWNER/REPO COMMIT instructions/
 harness-buddy sources github-rules batch-apply reviewed-batch.json --apply --batch-id BATCH_SHA256 --json
 ```
 
+### GitHub candidate catalogue (discovery only)
+
+```sh
+harness-buddy sources github-catalogue repos skill --page 1 --json
+harness-buddy sources github-catalogue tree OWNER/REPO COMMIT --limit 100 --json
+harness-buddy sources github-catalogue tree OWNER/REPO COMMIT --subtree skills --offset 100 --json
+```
+
+Repository search uses a fixed topic for each supported capability kind; it is
+mutable, incomplete, and capped at 1,000 search results. The tree command requires
+an exact commit and validates each requested subtree against it. Persist the
+repository, commit, subtree and next offset from completed pages, and enqueue
+returned child directories. A rate/access refusal returns the same page to
+resume later, exits nonzero, and does not retry automatically. An oversized or
+incomplete Git tree is refused rather than silently called complete.
+
+Candidate paths and Git blob identities are metadata only. Filename matches do
+not prove a complete package, licence, compatibility, registration, runtime trust
+or activation. Deduplicate exact repository/commit/path/kind/blob/mode/tree source keys;
+provisional content groups are not verified equivalence. Verify actual complete
+package bytes and review content hashes before any
+separately approved untrusted intake. The existing pinned MIT rule workflow
+remains the only direct network-based GitHub catalogue-to-registration adapter.
+No discovery command imports, executes, connects or grants trust.
+
+For a separately acquired inert local package, use `reviewed-intake preview`
+with the exact source snapshot, independently reviewed manifest, acquisition
+receipt and review receipt; apply only the returned plan ID:
+
+```sh
+harness-buddy reviewed-intake preview SNAPSHOT MANIFEST --manifest-sha256 SHA256 --review-receipt REVIEW.json --acquisition-receipt ACQUISITION.json --json
+harness-buddy reviewed-intake apply SNAPSHOT MANIFEST --manifest-sha256 SHA256 --review-receipt REVIEW.json --acquisition-receipt ACQUISITION.json --apply --plan-id PLAN_SHA256 --json
+```
+
+Prepare the physical target library directory first. The plan binds the target
+registry revision and candidate bytes, source/commit/path, reviewed file set and
+license. Skills and supported declarative kinds are registered untrusted only;
+agent/subagent declarations additionally require the explicit declarative opt-in.
+Tools, shell commands, MCP, LSP, plugins and hooks remain metadata-only in this
+intake. No trust, runtime permission, installation or native wiring is granted.
+A changed registry, source, receipt or target requires a new preview.
+
+
 Each returned result separates additions, duplicates, refusals and remaining
 paths. On refusal (including a rate limit), processing stops; rerun the same
 manifest only after resolving the blocker. Previously registered exact plans
