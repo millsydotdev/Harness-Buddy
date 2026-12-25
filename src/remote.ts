@@ -6,6 +6,7 @@ import { dataHome, readRegistry, rebuildIndex, writeRegistry, skillPermissions }
 import { classifySkillFile, getSkill, PACKAGE_LIMITS } from './skills.js';
 import { inspectCapability } from './capabilities.js';
 import { exportEncryptedStateBundle, importEncryptedStateBundle } from './state_sync.js';
+import { hasReviewedRuleReferenceMarker } from './types.js';
 import type { CapabilityKind, CapabilityRecord, PackageVersionRecord, SkillRecord } from './types.js';
 import { legacyPackageVersions, mergePackageVersion, logicalPackageId, canonicalSource, validPackageProvenance, normalizeSemVer } from './packages.js';
 
@@ -197,6 +198,7 @@ function validatePortablePackage(value: unknown): asserts value is PortablePacka
     if (file.path.length > PACKAGE_LIMITS.pathLength || file.path.split('/').length > PACKAGE_LIMITS.depth || file.size > PACKAGE_LIMITS.fileBytes || (total += file.size) > PACKAGE_LIMITS.totalBytes) throw new Error('Portable package exceeds ingestion limits.');
     paths.add(file.path);
   }
+  if(hasReviewedRuleReferenceMarker(skill.files))throw new Error('Reserved standalone rule references cannot be portable packages.');
   if (skill.packageFormatVersion !== undefined && (skill.packageFormatVersion !== 2 || skill.files.some(file => file.mode === undefined || file.classification !== classifySkillFile(file.path, file.mode)))) throw new Error('Invalid portable package format metadata.');
   if (skill.packageFormatVersion === undefined && skill.files.some(file => file.mode !== undefined || file.classification !== undefined)) throw new Error('Unbound executable metadata in legacy portable package.');
   if (portableHash([...skill.files].sort((a, b) => a.path.localeCompare(b.path)), skill.packageFormatVersion) !== skill.sha256) throw new Error('Portable package tree hash failed.');
@@ -217,7 +219,7 @@ function approvedPackages(): PortablePackage[] {
   const policy = registry.trustPolicy ?? { version: 1 as const, skills: {} };
   const skills = registry.skills.filter(skill => skill.syncApprovalHash === skill.sha256 && !skill.reviewRequired && skill.runtimeTrust !== 'quarantined' && skillPermissions(skill, dataHome(), policy).privateGithubBackup)
     .map(skill => { getSkill(skill.id); return { id: skill.id, name: skill.name, description: skill.description, sha256: skill.sha256, ...(skill.packageFormatVersion === 2 ? { packageFormatVersion: 2 as const } : {}), files: skill.files, packageVersions: registry.packageVersions.filter(item => item.contentId === skill.id) }; });
-  const capabilities = registry.capabilities.filter(item => item.packageFormatVersion === 2 && item.syncApprovalHash === item.sha256 && !item.reviewRequired && item.runtimeTrust !== 'quarantined')
+  const capabilities = registry.capabilities.filter(item => !hasReviewedRuleReferenceMarker(item.files)&&item.packageFormatVersion === 2 && item.syncApprovalHash === item.sha256 && !item.reviewRequired && item.runtimeTrust !== 'quarantined')
     .map(item => { inspectCapability(item.id); return { id: item.id, kind: item.kind as Exclude<CapabilityKind, 'skill'>, name: item.name, description: item.description, sha256: item.sha256, ...('packageFormatVersion' in item && item.packageFormatVersion === 2 ? { packageFormatVersion: 2 as const } : {}), files: item.files }; });
   return [...skills, ...capabilities];
 }

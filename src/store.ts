@@ -2,6 +2,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { REVIEWED_RULE_REFERENCE_MARKER,hasReviewedRuleReferenceMarker,assertReviewedRuleReferenceRecord } from './types.js';
+import { assertReviewedStandaloneRuleAdmission } from './reviewed_candidate_intake.js';
 import type { CapabilityKind, Registry, SkillPermissions, SkillRecord, TrustPolicy } from './types.js';
 import { normalizeRegistry, logicalPackageId, canonicalSource, validPackageProvenance, normalizeSemVer } from './packages.js';
 import { runtimeEligibility, validPackageLifecycle } from './lifecycle-state.js';
@@ -376,6 +378,7 @@ export function readRegistry(home = dataHome(), refuseRecovery = false): Registr
           paths.add(file.path);
         }
         if (skill.packageFormatVersion !== undefined && (skill.packageFormatVersion !== 2 || skill.files.some(file => file.mode === undefined || file.classification === undefined))) throw new Error('Invalid skill package format metadata.');
+        if(hasReviewedRuleReferenceMarker(skill.files))throw new Error('Reserved standalone rule marker cannot be a skill.');
         if (!skill.files.some(file => file.path === 'SKILL.md')) throw new Error('Registry record has no SKILL.md package file.');
         for (const source of skill.sources) if (typeof source.path !== 'string' || typeof source.harness !== 'string' || typeof source.firstSeen !== 'string' || (source.rootPath !== undefined && (typeof source.rootPath !== 'string' || !isAbsolute(source.rootPath)))) throw new Error('Invalid skill provenance record.');
       }
@@ -390,6 +393,7 @@ export function readRegistry(home = dataHome(), refuseRecovery = false): Registr
         if(capability.packageFormatVersion!==undefined&&capability.packageFormatVersion!==2)throw new Error('Invalid capability package format metadata.');
         if (!capability.files.length || !capability.sources.every(source => typeof source.path === 'string' && typeof source.harness === 'string' && typeof source.firstSeen === 'string')) throw new Error('Invalid capability package files or provenance.');
       }
+      assertUniqueCapabilityReferences(registry.capabilities);
       const skillsById = new Map(registry.skills.map(record => [record.id, record]));
       const packageVersions = new Set<string>();
       const coveredSkills = new Set<string>();
@@ -434,11 +438,30 @@ export function transactionDiagnostics(home = dataHome()): { pendingRecovery: bo
   return { pendingRecovery: false, suspectedOrphanStages: suspects, truncated };
 }
 
-export function writeRegistry(registry: Registry, home = dataHome(), expectedRevision?: string | null, packageTransaction?: { id: string; moves?: { staged: string; target: string }[]; operations?: PackageOperation[] }): void {
+// IDs are registry-wide capability identities. Standalone references also bind one
+// immutable source entry; two distinct package IDs cannot represent that entry.
+function assertUniqueCapabilityReferences(records:Registry['capabilities']):void {
+  const ids=new Set<string>();
+  const sources=new Set<string>();
+  for(const record of records){
+    if(ids.has(record.id))throw new Error('Duplicate capability registry ID.');
+    ids.add(record.id);
+    assertReviewedRuleReferenceRecord(record);
+    if(hasReviewedRuleReferenceMarker(record.files)){
+      const path=record.sources[0]!.path;
+      if(sources.has(path))throw new Error('Duplicate reserved standalone rule marker source path.');
+      sources.add(path);
+    }
+  }
+}
+
+export function writeRegistry(registry: Registry, home = dataHome(), expectedRevision?: string | null, packageTransaction?: { id: string; moves?: { staged: string; target: string }[]; operations?: PackageOperation[]; reviewedRuleAdmission?:object }): void {
   assertNoIncompleteRestore(home);
   readOnlyRegistryCache.delete(home);
   if (registry.version !== 4 || !Array.isArray(registry.packageVersions)) throw new Error('Registry writes require the current versioned package schema.');
   if (!validPackageLifecycle(registry.packageLifecycle, registry)) throw new Error('Invalid package lifecycle registry.');
+  if(registry.skills.some(skill=>hasReviewedRuleReferenceMarker(skill.files)))throw new Error('Reserved standalone rule marker cannot be a skill.');
+  assertUniqueCapabilityReferences(registry.capabilities);
   const skillsById = new Map(registry.skills.map(record => [record.id, record]));
   const packageVersionKeys = new Set<string>();
   const coveredSkills = new Set<string>();
@@ -466,6 +489,28 @@ export function writeRegistry(registry: Registry, home = dataHome(), expectedRev
     if (existsSync(journal)) throw new Error('A registry transaction is pending recovery; no new transaction may overwrite its journal.');
     if (currentRegistryRevision(home) !== expected) throw new Error('Registry changed during this operation; retry against the latest revision.');
     const before = existsSync(target) ? readFileSync(target, 'utf8') : null;
+    const previousCapabilities=before?(JSON.parse(before) as Registry).capabilities??[]:[];
+    assertUniqueCapabilityReferences(previousCapabilities);
+    const previousReferences=previousCapabilities.filter(row=>hasReviewedRuleReferenceMarker(row.files));
+    for(const prior of previousReferences){
+      const successor=registry.capabilities.find(row=>row.id===prior.id);
+      if(successor&&JSON.stringify(successor)!==JSON.stringify(prior))throw new Error('Existing standalone rule reference is immutable; remove or re-review explicitly.');
+    }
+    const nextReferences=registry.capabilities.filter(row=>hasReviewedRuleReferenceMarker(row.files));
+    const introduced=nextReferences.filter(row=>!previousReferences.some(prior=>prior.id===row.id));
+    if(introduced.length>1||introduced.length===0&&packageTransaction?.reviewedRuleAdmission)throw new Error('Reserved standalone rule marker admission must identify one new exact reference.');
+    for(const row of nextReferences){
+      const prior=previousReferences.find(item=>item.id===row.id);
+      if(prior){
+        if(JSON.stringify(prior)!==JSON.stringify(row))throw new Error('Existing standalone rule reference is immutable; remove or re-review explicitly.');
+        continue;
+      }
+      const marker=row.files.find(file=>file.path===REVIEWED_RULE_REFERENCE_MARKER)!;
+      const manifest=row.reviewReasons.map(reason=>/^Reviewed local intake manifest: ([a-f0-9]{64}); no runtime permission granted\.$/.exec(reason)).find(Boolean)?.[1];
+      if(!manifest||!packageTransaction?.moves?.some(move=>move.target==='library/capabilities/'+row.id+'/'+row.name))throw new Error('Reserved standalone rule marker requires exact reviewed package transaction.');
+      assertReviewedStandaloneRuleAdmission(packageTransaction.reviewedRuleAdmission,{kind:row.kind,name:row.name,home,revision:expected,sourceUrl:row.sources[0]!.path,manifestSha256:manifest,packageSha256:row.sha256,markerSha256:marker.sha256});
+    }
+
     const after = `${JSON.stringify(registry, null, 2)}\n`;
     if (Buffer.byteLength(after) > 16 * 1024 * 1024) throw new Error('Registry exceeds its 16 MiB transaction limit.');
     const transactionId = packageTransaction?.id ?? `transaction-${randomUUID()}`;

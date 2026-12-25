@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
-import { inspectCapability } from './capabilities.js';
+import { inspectCapability, isReviewedRuleReference } from './capabilities.js';
 import { redactSecretsInText } from './native_config.js';
 import { readRegistry } from './store.js';
 
@@ -41,7 +41,7 @@ export function resolvePromptCapabilities(prompt: string, home: string, limit = 
   const query = terms(prompt);
   if (!query.size) return [];
   const candidates = readRegistry(home).capabilities.flatMap(item => {
-    if ((item.kind !== 'rule' && item.kind !== 'workflow') || item.runtimeTrust !== 'trusted' || item.trustHash !== item.sha256) return [];
+    if (isReviewedRuleReference(item)||(item.kind !== 'rule' && item.kind !== 'workflow') || item.runtimeTrust !== 'trusted' || item.trustHash !== item.sha256) return [];
     const name = terms(item.name);
     const description = terms(item.description);
     const nameMatches = [...query].filter(word => name.has(word));

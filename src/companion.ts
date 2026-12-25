@@ -4,6 +4,7 @@ import { join, relative, resolve } from 'node:path';
 import {
   assertNativeDriftRepair,
   capabilitySupport,
+  isReviewedRuleReference,
   nativeCapabilityTarget,
   previewCapabilityWiring,
   restoreWiring,
@@ -204,7 +205,7 @@ export function previewCompanionSync(options: {
     const name = cap ? cap.name : skill!.name;
     for (const harness of harnesses) {
       const isTrustedAndApproved = cap
-        ? (cap.runtimeTrust === 'trusted' && cap.trustHash === cap.sha256 && capabilityActivationCurrent(cap,harness))
+        ? (!isReviewedRuleReference(cap)&&cap.runtimeTrust === 'trusted' && cap.trustHash === cap.sha256 && capabilityActivationCurrent(cap,harness))
         : runtimeEligibility(registry, skill!).eligible;
 
       if (!isTrustedAndApproved) {
@@ -252,7 +253,7 @@ export function previewCompanionSync(options: {
   }
 
   const centralTrustedSkills = registry.skills.filter(s => runtimeEligibility(registry, s).eligible);
-  const centralTrustedCapabilities = registry.capabilities.filter(c => c.runtimeTrust === 'trusted' && c.trustHash === c.sha256);
+  const centralTrustedCapabilities = registry.capabilities.filter(c => !isReviewedRuleReference(c)&&c.runtimeTrust === 'trusted' && c.trustHash === c.sha256);
   const projectedSet = new Set(profile.nativeProjections);
   const offPromptSkills = centralTrustedSkills.filter(s => !projectedSet.has(s.id));
   const offPromptCaps = centralTrustedCapabilities.filter(c => !projectedSet.has(c.id));
@@ -371,7 +372,7 @@ export function companionStatus(options: { projectPath?: string; homeDir?: strin
   for (const cap of registry.capabilities) {
     byKind[cap.kind] ??= { total: 0, trusted: 0 };
     byKind[cap.kind]!.total++;
-    if (cap.runtimeTrust === 'trusted' && cap.trustHash === cap.sha256) byKind[cap.kind]!.trusted++;
+    if (!isReviewedRuleReference(cap)&&cap.runtimeTrust === 'trusted' && cap.trustHash === cap.sha256) byKind[cap.kind]!.trusted++;
   }
   const memories = listMemories({ home });
   const packs = listInstalledPacks(home).packs;
@@ -467,7 +468,7 @@ export function promptBudgetReport(options: {
   const registry = readRegistry(home);
 
   const trustedSkills = registry.skills.filter(s => runtimeEligibility(registry, s).eligible);
-  const trustedCaps = registry.capabilities.filter(c => c.runtimeTrust === 'trusted' && c.trustHash === c.sha256);
+  const trustedCaps = registry.capabilities.filter(c => !isReviewedRuleReference(c)&&c.runtimeTrust === 'trusted' && c.trustHash === c.sha256);
   const globalProfile = getCompanionProfile({ scope: 'global', home });
   const projectProfile = getCompanionProfile({ scope: 'project', projectPath, home });
   const projectedIds = new Set([...globalProfile.nativeProjections, ...projectProfile.nativeProjections]);

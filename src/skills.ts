@@ -14,6 +14,7 @@ import { syncSkillVectorIncremental } from './vector_search.js';
 import { piAgentDirectory } from './host_config_paths.js';
 import { runtimeEligibility } from './lifecycle-state.js';
 import { RetrievalError } from './retrieval_errors.js';
+import { hasReviewedRuleReferenceMarker } from './types.js';
 import type { DiscoveredSkill, PackageProvenance, Registry, ScanResult, SkillFile, SkillRecord } from './types.js';
 import { consolidateContentBoundPackageVersions, mergePackageVersion, packageVersionFor } from './packages.js';
 
@@ -196,6 +197,7 @@ function packageFiles(skillDir: string, totalByteLimit = PACKAGE_LIMITS.totalByt
         if (++entries > PACKAGE_LIMITS.entries) throw new Error('Package entry count limit exceeded.');
         const item = join(dir, entry.name);
         const rel = relative(skillDir, item).split(sep).join('/');
+        if(hasReviewedRuleReferenceMarker([{path:rel}]))throw new Error('Reserved standalone rule marker cannot be a skill.');
         if (entry.isDirectory() && omittedDirectory.has(entry.name)) continue;
         if (rel.length > PACKAGE_LIMITS.pathLength) throw new Error('Package path length limit exceeded.');
         if (sensitivePath.test(rel)) { secret = true; continue; }

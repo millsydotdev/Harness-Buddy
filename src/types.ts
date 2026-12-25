@@ -36,6 +36,21 @@ export type CapabilityRecord = {
   importedAt: string;
 };
 
+export const REVIEWED_RULE_REFERENCE_MARKER='REVIEWED-RULE-REFERENCE.json';
+export function hasReviewedRuleReferenceMarker(files:readonly {path:string}[]):boolean {
+  return files.some(file=>typeof file?.path==='string'&&file.path.split('/').at(-1)?.toLowerCase()===REVIEWED_RULE_REFERENCE_MARKER.toLowerCase());
+}
+export function assertReviewedRuleReferenceRecord(item:CapabilityRecord):void {
+  if(!hasReviewedRuleReferenceMarker(item.files)) {
+    if(item.sources.some(source=>source.harness==='reviewed standalone rule reference'))throw new Error('Standalone rule reference provenance has no reserved marker.');
+    return;
+  }
+  const markers=item.files.filter(file=>hasReviewedRuleReferenceMarker([file]));
+  if(item.kind!=='rule'||markers.length!==1||markers[0]?.path!==REVIEWED_RULE_REFERENCE_MARKER||markers[0]?.mode!==0||
+      item.packageFormatVersion!==2||item.runtimeTrust!=='untrusted'||!item.reviewRequired||item.trustHash!==undefined||item.activationHash!==undefined||item.activationPermissionsHash!==undefined||item.syncApprovalHash!==undefined||
+      item.sources.length!==1||item.sources[0]?.harness!=='reviewed standalone rule reference'||!/^https:\/\/github\.com\/[a-z0-9_.-]+\/[a-z0-9_.-]+\/blob\/[a-f0-9]{40}\/[A-Za-z0-9._/-]+\.instructions\.md$/.test(item.sources[0].path))
+    throw new Error('Reviewed standalone rule reference has invalid reserved marker or runtime authority.');
+}
 export type SkillPermissions = { instructionLoading: boolean; supportingResources: boolean; executableResources: boolean; privateGithubBackup: boolean };
 export type TrustPolicy = { version: 1; skills: Record<string, { sha256: string; permissions: SkillPermissions }>; preferredSkills?: string[]; preferredPacks?: Record<string, string[]> };
 export type PackageProvenance = { sourceType: 'git' | 'npm' | 'local' | 'archive' | 'portable' | 'authored' | 'unknown'; canonicalSource: string; repository?: string; subdirectory?: string; branchOrTag?: string; sourceRevision?: string; declaredVersion?: string; npmIntegrity?: string; updatePlanId?: string; contentHash: string; acquiredAt: string; verification: 'content-hash' | 'npm-integrity' | 'git-revision' | 'unknown' };

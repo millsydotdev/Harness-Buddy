@@ -20,6 +20,8 @@ import { renderGeminiSubagent } from './gemini_subagent.js';
 import { parseClaudeWorkflow, inspectClaudePluginWorkflows } from './claude_workflow.js';
 import { parseGooseRecipe } from './goose_recipe.js';
 import { recordAuditEvent } from './security_guard.js';
+import { REVIEWED_RULE_REFERENCE_MARKER,hasReviewedRuleReferenceMarker,assertReviewedRuleReferenceRecord } from './types.js';
+import { assertReviewedStandaloneRuleAdmission } from './reviewed_candidate_intake.js';
 import type { CapabilityKind, CapabilityRecord, Registry, SkillFile } from './types.js';
 import type { NativeHarness } from './harness_adapters.js';
 import { harnessAdapterEnabled, nativeRoots, projectNativeRoots } from './harness_adapters.js';
@@ -33,7 +35,7 @@ const skippedDirs = new Set(['.git', 'node_modules', '.cache', '__pycache__']);
 const sensitivePath = /(^|\/)(\.env(?:\..*)?|credentials?(?:\..*)?|secrets?(?:\..*)?|id_(?:rsa|ed25519)|[^/]*(?:private[-_]?key|token|secret)[^/]*)$/i;
 const sensitiveContent = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{24,}|AKIA[0-9A-Z]{16})\b|["'](?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|client[_-]?secret|secret|token|authorization|x-api-key)["']\s*:\s*["'](?!\$\{)[^"']{8,}["']/i;
 
-type CapabilityOptions = { name?: string; description?: string; home?: string; allowDeclarativeAgents?: boolean; pinnedSourceUrl?: string; expectedPackageSha256?: string; expectedRevision?: string | null; refuseRegistryRecovery?: boolean; reviewedSource?: { url: string; manifestSha256: string } };
+type CapabilityOptions = { name?: string; description?: string; home?: string; allowDeclarativeAgents?: boolean; pinnedSourceUrl?: string; expectedPackageSha256?: string; expectedRevision?: string | null; refuseRegistryRecovery?: boolean; reviewedSource?: { url: string; manifestSha256: string }; reviewedRuleAdmission?:object };
 
 const MAX_CAPABILITY_DEPTH=16;
 const MAX_CAPABILITY_ENTRIES=2048;
@@ -105,6 +107,12 @@ function packageFiles(root: string, formatVersion?: 2): { files: SkillFile[]; co
   return { files: rows, contents, sha256 };
 }
 
+export function isReviewedRuleReference(item:Pick<CapabilityRecord,'kind'|'files'>):boolean {
+  return hasReviewedRuleReferenceMarker(item.files);
+}
+function assertNotReviewedRuleReference(item:Pick<CapabilityRecord,'kind'|'files'>):void {
+  if(isReviewedRuleReference(item))throw new Error('Reviewed standalone rule is reference-only; runtime trust, sync and native activation are not available.');
+}
 export function importCapability(kind: CapabilityKind, source: string, options: CapabilityOptions = {}): CapabilityRecord {
   if (!kinds.includes(kind) || kind === 'skill') throw new Error('Import skills with `harness-buddy install`; capability import accepts tools, rules, workflows, MCPs, commands, plugins, hooks, and opt-in declarative agents.');
   if ((kind === 'agent' || kind === 'subagent') && !options.allowDeclarativeAgents) throw new Error('Agent and subagent capabilities are disabled; delegation is not supported.');
@@ -120,14 +128,22 @@ export function importCapability(kind: CapabilityKind, source: string, options: 
     throw new Error('Invalid pinned GitHub rule provenance.');
   const reviewed=options.reviewedSource;
   if(reviewed&&(pinned||!/^https:\/\/github\.com\/[a-z0-9_.-]+\/[a-z0-9_.-]+\/blob\/[a-f0-9]{40}\/[A-Za-z0-9._/-]+$/.test(reviewed.url)||! /^[a-f0-9]{64}$/.test(reviewed.manifestSha256)||! /^[a-f0-9]{64}$/.test(options.expectedPackageSha256??'')||options.expectedRevision===undefined))throw new Error('Invalid exact reviewed capability provenance.');
-  const provenance = { path: reviewed?.url ?? pinned ?? root, harness: reviewed ? 'reviewed GitHub candidate' : pinned ? 'pinned GitHub rule' : 'local import', firstSeen: new Date().toISOString() };
   const tree = packageFiles(root,2);
+  const referenceOnly=hasReviewedRuleReferenceMarker(tree.files);
+  if(referenceOnly){
+    const markers=tree.files.filter(file=>hasReviewedRuleReferenceMarker([file]));
+    if(kind!=='rule'||markers.length!==1||markers[0]?.path!==REVIEWED_RULE_REFERENCE_MARKER||!reviewed||options.expectedRevision===undefined||!options.refuseRegistryRecovery)throw new Error('Reserved standalone rule marker requires exact reviewed intake admission.');
+    assertReviewedStandaloneRuleAdmission(options.reviewedRuleAdmission,{kind,name,home,revision:options.expectedRevision,sourceUrl:reviewed.url,manifestSha256:reviewed.manifestSha256,packageSha256:tree.sha256,markerSha256:markers[0].sha256},root);
+  }else if(options.reviewedRuleAdmission)throw new Error('Reviewed standalone rule admission has no reserved marker.');
+
+  const provenance = { path: reviewed?.url ?? pinned ?? root, harness: referenceOnly?'reviewed standalone rule reference':reviewed ? 'reviewed GitHub candidate' : pinned ? 'pinned GitHub rule' : 'local import', firstSeen: new Date().toISOString() };
   if(options.expectedPackageSha256!==undefined&&tree.sha256!==options.expectedPackageSha256)throw new Error('Reviewed capability package digest changed.');
   const id = `${kind}--${name}--${tree.sha256.slice(0, 16)}`;
   const registry = readRegistry(home, options.refuseRegistryRecovery === true);
   const existing = registry.capabilities.find(item => item.id === id);
   if (existing) {
     readVerifiedCapability(existing.id,home, options.refuseRegistryRecovery === true);
+    if(referenceOnly)throw new Error('Standalone rule reference already exists; use exact reviewed intake deduplication.');
     if (existing.sources.some(sourceRecord => sourceRecord.path === provenance.path)) return existing;
     existing.sources.push(provenance);
     writeRegistry(registry, home, options.expectedRevision);
@@ -139,6 +155,7 @@ export function importCapability(kind: CapabilityKind, source: string, options: 
     reviewRequired: true, reviewReasons: ['New capability package requires explicit review.', ...(reviewed ? ['Reviewed local intake manifest: '+reviewed.manifestSha256+'; no runtime permission granted.'] : [])],
     runtimeTrust: 'untrusted', importedAt: new Date().toISOString()
   };
+  assertReviewedRuleReferenceRecord(record);
   const transactionId = `transaction-${randomUUID()}`;
   const packageRoot = join(home, 'transactions', transactionId, 'capabilities', id, name);
   try {
@@ -156,7 +173,7 @@ export function importCapability(kind: CapabilityKind, source: string, options: 
     throw error;
   }
   registry.capabilities.push(record);
-  writeRegistry(registry, home, options.expectedRevision, { id: transactionId, moves: [{ staged: `transactions/${transactionId}/capabilities/${id}/${name}`, target: `library/capabilities/${id}/${name}` }] });
+  writeRegistry(registry, home, options.expectedRevision, { id: transactionId, moves: [{ staged: `transactions/${transactionId}/capabilities/${id}/${name}`, target: `library/capabilities/${id}/${name}` }],...(options.reviewedRuleAdmission?{reviewedRuleAdmission:options.reviewedRuleAdmission}:{}) });
   return record;
 }
 
@@ -170,6 +187,7 @@ function readVerifiedCapability(id: string, home: string, refuseRegistryRecovery
   if(physicalPath!==join(physicalLibrary,id,capability.name))throw new Error('Capability package escaped its exact library owner.');
   const actual = packageFiles(path,capability.packageFormatVersion);
   if (actual.sha256 !== capability.sha256 || JSON.stringify(actual.files) !== JSON.stringify(capability.files)) throw new Error(`Capability package integrity check failed: ${id}`);
+  assertReviewedRuleReferenceRecord(capability);
   return { capability, path, contents: actual.contents };
 }
 
@@ -180,6 +198,7 @@ export function inspectCapability(id: string, home = dataHome(), refuseRegistryR
 
 export function trustCapability(id: string, home = dataHome()): CapabilityRecord {
   const { capability } = inspectCapability(id, home);
+  assertNotReviewedRuleReference(capability);
   const registry = readRegistry(home);
   const record = registry.capabilities.find(item => item.id === id)!;
   record.runtimeTrust = 'trusted';
@@ -193,6 +212,7 @@ export function trustCapability(id: string, home = dataHome()): CapabilityRecord
 
 export function approveCapabilityActivation(id: string, home = dataHome(), reviewedHarness?:NativeHarness): CapabilityRecord & { activationPermissions: string[] } {
   const { capability } = inspectCapability(id, home);
+  assertNotReviewedRuleReference(capability);
   if (capability.runtimeTrust !== 'trusted' || capability.trustHash !== capability.sha256) throw new Error('Trust the exact capability hash before approving native activation.');
   const registry = readRegistry(home);
   const record = registry.capabilities.find(item => item.id === id)!;
@@ -210,6 +230,7 @@ export function approveCapabilityActivation(id: string, home = dataHome(), revie
 
 export function approveCapabilitySync(id: string, home = dataHome()): CapabilityRecord {
   const { capability } = inspectCapability(id, home);
+  assertNotReviewedRuleReference(capability);
   const registry = readRegistry(home);
   const record = registry.capabilities.find(item => item.id === id)!;
   record.syncApprovalHash = capability.sha256;
@@ -1010,6 +1031,7 @@ export function previewCapabilityWiring(id: string, harness: NativeHarness, home
     capability = { ...skill, kind: 'skill' };
     packageRoot = verified.path;
   }
+  assertNotReviewedRuleReference(capability);
   if ((capability.kind === 'agent' || capability.kind === 'subagent') && !allowDeclarativeAgents) throw new Error('Agent and subagent capabilities are disabled; delegation is not supported.');
   const support = capabilitySupport(capability.kind, harness, scope, allowDeclarativeAgents);
   const target = nativeCapabilityTarget(capability.kind, harness, homeDir, scope);
@@ -1053,6 +1075,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
     capability = { ...skill, kind: 'skill' };
     packageRoot = verified.path;
   }
+  assertNotReviewedRuleReference(capability);
   if ((capability.kind === 'agent' || capability.kind === 'subagent') && !allowDeclarativeAgents) throw new Error('Agent and subagent capabilities are disabled; delegation is not supported.');
   if (capability.kind !== 'skill' && (capability.runtimeTrust !== 'trusted' || capability.trustHash !== capability.sha256 || !capabilityActivationCurrent(capability,harness))) throw new Error('Native activation requires exact-hash trust and current permission-contract activation approval.');
   const support = capabilitySupport(capability.kind, harness, scope, allowDeclarativeAgents);
@@ -1277,6 +1300,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
 
 export function loadTrustedCapability(id: string, home = dataHome(), allowDeclarativeAgents = false): { id: string; kind: CapabilityKind; name: string; description: string; sha256: string; files: { path: string; content: string; size: number }[] } {
   const { capability, contents } = readVerifiedCapability(id, home);
+  assertNotReviewedRuleReference(capability);
   if ((capability.kind === 'agent' || capability.kind === 'subagent') && !allowDeclarativeAgents) throw new Error('Agent and subagent capabilities are disabled; delegation is not supported.');
   if (capability.runtimeTrust !== 'trusted' || capability.trustHash !== capability.sha256) {
     throw new Error(`Capability is not runtime-trusted for exact hash: ${id}`);
@@ -1293,7 +1317,7 @@ export function resolveTrustedCapabilities(query: string, options: { kind?: Capa
   const terms = [...new Set((query.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).filter(w => w.length > 1))];
   const registry = readRegistry(home);
   const scored = registry.capabilities
-    .filter(item => item.packageFormatVersion===2 && item.runtimeTrust === 'trusted' && item.trustHash === item.sha256 && (options.allowDeclarativeAgents || (item.kind !== 'agent' && item.kind !== 'subagent')) && (!options.kind || item.kind === options.kind))
+    .filter(item => !isReviewedRuleReference(item) && item.packageFormatVersion===2 && item.runtimeTrust === 'trusted' && item.trustHash === item.sha256 && (options.allowDeclarativeAgents || (item.kind !== 'agent' && item.kind !== 'subagent')) && (!options.kind || item.kind === options.kind))
     .map(item => {
       const hayName = item.name.toLowerCase();
       const hayDesc = item.description.toLowerCase();
@@ -1831,10 +1855,10 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
   return { transaction, restored: snapshot.files.length };
 }
 
-export function capabilityStatus(registry: Registry = readRegistry()): { id: string; kind: CapabilityKind; name: string; trusted: boolean; activationApproved: boolean; targets: Record<NativeHarness, string> }[] {
-  const rows = registry.capabilities.map(item => ({ id: item.id, kind: item.kind, name: item.name, trusted: item.packageFormatVersion===2 && item.runtimeTrust === 'trusted' && item.trustHash === item.sha256, activationApproved: item.packageFormatVersion===2 && capabilityActivationCurrent(item) }));
-  rows.push(...registry.skills.map(item => ({ id: item.id, kind: 'skill' as const, name: item.name, trusted: runtimeEligibility(registry, item).eligible, activationApproved: runtimeEligibility(registry, item).eligible })));
-  return rows.map(item => ({ ...item, targets: Object.fromEntries((Object.keys(nativeRoots) as NativeHarness[]).map(harness => [harness, capabilitySupport(item.kind, harness)])) as Record<NativeHarness, string> }));
+export function capabilityStatus(registry: Registry = readRegistry()): { id: string; kind: CapabilityKind; name: string; trusted: boolean; activationApproved: boolean; referenceOnly:boolean; targets: Record<NativeHarness, string> }[] {
+  const rows = registry.capabilities.map(item => ({ id: item.id, kind: item.kind, name: item.name,referenceOnly:isReviewedRuleReference(item), trusted: !isReviewedRuleReference(item)&&item.packageFormatVersion===2 && item.runtimeTrust === 'trusted' && item.trustHash === item.sha256, activationApproved: !isReviewedRuleReference(item)&&item.packageFormatVersion===2 && capabilityActivationCurrent(item) }));
+  rows.push(...registry.skills.map(item => ({ id: item.id, kind: 'skill' as const, name: item.name, referenceOnly:false, trusted: runtimeEligibility(registry, item).eligible, activationApproved: runtimeEligibility(registry, item).eligible })));
+  return rows.map(item => ({ ...item, targets: Object.fromEntries((Object.keys(nativeRoots) as NativeHarness[]).map(harness => [harness, item.referenceOnly?'reference-only':capabilitySupport(item.kind, harness)])) as Record<NativeHarness, string> }));
 }
 
 export function searchCapabilities(query: string, registry: Registry = readRegistry()): ReturnType<typeof capabilityStatus> {

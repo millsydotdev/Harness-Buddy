@@ -8,6 +8,7 @@ import { listLspServers, registerLspPreset } from './lsp.js';
 import { assertNoRawSecrets, capabilityActivationCurrent, impliedPermissionsForKind } from './native_config.js';
 import { getProjectSecurityPolicy, setProjectSecurityPolicy, type SecurityPolicyProfile } from './security_guard.js';
 import { dataHome, readRegistry } from './store.js';
+import { hasReviewedRuleReferenceMarker } from './types.js';
 import type { CapabilityKind } from './types.js';
 
 export type BlueprintPolicyRule = {
@@ -138,8 +139,8 @@ export function generateBlueprintLock(projectPath = process.cwd(), home = dataHo
   }
   const lockedCaps: ProjectLockfile['capabilities'] = [];
   for (const ref of blueprint.capabilities) {
-    const match = registry.capabilities.find(c => c.kind === ref.kind && c.name === ref.name && c.runtimeTrust === 'trusted')
-      ?? registry.capabilities.find(c => c.kind === ref.kind && c.name === ref.name);
+    const match = registry.capabilities.find(c => !hasReviewedRuleReferenceMarker(c.files)&&c.kind === ref.kind && c.name === ref.name && c.runtimeTrust === 'trusted')
+      ?? registry.capabilities.find(c => !hasReviewedRuleReferenceMarker(c.files)&&c.kind === ref.kind && c.name === ref.name);
     if (match) lockedCaps.push({ kind: match.kind, name: match.name, id: match.id, sha256: match.sha256 });
   }
   const lockedLsps = blueprint.lspPresets
@@ -210,8 +211,8 @@ export function previewProjectBlueprint(projectPath = process.cwd(), home = data
 
   for (const ref of blueprint.capabilities) {
     const locked = lockfile?.capabilities.find(c => c.kind === ref.kind && c.name === ref.name);
-    const local = registry.capabilities.find(c => c.kind === ref.kind && c.name === ref.name && c.runtimeTrust === 'trusted')
-      ?? registry.capabilities.find(c => c.kind === ref.kind && c.name === ref.name);
+    const local = registry.capabilities.find(c => !hasReviewedRuleReferenceMarker(c.files)&&c.kind === ref.kind && c.name === ref.name && c.runtimeTrust === 'trusted')
+      ?? registry.capabilities.find(c => !hasReviewedRuleReferenceMarker(c.files)&&c.kind === ref.kind && c.name === ref.name);
     if (!local) { missing.push({ kind: ref.kind, name: ref.name }); continue; }
     const trusted = local.runtimeTrust === 'trusted' && local.trustHash === local.sha256;
     if (!trusted) untrusted.push({ kind: ref.kind, name: ref.name, id: local.id });

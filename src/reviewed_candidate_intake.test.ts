@@ -5,9 +5,11 @@ import { tmpdir } from 'node:os';
 import { dirname,join } from 'node:path';
 import { test } from 'node:test';
 import { applyReviewedCandidate,previewReviewedCandidate } from './reviewed_candidate_intake.js';
-import { loadTrustedCapability } from './capabilities.js';
+import { approveCapabilityActivation,approveCapabilitySync,capabilityStatus,importCapability,inspectCapability,loadTrustedCapability,previewCapabilityWiring,resolveTrustedCapabilities,trustCapability,wireCapability } from './capabilities.js';
+import { resolvePromptCapabilities } from './capability_routing.js';
 import { trustedSkill } from './skills.js';
-import { readRegistry } from './store.js';
+import { readRegistry,writeRegistry } from './store.js';
+import { registerPortablePackage } from './remote.js';
 import type { CapabilityKind } from './types.js';
 
 const hash=(b:Buffer|string)=>createHash('sha256').update(b).digest('hex');
@@ -165,5 +167,142 @@ test('hardlinked mutable registry and SQLite files or unexpected sidecars are re
       assert.equal(readFileSync(sidecar,'utf8'),'owned sidecar marker');
       assert.equal(existsSync(join(f.home,'registry.json')),false);
     }
+  }finally{rmSync(root,{recursive:true,force:true});}
+});
+
+
+function standaloneFixture(root:string,options:{body?:string;reviewVerdict?:string;reviewApplicability?:unknown;parentTree?:string}={}){
+  const f=fixture(root,'rule',{file:'example.instructions.md'});
+  const body=options.body??'---\napplyTo: "**/*.md"\nexcludeAgent: ["coding-agent"]\n---\nAuthored standalone reference.\n';
+  const entryBytes=Buffer.from(body);
+  chmodSync(f.entry,0o600);writeFileSync(f.entry,entryBytes);chmodSync(f.entry,parseInt(f.m.snapshotFileMode,8));
+  const entry={path:f.m.entryPath,mode:'100644',bytes:entryBytes.length,sha256:hash(entryBytes),gitBlob:createHash('sha1').update('blob '+entryBytes.length+'\0').update(entryBytes).digest('hex')};
+  const files=[entry,f.m.files[1]!],parentTree='c'.repeat(40);
+  // Move the authored fixture to the explicit standalone source directory.
+  const path='instructions/example.instructions.md';
+  mkdirSync(join(f.snapshot,'instructions'),{mode:0o700});
+  const destination=join(f.snapshot,path);writeFileSync(destination,entryBytes);chmodSync(destination,parseInt(f.m.snapshotFileMode,8));
+  rmSync(join(f.snapshot,'samples'),{recursive:true});
+  entry.path=path;
+  writeFileSync(join(f.snapshot,'instructions','unrelated.instructions.md'),'Unreviewed sibling is never acquired or read.');
+  const applicability={format:'copilot-instructions',applyTo:'**/*.md',excludeAgent:['coding-agent'],interpretation:'source-declared-only'};
+  const review=JSON.stringify({items:[{repo:f.m.repository,commit:f.m.revision,rootTree:f.m.rootTree,parentTree:options.parentTree??parentTree,sourceScope:'standalone-rule-reference',kind:'rule',entryPath:path,sha256:entry.sha256,verdict:options.reviewVerdict??'PASS-UNTRUSTED-RULE-REFERENCE',eligible:true,registrationEligible:true,runtimeEligible:false,applicability:options.reviewApplicability??applicability,license:{spdx:'MIT'},reviewedManifestFiles:files.map(row=>({path:row.path,gitBlob:row.gitBlob,mode:row.mode,size:row.bytes}))}]});
+  const acquired=JSON.stringify(files.map(row=>({repo:f.m.repository,commit:f.m.revision,rootTree:f.m.rootTree,parentTree,...row})));
+  writeFileSync(f.reviewReceipt,review);writeFileSync(f.acquisitionReceipt,acquired);
+  const manifest={...f.m,schemaVersion:2,sourceScope:'standalone-rule-reference',parentTree,packagePath:'instructions',entryPath:path,files,applicability,review:{verdict:'PASS-UNTRUSTED-RULE-REFERENCE',receiptSha256:hash(review),acquisitionSha256:hash(acquired)}};
+  const bytes=JSON.stringify(manifest);writeFileSync(f.manifest,bytes);
+  return {...f,manifestSha256:hash(bytes),entry:destination};
+}
+test('reviewed standalone rule reference admits exact file only, preserves applicability and refuses every runtime route',()=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-standalone-rule-')));
+  try{
+    const f=standaloneFixture(root);
+    const preview=previewReviewedCandidate(f);
+    assert.equal(preview.plan.registrationEligible,true);
+    assert.equal(preview.plan.referenceOnly,true);
+    assert.equal(preview.plan.runtimeEligible,false);
+    assert.equal(preview.plan.nativeWiringEligible,false);
+    assert.equal(existsSync(join(f.home,'registry.json')),false);
+    const result=applyReviewedCandidate({...f,planId:preview.planId});
+    assert.ok(result.registered&&'id' in result);
+    const id=result.id;
+    const verified=inspectCapability(id,f.home,true);
+    assert.equal(verified.capability.runtimeTrust,'untrusted');
+    assert.equal(verified.capability.sources[0]?.harness,'reviewed standalone rule reference');
+    assert.deepEqual(verified.capability.files.map(file=>file.path).sort(),['LICENSE','REVIEWED-RULE-REFERENCE.json','example.instructions.md']);
+    assert.equal(readFileSync(join(verified.path,'example.instructions.md'),'utf8'),readFileSync(f.entry,'utf8'));
+    const marker=JSON.parse(readFileSync(join(verified.path,'REVIEWED-RULE-REFERENCE.json'),'utf8'));
+    assert.equal(marker.applicability.applyTo,'**/*.md');assert.deepEqual(marker.applicability.excludeAgent,['coding-agent']);assert.equal(marker.applicability.interpretation,'source-declared-only');
+    assert.equal(marker.runtimeEligible,false);
+    for(const kind of ['rule','workflow','prompt-command'] as const)assert.throws(()=>importCapability(kind,verified.path,{home:f.home,name:'counterfeit'}),/reserved standalone rule marker/i);
+    const counterfeit=join(root,'counterfeit');mkdirSync(counterfeit);writeFileSync(join(counterfeit,'REVIEWED-RULE-REFERENCE.json'),'{}');writeFileSync(join(counterfeit,'example.instructions.md'),'Authored counterfeit marker.');
+    assert.throws(()=>importCapability('rule',counterfeit,{home:f.home,name:'counterfeit'}),/reserved standalone rule marker/i);
+    assert.throws(()=>importCapability('rule',verified.path,{home:f.home,name:verified.capability.name,reviewedSource:{url:verified.capability.sources[0]!.path,manifestSha256:f.manifestSha256},expectedPackageSha256:verified.capability.sha256,expectedRevision:null,refuseRegistryRecovery:true}),/exact reviewed intake admission/);
+    const portable={id:'workflow--'+verified.capability.name+'--'+verified.capability.sha256.slice(0,16),kind:'workflow' as const,name:verified.capability.name,description:verified.capability.description,sha256:verified.capability.sha256,files:verified.capability.files,packageFormatVersion:2 as const};
+    assert.throws(()=>registerPortablePackage(readRegistry(f.home),portable),/reserved standalone rule/i);
+    const altered=readRegistry(f.home);altered.capabilities[0]!.runtimeTrust='trusted';altered.capabilities[0]!.trustHash=altered.capabilities[0]!.sha256;
+    const beforeAltered=readFileSync(join(f.home,'registry.json'));
+    assert.throws(()=>writeRegistry(altered,f.home),/invalid reserved marker|runtime authority/i);
+    assert.deepEqual(readFileSync(join(f.home,'registry.json')),beforeAltered);
+    const stripped=readRegistry(f.home);stripped.capabilities[0]!.files=stripped.capabilities[0]!.files.filter(file=>file.path!=='REVIEWED-RULE-REFERENCE.json');stripped.capabilities[0]!.sources[0]!.harness='local import';
+    assert.throws(()=>writeRegistry(stripped,f.home),/immutable/);
+    assert.deepEqual(readFileSync(join(f.home,'registry.json')),beforeAltered);
+    const duplicateReferenceRegistry=readRegistry(f.home);duplicateReferenceRegistry.capabilities.push(structuredClone(duplicateReferenceRegistry.capabilities[0]!));
+    assert.throws(()=>writeRegistry(duplicateReferenceRegistry,f.home),/duplicate capability registry id/i);
+    assert.deepEqual(readFileSync(join(f.home,'registry.json')),beforeAltered);
+    // External corruption cannot be normalized away or silently repaired by a writer.
+    writeFileSync(join(f.home,'registry.json'),JSON.stringify(duplicateReferenceRegistry));
+    assert.throws(()=>readRegistry(f.home),/duplicate capability registry id/i);
+    assert.equal(readFileSync(join(f.home,'registry.json'),'utf8'),JSON.stringify(duplicateReferenceRegistry));
+    writeFileSync(join(f.home,'registry.json'),beforeAltered);
+    const forged=readRegistry(f.home);forged.capabilities.push({...verified.capability,id:'rule--fake--'+verified.capability.sha256.slice(0,16),name:'fake'});
+    assert.throws(()=>writeRegistry(forged,f.home),/duplicate reserved standalone rule marker source path/i);
+    assert.deepEqual(readFileSync(join(f.home,'registry.json')),beforeAltered);
+    writeFileSync(join(f.home,'registry.json'),JSON.stringify(forged));
+    assert.throws(()=>readRegistry(f.home),/duplicate reserved standalone rule marker source path/i);
+    assert.equal(readFileSync(join(f.home,'registry.json'),'utf8'),JSON.stringify(forged));
+    writeFileSync(join(f.home,'registry.json'),beforeAltered);
+
+    const before=readFileSync(join(f.home,'registry.json'));
+    for(const action of [()=>trustCapability(id,f.home),()=>approveCapabilityActivation(id,f.home,'codex'),()=>approveCapabilitySync(id,f.home),()=>previewCapabilityWiring(id,'codex',root,f.home),()=>wireCapability(id,'codex',root,f.home),()=>loadTrustedCapability(id,f.home)]) assert.throws(action,/reference-only/);
+    assert.deepEqual(resolveTrustedCapabilities('example',{home:f.home}),[]);
+    assert.deepEqual(resolvePromptCapabilities('example',f.home),[]);
+    assert.equal(capabilityStatus(readRegistry(f.home))[0]?.targets.codex,'reference-only');
+    assert.deepEqual(readFileSync(join(f.home,'registry.json')),before);
+    assert.equal(existsSync(join(root,'AGENTS.md')),false);
+    const newer=JSON.parse(readFileSync(f.reviewReceipt,'utf8'));
+    newer.items[0].inspectionNote='Independent repeat review of the identical authored reference.';
+    const reviewBytes=JSON.stringify(newer);writeFileSync(f.reviewReceipt,reviewBytes);
+    const newManifest=JSON.parse(readFileSync(f.manifest,'utf8'));
+    newManifest.review.receiptSha256=hash(reviewBytes);
+    const manifestBytes=JSON.stringify(newManifest);writeFileSync(f.manifest,manifestBytes);
+    const reReviewed={...f,manifestSha256:hash(manifestBytes)};
+    const again=previewReviewedCandidate(reReviewed);
+    assert.notEqual(again.plan.packageSha256,preview.plan.packageSha256);
+    const duplicate=applyReviewedCandidate({...reReviewed,planId:again.planId});
+    assert.ok('duplicate' in duplicate&&duplicate.duplicate);assert.equal(duplicate.registered,false);
+    assert.equal(readRegistry(f.home).capabilities.length,1);
+    assert.deepEqual(readFileSync(join(f.home,'registry.json')),before);
+    const conflicting=standaloneFixture(join(root,'conflict'),{body:'---\napplyTo: "**/*.md"\nexcludeAgent: ["coding-agent"]\n---\nContradictory bytes at same immutable revision.\n'});
+    const sameOwner={...conflicting,home:f.home};
+    assert.throws(()=>applyReviewedCandidate({...sameOwner,planId:previewReviewedCandidate(sameOwner).planId}),/immutable source differs/);
+    assert.deepEqual(readFileSync(join(f.home,'registry.json')),before);
+
+  }finally{rmSync(root,{recursive:true,force:true});}
+});
+test('standalone reference refuses existing generic rule with exact source bytes without changing its trust',()=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-standalone-rule-conflict-')));
+  try{
+    const f=standaloneFixture(root);
+    const source=join(root,'local-rule');mkdirSync(source);
+    writeFileSync(join(source,'example.instructions.md'),readFileSync(f.entry));
+    const generic=importCapability('rule',source,{home:f.home,name:'existing-rule'});
+    trustCapability(generic.id,f.home);
+    const before=readFileSync(join(f.home,'registry.json'));
+    const duplicate=readRegistry(f.home);duplicate.capabilities.push(structuredClone(duplicate.capabilities[0]!));
+    assert.throws(()=>writeRegistry(duplicate,f.home),/duplicate capability registry id/i);
+    assert.deepEqual(readFileSync(join(f.home,'registry.json')),before);
+    writeFileSync(join(f.home,'registry.json'),JSON.stringify(duplicate));
+    assert.throws(()=>readRegistry(f.home),/duplicate capability registry id/i);
+    assert.equal(readFileSync(join(f.home,'registry.json'),'utf8'),JSON.stringify(duplicate));
+    writeFileSync(join(f.home,'registry.json'),before);
+    const plan=previewReviewedCandidate(f);
+    assert.throws(()=>applyReviewedCandidate({...f,planId:plan.planId}),/already exists as a generic rule/);
+    assert.deepEqual(readFileSync(join(f.home,'registry.json')),before);
+    assert.equal(inspectCapability(generic.id,f.home,true).capability.runtimeTrust,'trusted');
+  }finally{rmSync(root,{recursive:true,force:true});}
+});
+test('standalone reference refuses old catalogue-only review, scope substitution and malformed or changed selectors',()=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-standalone-rule-')));
+  try{
+    for(const options of [{reviewVerdict:'PASS-CATALOGUE-ONLY'},{parentTree:'d'.repeat(40)},{reviewApplicability:{format:'copilot-instructions',applyTo:'**',interpretation:'source-declared-only'}},{body:'---\napplyTo: "**"\napplyTo: "**/*.md"\n---\nAuthored example.\n'},{body:'---\napplyTo: "**"\n---\nAuthored example.\n'}]){
+      const f=standaloneFixture(join(root,String(options.reviewVerdict??options.parentTree??options.body?.length??'scope')),options);
+      assert.throws(()=>previewReviewedCandidate(f),/review|approval|applicability|frontmatter/i);
+      assert.equal(existsSync(join(f.home,'registry.json')),false);
+    }
+    const notice=standaloneFixture(join(root,'notice'));
+    writeFileSync(join(notice.snapshot,'instructions','NOTICE'),'Authored unreviewed notice.');
+    assert.throws(()=>previewReviewedCandidate(notice),/ancestor license or notice/);
+    assert.equal(existsSync(join(notice.home,'registry.json')),false);
   }finally{rmSync(root,{recursive:true,force:true});}
 });
