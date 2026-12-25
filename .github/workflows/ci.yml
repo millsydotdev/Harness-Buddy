@@ -83,6 +83,13 @@ jobs:
       - name: Verify runner and checkout identity
         run: node scripts/verify-hosted-identity.mjs
       - run: npm ci
+      - name: Qualify actual Windows ACL operator before the full suite
+        if: runner.os == 'Windows'
+        run: |
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test --test-name-pattern "Windows ACL operator actual private fixture and fixed nonsecret reason codes" dist/windows_acl.test.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - run: npm test
       - name: Companion governance gate
         run: node dist/cli.js companion ci-gate --json

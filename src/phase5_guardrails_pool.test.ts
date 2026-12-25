@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { readProjectBlueprint } from './blueprints.js';
 import { autoRecordVerificationFromPostTool, checkGoalAndVerificationGate, createGoal, listVerifications } from './goals.js';
-import { approveProxyServer, callProxyTool, closeMcpProxyPool, discoverProxyTools, mcpProxyPoolStats, registerProxyServer } from './mcp_proxy.js';
+import { approveProxyServer, callProxyTool, closeMcpProxyPool, discoverProxyTools, mcpProxyPoolStats, registerProxyServer, removeProxyServer } from './mcp_proxy.js';
 import { clearLoopBreaker, evaluatePreToolUse, listAuditEvents, recordToolAttemptOutcome, setProjectSecurityPolicy } from './security_guard.js';
 
 const tempDir = (prefix: string): string => mkdtempSync(join(tmpdir(), `sm-p5-${prefix}-`));
@@ -233,7 +233,33 @@ rl.on('line', line => {
     assert.equal(stats.activeSessions, 1);
     assert.ok((stats.sessions[0]?.calls ?? 0) >= 3);
 
-    await closeMcpProxyPool();
+    assert.ok(Number.isSafeInteger(r1.pid)&&r1.pid>0&&r1.pid!==process.pid);
+    assert.doesNotThrow(()=>process.kill(r1.pid,0));
+    // Removing the registry admission retires the old process. Restore
+    // this exact authored declaration to the same pool key while it closes.
+    assert.equal(removeProxyServer('mock-pooled',home),true);
+    assert.equal(mcpProxyPoolStats().activeSessions,0);
+    assert.equal(mcpProxyPoolStats().retiringSessions,1);
+    const replacement=registerProxyServer({name:'mock-pooled',command:process.execPath,args:[serverScript],
+      allowedTools:['whoami'],toolPolicies:{whoami:{mode:'read-only'}},home});
+    assert.equal(replacement.sha256,reg.sha256);
+    approveProxyServer('mock-pooled',replacement.sha256,home);
+    const third=await callProxyTool({serverName:'mock-pooled',toolName:'whoami',persistent:true,home});
+    const r3=third.result as {pid:number;callCount:number};
+    assert.notEqual(r3.pid,r1.pid);
+    assert.equal(r3.callCount,1);
+    const deadline=Date.now()+2000;
+    while(mcpProxyPoolStats().retiringSessions&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,20));
+    assert.equal(mcpProxyPoolStats().retiringSessions,0);
+    assert.throws(()=>process.kill(r1.pid,0),{code:'ESRCH'});
+    const fourth=await callProxyTool({serverName:'mock-pooled',toolName:'whoami',persistent:true,home});
+    assert.equal((fourth.result as {pid:number;callCount:number}).pid,r3.pid);
+    assert.equal((fourth.result as {pid:number;callCount:number}).callCount,2);
+    const closing=closeMcpProxyPool();
+    assert.equal(mcpProxyPoolStats().activeSessions,0);
+    await closing;
+    assert.equal(mcpProxyPoolStats().retiringSessions,0);
+    assert.throws(()=>process.kill(r3.pid,0),{code:'ESRCH'});
     assert.equal(mcpProxyPoolStats().activeSessions, 0);
   } finally {
     await closeMcpProxyPool();

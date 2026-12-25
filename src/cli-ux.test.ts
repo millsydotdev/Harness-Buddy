@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { authoredNativeHostFixture, fixtureHostPath } from './test_native_host_fixture.test-helper.js';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import test from 'node:test';
@@ -82,11 +82,21 @@ test('opt-in installation diagnostics report duplicate PATH entries without runn
       writeFileSync(candidate,payload);
       if(!windows)chmodSync(candidate,0o755);
     }
-    const pathEnv=windows?{PATHEXT:'.EXE;.CMD;.BAT'}:{};
+    const pathEnv=windows?{PATHEXT:'.EXE;.CMD;.cmd;.BAT'}:{};
+    const expectedPaths=[realpathSync(join(first,name)),realpathSync(join(second,name))];
+    const assertCandidates=(actual:string[])=>{
+      assert.equal(actual.length,expectedPaths.length);
+      if(windows){
+        // Node Win32 realpath may retain the queried extension casing. Verify
+        // actual ordinary file identity, not cosmetic path spelling.
+        const identity=(file:string)=>{const s=statSync(file,{bigint:true});assert.ok(s.isFile()&&s.ino!==0n);return [s.dev,s.ino];};
+        assert.deepEqual(actual.map(identity),expectedPaths.map(identity));
+      }else assert.deepEqual(actual,expectedPaths);
+    };
     const result = runWithEnv({ ...pathEnv, PATH: `${first}${delimiter}${second}` }, 'doctor', '--installations', '--json');
     assert.equal(result.status, 0, result.stderr);
     const report = JSON.parse(result.stdout).installations;
-    assert.deepEqual(report.pathCandidates,[realpathSync(join(first,name)),realpathSync(join(second,name))]);
+    assertCandidates(report.pathCandidates);
     assert.equal(report.duplicateCount, 1);
     assert.match(report.runningCli, /dist[\\/]cli\.js$/);
     const linkedA=join(home,'linked-a'),linkedB=join(home,'linked-b'),alias=join(home,'linked-alias');
@@ -105,7 +115,7 @@ test('opt-in installation diagnostics report duplicate PATH entries without runn
     const linked=runWithEnv({...pathEnv,PATH:[linkedA,linkedB,alias].join(delimiter)},'doctor','--installations','--json');
     assert.equal(linked.status,0,linked.stderr);
     const linkedReport=JSON.parse(linked.stdout).installations;
-    assert.deepEqual(linkedReport.pathCandidates,[realpathSync(join(first,name)),realpathSync(join(second,name))]);
+    assertCandidates(linkedReport.pathCandidates);
     assert.equal(linkedReport.duplicateCount,1);
     assert.equal(existsSync(marker),false,'Installation diagnostics must not execute PATH candidates.');
   } finally { rmSync(home, { recursive: true, force: true }); }

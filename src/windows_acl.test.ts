@@ -50,6 +50,49 @@ if($req.kind -eq 'directory'){[System.IO.Directory]::SetAccessControl($req.path,
   assert.equal(result.status,0,result.stderr);
 }
 const winOnly={skip:process.platform!=='win32'?'Requires actual Windows NTFS owner/DACL and ReplaceFileW behavior':false} as const;
+test('Windows ACL operator actual private fixture and fixed nonsecret reason codes',winOnly,()=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-win-acl-reason-')));
+  const previous=process.env.SystemRoot;
+  const originalSpawn=childProcess.spawnSync;
+  const sentinel='private-diagnostic-must-never-appear';
+  const refused=(reason:string)=>(error:unknown)=>error instanceof Error
+    && error.message==='Windows private owner/DACL authority could not be verified; no unqualified access is allowed ('+reason+').'
+    && !Object.hasOwn(error,'cause') && !String(error.stack).includes(sentinel);
+  try{
+    setFixtureAcl(root,'directory','private');
+    const exact=windowsPrivateAcl(root,'directory',true);assert.ok(exact);
+    assert.ok(previous);
+    process.env.SystemRoot=previous.toUpperCase();
+    assert.equal(windowsPrivateAcl(root,'directory',true),exact);
+    process.env.SystemRoot=previous;
+    setFixtureAcl(root,'directory','broad');
+    assert.throws(()=>windowsPrivateAcl(root,'directory',true),refused('ACL_BROAD_ALLOW'));
+    setFixtureAcl(root,'directory','unknown');
+    assert.throws(()=>windowsPrivateAcl(root,'directory',true),refused('ACL_BROAD_ALLOW'));
+    setFixtureAcl(root,'directory','private');
+    assert.ok(windowsPrivateAcl(root,'directory',true));
+
+    // The operator's stdout/stderr are never included in thrown diagnostics.
+    // Inject only at this exact local transport boundary after real ACL proof.
+    const response=(stdout:string,status=0)=>{
+      childProcess.spawnSync=((..._args:unknown[])=>({status,stdout,stderr:sentinel,signal:null,pid:1,output:[null,stdout,sentinel]})) as unknown as typeof childProcess.spawnSync;
+      syncBuiltinESMExports();
+    };
+    response(JSON.stringify({ok:false,reason:sentinel}));
+    assert.throws(()=>windowsPrivateAcl(root,'directory',true),refused('PS_RESULT_PROTOCOL'));
+    response(sentinel);
+    assert.throws(()=>windowsPrivateAcl(root,'directory',true),refused('PS_RESULT_JSON'));
+    response(sentinel,1);
+    assert.throws(()=>windowsPrivateAcl(root,'directory',true),refused('PS_EXIT_NONZERO'));
+    response(JSON.stringify({ok:false,reason:'ACL_SECURITY_READ'}));
+    assert.throws(()=>windowsPrivateAcl(root,'directory',true),refused('ACL_SECURITY_READ'));
+  }finally{
+    childProcess.spawnSync=originalSpawn;syncBuiltinESMExports();
+    if(previous===undefined)delete process.env.SystemRoot;else process.env.SystemRoot=previous;
+    rmSync(root,{recursive:true,force:true});
+  }
+});
+
 test('native Windows private store refuses broad and unknown DACL grants before registry read or mutation',winOnly,()=>{
   const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-win-private-store-')));
   try{

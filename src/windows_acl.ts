@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, unlinkSync, writeFileSync, type BigIntStats } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, unlinkSync, writeFileSync, type BigIntStats, type Stats } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 
 type AclRequest={path:string;kind:'file'|'directory';children?:boolean;optional?:boolean};
@@ -14,106 +14,184 @@ const maxConfigBytes=2*1024*1024;
 const script=String.raw`
 $ErrorActionPreference='Stop'
 $ProgressPreference='SilentlyContinue'
+$script:failureReason='PS_BOOT'
+try {
+function WriteAclJson([string]$json) {
+  # The redirected process pipe must not depend on Windows PowerShell's
+  # default console code page or on an attached console handle.
+  $bytes=[System.Text.UTF8Encoding]::new($false).GetBytes($json)
+  $stream=[Console]::OpenStandardOutput()
+  $stream.Write($bytes,0,$bytes.Length)
+  $stream.Flush()
+}
+$script:failureReason='PS_REQUEST_JSON'
 $req=Microsoft.PowerShell.Utility\ConvertFrom-Json -InputObject $env:HB_WINDOWS_ACL_REQUEST
+$script:failureReason='PS_CURRENT_IDENTITY'
 $current=[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $allowed=@($current,'S-1-5-18','S-1-5-32-544')
 $sections=[System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Group -bor [System.Security.AccessControl.AccessControlSections]::Access
+function RefuseAcl([string]$code) {
+  $script:failureReason=$code
+  throw 'Windows ACL authority refused'
+}
 function PrivateAcl([string]$path,[string]$kind,[bool]$children) {
+  $script:failureReason='ACL_VOLUME_QUERY'
   $root=[System.IO.Path]::GetPathRoot($path)
   $drive=[System.IO.DriveInfo]::new($root)
-  if($drive.DriveType -ne [System.IO.DriveType]::Fixed -or $drive.DriveFormat -ne 'NTFS'){throw 'Unqualified volume'}
+  if($drive.DriveType -ne [System.IO.DriveType]::Fixed -or $drive.DriveFormat -ne 'NTFS'){RefuseAcl 'ACL_VOLUME_UNQUALIFIED'}
+  $script:failureReason='ACL_ATTRIBUTES_READ'
   $attributes=[System.IO.File]::GetAttributes($path)
-  if(($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0){throw 'Linked target'}
+  if(($attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0){RefuseAcl 'ACL_TARGET_REPARSE'}
   $directory=($attributes -band [System.IO.FileAttributes]::Directory) -ne 0
-  if(($kind -eq 'directory') -ne $directory){throw 'Changed target kind'}
+  if(($kind -eq 'directory') -ne $directory){RefuseAcl 'ACL_TARGET_KIND'}
+  $script:failureReason='ACL_SECURITY_READ'
   if($directory){$security=[System.IO.Directory]::GetAccessControl($path,$sections)}
   else{$security=[System.IO.File]::GetAccessControl($path,$sections)}
-  if(-not $security.AreAccessRulesCanonical){throw 'Noncanonical access rules'}
+  if(-not $security.AreAccessRulesCanonical){RefuseAcl 'ACL_NONCANONICAL'}
+  $script:failureReason='ACL_DESCRIPTOR_READ'
   $sddl=$security.GetSecurityDescriptorSddlForm($sections)
   $raw=[System.Security.AccessControl.RawSecurityDescriptor]::new($sddl)
   if($null -eq $raw.Owner -or $allowed -notcontains $raw.Owner.Value -or
      ($raw.ControlFlags -band [System.Security.AccessControl.ControlFlags]::DiscretionaryAclPresent) -eq 0 -or
-     $null -eq $raw.DiscretionaryAcl){throw 'Unqualified owner or missing DACL'}
+     $null -eq $raw.DiscretionaryAcl){RefuseAcl 'ACL_OWNER_OR_DACL'}
+  $script:failureReason='ACL_RULE_SCAN'
   $inheritedCurrentFull=$false
   foreach($ace in $raw.DiscretionaryAcl){
-    if($ace -isnot [System.Security.AccessControl.CommonAce] -or $ace.IsCallback){throw 'Unsupported access rule'}
+    if($ace -isnot [System.Security.AccessControl.CommonAce] -or $ace.IsCallback){RefuseAcl 'ACL_RULE_UNSUPPORTED'}
     if($ace.AceQualifier -eq [System.Security.AccessControl.AceQualifier]::AccessAllowed){
-      if($allowed -notcontains $ace.SecurityIdentifier.Value){throw 'Unknown or broad allow grant'}
+      if($allowed -notcontains $ace.SecurityIdentifier.Value){RefuseAcl 'ACL_BROAD_ALLOW'}
       if($ace.SecurityIdentifier.Value -eq $current -and
          ($ace.AccessMask -band [int][System.Security.AccessControl.FileSystemRights]::FullControl) -eq [int][System.Security.AccessControl.FileSystemRights]::FullControl -and
          ($ace.AceFlags -band [System.Security.AccessControl.AceFlags]::ObjectInherit) -ne 0 -and
          ($ace.AceFlags -band [System.Security.AccessControl.AceFlags]::ContainerInherit) -ne 0 -and
          ($ace.AceFlags -band [System.Security.AccessControl.AceFlags]::NoPropagateInherit) -eq 0 -and
          ($ace.AceFlags -band [System.Security.AccessControl.AceFlags]::InheritOnly) -eq 0){$inheritedCurrentFull=$true}
-    }elseif($ace.AceQualifier -ne [System.Security.AccessControl.AceQualifier]::AccessDenied){throw 'Unsupported access qualifier'}
+    }elseif($ace.AceQualifier -ne [System.Security.AccessControl.AceQualifier]::AccessDenied){RefuseAcl 'ACL_QUALIFIER_UNSUPPORTED'}
   }
-  if($children -and -not $inheritedCurrentFull){throw 'Private inheritable owner rights not established'}
+  if($children -and -not $inheritedCurrentFull){RefuseAcl 'ACL_INHERIT_RIGHTS'}
   return $sddl
 }
 function FileDigest([string]$path){
+  $script:failureReason='ACL_FILE_DIGEST'
   $stream=[System.IO.File]::OpenRead($path)
   try {
-    if($stream.Length -gt 2097152){throw 'Native configuration too large'}
+    if($stream.Length -gt 2097152){RefuseAcl 'ACL_FILE_SIZE'}
     $sha=[System.Security.Cryptography.SHA256]::Create()
     try{return ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-','').ToLowerInvariant()}
     finally{$sha.Dispose()}
   }finally{$stream.Dispose()}
 }
+$script:failureReason='PS_OPERATION'
 switch($req.op){
   'inspect'{
     $items=@()
     foreach($row in $req.rows){$items+=,(PrivateAcl $row.path $row.kind ([bool]$row.children))}
-    Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject @($items) -Compress
+    $script:failureReason='PS_RESPONSE_JSON'
+    WriteAclJson (Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject @($items) -Compress)
   }
   'prepare'{
     $before=PrivateAcl $req.path 'file' $false
     if($before -cne $req.expected){
+      $script:failureReason='ACL_STAGE_PREPARE'
       $targetSecurity=[System.IO.File]::GetAccessControl($req.path,$sections)
       $targetSecurity.SetSecurityDescriptorSddlForm($req.expected,[System.Security.AccessControl.AccessControlSections]::Access)
       [System.IO.File]::SetAccessControl($req.path,$targetSecurity)
     }
-    if((PrivateAcl $req.path 'file' $false) -cne $req.expected){throw 'Exact owner/group/DACL did not survive staging'}
-    '[true]'
+    if((PrivateAcl $req.path 'file' $false) -cne $req.expected){RefuseAcl 'ACL_STAGE_READBACK'}
+    $script:failureReason='PS_RESPONSE_JSON'
+    WriteAclJson '[true]'
   }
   'move-new'{
-    if((PrivateAcl $req.source 'file' $false) -cne $req.expected -or (FileDigest $req.source) -cne $req.nextSha){throw 'New native stage changed'}
-    if([System.IO.File]::Exists($req.target) -or [System.IO.Directory]::Exists($req.target)){throw 'New native target occupied'}
+    if((PrivateAcl $req.source 'file' $false) -cne $req.expected -or (FileDigest $req.source) -cne $req.nextSha){RefuseAcl 'ACL_MOVE_STAGE_CHANGED'}
+    if([System.IO.File]::Exists($req.target) -or [System.IO.Directory]::Exists($req.target)){RefuseAcl 'ACL_MOVE_OCCUPIED'}
+    $script:failureReason='ACL_MOVE_CALL'
     [System.IO.File]::Move($req.source,$req.target)
-    if((PrivateAcl $req.target 'file' $false) -cne $req.expected -or (FileDigest $req.target) -cne $req.nextSha){throw 'New atomic publication readback failed'}
-    '[true]'
+    if((PrivateAcl $req.target 'file' $false) -cne $req.expected -or (FileDigest $req.target) -cne $req.nextSha){RefuseAcl 'ACL_MOVE_READBACK'}
+    $script:failureReason='PS_RESPONSE_JSON'
+    WriteAclJson '[true]'
   }
   'replace'{
     if((PrivateAcl $req.source 'file' $false) -cne $req.expected -or
        (PrivateAcl $req.target 'file' $false) -cne $req.expected -or
-       (FileDigest $req.source) -cne $req.nextSha -or (FileDigest $req.target) -cne $req.priorSha){throw 'Native ACL or bytes changed'}
-    if([System.IO.File]::Exists($req.backup) -or [System.IO.Directory]::Exists($req.backup)){throw 'Backup destination occupied'}
+       (FileDigest $req.source) -cne $req.nextSha -or (FileDigest $req.target) -cne $req.priorSha){RefuseAcl 'ACL_REPLACE_STAGE_CHANGED'}
+    if([System.IO.File]::Exists($req.backup) -or [System.IO.Directory]::Exists($req.backup)){RefuseAcl 'ACL_REPLACE_OCCUPIED'}
+    $script:failureReason='ACL_REPLACE_CALL'
     [System.IO.File]::Replace($req.source,$req.target,$req.backup,$false)
     if((PrivateAcl $req.target 'file' $false) -cne $req.expected -or
        (PrivateAcl $req.backup 'file' $false) -cne $req.expected -or
-       (FileDigest $req.target) -cne $req.nextSha -or (FileDigest $req.backup) -cne $req.priorSha){throw 'Native replacement exact readback failed'}
-    '[true]'
+       (FileDigest $req.target) -cne $req.nextSha -or (FileDigest $req.backup) -cne $req.priorSha){RefuseAcl 'ACL_REPLACE_READBACK'}
+    $script:failureReason='PS_RESPONSE_JSON'
+    WriteAclJson '[true]'
   }
-  default{throw 'Unknown ACL operation'}
+  default{RefuseAcl 'PS_UNKNOWN_OPERATION'}
+}
+} catch {
+  # Only an internal finite stage token crosses the process boundary.
+  # Never emit the native exception, path, SID, SDDL or stderr.
+  WriteAclJson ('{"ok":false,"reason":"'+$script:failureReason+'"}')
+  exit 0
 }
 `;
+// Public diagnostics are a fixed vocabulary, not subprocess details.
+const operatorReasons=new Set([
+  'PS_BOOT','PS_REQUEST_JSON','PS_CURRENT_IDENTITY','PS_OPERATION','PS_UNKNOWN_OPERATION','PS_RESPONSE_JSON',
+  'ACL_VOLUME_QUERY','ACL_VOLUME_UNQUALIFIED','ACL_ATTRIBUTES_READ','ACL_TARGET_REPARSE','ACL_TARGET_KIND',
+  'ACL_SECURITY_READ','ACL_NONCANONICAL','ACL_DESCRIPTOR_READ','ACL_OWNER_OR_DACL','ACL_RULE_SCAN','ACL_RULE_UNSUPPORTED',
+  'ACL_BROAD_ALLOW','ACL_QUALIFIER_UNSUPPORTED','ACL_INHERIT_RIGHTS','ACL_FILE_DIGEST','ACL_FILE_SIZE',
+  'ACL_STAGE_PREPARE','ACL_STAGE_READBACK','ACL_MOVE_STAGE_CHANGED','ACL_MOVE_OCCUPIED','ACL_MOVE_CALL','ACL_MOVE_READBACK',
+  'ACL_REPLACE_STAGE_CHANGED','ACL_REPLACE_OCCUPIED','ACL_REPLACE_CALL','ACL_REPLACE_READBACK'
+]);
+function aclRefusal(reason:string):never{
+  throw new Error('Windows private owner/DACL authority could not be verified; no unqualified access is allowed ('+reason+').');
+}
+function machineCanonical(path:string,kind:'file'|'directory'):string{
+  let actual:string,row:Stats;
+  try{actual=realpathSync(path);row=lstatSync(path);}
+  catch{aclRefusal('MACHINE_PATH_READ');}
+  // Windows fixed machine paths may preserve a different letter case in the
+  // filesystem. Only case may differ, never a link or alternative root.
+  if(actual.toLowerCase()!==resolve(path).toLowerCase()||row.isSymbolicLink()||(kind==='directory'?!row.isDirectory():!row.isFile()))aclRefusal('MACHINE_PATH_IDENTITY');
+  return actual;
+}
 function invoke(request:object):unknown {
   if(!WINDOWS)throw new Error('Windows ACL authority is not available on this platform.');
   // The actual qualified Windows Server image uses the standard machine
   // system location. An environment override cannot choose an executable.
   // Nonstandard system-drive Windows is explicitly unqualified.
-  const root='C:\\Windows';
+  const fixedRoot='C:\\Windows';
   const reported=process.env.SystemRoot;
-  if(!reported||!isAbsolute(reported)||resolve(reported).toLowerCase()!==root.toLowerCase())throw new Error('Windows ACL machine system location is not qualified.');
-  const system=join(root,'System32'),shell=join(system,'WindowsPowerShell','v1.0','powershell.exe');
+  if(!reported||!isAbsolute(reported)||resolve(reported).toLowerCase()!==fixedRoot.toLowerCase())throw new Error('Windows ACL machine system location is not qualified (MACHINE_SYSTEM_ROOT).');
   const bytes=JSON.stringify(request);
   if(Buffer.byteLength(bytes)>48*1024)throw new Error('Windows ACL authority request exceeds its bound.');
-  try{
-    if(realpathSync(root)!==root||!lstatSync(root).isDirectory()||lstatSync(root).isSymbolicLink()||realpathSync(shell)!==resolve(shell)||!lstatSync(shell).isFile()||lstatSync(shell).isSymbolicLink())throw new Error();
-    const env={SystemRoot:root,WINDIR:root,PATH:system,PSModulePath:join(system,'WindowsPowerShell','v1.0','Modules'),HB_WINDOWS_ACL_REQUEST:bytes};
-    const result=spawnSync(shell,['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')],{env,encoding:'utf8',timeout:15_000,killSignal:'SIGKILL',maxBuffer:128*1024,windowsHide:true,shell:false});
-    if(result.error||result.status!==0)throw new Error();
-    return JSON.parse(result.stdout);
-  }catch{throw new Error('Windows private owner/DACL authority could not be verified; no unqualified access is allowed.');}
+  const root=machineCanonical(fixedRoot,'directory');
+  const system=machineCanonical(join(root,'System32'),'directory');
+  const windowsPowerShell=machineCanonical(join(system,'WindowsPowerShell'),'directory');
+  const version=machineCanonical(join(windowsPowerShell,'v1.0'),'directory');
+  const shell=machineCanonical(join(version,'powershell.exe'),'file');
+  const modules=machineCanonical(join(version,'Modules'),'directory');
+  const env={SystemRoot:root,WINDIR:root,PATH:system,PSModulePath:modules,HB_WINDOWS_ACL_REQUEST:bytes};
+  let result:ReturnType<typeof spawnSync>;
+  try{result=spawnSync(shell,['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')],{env,encoding:'utf8',timeout:15_000,killSignal:'SIGKILL',maxBuffer:128*1024,windowsHide:true,shell:false});}
+  catch{aclRefusal('PS_LAUNCH_THROW');}
+  if(result.error){
+    const code=(result.error as NodeJS.ErrnoException).code;
+    if(code==='ETIMEDOUT')aclRefusal('PS_LAUNCH_TIMEOUT');
+    if(code==='ENOBUFS')aclRefusal('PS_LAUNCH_OUTPUT_BOUND');
+    if(code==='ENOENT')aclRefusal('PS_LAUNCH_NOT_FOUND');
+    if(code==='EACCES'||code==='EPERM')aclRefusal('PS_LAUNCH_ACCESS');
+    aclRefusal('PS_LAUNCH_ERROR');
+  }
+  if(result.status!==0)aclRefusal('PS_EXIT_NONZERO');
+  let value:unknown;
+  if(typeof result.stdout!=='string')aclRefusal('PS_RESULT_TYPE');
+  try{value=JSON.parse(result.stdout);}
+  catch{aclRefusal('PS_RESULT_JSON');}
+  if(Array.isArray(value))return value;
+  if(value&&typeof value==='object'){
+    const row=value as {ok?:unknown;reason?:unknown};
+    if(Object.keys(row).length===2&&row.ok===false&&typeof row.reason==='string'&&operatorReasons.has(row.reason))aclRefusal(row.reason);
+  }
+  aclRefusal('PS_RESULT_PROTOCOL');
 }
 function identity(path:string,kind:'file'|'directory'):BigIntStats {
   if(!isAbsolute(path)||!/^([a-z]:[\\/])/i.test(path))throw new Error('Windows private storage requires a local canonical drive path.');

@@ -115,8 +115,30 @@ $argv=@($req.args)
 exit $LASTEXITCODE
 `;
   const systemRoot=process.env.SystemRoot;assert.ok(systemRoot);
-  const shell=join(systemRoot,'System32','WindowsPowerShell','v1.0','powershell.exe');
-  const invoke=(args:string[])=>spawnSync(shell,['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')],{cwd:project,env:{SystemRoot:systemRoot,WINDIR:systemRoot,PATH:dirname(process.execPath),HB_SHORTCUT_FIXTURE:JSON.stringify({script:result.path,args})},encoding:'utf8',timeout:30000,windowsHide:true,killSignal:'SIGKILL'});
+  const system=join(systemRoot,'System32');
+  const powershell=join(system,'WindowsPowerShell','v1.0');
+  const shell=join(powershell,'powershell.exe');
+  // Use only machine PowerShell modules, not the runner's user module/profile
+  // or account environment. The previous Node-only PATH/minimal environment
+  // omitted the normal Win32 module and private writable-directory roots.
+  const isolated=join(environment.home!,'windows-process-home');
+  const roaming=join(isolated,'roaming'),local=join(isolated,'local'),temp=join(isolated,'temp');
+  for(const directory of [isolated,roaming,local,temp])mkdirSync(directory);
+  const processEnvironment:NodeJS.ProcessEnv={SystemRoot:systemRoot,WINDIR:systemRoot,PATH:[system,dirname(process.execPath)].join(delimiter),
+    PSModulePath:join(powershell,'Modules'),HOME:isolated,USERPROFILE:isolated,APPDATA:roaming,LOCALAPPDATA:local,TEMP:temp,TMP:temp};
+  const runPowerShell=(body:string,args:string[])=>spawnSync(shell,['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(body,'utf16le').toString('base64')],{
+    cwd:project,env:{...processEnvironment,HB_SHORTCUT_FIXTURE:JSON.stringify({script:result.path,args})},encoding:'utf8',timeout:30000,maxBuffer:128*1024,windowsHide:true,killSignal:'SIGKILL',shell:false});
+  // Diagnose native PowerShell bootstrap/module availability separately from
+  // the actual installed shortcut. Neither probe substitutes for execution.
+  const bootstrap=runPowerShell("$ErrorActionPreference='Stop'; [Console]::WriteLine('native-powershell-ready')",[]);
+  assert.equal(bootstrap.error,undefined,'Actual Windows PowerShell bootstrap failed: '+bootstrap.error?.message);
+  assert.equal(bootstrap.status,0,bootstrap.stderr);
+  assert.equal(bootstrap.stdout.trim(),'native-powershell-ready');
+  const json=runPowerShell("$ErrorActionPreference='Stop'; $req=ConvertFrom-Json -InputObject $env:HB_SHORTCUT_FIXTURE; [Console]::WriteLine($req.args[0])",['native-json-ready']);
+  assert.equal(json.error,undefined,'Actual Windows PowerShell JSON module failed: '+json.error?.message);
+  assert.equal(json.status,0,json.stderr);
+  assert.equal(json.stdout.trim(),'native-json-ready');
+  const invoke=(args:string[])=>runPowerShell(script,args);
   const plain=invoke([]);if(plain.error)throw plain.error;
   assert.equal(plain.status,0,plain.stderr);assert.deepEqual(JSON.parse(plain.stdout),{args:['tui'],cwd:realpathSync(project)});
   const args=['tui','--snapshot','two words','','a"b','end\\','%PATH%','!EXAMPLE!','&','|','<','>','^','(x)','\"','C:\\directory with space\\'];

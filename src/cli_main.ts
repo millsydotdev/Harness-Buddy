@@ -281,17 +281,23 @@ function reportDestination(args: string[]): string | undefined {
 
 function installationDiagnostics(): { runningCli: string; nodeExecutable: string; pathCandidates: string[]; duplicateCount: number } {
   const runningCli = (() => { try { return realpathSync(process.argv[1] ?? ''); } catch { return resolve(process.argv[1] ?? '.'); } })();
-  const candidates = new Set<string>();
+  const candidates = new Map<string,string>();
   const extensions = process.platform === 'win32' ? (process.env.PATHEXT ?? '.EXE;.CMD;.BAT').split(';') : [''];
   for (const directory of (process.env.PATH ?? '').split(delimiter).filter(Boolean)) for (const extension of extensions) {
     const path = join(directory, `harness-buddy${extension}`);
     try {
-      if (!statSync(path).isFile()) continue;
+      const identity=statSync(path,{bigint:true});
+      if (!identity.isFile()) continue;
       if (process.platform !== 'win32') accessSync(path, constants.X_OK);
-      candidates.add(realpathSync(path));
+      const canonical=realpathSync(path);
+      // Win32 realpath can preserve the input's spelling (.CMD versus .cmd).
+      // Compare physical file identity, not case-folded strings: a Windows
+      // directory can also deliberately have distinct case-sensitive files.
+      const key=process.platform==='win32'&&identity.ino!==0n ? `file:${identity.dev}:${identity.ino}` : `path:${canonical}`;
+      if(!candidates.has(key))candidates.set(key,canonical);
     } catch { /* Ignore missing, inaccessible, or non-executable PATH entries. */ }
   }
-  const pathCandidates = [...candidates];
+  const pathCandidates = [...candidates.values()];
   return { runningCli, nodeExecutable: process.execPath, pathCandidates, duplicateCount: Math.max(0, pathCandidates.length - 1) };
 }
 

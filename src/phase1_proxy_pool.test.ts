@@ -8,7 +8,7 @@ import { approveCapabilityActivation, importCapability, restoreWiring, trustCapa
 import { reconcileNativeDrift } from './companion.js';
 import { approveLspServer, closeLspPool, lspPoolStats, queryLspServer, registerLspServer } from './lsp.js';
 import { closeOwnedMcpPools } from './mcp.js';
-import { approveProxyServer, callProxyTool, discoverProxyTools, listProxyServers, registerProxyServer, removeProxyServer } from './mcp_proxy.js';
+import { approveProxyServer, callProxyTool, closeMcpProxyPool, discoverProxyTools, listProxyServers, registerProxyServer, removeProxyServer } from './mcp_proxy.js';
 import { mergeCodexTomlMcp, mergeGooseYamlMcp, parseJsoncObject, parseMcpConfigText } from './native_config.js';
 import { previewOnlinePack } from './packs.js';
 import { checkNativeDrift } from './security_guard.js';
@@ -109,23 +109,42 @@ async function mcpCall(home: string, cwd: string, toolName: string, toolArgs: Re
       env: { ...process.env, HARNESS_BUDDY_HOME: home },
       stdio: ['pipe', 'pipe', 'pipe']
     });
-    let out = '';
-    const timer = setTimeout(() => { child.kill('SIGKILL'); rej(new Error(`MCP timeout for ${toolName}`)); }, 10_000);
-    child.stdout.on('data', (chunk: Buffer) => {
-      out += chunk.toString('utf8');
-      for (const line of out.split('\n')) {
-        if (!line.trim()) continue;
-        try {
-          const parsed = JSON.parse(line) as { id?: number; result?: { content?: { text?: string }[] } };
-          if (parsed.id === 2) {
-            clearTimeout(timer);
-            child.kill('SIGTERM');
-            res(JSON.parse(parsed.result?.content?.[0]?.text ?? '{}') as Record<string, unknown>);
+    let out='';
+    let reply:Record<string,unknown>|undefined;
+    let failure:Error|undefined;
+    let forced:ReturnType<typeof setTimeout>|undefined;
+    const timer=setTimeout(()=>{
+      failure=new Error(`MCP timeout for ${toolName}`);
+      child.kill('SIGKILL');
+      forced=setTimeout(()=>rej(new Error('Owned MCP test child did not close after termination.')),2000);
+    },10_000);
+    child.stderr.resume();
+    child.stdin.on('error',()=>{failure??=new Error('MCP test child input failed.');});
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data',(chunk:string)=>{
+      out+=chunk;
+      for(let end=out.indexOf('\n');end>=0;end=out.indexOf('\n')){
+        const line=out.slice(0,end);out=out.slice(end+1);
+        if(!line.trim())continue;
+        try{
+          const parsed=JSON.parse(line) as {id?:number;error?:unknown;result?:{content?:{text?:string}[]}};
+          if(parsed.id===2&&!reply&&!failure){
+            const text=parsed.result?.content?.[0]?.text;
+            if(parsed.error||typeof text!=='string')throw new Error('MCP fixture request refused.');
+            reply=JSON.parse(text) as Record<string,unknown>;
+            // EOF is the actual server shutdown path. Never kill and claim
+            // success merely because the reply arrived; wait for close.
+            child.stdin.end();
           }
-        } catch { /* wait */ }
+        }catch{failure??=new Error('MCP test child returned invalid response.');child.stdin.end();}
       }
     });
-    child.on('error', err => { clearTimeout(timer); rej(err); });
+    child.on('error',()=>{failure??=new Error('MCP test child process failed.');});
+    child.once('close',(code,signal)=>{
+      clearTimeout(timer);if(forced)clearTimeout(forced);
+      if(failure||code!==0||signal!==null||!reply)rej(failure??new Error('MCP test child did not close successfully after its reply.'));
+      else res(reply);
+    });
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2026-07-28', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } } })}\n`);
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })}\n`);
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: toolName, arguments: toolArgs } })}\n`);
@@ -177,6 +196,7 @@ test('Phase 1: Lazy MCP proxy gateway discovers tools on demand, enforces digest
 
     assert.equal(removeProxyServer('demo-db', home), true);
   } finally {
+    await closeMcpProxyPool();
     rmSync(root, { recursive: true, force: true });
   }
 });

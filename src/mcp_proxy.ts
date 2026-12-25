@@ -313,44 +313,71 @@ type PooledProxyEntry = {
   calls: number;
   idleTimer?: ReturnType<typeof setTimeout>;
   closed: boolean;
+  childClosed: boolean;
+  retireChild: () => Promise<void>;
+  retirement?: Promise<void>;
   secretValues:string[];
 };
 
 const MAX_POOLED_PROXY_SERVERS = 6;
 const DEFAULT_PROXY_IDLE_MS = 120_000;
 const proxyPool = new Map<string, PooledProxyEntry>();
+const retiringProxyEntries = new Set<PooledProxyEntry>();
 
-function shutdownPooledEntry(entry: PooledProxyEntry): void {
-  if (entry.closed) return;
-  entry.closed = true;
-  if (entry.idleTimer) clearTimeout(entry.idleTimer);
-  proxyPool.delete(entry.key);
-  for (const waiter of entry.pending.values()) {
-    waiter.reject(new Error(`Pooled downstream MCP server "${entry.serverName}" was closed.`));
-  }
-  entry.pending.clear();
-  try { entry.rl.close(); } catch { /* ignore */ }
-  try { entry.child.stdin.end(); } catch { /* ignore */ }
-  if (!entry.child.killed) {
-    try { entry.child.kill('SIGTERM'); } catch { /* ignore */ }
-    setTimeout(() => { if (entry.child.exitCode===null&&entry.child.signalCode===null) { try { entry.child.kill('SIGKILL'); } catch { /* ignore */ } } }, 250).unref();
-  }
+// This receipt is about the owned direct child and its stdio, not a process
+// tree. Signalling or deleting a pool entry is not a close receipt.
+function ownedStdioRetirement(child:ChildProcessWithoutNullStreams):()=>Promise<void>{
+  let closed=false;
+  let resolveClosed!:()=>void;
+  const observedClose=new Promise<void>(resolve=>{resolveClosed=resolve;});
+  child.once('close',()=>{closed=true;resolveClosed();});
+  const waitClose=(ms:number):Promise<boolean>=>closed?Promise.resolve(true):new Promise(resolve=>{
+    const timer=setTimeout(()=>resolve(false),ms);
+    void observedClose.then(()=>{clearTimeout(timer);resolve(true);});
+  });
+  const running=()=>child.pid!==undefined&&child.exitCode===null&&child.signalCode===null&&!closed;
+  return async()=>{
+    try{child.stdin.end();}catch{/* require close below */}
+    if(await waitClose(250))return;
+    if(running())try{child.kill('SIGTERM');}catch{/* require close */}
+    if(await waitClose(500))return;
+    if(running())try{child.kill('SIGKILL');}catch{/* require close */}
+    if(!(await waitClose(1000)))throw new Error('Owned downstream MCP child and stdio did not close after bounded retirement.');
+  };
 }
-
-async function evictPooledProxyServer(home: string, serverName: string): Promise<void> {
-  const prefix = `${home}::${serverName}::`;
-  for (const [k, entry] of proxyPool.entries()) {
-    if (k.startsWith(prefix)) shutdownPooledEntry(entry);
-  }
+function removeExactProxy(entry:PooledProxyEntry):void{
+  if(proxyPool.get(entry.key)===entry)proxyPool.delete(entry.key);
+}
+function shutdownPooledEntry(entry:PooledProxyEntry):Promise<void>{
+  if(entry.retirement)return entry.retirement;
+  entry.closed=true;
+  if(entry.idleTimer)clearTimeout(entry.idleTimer);
+  removeExactProxy(entry);
+  for(const waiter of entry.pending.values())waiter.reject(new Error('Pooled downstream MCP server was closed.'));
+  entry.pending.clear();
+  try{entry.rl.close();}catch{/* already closed */}
+  if(!entry.childClosed)retiringProxyEntries.add(entry);
+  const retirement=entry.retireChild();
+  entry.retirement=retirement;
+  // Background eviction must not create an unhandled rejection. A failed
+  // retirement stays observable and explicit pool close can retry it.
+  void retirement.catch(()=>{if(entry.retirement===retirement)delete entry.retirement;});
+  return retirement;
+}
+function evictPooledProxyServer(home:string,serverName:string):void{
+  const prefix=`${home}::${serverName}::`;
+  for(const [key,entry] of proxyPool)if(key.startsWith(prefix))void shutdownPooledEntry(entry);
 }
 
 export function mcpProxyPoolStats(): {
   activeSessions: number;
+  retiringSessions: number;
   sessions: { serverName: string; sha256: string; calls: number; idleMs: number }[];
 } {
   const now = Date.now();
   return {
     activeSessions: proxyPool.size,
+    retiringSessions: retiringProxyEntries.size,
     sessions: [...proxyPool.values()].map(e => ({
       serverName: e.serverName,
       sha256: e.sha256.slice(0, 12),
@@ -361,9 +388,9 @@ export function mcpProxyPoolStats(): {
 }
 
 export async function closeMcpProxyPool(): Promise<void> {
-  for (const entry of [...proxyPool.values()]) {
-    shutdownPooledEntry(entry);
-  }
+  const entries=[...new Set([...proxyPool.values(),...retiringProxyEntries])];
+  const completed=await Promise.allSettled(entries.map(shutdownPooledEntry));
+  if(completed.some(result=>result.status==='rejected'))throw new Error('One or more owned downstream MCP sessions did not retire; cleanup is incomplete.');
 }
 
 function sendPooledRequest(
@@ -396,7 +423,7 @@ function sendPooledRequest(
 function touchPoolIdleTimer(entry: PooledProxyEntry, idleTimeoutMs: number): void {
   entry.lastUsedMs = Date.now();
   if (entry.idleTimer) clearTimeout(entry.idleTimer);
-  entry.idleTimer = setTimeout(() => shutdownPooledEntry(entry), idleTimeoutMs);
+  entry.idleTimer = setTimeout(() => { void shutdownPooledEntry(entry); }, idleTimeoutMs);
   entry.idleTimer.unref();
 }
 
@@ -414,12 +441,20 @@ async function getOrSpawnPooledEntry(
     return existing;
   }
   if (!server.command) throw new Error(`Stdio proxy server "${server.name}" has no command.`);
-
-  // Evict least-recently-used entry if pool is full.
-  if (proxyPool.size >= MAX_POOLED_PROXY_SERVERS) {
-    const oldest = [...proxyPool.values()].sort((a, b) => a.lastUsedMs - b.lastUsedMs)[0];
-    if (oldest) shutdownPooledEntry(oldest);
+  if(existing)await shutdownPooledEntry(existing);
+  // Retiring children still consume capacity. Recheck after awaiting a
+  // bounded retirement because another request may have acquired the slot.
+  for(let attempts=0;proxyPool.size+retiringProxyEntries.size>=MAX_POOLED_PROXY_SERVERS;attempts++){
+    if(attempts>=MAX_POOLED_PROXY_SERVERS)throw new Error('Downstream MCP process pool has no available capacity.');
+    const oldest=retiringProxyEntries.values().next().value??[...proxyPool.values()].sort((a,b)=>a.lastUsedMs-b.lastUsedMs)[0];
+    if(!oldest)throw new Error('Downstream MCP process pool has no available capacity.');
+    await shutdownPooledEntry(oldest);
+    const current=proxyPool.get(key);
+    if(current&&!current.closed&&!current.child.killed&&current.child.exitCode===null){touchPoolIdleTimer(current,idleTimeoutMs);await current.initialized;return current;}
   }
+  if(requireApprovedProxyServer(server.name,home).sha256!==server.sha256)throw new Error('Downstream MCP approval changed during process retirement.');
+  const current=proxyPool.get(key);
+  if(current&&!current.closed&&!current.child.killed&&current.child.exitCode===null){touchPoolIdleTimer(current,idleTimeoutMs);await current.initialized;return current;}
 
   const env=safeChildEnv(server.env);const secretValues=Object.keys(server.env??{}).map(key=>env[key]).filter((value):value is string=>typeof value==='string');
   const child = spawn(server.command, server.args ?? [], {
@@ -443,23 +478,32 @@ async function getOrSpawnPooledEntry(
     initialized: Promise.resolve(),
     lastUsedMs: Date.now(),
     calls: 0,
-    closed: false,secretValues
+    closed: false,childClosed:false,retireChild:ownedStdioRetirement(child),secretValues
   };
 
   child.on('error', err => {
     for (const w of entry.pending.values()) w.reject(new Error('Downstream MCP process failed.'));
     entry.pending.clear();
-    shutdownPooledEntry(entry);
+    void shutdownPooledEntry(entry);
   });
+  child.stdin.on('error',()=>{void shutdownPooledEntry(entry);});
   child.on('exit', code => {
     if (entry.pending.size > 0) {
       const err = new Error(`Downstream MCP server "${server.name}" exited early (code ${code ?? 'null'}).`);
       for (const w of entry.pending.values()) w.reject(err);
       entry.pending.clear();
     }
-    entry.closed = true;
-    if (entry.idleTimer) clearTimeout(entry.idleTimer);
-    proxyPool.delete(key);
+    entry.closed=true;
+    if(entry.idleTimer)clearTimeout(entry.idleTimer);
+    removeExactProxy(entry);
+    if(!entry.childClosed)retiringProxyEntries.add(entry);
+  });
+  child.once('close',()=>{
+    entry.childClosed=true;entry.closed=true;
+    if(entry.idleTimer)clearTimeout(entry.idleTimer);
+    removeExactProxy(entry);retiringProxyEntries.delete(entry);
+    for(const waiter of entry.pending.values())waiter.reject(new Error('Downstream MCP child and stdio closed.'));
+    entry.pending.clear();
   });
   rl.on('line', line => {
     const trimmed = line.trim();
@@ -487,7 +531,7 @@ async function getOrSpawnPooledEntry(
       checkInitialize(initialized);
       entry.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })}\n`);
     } catch (err) {
-      shutdownPooledEntry(entry);
+      await shutdownPooledEntry(entry);
       throw err;
     }
   })();
@@ -505,6 +549,7 @@ async function rpcOverStdio(
 ): Promise<unknown> {
   if (options?.persistent && options.home) {
     const entry = await getOrSpawnPooledEntry(options.home, server, timeoutMs, options.idleTimeoutMs ?? DEFAULT_PROXY_IDLE_MS);
+    if(requireApprovedProxyServer(server.name,options.home).sha256!==server.sha256||entry.closed)throw new Error('Downstream MCP approval changed before the request.');
     entry.calls++;
     touchPoolIdleTimer(entry, options.idleTimeoutMs ?? DEFAULT_PROXY_IDLE_MS);
     return scrubValue(await sendPooledRequest(entry, method, params, timeoutMs),entry.secretValues,0,method==='tools/list');
@@ -521,12 +566,14 @@ async function rpcOverStdio(
   const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
   const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
 
+  const retireChild=ownedStdioRetirement(child);
   const failAll = (err: Error): void => {
     for (const p of pending.values()) p.reject(err);
     pending.clear();
   };
 
   child.on('error', ()=>failAll(new Error('Downstream MCP process failed.')));
+  child.stdin.on('error',()=>failAll(new Error('Downstream MCP input closed.')));
   child.on('exit', code => {
     if (pending.size > 0) failAll(new Error(`Downstream MCP server "${server.name}" exited early (code ${code ?? 'null'}).`));
   });
@@ -565,14 +612,12 @@ async function rpcOverStdio(
     const initialized=await sendReq(1, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'harness-buddy-proxy', version: '1.0.0' } }, rem());
     checkInitialize(initialized);
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })}\n`);
+    if(options?.home&&requireApprovedProxyServer(server.name,options.home).sha256!==server.sha256)throw new Error('Downstream MCP approval changed before the request.');
     return scrubValue(await sendReq(2, method, params, rem()),secretValues,0,method==='tools/list');
   } finally {
     rl.close();
-    try { child.stdin.end(); } catch { /* ignore */ }
-    if (!child.killed) {
-      try { child.kill('SIGTERM'); } catch { /* ignore */ }
-      setTimeout(() => { if (child.exitCode===null&&child.signalCode===null) { try { child.kill('SIGKILL'); } catch { /* ignore */ } } }, 250).unref();
-    }
+    failAll(new Error('Downstream MCP request finished.'));
+    await retireChild();
   }
 }
 
