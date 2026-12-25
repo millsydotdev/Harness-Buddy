@@ -153,7 +153,7 @@ export function runCiGovernanceGate(options: {
 
   // 5. Optional native drift watchdog
   if (options.checkDrift) {
-    const drift = checkNativeDrift(home);
+    const drift = checkNativeDrift(home,{projectRoot:root});
     checks.push({
       name: 'native-drift',
       passed: drift.ok,

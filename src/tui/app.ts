@@ -60,7 +60,7 @@ const actions = [
 type TuiManagementAction =
   | { kind: 'trust-skill'; id: string; sha256: string; label: string }
   | { kind: 'trust-capability'; id: string; sha256: string; label: string }
-  | { kind: 'approve-activation'; id: string; sha256: string; label: string }
+  | { kind: 'approve-activation'; id: string; sha256: string; label: string; permissions: string[] }
   | { kind: 'preview-wire'; id: string; harness: NativeHarness; scope: WiringScope; label: string }
   | { kind: 'install-approved-skill'; sourceId: string; candidateId: string; sha256: string; label: string }
   | { kind: 'preview-pack'; source: string; expectedDigest?: string; label: string }
@@ -82,7 +82,7 @@ export function managementActionsFor(item: TuiItem | undefined, model: TuiDashbo
   } else if (resource.kind !== 'skill' && resource.trust !== 'Trusted') {
     result.push({ kind: 'trust-capability', id: resource.id, sha256: resource.sha256, label: `Trust ${resource.name}` });
   } else if (resource.kind !== 'skill' && resource.activation !== 'Approved') {
-    result.push({ kind: 'approve-activation', id: resource.id, sha256: resource.sha256, label: `Approve ${resource.name} for activation` });
+    result.push({ kind: 'approve-activation', id: resource.id, sha256: resource.sha256, label: `Approve ${resource.name} for activation`,permissions:resource.permissions });
   } else if (contextHarness !== 'all') {
     const harness = model?.harnesses.find(row => row.id.toLowerCase() === contextHarness);
     const support = harness?.capabilities.find(row => row.kind === resource.kind);
@@ -95,7 +95,7 @@ export function managementActionsFor(item: TuiItem | undefined, model: TuiDashbo
 function managementConfirmation(action: TuiManagementAction): { title: string; details: string } {
   if (action.kind === 'trust-skill') return { title: action.label, details: `Exact package: ${action.id}\nSHA-256: ${action.sha256}\nThis grants runtime trust and instruction-loading permission for this content hash only. Supporting resources and executable files remain denied.` };
   if (action.kind === 'trust-capability') return { title: action.label, details: `Exact package: ${action.id}\nSHA-256: ${action.sha256}\nThis records runtime trust for the exact content hash. Activation still requires a separate approval.` };
-  if (action.kind === 'approve-activation') return { title: action.label, details: `Exact package: ${action.id}\nSHA-256: ${action.sha256}\nThis separately approves native activation of this trusted content. Review its files and permissions before confirming.` };
+  if (action.kind === 'approve-activation') return { title: action.label, details: `Exact package: ${action.id}\nSHA-256: ${action.sha256}\nThis separately approves native activation of this trusted content. Review its files and permissions before confirming.\nPermissions: ${action.permissions.join(', ')}` };
   if (action.kind === 'install-approved-skill') return { title: action.label, details: `Approved source: ${action.sourceId}\nCandidate: ${action.candidateId}\nSHA-256: ${action.sha256}\nThe exact candidate is added to the private library as runtime-untrusted. This does not grant trust, sync approval, or harness wiring.` };
   if (action.kind === 'install-pack') return { title: action.label, details: `Source: ${action.source}\nReviewed pack digest: ${action.expectedDigest}\nOnly these components are imported. They remain untrusted and are not activated or wired automatically.` };
   if (action.kind === 'preview-wire') return { title: action.label, details: `${action.scope} scope · ${action.harness}\nReview the exact target paths and permissions before applying.` };

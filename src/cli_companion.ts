@@ -225,11 +225,12 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
         return true;
       }
       if (action === 'doctor') {
+        const authority={projectRoot:resolve(flagValue('--project','')||process.cwd())};
         if (rest.includes('--plan') || rest.includes('--fix')) {
-          output(reconcileNativeDrift({ apply: rest.includes('--fix'), home }));
+          output(reconcileNativeDrift({ apply: rest.includes('--fix'), home, authority }));
           return true;
         }
-        output(checkNativeDrift(home));
+        output(checkNativeDrift(home,authority));
         return true;
       }
       if (action === 'budget') {

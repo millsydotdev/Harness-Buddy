@@ -9,32 +9,32 @@ export type NativeHarness = Extract<HarnessAdapterId, 'codex' | 'claude' | 'gemi
 
 export const nativeRoots: Record<NativeHarness, Partial<Record<CapabilityPathKind, string>>> = {
   codex: { agent: '.codex/agents', subagent: '.codex/agents', rule: '.', 'prompt-command': '.codex/prompts', workflow: '.codex/prompts', skill: '.agents/skills', plugin: '.codex/plugins', hook: '.', mcp: '.', lsp: '.' },
-  claude: { agent: '.claude/agents', subagent: '.claude/agents', 'prompt-command': '.claude/commands', rule: '.claude/rules', workflow: '.claude/commands', skill: '.claude/skills', plugin: '.claude/skills', hook: '.', mcp: '.', lsp: '.' },
+  claude: { agent: '.claude/agents', subagent: '.claude/agents', 'prompt-command': '.claude/commands', rule: '.claude/rules', workflow: '.claude/workflows', skill: '.claude/skills', plugin: '.claude/skills', hook: '.', mcp: '.', lsp: '.' },
   gemini: { agent: '.gemini/agents', subagent: '.gemini/agents', rule: '.', 'prompt-command': '.gemini/commands', workflow: '.gemini/commands', skill: '.agents/skills', plugin: '.gemini/extensions', hook: '.', mcp: '.', lsp: '.' },
-  opencode: { agent: '.config/opencode/agents', subagent: '.config/opencode/agents', 'prompt-command': '.config/opencode/commands', 'shell-command': '.config/opencode/commands', workflow: '.config/opencode/commands', tool: '.config/opencode/tools', skill: '.config/opencode/skills', plugin: '.config/opencode/plugins', hook: '.', mcp: '.', lsp: '.' },
+  opencode: { rule: '.', agent: '.config/opencode/agents', subagent: '.config/opencode/agents', 'prompt-command': '.config/opencode/commands', 'shell-command': '.config/opencode/commands', workflow: '.config/opencode/commands', tool: '.config/opencode/tools', skill: '.config/opencode/skills', plugin: '.config/opencode/plugins', hook: '.', mcp: '.', lsp: '.' },
   antigravity: { agent: '.gemini/config/agents', subagent: '.gemini/config/agents', skill: '.gemini/config/skills', rule: '.gemini/config/rules', workflow: '.gemini/config/workflows', 'prompt-command': '.gemini/config/workflows', plugin: '.gemini/config/plugins', hook: '.', mcp: '.', lsp: '.' },
-  pi: { agent: '.pi/agent/agents', subagent: '.pi/agent/agents', skill: '.pi/agent/skills', rule: '.pi/agent/rules', workflow: '.pi/agent/commands', 'prompt-command': '.pi/agent/commands', plugin: '.pi/agent/plugins', hook: '.', mcp: '.', lsp: '.' },
+  pi: { agent: '.pi/agent/agents', subagent: '.pi/agent/agents', skill: '.pi/agent/skills', rule: '.pi/agent/rules', workflow: '.pi/agent/prompts', 'prompt-command': '.pi/agent/prompts', plugin: '.pi/agent/plugins', hook: '.', mcp: '.', lsp: '.' },
   cursor: { agent: '.cursor/agents', subagent: '.cursor/agents', skill: '.cursor/skills', rule: '.cursor/rules', workflow: '.cursor/commands', 'prompt-command': '.cursor/commands', plugin: '.cursor/plugins', hook: '.', mcp: '.', lsp: '.' },
-  goose: { agent: '.config/goose/agents', subagent: '.config/goose/agents', skill: '.agents/skills', rule: '.config/goose/rules', workflow: '.config/goose/recipes', 'prompt-command': '.config/goose/recipes', plugin: '.config/goose/plugins', hook: '.', mcp: '.', lsp: '.' },
+  goose: { agent: '.config/goose/agents', subagent: '.config/goose/agents', skill: '.agents/skills', rule: '.', workflow: '.config/goose/recipes', 'prompt-command': '.config/goose/recipes', plugin: '.config/goose/plugins', hook: '.', mcp: '.', lsp: '.' },
   freebuff: { skill: '.agents/skills', mcp: '.agents' }
 };
 export const projectNativeRoots: Record<NativeHarness, Partial<Record<CapabilityPathKind, string>>> = {
   codex: { agent: '.codex/agents', subagent: '.codex/agents', rule: '.', skill: '.agents/skills', plugin: '.codex/plugins', hook: '.', mcp: '.', lsp: '.' },
-  claude: { agent: '.claude/agents', subagent: '.claude/agents', 'prompt-command': '.claude/commands', rule: '.claude/rules', workflow: '.claude/commands', skill: '.claude/skills', plugin: '.claude/skills', hook: '.', mcp: '.', lsp: '.' },
+  claude: { agent: '.claude/agents', subagent: '.claude/agents', 'prompt-command': '.claude/commands', rule: '.claude/rules', workflow: '.claude/workflows', skill: '.claude/skills', plugin: '.claude/skills', hook: '.', mcp: '.', lsp: '.' },
   gemini: { agent: '.gemini/agents', subagent: '.gemini/agents', rule: '.', 'prompt-command': '.gemini/commands', workflow: '.gemini/commands', skill: '.agents/skills', plugin: '.gemini/extensions', hook: '.', mcp: '.', lsp: '.' },
-  opencode: { agent: '.opencode/agents', subagent: '.opencode/agents', 'prompt-command': '.opencode/commands', 'shell-command': '.opencode/commands', workflow: '.opencode/commands', tool: '.opencode/tools', skill: '.opencode/skills', plugin: '.opencode/plugins', hook: '.', mcp: '.', lsp: '.' },
+  opencode: { rule: '.', agent: '.opencode/agents', subagent: '.opencode/agents', 'prompt-command': '.opencode/commands', 'shell-command': '.opencode/commands', workflow: '.opencode/commands', tool: '.opencode/tools', skill: '.opencode/skills', plugin: '.opencode/plugins', hook: '.', mcp: '.', lsp: '.' },
   antigravity: { agent: '.agents/agents', subagent: '.agents/agents', skill: '.agents/skills', rule: '.agents/rules', workflow: '.agents/workflows', 'prompt-command': '.agents/workflows', plugin: '.agents/plugins', hook: '.', mcp: '.', lsp: '.' },
-  pi: { agent: '.pi/agents', subagent: '.pi/agents', skill: '.pi/skills', rule: '.pi/rules', workflow: '.pi/commands', 'prompt-command': '.pi/commands', plugin: '.pi/plugins', hook: '.', mcp: '.', lsp: '.' },
+  pi: { agent: '.pi/agents', subagent: '.pi/agents', skill: '.pi/skills', rule: '.pi/rules', workflow: '.pi/prompts', 'prompt-command': '.pi/prompts', plugin: '.pi/plugins', hook: '.', mcp: '.', lsp: '.' },
   cursor: { agent: '.cursor/agents', subagent: '.cursor/agents', skill: '.cursor/skills', rule: '.cursor/rules', workflow: '.cursor/commands', 'prompt-command': '.cursor/commands', plugin: '.cursor/plugins', hook: '.', mcp: '.', lsp: '.' },
-  goose: { agent: '.goose/agents', subagent: '.goose/agents', skill: '.agents/skills', rule: '.goose/rules', workflow: '.goose/recipes', 'prompt-command': '.goose/recipes', plugin: '.goose/plugins', hook: '.', mcp: '.', lsp: '.' },
+  goose: { agent: '.goose/agents', subagent: '.goose/agents', skill: '.agents/skills', rule: '.', workflow: '.goose/recipes', 'prompt-command': '.goose/recipes', plugin: '.goose/plugins', hook: '.', mcp: '.', lsp: '.' },
   freebuff: { skill: '.agents/skills', rule: '.', mcp: '.agents' }
 };
 
 
 export type HarnessAdapter = {
   id: string;
-  integration: 'native' | 'mcp-only';
-  capabilities: readonly ('skills' | 'mcp' | 'hooks' | 'native-config')[];
+  integration: 'native' | 'mcp-only' | 'manual-native';
+  capabilities: readonly ('skills' | 'mcp' | 'hooks' | 'native-config' | 'rules')[];
 };
 
 const builtIns: HarnessAdapter[] = [
@@ -47,7 +47,7 @@ const builtIns: HarnessAdapter[] = [
   { id: 'cursor', integration: 'native', capabilities: ['skills', 'mcp', 'hooks', 'native-config'] },
   { id: 'goose', integration: 'native', capabilities: ['skills', 'mcp', 'hooks', 'native-config'] },
   { id: 'freebuff', integration: 'native', capabilities: ['skills', 'mcp', 'native-config'] },
-  { id: 'aider', integration: 'mcp-only', capabilities: ['mcp'] }
+  { id: 'aider', integration: 'manual-native', capabilities: ['rules'] }
 ];
 
 const adapters = new Map<string, HarnessAdapter>();
@@ -55,7 +55,7 @@ const disabled = new Set<string>();
 for (const adapter of builtIns) adapters.set(adapter.id, Object.freeze({ ...adapter, capabilities: Object.freeze([...adapter.capabilities]) }));
 
 export function registerHarnessAdapter(adapter: HarnessAdapter): void {
-  if (!adapter || !/^[a-z][a-z0-9-]{0,63}$/.test(adapter.id) || !['native', 'mcp-only'].includes(adapter.integration) || !Array.isArray(adapter.capabilities)) throw new Error('Invalid harness adapter registration.');
+  if (!adapter || !/^[a-z][a-z0-9-]{0,63}$/.test(adapter.id) || !['native', 'mcp-only', 'manual-native'].includes(adapter.integration) || !Array.isArray(adapter.capabilities)) throw new Error('Invalid harness adapter registration.');
   if (adapters.has(adapter.id)) throw new Error(`Harness adapter is already registered: ${adapter.id}.`);
   adapters.set(adapter.id, Object.freeze({ ...adapter, capabilities: Object.freeze([...adapter.capabilities]) }));
   disabled.delete(adapter.id);

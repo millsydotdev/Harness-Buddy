@@ -276,7 +276,15 @@ export function invalidateRegistryReadCache(home?: string): void {
   else readOnlyRegistryCache.clear();
 }
 
+/** A fresh isolated restore is not a usable data home until its exact copy completes. */
+export function assertNoIncompleteRestore(home: string): void {
+  try { lstatSync(join(home, 'restore-incomplete.json')); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+  throw new Error('Incomplete isolated restore; this data home is not ready for use.');
+}
+
 export function readRegistryReadOnly(home = dataHome()): Registry {
+  assertNoIncompleteRestore(home);
   const registryPath = join(home, 'registry.json');
   if (!existsSync(transactionFile(home))) {
     try {
@@ -301,6 +309,7 @@ export function readRegistryReadOnly(home = dataHome()): Registry {
 }
 
 export function readRegistry(home = dataHome(), refuseRecovery = false): Registry {
+  assertNoIncompleteRestore(home);
   const assertNoPending = (): void => {
     if (!refuseRecovery) return;
     try { lstatSync(transactionFile(home)); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
@@ -371,7 +380,7 @@ export function readRegistry(home = dataHome(), refuseRecovery = false): Registr
         for (const source of skill.sources) if (typeof source.path !== 'string' || typeof source.harness !== 'string' || typeof source.firstSeen !== 'string' || (source.rootPath !== undefined && (typeof source.rootPath !== 'string' || !isAbsolute(source.rootPath)))) throw new Error('Invalid skill provenance record.');
       }
       for (const capability of registry.capabilities) {
-        if (!capabilityKinds.includes(capability.kind) || typeof capability.name !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(capability.name) || typeof capability.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(capability.sha256) || capability.id !== `${capability.kind}--${capability.name}--${capability.sha256.slice(0, 16)}` || typeof capability.description !== 'string' || !capability.description.trim() || capability.description.length > 1024 || !Array.isArray(capability.files) || !Array.isArray(capability.sources) || !Array.isArray(capability.reviewReasons) || capability.reviewReasons.some(reason => typeof reason !== 'string') || typeof capability.reviewRequired !== 'boolean' || !['untrusted', 'trusted', 'quarantined'].includes(capability.runtimeTrust) || [capability.trustHash, capability.activationHash, capability.syncApprovalHash].some(hash => hash !== undefined && !/^[a-f0-9]{64}$/.test(hash))) throw new Error('Invalid capability registry record.');
+        if (!capabilityKinds.includes(capability.kind) || typeof capability.name !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(capability.name) || typeof capability.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(capability.sha256) || capability.id !== `${capability.kind}--${capability.name}--${capability.sha256.slice(0, 16)}` || typeof capability.description !== 'string' || !capability.description.trim() || capability.description.length > 1024 || !Array.isArray(capability.files) || !Array.isArray(capability.sources) || !Array.isArray(capability.reviewReasons) || capability.reviewReasons.some(reason => typeof reason !== 'string') || typeof capability.reviewRequired !== 'boolean' || !['untrusted', 'trusted', 'quarantined'].includes(capability.runtimeTrust) || [capability.trustHash, capability.activationHash, capability.activationPermissionsHash, capability.syncApprovalHash].some(hash => hash !== undefined && !/^[a-f0-9]{64}$/.test(hash))) throw new Error('Invalid capability registry record.');
         const paths = new Set<string>();
         for (const file of capability.files) {
           if (typeof file.path !== 'string' || isAbsolute(file.path) || file.path.includes('\\') || file.path.split('/').some(part => !part || part === '.' || part === '..') || typeof file.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(file.sha256) || !Number.isSafeInteger(file.size) || file.size < 0 || paths.has(file.path)) throw new Error('Unsafe or duplicate capability file path or metadata in registry.');
@@ -426,6 +435,7 @@ export function transactionDiagnostics(home = dataHome()): { pendingRecovery: bo
 }
 
 export function writeRegistry(registry: Registry, home = dataHome(), expectedRevision?: string | null, packageTransaction?: { id: string; moves?: { staged: string; target: string }[]; operations?: PackageOperation[] }): void {
+  assertNoIncompleteRestore(home);
   readOnlyRegistryCache.delete(home);
   if (registry.version !== 4 || !Array.isArray(registry.packageVersions)) throw new Error('Registry writes require the current versioned package schema.');
   if (!validPackageLifecycle(registry.packageLifecycle, registry)) throw new Error('Invalid package lifecycle registry.');
@@ -536,7 +546,10 @@ function currentRegistryRevision(home: string): string | null {
   const path = join(home, 'registry.json');
   return existsSync(path) ? fileSignature(path) : null;
 }
-const registrySignature = (home: string): string => fileSignature(join(home, 'registry.json'));
+const registrySignature = (home: string): string => {
+  assertNoIncompleteRestore(home);
+  return fileSignature(join(home, 'registry.json'));
+};
 export const registryRevision = (home = dataHome()): string => registrySignature(home);
 
 function preferredIds(registry: Registry): Set<string> {
@@ -584,6 +597,7 @@ function syncRegistryIndex(registry: Registry, home: string, signature: string):
 }
 
 function syncIndexIfStale(home: string): void {
+  assertNoIncompleteRestore(home);
   const db = new DatabaseSync(join(home, 'index.sqlite'));
   let needsRebuild = false;
   try {
@@ -630,6 +644,7 @@ export function readTrustPolicy(home = dataHome()): TrustPolicy {
 }
 
 export function skillPermissions(skill: SkillRecord, home = dataHome(), policy = readTrustPolicy(home)): SkillPermissions {
+  assertNoIncompleteRestore(home);
   const configured = policy.skills[skill.id];
   if (configured) return configured.sha256 === skill.sha256 ? configured.permissions : { instructionLoading: false, supportingResources: false, executableResources: false, privateGithubBackup: false };
   const trusted = skill.runtimeTrust === 'trusted' && skill.trustHash === skill.sha256;

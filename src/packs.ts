@@ -5,14 +5,14 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { unpackSkillArchive } from './archive.js';
 import { approveCapabilityActivation, capabilitySupport, importCapability, trustCapability, type NativeHarness } from './capabilities.js';
-import { assertNoRawSecrets, impliedPermissionsForKind } from './native_config.js';
+import { assertNoRawSecrets, impliedPermissionsForKind, workflowActivationPermissionsHash, workflowDefinitionFormatIssue } from './native_config.js';
 import { importSkills, parseGitSource, parseManifest, scanSkills, trustSkill } from './skills.js';
 import { fetchNpmArchiveWithIntegrity, fetchPublicHttps, type HttpsTransport } from './sources.js';
 import { verifyDirectorySignature, type SignatureVerificationResult } from './signatures.js';
 import { dataHome } from './store.js';
 import type { CapabilityKind } from './types.js';
 
-const supportedHarnesses: NativeHarness[] = ['antigravity', 'gemini', 'codex', 'claude', 'opencode', 'cursor', 'pi', 'goose'];
+const supportedHarnesses: NativeHarness[] = ['antigravity', 'gemini', 'codex', 'claude', 'opencode', 'cursor', 'pi', 'goose','freebuff'];
 
 export type PackSourceType = 'https-archive' | 'npm' | 'git' | 'local-archive' | 'local-directory';
 
@@ -63,6 +63,8 @@ export type InstalledPackRecord = {
     registryId: string;
     runtimeTrust: 'untrusted' | 'trusted';
     activationApproved?: boolean;
+    activationPermissionsHash?: string;
+    permissions?: string[];
   }[];
   skippedAgents?: string[];
 };
@@ -228,10 +230,10 @@ function inspectFileOrDir(root: string, targetPath: string): { files: string[]; 
   return { files: rows.map(r => r.rel), sha256, referencedCredentials: [...refs].sort() };
 }
 
-function harnessSupportMap(kind: CapabilityKind, allowDeclarativeAgents = false): Record<NativeHarness, 'native' | 'partial' | 'preview-only' | 'unsupported' | 'disabled-by-policy'> {
+function harnessSupportMap(kind: CapabilityKind, files:readonly string[], allowDeclarativeAgents = false): Record<NativeHarness, 'native' | 'partial' | 'preview-only' | 'unsupported' | 'disabled-by-policy'> {
   return Object.fromEntries(supportedHarnesses.map(h => [
     h,
-    (kind === 'agent' || kind === 'subagent') && !allowDeclarativeAgents ? 'disabled-by-policy' : capabilitySupport(kind, h, 'global', allowDeclarativeAgents)
+    (kind === 'agent' || kind === 'subagent') && !allowDeclarativeAgents ? 'disabled-by-policy' : workflowDefinitionFormatIssue(kind,h,files) ? 'unsupported' : capabilitySupport(kind, h, 'global', allowDeclarativeAgents)
   ])) as Record<NativeHarness, 'native' | 'partial' | 'preview-only' | 'unsupported' | 'disabled-by-policy'>;
 }
 
@@ -244,7 +246,10 @@ function discoverPackComponents(root: string, allowDeclarativeAgents = false): I
     const isAgent = kind === 'agent' || kind === 'subagent';
     const cleanName = sanitizeName(name);
     const key = `${kind}:${cleanName}`;
-    if (seen.has(key)) return;
+    if (seen.has(key)) {
+      if(kind==='workflow'||kind==='prompt-command') throw new Error('Duplicate workflow/command identity in pack; use distinct names for distinct native definitions.');
+      return;
+    }
     seen.add(key);
     const inspected = inspectFileOrDir(root, fullPath);
     const isSingleFile = lstatSync(fullPath).isFile();
@@ -259,7 +264,7 @@ function discoverPackComponents(root: string, allowDeclarativeAgents = false): I
       permissions: isAgent ? ['data-only:declarative-agent-definition-opt-in'] : impliedPermissionsForKind(kind),
       referencedCredentials: inspected.referencedCredentials,
       ...(isAgent ? { optInRequired: true } : {}),
-      harnessSupport: harnessSupportMap(kind, allowDeclarativeAgents),
+      harnessSupport: harnessSupportMap(kind, inspected.files, allowDeclarativeAgents),
       fullPath,
       isSingleFile
     });
@@ -308,12 +313,14 @@ function discoverPackComponents(root: string, allowDeclarativeAgents = false): I
     }
   }
 
-  // 5. workflows/*.md|*.toml and commands/*.md|*.toml
+  // 5. Native workflow scripts/recipes/templates and prompt commands. These
+  // are inert candidates; static format support is distinct from activation.
   for (const [folder, kind] of [['workflows', 'workflow'], ['commands', 'prompt-command']] as const) {
     const dir = join(root, folder);
     if (!existsSync(dir) || !lstatSync(dir).isDirectory()) continue;
     for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (!entry.isFile() || entry.isSymbolicLink() || !/\.(?:md|toml)$/i.test(entry.name)) continue;
+      const supportedSource=kind==='workflow'?/\.(?:md|toml|js|ya?ml)$/i:/\.(?:md|toml|ya?ml)$/i;
+      if (!entry.isFile() || entry.isSymbolicLink() || !supportedSource.test(entry.name)) continue;
       const stem = basename(entry.name, extname(entry.name));
       add(kind, stem, `${kind} ${stem} from online pack.`, join(dir, entry.name));
     }
@@ -403,7 +410,7 @@ function discoverPackComponents(root: string, allowDeclarativeAgents = false): I
 
 function packDigestFor(components: DiscoveredPackComponent[]): string {
   return createHash('sha256')
-    .update(components.map(c => `${c.kind}\0${c.name}\0${c.sha256}`).sort().join('\n'))
+    .update(components.map(c => `${c.kind}\0${c.name}\0${c.sha256}${workflowActivationPermissionsHash(c.kind) ? '\0'+workflowActivationPermissionsHash(c.kind) : ''}`).sort().join('\n'))
     .digest('hex');
 }
 
@@ -475,7 +482,8 @@ export async function installOnlinePack(
             description: comp.description,
             allowDeclarativeAgents: options.allowDeclarativeAgents === true
           });
-          installedComponents.push({ componentId: comp.id, kind: comp.kind, name: comp.name, sha256: comp.sha256, registryId: imported.id, runtimeTrust: 'untrusted' });
+          const permissionsHash=workflowActivationPermissionsHash(comp.kind);
+          installedComponents.push({ componentId: comp.id, kind: comp.kind, name: comp.name, sha256: comp.sha256, registryId: imported.id, runtimeTrust: 'untrusted', ...(permissionsHash ? {activationPermissionsHash:permissionsHash,permissions:comp.permissions} : {}) });
         }
       }
       const record: InstalledPackRecord = {
@@ -514,6 +522,9 @@ export function approveInstalledPack(
   if (pack.packDigest !== options.expectedDigest) {
     throw new Error(`Pack digest mismatch for ${packId}; re-inspect the pack before approving.`);
   }
+  // Old pack plans never disclosed expanded native workflow execution rights.
+  // Refuse the entire activation request before any trust mutation.
+  if(options.approveActivation && pack.components.some(c=>{const hash=workflowActivationPermissionsHash(c.kind);return hash!==undefined && (c.activationPermissionsHash!==hash || JSON.stringify(c.permissions)!==JSON.stringify(impliedPermissionsForKind(c.kind)));})) throw new Error('Pack native workflow permissions changed; re-preview and reinstall before activation approval.');
   let approvedCount = 0;
   let activationApprovedCount = 0;
   for (const comp of pack.components) {

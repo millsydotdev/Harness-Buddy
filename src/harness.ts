@@ -1083,6 +1083,7 @@ function readHarnessVerifications(home: string): Partial<Record<VerifiedHarness,
 
 export function recordHarnessVerification(input: { harness: string; route: string; version: string; skillId: string; sha256: string; observed: boolean; permissionsVerified?: boolean }, home = dataHome()): HarnessVerification {
   if (!input.observed || !verifiedHarnesses.includes(input.harness as VerifiedHarness) || !['native-skills', 'mcp'].includes(input.route) || typeof input.version !== 'string' || input.version.length > 128 || !input.version.trim() || /[\r\n\0]/.test(input.version) || !/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(input.skillId) || !/^[a-f0-9]{64}$/.test(input.sha256) || !input.skillId.endsWith(input.sha256.slice(0, 16))) throw new Error('A reported observation requires --observed, a supported harness route, version, exact skill ID, and matching SHA-256.');
+  if (input.harness === 'aider') throw new Error('Aider manual native rule plans do not establish native skill or MCP verification.');
   if (input.route === 'native-skills' && !nativeHarnessIds.has(input.harness as NativeHarness)) throw new Error('This harness does not have a native skill adapter.');
   const current = getSkill(input.skillId, home).skill;
   if (current.sha256 !== input.sha256 || !runtimeEligibility(readRegistry(home), current, { integrityVerified: true }).eligible) throw new Error('A reported observation requires the exact currently trusted skill package.');
@@ -1136,7 +1137,7 @@ export function harnessStatus(home = process.env.HOME ?? homedir(), project = pr
     { id: 'antigravity', installed: Boolean(executable('antigravity') ?? executable('agy')), detected: Boolean(executable('antigravity') ?? executable('agy')) && existsSync(join(home, '.gemini')), connected: ([join(home, '.gemini/config/skills'), join(home, '.gemini/antigravity-cli/skills'), join(home, '.gemini/antigravity/skills')].some(hasSkillPackage) || antigravityPromptHookConnected(home)) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(home, '.gemini/config/mcp_config.json'), format: 'json', servers: 'mcpServers' }, { path: join(project, '.agents/mcp_config.json'), format: 'json', servers: 'mcpServers' }]), verified: false, mechanism: 'Antigravity Desktop or agy CLI candidate; native configuration presence is not host connection or loading' },
     { id: 'goose', installed: Boolean(executable('goose')), detected: Boolean(executable('goose')), connected: hasSkillPackage(join(home, '.agents/skills')) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(activeGooseConfigDirectory(home), 'config.yaml'), format: 'yaml', servers: 'extensions' }]), verified: false, mechanism: 'shared Agent Skills root or configured MCP; live session is checked separately' },
     { id: 'freebuff', installed: freebuffDetected, detected: freebuffDetected, connected: (hasSkillPackage(join(project, '.agents/skills')) || hasSkillPackage(join(home, '.agents/skills'))) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(home, '.agents/mcp.json'), format: 'json', servers: 'mcpServers' }, { path: join(project, '.agents/mcp.json'), format: 'json', servers: 'mcpServers' }]), verified: false, mechanism: 'native .agents/skills, project AGENTS.md, or stdio MCP from .agents/mcp.json; Desktop approval of the server is separate' },
-    { id: 'aider', installed: Boolean(executable('aider')), detected: Boolean(executable('aider')), connected: null, mcpConfigured: null, verified: false, mechanism: 'MCP server available; client configuration not inspected' },
+    { id: 'aider', installed: Boolean(executable('aider')), detected: Boolean(executable('aider')), connected: null, mcpConfigured: null, verified: false, mechanism: 'Native manual read-only conventions via aider-rule plan; no native MCP adapter' },
     { id: 'custom', installed: Boolean(process.env.HARNESS_BUDDY_CUSTOM_HARNESS), detected: Boolean(process.env.HARNESS_BUDDY_CUSTOM_HARNESS), connected: false, mcpConfigured: null, verified: false, mechanism: 'unsupported adapter' }
   ];
   const verifications = readHarnessVerifications(library);
@@ -1742,7 +1743,7 @@ const harnessContractMeta: Record<string, { declaredSupport: 'supported' | 'mcp-
   pi: { declaredSupport: 'supported', minimumVersion: '1.0.0', hookEvent: 'hooks.json', nativeConfigPaths: ['~/.pi/agent/mcp.json', '~/.pi/agent/lsp.json', '~/.pi/agent/hooks.json', '~/.pi/agent/skills/', '~/.pi/agent/rules/', '~/.pi/agent/commands/', '~/.pi/agent/plugins/', '~/.pi/agent/agents/'] },
   goose: { declaredSupport: 'supported', minimumVersion: '1.50.0', hookEvent: 'hooks.json', nativeConfigPaths: ['~/.config/goose/config.yaml', '~/.config/goose/lsp.json', '~/.config/goose/hooks.json', '~/.config/goose/rules/', '~/.config/goose/recipes/', '~/.config/goose/plugins/', '~/.config/goose/agents/', '~/.agents/skills/'] },
   freebuff: { declaredSupport: 'supported', minimumVersion: null, hookEvent: null, nativeConfigPaths: ['~/.agents/mcp.json', '~/.agents/skills/', 'AGENTS.md'] },
-  aider: { declaredSupport: 'mcp-only', minimumVersion: null, hookEvent: null, nativeConfigPaths: [] },
+  aider: { declaredSupport: 'supported', minimumVersion: null, hookEvent: null, nativeConfigPaths: [] },
   custom: { declaredSupport: 'unsupported', minimumVersion: null, hookEvent: null, nativeConfigPaths: [] }
 };
 
@@ -1764,7 +1765,9 @@ export function harnessCapabilityMatrix(
         for (const kind of matrixKinds) {
           const info = nativeHarnessIds.has(row.id as NativeHarness)
             ? capabilitySupportInfo(kind, row.id as NativeHarness, scope)
-            : kind === 'mcp' && meta.declaredSupport === 'mcp-only'
+            : row.id === 'aider' && kind === 'rule'
+              ? { support: 'native', evidence: 'official-contract' }
+              : kind === 'mcp' && meta.declaredSupport === 'mcp-only'
               ? { support: 'partial', evidence: 'official-contract' }
               : { support: 'unsupported', evidence: 'no-adapter' };
           support[kind] = kind === 'agent' || kind === 'subagent' ? 'disabled-by-policy' : info.support;
@@ -1783,6 +1786,7 @@ export function harnessCapabilityMatrix(
       return {
         id: row.id,
         declaredSupport: meta.declaredSupport,
+        ...(row.id === 'aider' ? { integrationMode: 'manual-native', nativeRuleRoute: 'aider-rule plan | verify (explicit --read argv)', automaticClientConfiguration: false } : {}),
         minimumVersion: meta.minimumVersion,
         ...(row.id === 'antigravity' ? { versionPolicy: 'Desktop and agy CLI have distinct version families; no shared minimum established.' } : {}),
         installed: row.installed,

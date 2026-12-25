@@ -45,6 +45,8 @@ export function compatibilityReport(home: string, serverVersion?: string, server
   const sources = inspectJsonVersion(join(home, 'approved-sources.json'), 512 * 1024);
   let journalVersion: number | undefined;
   const journalPath = join(home, 'registry-transaction.json');
+  let isolatedRestoreIncomplete = false;
+  try { lstatSync(join(home, 'restore-incomplete.json')); isolatedRestoreIncomplete = true; } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') isolatedRestoreIncomplete = true; }
   let transactionPending = false;
   let journalState: 'missing' | 'valid' | 'invalid' = 'missing';
   try {
@@ -99,7 +101,8 @@ export function compatibilityReport(home: string, serverVersion?: string, server
     sourceRegistryState,
     sourceRegistryCompatible: sourceSupported,
     sourceMigrationRequired: sources.state === 'valid' && (sources.version ?? 3) < 3,
-    recoveryRequired: transactionPending,
+    recoveryRequired: transactionPending || isolatedRestoreIncomplete,
+    ...(isolatedRestoreIncomplete ? { isolatedRestoreIncomplete: true } : {}),
     transactionJournalState: journalState,
     ...(serverVersion === undefined ? {} : { serverVersion, cliServerMismatch: serverVersion !== PRODUCT_VERSION }),
     ...(serverBuildId === undefined ? {} : { serverBuildId, buildIdMismatch: serverBuildId !== BUILD_ID })

@@ -8,6 +8,7 @@ import { gzipSync } from 'node:zlib';
 import {
   approveCapabilityActivation,
   capabilitySupport,
+  importCapability,
   loadTrustedCapability,
   resolveTrustedCapabilities,
   restoreWiring,
@@ -134,13 +135,13 @@ test('Companion project sync uses documented native contracts, prevents prompt o
     mkdirSync(join(packDir, 'skills/skill-b'), { recursive: true });
     mkdirSync(join(packDir, 'skills/skill-c'), { recursive: true });
     mkdirSync(join(packDir, 'rules'), { recursive: true });
-    mkdirSync(join(packDir, 'workflows'), { recursive: true });
+    mkdirSync(join(packDir, 'commands'), { recursive: true });
 
     writeFileSync(join(packDir, 'skills/skill-a/SKILL.md'), '---\nname: skill-a\ndescription: Auth flow review helper.\n---\n\n# Skill A\n\nCheck tokens.\n');
     writeFileSync(join(packDir, 'skills/skill-b/SKILL.md'), '---\nname: skill-b\ndescription: SQL migration checker.\n---\n\n# Skill B\n\nCheck locks.\n');
     writeFileSync(join(packDir, 'skills/skill-c/SKILL.md'), '---\nname: skill-c\ndescription: UI contrast verifier.\n---\n\n# Skill C\n\nCheck contrast.\n');
     writeFileSync(join(packDir, 'rules/shared-rule.md'), '# Shared Rule\n\nWrite concise, deterministic tests.\n');
-    writeFileSync(join(packDir, 'workflows/release-flow.md'), '# Release Flow\n\n1. Build.\n2. Test.\n');
+    writeFileSync(join(packDir, 'commands/release-flow.md'), '# Release Flow\n\n1. Build.\n2. Test.\n');
     writeFileSync(join(packDir, 'mcp.json'), JSON.stringify({
       mcpServers: {
         'shared-docs': { command: 'node', args: ['docs.js'], env: { DOCS_TOKEN: '${SHARED_DOCS_TOKEN}' } }
@@ -156,15 +157,15 @@ test('Companion project sync uses documented native contracts, prevents prompt o
       }
     }
     const ruleId = installed.components.find(c => c.kind === 'rule')!.registryId;
-    const workflowId = installed.components.find(c => c.kind === 'workflow')!.registryId;
+    const commandId = installed.components.find(c => c.kind === 'prompt-command')!.registryId;
     const mcpId = installed.components.find(c => c.kind === 'mcp')!.registryId;
 
-    // Project profile projects the active rule, workflow, and MCP only to documented native destinations.
+    // Project profile projects the active rule, portable Markdown prompt-command, and MCP only to documented native destinations.
     setCompanionProfile({
       scope: 'project',
       projectPath: projectDir,
       harnesses: ['antigravity', 'claude'],
-      nativeProjections: [ruleId, workflowId, mcpId],
+      nativeProjections: [ruleId, commandId, mcpId],
       home
     });
 
@@ -186,6 +187,7 @@ test('Companion project sync uses documented native contracts, prevents prompt o
     assert.equal(projectTx.state, 'applied');
     assert.ok(existsSync(join(projectDir, '.agents/rules/shared-rule.md')));
     assert.ok(existsSync(join(projectDir, '.agents/workflows/release-flow.md')));
+    assert.equal(readFileSync(join(projectDir,'.claude/commands/release-flow.md'),'utf8'),'# Release Flow\n\n1. Build.\n2. Test.\n');
     assert.ok(existsSync(join(projectDir, '.agents/mcp_config.json')));
     assert.ok(existsSync(join(projectDir, '.claude/rules/shared-rule.md')));
     assert.ok(existsSync(join(projectDir, '.mcp.json')));
@@ -241,6 +243,21 @@ test('Companion project sync uses documented native contracts, prevents prompt o
     // Direct status helper matches MCP output.
     const direct = companionStatus({ projectPath: projectDir, homeDir: userHome, home });
     assert.equal(direct.architecture, 'central-companion-shared-across-harnesses');
+
+    // Explicit old Markdown workflow is intentionally not a Claude native JS
+    // workflow. The mixed sync must fail closed, not silently convert it.
+    const markdown=join(base,'legacy-workflow');mkdirSync(markdown);
+    writeFileSync(join(markdown,'definition.md'),'# Legacy workflow\n\nReturn inert marker.\n');
+    const legacy=importCapability('workflow',markdown,{home,name:'legacy-workflow'});
+    trustCapability(legacy.id,home);approveCapabilityActivation(legacy.id,home);
+    setCompanionProfile({scope:'project',projectPath:projectDir,harnesses:['antigravity','claude'],nativeProjections:[legacy.id],home});
+    const rejected=previewCompanionSync({scope:'project',projectPath:projectDir,home});
+    assert.equal(rejected.valid,false);
+    assert.ok(rejected.items.some(i=>i.harness==='claude'&&i.action==='unsupported'&&/native JavaScript/.test(i.reason)));
+    assert.ok(rejected.items.some(i=>i.harness==='antigravity'&&i.action==='wire-native'));
+    assert.throws(()=>applyCompanionSync(rejected.planId,{home}),/invalid|blocked/i);
+    assert.equal(existsSync(join(projectDir,'.claude/workflows/legacy-workflow.js')),false);
+    assert.equal(existsSync(join(projectDir,'.agents/workflows/legacy-workflow.md')),false);
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
@@ -263,13 +280,16 @@ test('Premade agent packs retain exact-digest review and wire only to verified n
     mkdirSync(join(packDir, 'agents'), { recursive: true });
     mkdirSync(join(packDir, 'rules'), { recursive: true });
     mkdirSync(join(packDir, 'workflows'), { recursive: true });
+    mkdirSync(join(packDir, 'commands'), { recursive: true });
     mkdirSync(join(packDir, 'hooks/notify'), { recursive: true });
     mkdirSync(join(packDir, 'plugins/creator-kit'), { recursive: true });
     mkdirSync(userHome, { recursive: true });
 
     writeFileSync(join(packDir, 'agents/architect.md'), '---\nname: architect\ndescription: Premade system architect agent.\nmode: primary\n---\n\nDesign clean modular systems.\n');
     writeFileSync(join(packDir, 'rules/clean-style.md'), '# Clean Style\n\nKeep modules focused.\n');
-    writeFileSync(join(packDir, 'workflows/ship.md'), '# Ship\n\n1. Test.\n2. Tag.\n');
+    writeFileSync(join(packDir, 'commands/ship.md'), '# Ship\n\n1. Test.\n2. Tag.\n');
+    const nativeWorkflow="export const meta = {name:'native-ship',description:'Authored inert workflow'};\nreturn 'marker';\n";
+    writeFileSync(join(packDir,'workflows/native-ship.js'),nativeWorkflow);
     writeFileSync(join(packDir, 'hooks/notify/hooks.json'), JSON.stringify({ UserPromptSubmit: [{ hooks: [{ type: 'command', command: 'echo ok' }] }] }, null, 2));
     writeFileSync(join(packDir, 'mcp.json'), JSON.stringify({ mcpServers: { 'creator-mcp': { command: 'node', args: ['srv.js'], env: { API_TOKEN: '${CREATOR_TOKEN}' } } } }, null, 2));
     writeFileSync(join(packDir, 'plugins/creator-kit/plugin.json'), JSON.stringify({ name: 'creator-kit', version: '1.0.0' }, null, 2));
@@ -278,24 +298,30 @@ test('Premade agent packs retain exact-digest review and wire only to verified n
     const preview = await previewOnlinePack(packDir, { allowDeclarativeAgents: true });
     assert.equal(preview.byKind.agent, 1);
     assert.equal(preview.components.find(c => c.kind === 'agent')?.optInRequired, true);
+    const nativeCandidate=preview.components.find(c=>c.name==='native-ship')!;
+    assert.deepEqual(nativeCandidate.files,['native-ship.js']);
+    assert.equal(nativeCandidate.harnessSupport.claude,'native');
+    assert.equal(nativeCandidate.harnessSupport.opencode,'unsupported');
+    assert.equal(nativeCandidate.harnessSupport.goose,'unsupported');
 
     const installedNoAgents = await installOnlinePack(packDir, { home });
     assert.deepEqual(installedNoAgents.skippedAgents, ['agent:architect']);
 
     // 3. Opt-in install imports premade agent + plugin + rule + workflow + hook + MCP as untrusted.
     const installed = await installOnlinePack(packDir, { home, expectedDigest: preview.packDigest, allowDeclarativeAgents: true });
-    assert.equal(installed.components.length, 6);
+    assert.equal(installed.components.length, 7);
     assert.equal(installed.skippedAgents, undefined);
 
     // 4. Digest-bound pack approval trusts and activates all exact-hash components; wrong digest is rejected.
     assert.throws(() => approveInstalledPack(installed.packId, { expectedDigest: '0'.repeat(64), home }), /digest mismatch/);
     const approved = approveInstalledPack(installed.packId, { expectedDigest: installed.packDigest, approveActivation: true, home });
-    assert.equal(approved.approvedCount, 6);
-    assert.equal(approved.activationApprovedCount, 6);
+    assert.equal(approved.approvedCount, 7);
+    assert.equal(approved.activationApprovedCount, 7);
 
     const agentId = installed.components.find(c => c.kind === 'agent')!.registryId;
     const ruleId = installed.components.find(c => c.kind === 'rule')!.registryId;
     const workflowId = installed.components.find(c => c.kind === 'workflow')!.registryId;
+    const commandId = installed.components.find(c=>c.kind==='prompt-command')!.registryId;
     const hookId = installed.components.find(c => c.kind === 'hook')!.registryId;
     const mcpId = installed.components.find(c => c.kind === 'mcp')!.registryId;
 
@@ -303,7 +329,7 @@ test('Premade agent packs retain exact-digest review and wire only to verified n
     for (const h of ['claude', 'codex', 'opencode'] as const) {
       assert.equal(capabilitySupport('agent', h, 'global', true), 'native');
     }
-    assert.equal(capabilitySupport('rule', 'opencode'), 'unsupported');
+    assert.equal(capabilitySupport('rule', 'opencode'), 'native');
     assert.equal(capabilitySupport('rule', 'codex', 'project'), 'native');
     assert.equal(capabilitySupport('rule', 'gemini'), 'native');
     assert.equal(capabilitySupport('workflow', 'codex', 'project'), 'preview-only');
@@ -321,19 +347,20 @@ test('Premade agent packs retain exact-digest review and wire only to verified n
     setCompanionProfile({
       scope: 'global',
       harnesses: ['claude', 'codex', 'opencode'],
-      nativeProjections: [agentId, ruleId, workflowId, hookId, mcpId],
+      nativeProjections: [agentId, ruleId, commandId, hookId, mcpId],
       allowDeclarativeAgents: true,
       home
     });
     const syncPlan = previewCompanionSync({ scope: 'global', homeDir: userHome, home });
     assert.equal(syncPlan.valid, true, syncPlan.blockers.join('; '));
-    assert.ok(syncPlan.items.some(item => item.harness === 'opencode' && item.kind === 'rule' && item.action === 'unsupported'));
+    assert.ok(syncPlan.items.some(item => item.harness === 'opencode' && item.kind === 'rule' && item.action === 'wire-native'));
     assert.ok(syncPlan.items.some(item => item.harness === 'codex' && item.kind === 'rule' && item.action === 'wire-native'));
     const syncTx = applyCompanionSync(syncPlan.planId, { home });
     assert.ok(existsSync(join(userHome, '.config/opencode/opencode.json')));
     assert.ok(existsSync(join(userHome, '.claude/agents/architect.md')));
     assert.ok(existsSync(join(userHome, '.codex/agents/architect.toml')));
     assert.ok(existsSync(join(userHome, '.config/opencode/agents/architect.md')));
+    assert.match(readFileSync(join(userHome, '.config/opencode/AGENTS.md'), 'utf8'), /harness-buddy-rule:/);
 
     // On-demand MCP/helper can load opt-in declarative agent when explicitly requested.
     assert.equal(resolveTrustedCapabilities('architect', { kind: 'agent', allowDeclarativeAgents: true, home }).length, 1);
@@ -344,7 +371,50 @@ test('Premade agent packs retain exact-digest review and wire only to verified n
     assert.equal(existsSync(join(userHome, '.claude/agents/architect.md')), false);
     assert.equal(existsSync(join(userHome, '.codex/agents/architect.toml')), false);
     assert.equal(existsSync(join(userHome, '.config/opencode/agents/architect.md')), false);
+    assert.equal(existsSync(join(userHome, '.config/opencode/AGENTS.md')), false);
+
+    // Native Claude JS remains inert in the pack until the independently
+    // reviewed Claude-only projection; no translation to other hosts.
+    setCompanionProfile({scope:'global',harnesses:['claude','opencode'],nativeProjections:[workflowId],home});
+    const unsupported=previewCompanionSync({scope:'global',homeDir:userHome,home});
+    assert.equal(unsupported.valid,false);
+    assert.ok(unsupported.items.some(i=>i.harness==='opencode'&&i.action==='unsupported'));
+    assert.throws(()=>applyCompanionSync(unsupported.planId,{home}),/invalid|blocked/i);
+    assert.equal(existsSync(join(userHome,'.claude/workflows/native-ship.js')),false);
+    setCompanionProfile({scope:'global',harnesses:['claude'],nativeProjections:[workflowId],home});
+    const nativePlan=previewCompanionSync({scope:'global',homeDir:userHome,home});
+    assert.equal(nativePlan.valid,true,nativePlan.blockers.join('; '));
+    const nativeTx=applyCompanionSync(nativePlan.planId,{home});
+    assert.equal(readFileSync(join(userHome,'.claude/workflows/native-ship.js'),'utf8'),nativeWorkflow);
+    assert.equal(existsSync(join(userHome,'.config/opencode/commands/native-ship.js')),false);
+    rollbackCompanionSync(nativeTx.transactionId,{home});
+    assert.equal(existsSync(join(userHome,'.claude/workflows/native-ship.js')),false);
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
+});
+
+test('pack discovery preserves separate native YAML recipes and refuses duplicate names',async()=>{
+  const base=temp();
+  try{
+    const pack=join(base,'recipe-pack'),home=join(base,'library'),project=join(base,'project');
+    mkdirSync(join(pack,'workflows'),{recursive:true});mkdirSync(join(pack,'commands'));mkdirSync(project);
+    const raw='version: 1.0.0\ntitle: Authored fixture\ndescription: Inert fixture\nprompt: Return an inert marker.\n';
+    writeFileSync(join(pack,'workflows/native-recipe.yaml'),raw);
+    writeFileSync(join(pack,'commands/native-command.yml'),raw);
+    const preview=await previewOnlinePack(pack,{home});
+    assert.equal(preview.components.length,2);
+    assert.ok(preview.components.every(c=>c.harnessSupport.goose==='native'&&c.harnessSupport.claude==='unsupported'&&c.harnessSupport.opencode==='unsupported'));
+    const installed=await installOnlinePack(pack,{home,expectedDigest:preview.packDigest});
+    assert.ok(installed.components.every(c=>c.runtimeTrust==='untrusted'));
+    const workflow=installed.components.find(c=>c.kind==='workflow')!;
+    assert.throws(()=>wireCapability(workflow.registryId,'goose',project,home,'project'),/trust|approval/i);
+    approveInstalledPack(installed.packId,{home,expectedDigest:installed.packDigest,approveActivation:true});
+    const receipt=wireCapability(workflow.registryId,'goose',project,home,'project');
+    const exact=join(project,'.goose/recipes/native-recipe.yaml');
+    assert.equal(readFileSync(exact,'utf8'),raw);
+    restoreWiring(receipt.transaction,home,project);assert.equal(existsSync(exact),false);
+    writeFileSync(join(pack,'workflows/native-recipe.md'),'# Duplicate\n\nReturn marker.\n');
+    await assert.rejects(()=>previewOnlinePack(pack,{home}),/Duplicate workflow\/command identity/);
+  }finally{rmSync(base,{recursive:true,force:true});}
 });

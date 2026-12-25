@@ -312,7 +312,7 @@ export function buildTuiDashboardModel(options: { projectPath?: string; home?: s
       model.discoveryError = error instanceof Error ? error.message : 'Discovery registries could not be read.';
     }
     model.policyProfile = getProjectSecurityPolicy(projectPath, home).profile;
-    const drift = checkNativeDrift(home);
+    const drift = checkNativeDrift(home,{projectRoot:projectPath});
     model.nativeDrift = {
       ok: drift.ok,
       checkedFiles: drift.checkedFiles,

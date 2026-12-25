@@ -4,6 +4,7 @@ import { basename, join, relative, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { redactSecretsInText } from './native_config.js';
 import { dataHome } from './store.js';
+import { readNativeDriftInventory, observeNativeDriftCandidate, type NativeDriftAuthority } from './capabilities.js';
 
 export type SecurityPolicyProfile = 'strict' | 'balanced' | 'fast';
 export type AuditCategory = 'pre-tool' | 'stop-gate' | 'drift' | 'policy' | 'lsp';
@@ -44,7 +45,9 @@ export type DriftItem = {
   capabilityId: string;
   kind: string;
   relativePath: string;
-  status: 'clean' | 'drifted' | 'missing';
+  status: 'clean' | 'drifted' | 'missing' | 'conflict';
+  detail?: string;
+  receiptSha256?:string;
   expectedSha256: string;
   actualSha256: string | null;
   transaction: string;
@@ -687,123 +690,30 @@ export function formatPreToolHookOutput(
   };
 }
 
-type StoredWiringSnapshot = {
-  version: 1;
-  id: string;
-  kind: string;
-  harness: string;
-  scope?: string;
-  homeDir: string;
-  target: string;
-  createdAt: string;
-  operation?: string;
-  files?: { path: string; afterSha256?: string }[];
-};
-
 /**
- * Native Drift & Tamper Watchdog (`companion doctor`).
- * Compares the latest managed wiring snapshots on disk against their recorded SHA-256 digests.
+ * Native Drift & Tamper Watchdog. Bounded backup inventory and exact native
+ * route/receipt admission precede every target read. Unknown or interrupted
+ * records are conflicts, not silently clean or hashable destinations.
  */
-export function checkNativeDrift(home = dataHome()): NativeDriftReport {
-  const backupDir = join(home, 'backups');
-  if (!existsSync(backupDir)) {
-    return { schemaVersion: 1, ok: true, checkedFiles: 0, cleanCount: 0, driftedCount: 0, missingCount: 0, items: [] };
+export function checkNativeDrift(home = dataHome(),authority:NativeDriftAuthority={}): NativeDriftReport {
+  const items:DriftItem[]=[];
+  let cleanCount=0,driftedCount=0,missingCount=0;
+  const inventory=readNativeDriftInventory(home,authority);
+  for (const {transaction,detail} of inventory.conflicts) {
+    driftedCount++;
+    items.push({harness:'unverified',scope:'unknown',capabilityId:'unverified',kind:'unknown',relativePath:'Unverified native publication',status:'conflict',detail,expectedSha256:'',actualSha256:null,transaction});
   }
-
-  const snapshots: { transaction: string; data: StoredWiringSnapshot }[] = [];
-  for (const entry of readdirSync(backupDir)) {
-    if (!entry.startsWith('capability-wire-') || !entry.endsWith('.json')) continue;
-    const full = join(backupDir, entry);
-    try {
-      if (lstatSync(full).isSymbolicLink()) continue;
-      const parsed = JSON.parse(readFileSync(full, 'utf8')) as StoredWiringSnapshot;
-      if (parsed && parsed.version === 1 && Array.isArray(parsed.files) && parsed.target && parsed.operation !== 'plugin-state') {
-        const tx = entry.slice('capability-wire-'.length, -'.json'.length);
-        snapshots.push({ transaction: tx, data: parsed });
-      }
-    } catch { /* ignore unreadable backup */ }
-  }
-
-  // Sort oldest -> newest so latest wiring transaction wins per managed destination path.
-  snapshots.sort((a, b) => a.data.createdAt.localeCompare(b.data.createdAt));
-  const latestByFile = new Map<string, {
-    transaction: string;
-    harness: string;
-    scope: string;
-    capabilityId: string;
-    kind: string;
-    fullPath: string;
-    relativePath: string;
-    expectedSha256: string;
-  }>();
-
-  for (const snap of snapshots) {
-    for (const file of snap.data.files ?? []) {
-      if (!file.afterSha256) continue;
-      const fullPath = resolve(snap.data.target, file.path);
-      const rel = relative(snap.data.homeDir, fullPath).split(sep).join('/');
-      latestByFile.set(fullPath, {
-        transaction: snap.transaction,
-        harness: snap.data.harness,
-        scope: snap.data.scope ?? 'global',
-        capabilityId: snap.data.id,
-        kind: snap.data.kind,
-        fullPath,
-        relativePath: rel.startsWith('..') ? basename(fullPath) : rel,
-        expectedSha256: file.afterSha256
-      });
-    }
-  }
-
-  const items: DriftItem[] = [];
-  let cleanCount = 0;
-  let driftedCount = 0;
-  let missingCount = 0;
-
-  for (const entry of latestByFile.values()) {
-    if (!existsSync(entry.fullPath)) {
-      missingCount++;
-      items.push({
-        harness: entry.harness,
-        scope: entry.scope,
-        capabilityId: entry.capabilityId,
-        kind: entry.kind,
-        relativePath: entry.relativePath,
-        status: 'missing',
-        expectedSha256: entry.expectedSha256,
-        actualSha256: null,
-        transaction: entry.transaction
-      });
-      continue;
-    }
-    const actualSha256 = createHash('sha256').update(readFileSync(entry.fullPath)).digest('hex');
-    if (actualSha256 === entry.expectedSha256) {
-      cleanCount++;
-      items.push({
-        harness: entry.harness,
-        scope: entry.scope,
-        capabilityId: entry.capabilityId,
-        kind: entry.kind,
-        relativePath: entry.relativePath,
-        status: 'clean',
-        expectedSha256: entry.expectedSha256,
-        actualSha256,
-        transaction: entry.transaction
-      });
-    } else {
-      driftedCount++;
-      items.push({
-        harness: entry.harness,
-        scope: entry.scope,
-        capabilityId: entry.capabilityId,
-        kind: entry.kind,
-        relativePath: entry.relativePath,
-        status: 'drifted',
-        expectedSha256: entry.expectedSha256,
-        actualSha256,
-        transaction: entry.transaction
-      });
-    }
+  for (const entry of inventory.latest) {
+    // When any receipt has unresolved scope/ownership or same-time order,
+    // a known older valid candidate is not proof of the current native owner.
+    // Report the uncertainty without even opening otherwise valid targets.
+    const observation=!inventory.complete ? {status:'conflict' as const,actualSha256:null,
+      detail:inventory.ambiguous.has(entry.destination)?'Native publication ordering is ambiguous; inspection refused.':'Native receipt inventory is unresolved; latest owner inspection and repair refused.'}
+      : observeNativeDriftCandidate(entry);
+    if (observation.status==='clean') cleanCount++;
+    else if (observation.status==='missing') missingCount++;
+    else driftedCount++;
+    items.push({transaction:entry.transaction,harness:entry.harness,scope:entry.scope,capabilityId:entry.capabilityId,kind:entry.kind,relativePath:entry.relativePath,expectedSha256:entry.expectedSha256,receiptSha256:entry.receiptSha256,...observation});
   }
 
   const ok = driftedCount === 0 && missingCount === 0;

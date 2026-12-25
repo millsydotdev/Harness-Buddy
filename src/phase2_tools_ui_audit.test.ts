@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { checkGoalAndVerificationGate, createGoal } from './goals.js';
@@ -121,8 +121,8 @@ test('Phase 2: Visual/UI QA gate checks live HTTP/HTML accessibility & viewport 
   }
 });
 
-test('Phase 2: Persistent SQLite skill receipts enforce goal requiredSkills, trust/quarantine writes audit log, and isolated restore + orphan GC work safely', () => {
-  const root = mkdtempSync(join(tmpdir(), 'sm-phase2-persist-'));
+test('Phase 2: Persistent SQLite skill receipts enforce goal requiredSkills, trust/quarantine writes audit log, and isolated restore + orphan diagnostics remain safe', () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'sm-phase2-persist-')));
   const home = join(root, 'sm-home');
   const srcRoot = join(root, 'skills-src');
   const project = join(root, 'proj');
@@ -158,7 +158,7 @@ test('Phase 2: Persistent SQLite skill receipts enforce goal requiredSkills, tru
     assert.equal(unblocked.allowed, true);
     assert.deepEqual(unblocked.missingRequiredSkills, []);
 
-    // 3. Isolated backup restore + orphan stage GC
+    // 3. Isolated backup restore + non-destructive orphan stage diagnostics
     const backup = createLocalBackup(home);
     const restored = restoreLocalBackupToDirectory(backup.id, restoreTarget, home);
     assert.equal(restored.skills, 1);
@@ -173,9 +173,8 @@ test('Phase 2: Persistent SQLite skill receipts enforce goal requiredSkills, tru
     assert.equal(dryPrune.removedCount, 0);
     assert.equal(existsSync(orphanDir), true);
 
-    const appliedPrune = pruneOrphanStages({ apply: true, home });
-    assert.equal(appliedPrune.removedCount, 1);
-    assert.equal(existsSync(orphanDir), false);
+    assert.throws(() => pruneOrphanStages({ apply: true, home }), /Automatic orphan pruning is disabled/);
+    assert.equal(existsSync(orphanDir), true);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

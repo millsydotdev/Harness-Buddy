@@ -5,7 +5,7 @@ import { resolveSkills, type ResolveOptions } from './resolver.js';
 import { createDependencyCatalog, resolveDependencyPlan, type DependencyPlanResult } from './dependency_service.js';
 import type { DependencyRoot } from './dependencies.js';
 import { loadTrustedSkill, readTrustedSkillResource, trustedSkill, trustedSkillDirectoryExposure, trustedSkillResourcePaths } from './skills.js';
-import { dataHome, estimateTokens, readRegistry, registryRevision, searchIndex } from './store.js';
+import { assertNoIncompleteRestore, dataHome, estimateTokens, readRegistry, registryRevision, searchIndex } from './store.js';
 import { SkillSessionError, SkillSessions, type ReceiptDelivery } from './skill_sessions.js';
 import { RetrievalError, type RetrievalErrorCode } from './retrieval_errors.js';
 
@@ -103,11 +103,13 @@ export class SkillRetrievalService {
   readResourceContent(id: string, path: string, logicalId?: string): string { return readTrustedSkillResource(id, path, this.home, logicalId); }
 
   recordDelivery(sessionId: unknown, args: Record<string, unknown>, delivery: ReceiptDelivery): void {
+    assertNoIncompleteRestore(this.home);
     if (!this.sessions) throw new RetrievalError('CAPABILITY_UNAVAILABLE', 'Receipt sessions are unavailable in this runtime.');
     this.sessions.recordDelivery(sessionId as string, args, delivery);
   }
 
   resolveDependencies(roots: DependencyRoot[], continuationId?: string, packageOffset = 0, edgeOffset = 0, tokenBudget = 6000): PlanPage {
+    assertNoIncompleteRestore(this.home);
     cleanPlanCache();
     if (continuationId) {
       const item = planCache.get(continuationId);
@@ -122,6 +124,7 @@ export class SkillRetrievalService {
   }
 
   require(sessionId: unknown, roots: DependencyRoot[] | undefined, tokenBudget = 6000, continuationId?: string, packageOffset = 0, edgeOffset = 0): { plan: PlanPage; requirements: Record<string, unknown> } {
+    assertNoIncompleteRestore(this.home);
     if (!this.sessions) throw new RetrievalError('CAPABILITY_UNAVAILABLE', 'Receipt sessions are unavailable in this runtime.');
     try { this.sessions.require(sessionId); }
     catch (error) { throw new RetrievalError(error instanceof SkillSessionError && (error.state === 'expired' || error.state === 'closed') ? 'EXPIRED_SESSION' : 'SESSION_UNAVAILABLE', error instanceof SkillSessionError ? error.message : 'Start an active skill receipt session before registering requirements.'); }
@@ -171,6 +174,7 @@ export class SkillRetrievalService {
   }
 
   status(sessionId: unknown, offset = 0, limit = 20, section: 'summary' | 'reads' | 'requirements' | 'edges' = 'reads'): Record<string, unknown> {
+    assertNoIncompleteRestore(this.home);
     if (!this.sessions) throw new RetrievalError('CAPABILITY_UNAVAILABLE', 'Receipt sessions are unavailable in this runtime.');
     const verified = new Map<string, ReturnType<typeof trustedSkill>>();
     return this.sessions.status(sessionId, offset, limit, read => {

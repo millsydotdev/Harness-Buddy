@@ -1,16 +1,29 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { assertNativeWriter, markNativeWriterMutation, withNativeWriter, type NativeWriterToken } from './native_writer.js';
 import { execFileSync } from 'node:child_process';
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, opendirSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { homedir } from 'node:os';
+import { closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, opendirSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync, type BigIntStats } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { dataHome, isExecutableResource, readRegistry, skillPermissions, writeRegistry } from './store.js';
-import { classifySkillFile, getSkill, trustedSkillResourcePaths } from './skills.js';
+import { classifySkillFile, getSkill, skillResourcePathsForPermissions, trustedSkillResourcePaths } from './skills.js';
 import { runtimeEligibility } from './lifecycle-state.js';
-import { assertNoRawSecrets, assertSafeMcpDefinition, impliedPermissionsForKind, mergeAntigravityHooks, mergeCodexTomlMcp, mergeGooseYamlMcp, mergeManagedRuleBlock, parseJsoncObject, parseMcpConfigText, patchJsoncTopLevelKey, redactSecretsInText, renderCursorMdcRule, renderGooseYamlRecipe, renderMarkdownAgentToCodexToml, toggleCodexTomlPlugin, verifyNativeConfigHealth, type NativeConfigHealthReport } from './native_config.js';
+import { assertNoRawSecrets, assertSafeMcpDefinition, capabilityActivationCurrent, impliedPermissionsForKind, nativeWorkflowDefinitionPath, workflowActivationPermissionsHash, mergeAntigravityHooks, mergeCodexTomlMcp, mergeGooseYamlMcp, mergeManagedRuleBlock, parseJsoncObject, parseMcpConfigText, patchJsoncTopLevelKey, redactSecretsInText, renderCursorMdcRule, renderGooseYamlRecipe, renderMarkdownAgentToCodexToml, toggleCodexTomlPlugin, verifyNativeConfigHealth, type NativeConfigHealthReport } from './native_config.js';
+import { renderGeminiCommand } from './gemini_command.js';
+import { piAgentDirectory } from './host_config_paths.js';
+import { renderPiPrompt } from './pi_prompt.js';
+import { renderAntigravityRule } from './antigravity_rule.js';
+import { activeGooseConfigDirectory } from './host_config_paths.js';
+import { mergeGooseHintsRule } from './goose_rule.js';
 import { mergeNativeLspConfig } from './lsp.js';
+import { renderGeminiSubagent } from './gemini_subagent.js';
+import { parseClaudeWorkflow, inspectClaudePluginWorkflows } from './claude_workflow.js';
+import { parseGooseRecipe } from './goose_recipe.js';
 import { recordAuditEvent } from './security_guard.js';
 import type { CapabilityKind, CapabilityRecord, Registry, SkillFile } from './types.js';
 import type { NativeHarness } from './harness_adapters.js';
 import { harnessAdapterEnabled, nativeRoots, projectNativeRoots } from './harness_adapters.js';
+import { selectedHostEnvironment } from './host_config_paths.js';
+import { openCodeGlobalConfigRoot } from './opencode_setup.js';
 
 export type { NativeHarness } from './harness_adapters.js';
 
@@ -29,12 +42,13 @@ const MAX_CAPABILITY_BYTES=8*1024*1024;
 
 /** Read a fixed-size regular file; never follow symlinks or let a growing
  * source allocate arbitrary memory after the initial stat. */
-function readBoundedCapabilityFile(path:string):{contents:Buffer;mode:number}{
+function readBoundedCapabilityFile(path:string, singleLink=false,maxBytes=MAX_CAPABILITY_FILE_BYTES,expectedIdentity?:NamedFileIdentity):{contents:Buffer;mode:number}{
   if(realpathSync(path)!==path)throw new Error('Capability package path changed or is a symlink.');
-  const fd=openSync(path,constants.O_RDONLY|(constants.O_NOFOLLOW??0));
+  const fd=openSync(path,constants.O_RDONLY|(constants.O_NOFOLLOW??0)|(constants.O_NONBLOCK??0));
   try {
     const before=fstatSync(fd);
-    if(!before.isFile()||before.size>MAX_CAPABILITY_FILE_BYTES)throw new Error('Capability file exceeds its size limit or is not a regular file.');
+    if (expectedIdentity && JSON.stringify(namedIdentity(fstatSync(fd,{bigint:true})))!==JSON.stringify(expectedIdentity)) throw new Error('Named native definition identity changed before reading.');
+    if(!before.isFile()||(singleLink&&before.nlink!==1)||before.size>maxBytes)throw new Error('Capability file exceeds its size limit or is not a regular file.');
     const contents=Buffer.alloc(before.size);
     let total=0;
     while(total<contents.length){
@@ -47,7 +61,7 @@ function readBoundedCapabilityFile(path:string):{contents:Buffer;mode:number}{
     if(readSync(fd,extra,0,1,total)!==0||after.size!==before.size||
         after.mtimeMs!==before.mtimeMs||after.ctimeMs!==before.ctimeMs||
         current.ino!==before.ino||current.dev!==before.dev||current.mtimeMs!==before.mtimeMs||
-        current.ctimeMs!==before.ctimeMs||current.isSymbolicLink())throw new Error('Capability file changed during import.');
+        current.ctimeMs!==before.ctimeMs||(singleLink&&(after.nlink!==1||current.nlink!==1))||current.isSymbolicLink())throw new Error('Capability file changed during import.');
     return {contents,mode:before.mode&0o111?1:0};
   }finally{closeSync(fd);}
 }
@@ -176,15 +190,21 @@ export function trustCapability(id: string, home = dataHome()): CapabilityRecord
   return record;
 }
 
-export function approveCapabilityActivation(id: string, home = dataHome()): CapabilityRecord {
+export function approveCapabilityActivation(id: string, home = dataHome(), reviewedHarness?:NativeHarness): CapabilityRecord & { activationPermissions: string[] } {
   const { capability } = inspectCapability(id, home);
   if (capability.runtimeTrust !== 'trusted' || capability.trustHash !== capability.sha256) throw new Error('Trust the exact capability hash before approving native activation.');
   const registry = readRegistry(home);
   const record = registry.capabilities.find(item => item.id === id)!;
+  // A scoped bundle may preserve an existing, separately approved all-host
+  // grant, but must never manufacture one from a host-specific review.
+  const allHash=workflowActivationPermissionsHash(record.kind);
+  const retainedAll=allHash!==undefined && record.activationHash===record.sha256 && record.activationPermissionsHash===allHash;
   record.activationHash = record.sha256;
+  const permissionsHash=workflowActivationPermissionsHash(record.kind,reviewedHarness);
+  if(permissionsHash&&!retainedAll) record.activationPermissionsHash=permissionsHash;
   writeRegistry(registry, home);
-  try { recordAuditEvent({ harness: 'admin', category: 'policy', action: 'capability-activate-approve', decision: 'allow', reason: `Approved capability activation ${record.id} (${record.sha256.slice(0, 12)}).`, home }); } catch { /* non-blocking audit */ }
-  return record;
+  try { recordAuditEvent({ harness: 'admin', category: 'policy', action: 'capability-activate-approve', decision: 'allow', reason: `Approved capability activation ${record.id} (${record.sha256.slice(0, 12)}) for ${reviewedHarness ?? 'all supported harnesses'}.`, home }); } catch { /* non-blocking audit */ }
+  return {...record,activationPermissions:impliedPermissionsForKind(record.kind,reviewedHarness)};
 }
 
 export function approveCapabilitySync(id: string, home = dataHome()): CapabilityRecord {
@@ -205,7 +225,162 @@ function rootsForScope(scope: WiringScope): Record<NativeHarness, Partial<Record
   return scope === 'project' ? projectNativeRoots : nativeRoots;
 }
 
+function isPiPrompt(kind: CapabilityKind, harness: NativeHarness): boolean {
+  return harness === 'pi' && (kind === 'prompt-command' || kind === 'workflow');
+}
+function piPromptAuthority(baseDir: string, scope: WiringScope): string {
+  return scope === 'global' ? piAgentDirectory(baseDir) : resolve(baseDir);
+}
+// New native Pi prompts must never select an alias or non-directory parent,
+// including when PI_CODING_AGENT_DIR is explicitly outside HOME.
+function assertPiPromptDirectory(target: string): void {
+  for (let dir = resolve(target); ; dir = dirname(dir)) {
+    try {
+      const row = lstatSync(dir);
+      if (!row.isDirectory() || row.isSymbolicLink() || realpathSync(dir) !== dir) throw new Error('Pi prompt target is not an ordinary, canonical directory.');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    if (dir === dirname(dir)) break;
+  }
+}
+function assertPiPromptDestination(path: string, desired: Buffer): void {
+  if (desired.length > MAX_CAPABILITY_FILE_BYTES) throw new Error('Pi prompt exceeds the checked text size limit.');
+  assertPiPromptDirectory(dirname(path));
+  try {
+    const row = lstatSync(path);
+    if (!row.isFile() || row.isSymbolicLink() || row.nlink !== 1 || realpathSync(path) !== path || row.size > MAX_CAPABILITY_FILE_BYTES || !readBoundedCapabilityFile(path,true).contents.equals(desired)) throw new Error('Pi prompt destination already exists; refusing to overwrite an unrelated file.');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+function isGeminiNamed(kind: CapabilityKind, harness: NativeHarness): boolean {
+  return harness === 'gemini' && (kind === 'workflow' || kind === 'prompt-command' || kind === 'subagent');
+}
+function isClaudeWorkflow(kind: CapabilityKind, harness: NativeHarness): boolean { return harness === 'claude' && kind === 'workflow'; }
+function isGooseRecipe(kind: CapabilityKind, harness: NativeHarness): boolean { return harness === 'goose' && (kind === 'workflow' || kind === 'prompt-command'); }
+function isNativeWorkflow(kind: CapabilityKind, harness: NativeHarness): boolean { return isClaudeWorkflow(kind,harness) || isGooseRecipe(kind,harness); }
+function workflowAuthority(harness: NativeHarness, baseDir: string, scope: WiringScope): string {
+  if (scope === 'project') return resolve(baseDir);
+  if (harness === 'goose') return resolve(activeGooseConfigDirectory(baseDir));
+  const configured = selectedHostEnvironment(baseDir).CLAUDE_CONFIG_DIR;
+  if (configured && !isAbsolute(configured)) throw new Error('Claude workflow config directory must be absolute.');
+  return resolve(configured || join(baseDir,'.claude'));
+}
+function namedLabel(harness: NativeHarness): string {
+  return harness === 'pi' ? 'Pi prompt' : harness === 'antigravity' ? 'Antigravity rule' : harness === 'claude' ? 'Claude workflow' : harness === 'goose' ? 'Goose recipe' : 'Gemini named definition';
+}
+function isNamedExclusive(kind: CapabilityKind, harness: NativeHarness): boolean {
+  return isGeminiNamed(kind,harness) || isPiPrompt(kind,harness) || isNativeWorkflow(kind,harness) || (kind === 'rule' && harness === 'antigravity');
+}
+function isCheckedSingleFile(kind: CapabilityKind, harness: NativeHarness): boolean {
+  return isNamedExclusive(kind,harness) || isOpenCodeRule(kind,harness) || isGooseRule(kind,harness);
+}
+function isOpenCodeRule(kind: CapabilityKind, harness: NativeHarness): boolean {
+  return harness === 'opencode' && kind === 'rule';
+}
+function isGooseRule(kind: CapabilityKind, harness: NativeHarness): boolean {
+  return harness === 'goose' && kind === 'rule';
+}
+function gooseRuleAuthority(baseDir: string, scope: WiringScope): string {
+  return scope === 'global' ? resolve(activeGooseConfigDirectory(baseDir)) : resolve(baseDir);
+}
+function assertGooseRuleDirectory(target: string, label = 'Goose hints'): void {
+  for (let dir = resolve(target); ; dir = dirname(dir)) {
+    try {
+      const row = lstatSync(dir);
+      if (!row.isDirectory() || row.isSymbolicLink() || realpathSync(dir) !== dir) throw new Error(label + ' parent is not an ordinary, canonical directory.');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    if (dir === dirname(dir)) break;
+  }
+}
+function readGooseHints(path: string, label = 'Goose hints'): Buffer | undefined {
+  assertGooseRuleDirectory(dirname(path), label);
+  try {
+    const row = lstatSync(path);
+    if (!row.isFile() || row.isSymbolicLink() || row.nlink !== 1 || realpathSync(path) !== path) throw new Error(label + ' is not an ordinary, canonical file.');
+    return readBoundedCapabilityFile(path,true).contents;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+function assertNativeDestinationAbsent(path:string,label:string):void {
+  assertGooseRuleDirectory(dirname(path),label);
+  try { lstatSync(path); } catch(error) {
+    if ((error as NodeJS.ErrnoException).code==='ENOENT') return;
+    throw error;
+  }
+  throw new Error(label + ' already exists; doctor will not overwrite or read owner bytes.');
+}
+function readNativeDefinitionForMerge(path:string,label:string,missingOnly=false):Buffer|undefined {
+  if (missingOnly) { assertNativeDestinationAbsent(path,label); return undefined; }
+  return readGooseHints(path,label);
+}
+function verifyGooseHints(path: string, expected: Buffer | undefined, label = 'Goose hints'): void {
+  const current = readGooseHints(path, label);
+  if (expected === undefined ? current !== undefined : !current?.equals(expected)) throw new Error(label + ' changed after the checked read; refusing to overwrite owner text.');
+}
+// A SHA alone does not establish physical ownership of a named file. Capture
+// the descriptor's final identity after exclusive creation, then revalidate
+// the exact path and bytes before confirmation and again before rollback.
+type NamedFileIdentity = { dev: string; ino: string; ctimeNs: string; mtimeNs: string; birthtimeNs: string; size: string; mode: string };
+function namedIdentity(stat: BigIntStats): NamedFileIdentity {
+  if (!stat.isFile() || stat.nlink !== 1n || stat.ino === 0n) throw new Error('Named native definition identity is unavailable or not uniquely linked.');
+  return { dev: String(stat.dev), ino: String(stat.ino), ctimeNs: String(stat.ctimeNs), mtimeNs: String(stat.mtimeNs), birthtimeNs: String(stat.birthtimeNs), size: String(stat.size), mode: String(stat.mode) };
+}
+function checkedNamedIdentity(path: string, expectedSha256: string): NamedFileIdentity {
+  const before = namedIdentity(lstatSync(path,{bigint:true}));
+  const bytes = readGooseHints(path, 'Named native definition');
+  const after = namedIdentity(lstatSync(path,{bigint:true}));
+  if (!bytes || createHash('sha256').update(bytes).digest('hex') !== expectedSha256 || JSON.stringify(before) !== JSON.stringify(after)) throw new Error('Named native definition changed after activation or during identity verification; rollback stopped.');
+  return after;
+}
+function assertNamedIdentity(path: string, expectedSha256: string, expected: NamedFileIdentity): void {
+  if (JSON.stringify(checkedNamedIdentity(path,expectedSha256)) !== JSON.stringify(expected)) throw new Error('Named native definition physical identity changed after activation; rollback stopped.');
+}
+
+// Existing file compare is best-effort filesystem revalidation, not a
+// cross-process CAS. New files are exclusively created. Replace only after
+// the private staged bytes are fsynced and original bytes rechecked.
+function writeGooseHints(path: string, expected: Buffer | undefined, bytes: Buffer, mode: number, label = 'Goose hints', captureNamed = false, missingOnly=false): NamedFileIdentity | undefined {
+  if (bytes.length > MAX_CAPABILITY_FILE_BYTES) throw new Error(label + ' exceeds the checked text size limit.');
+  if (missingOnly) {
+    if (expected!==undefined) throw new Error('Doctor cannot replace a native owner file.');
+    assertNativeDestinationAbsent(path,label);
+  } else verifyGooseHints(path, expected, label);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  assertGooseRuleDirectory(dirname(path), label);
+  let identity: NamedFileIdentity | undefined;
+  if (expected === undefined) {
+    const fd = openSync(path, 'wx', mode);
+    try {
+      writeFileSync(fd, bytes); fsyncSync(fd);
+      if (captureNamed || missingOnly) identity = namedIdentity(fstatSync(fd,{bigint:true}));
+    } finally { closeSync(fd); }
+  } else {
+    const temporary = join(dirname(path), '.hb-goose-hints-' + randomUUID() + '.tmp');
+    const fd = openSync(temporary, 'wx', 0o600);
+    try {
+      try { writeFileSync(fd, bytes); fchmodSync(fd, mode); fsyncSync(fd); } finally { closeSync(fd); }
+      verifyGooseHints(path, expected, label);
+      renameSync(temporary, path);
+    } finally { try { unlinkSync(temporary); } catch { /* Already renamed or removed. */ } }
+  }
+  if (missingOnly) {
+    if (!identity || JSON.stringify(namedIdentity(lstatSync(path,{bigint:true})))!==JSON.stringify(identity) || !readBoundedCapabilityFile(path,true,MAX_CAPABILITY_FILE_BYTES,identity).contents.equals(bytes)) throw new Error('Native definition identity changed before checked repair readback.');
+  } else verifyGooseHints(path, bytes, label);
+  return identity;
+}
 export function nativeCapabilityTarget(kind: CapabilityKind, harness: NativeHarness, baseDir = process.env.HOME ?? process.cwd(), scope: WiringScope = 'global'): string | undefined {
+  if (isPiPrompt(kind, harness)) return scope === 'global' ? join(piPromptAuthority(baseDir, scope), 'prompts') : resolve(baseDir, '.pi/prompts');
+  if (isGooseRule(kind, harness)) return gooseRuleAuthority(baseDir, scope);
+  if (isNativeWorkflow(kind,harness)) {
+    const authority = workflowAuthority(harness,baseDir,scope);
+    return scope === 'global' ? join(authority,harness === 'claude' ? 'workflows' : 'recipes') : join(authority,harness === 'claude' ? '.claude/workflows' : '.goose/recipes');
+  }
   const root = rootsForScope(scope)[harness][kind];
   return root ? resolve(baseDir, root) : undefined;
 }
@@ -241,7 +416,7 @@ export function capabilitySupportInfo(kind: CapabilityKind, harness: NativeHarne
     return { support: 'partial', evidence: 'official-contract', reason: 'Uses Codex legacy custom prompts, which remain available globally but are deprecated.' };
   }
   if (harness === 'opencode' && kind === 'rule') {
-    return { support: 'unsupported', evidence: 'official-contract', reason: 'OpenCode project instructions use AGENTS.md or configured instructions; there is no standalone .opencode/rules discovery surface.' };
+    return { support: 'native', evidence: 'official-contract', reason: 'OpenCode discovers global and project AGENTS.md; managed rule blocks preserve user prose and refuse to shadow an existing CLAUDE.md fallback.' };
   }
   if (harness === 'gemini' && kind === 'rule') {
     return { support: 'native', evidence: 'official-contract', reason: 'Managed-block Markdown rule renderer merges idempotently into GEMINI.md without altering user prose.' };
@@ -252,14 +427,26 @@ export function capabilitySupportInfo(kind: CapabilityKind, harness: NativeHarne
   if (harness === 'antigravity' && kind === 'workflow') {
     return { support: 'native', evidence: 'official-contract', reason: 'Antigravity legacy Markdown workflows remain discoverable but are deprecated in favor of Agent Skills.' };
   }
-  if (harness === 'goose' && (kind === 'workflow' || kind === 'prompt-command')) {
-    return { support: 'native', evidence: 'official-contract', reason: 'Goose YAML recipe renderer emits native version 1.0.0 recipes into the Goose recipes directory.' };
+  if (isPiPrompt(kind, harness)) {
+    return { support: 'native', evidence: 'official-contract', reason: 'Pi loads declarative Markdown prompt templates from its active user prompts or project prompts directory; project trust remains host-controlled.' };
   }
-  if (harness === 'goose' && ['rule', 'agent', 'subagent'].includes(kind)) {
+  if (isClaudeWorkflow(kind,harness)) {
+    return { support: 'native', evidence: 'official-contract', reason: 'Claude saved JS workflow files use literal metadata; Harness Buddy validates a bounded metadata subset and copies exact approved bytes, without running the script or certifying the body.' };
+  }
+  if (isGooseRecipe(kind,harness)) {
+    return { support: 'native', evidence: 'official-contract', reason: 'Goose native YAML core recipes and scalar parameters use the active recipe directory. Markdown is explicitly rendered as a plain prompt recipe. Extensions, sub-recipes and execution remain separate.' };
+  }
+  if (isGooseRule(kind, harness)) {
+    return { support: 'native', evidence: 'official-contract', reason: 'Goose reads global or project .goosehints via its Developer extension; this declarative wiring never enables the extension or changes trust.' };
+  }
+  if (harness === 'goose' && ['agent', 'subagent'].includes(kind)) {
     return { support: 'unsupported', evidence: 'official-contract', reason: 'Goose uses AGENTS.md guidance and YAML recipes; this capability kind has no standalone Goose file adapter.' };
   }
   if (kind === 'skill' && ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'goose', 'pi', 'cursor', 'freebuff'].includes(harness)) {
     return { support: 'native', evidence: 'official-contract', reason: 'Agent Skills package format and harness discovery path are documented.' };
+  }
+  if (harness === 'gemini' && kind === 'subagent') {
+    return { support: 'native', evidence: 'official-contract', reason: 'Explicitly approved local Gemini subagent Markdown with bounded read-only tools; no automatic delegation.' };
   }
   if (kind === 'agent' || kind === 'subagent') {
     return ['codex', 'claude', 'opencode', 'antigravity'].includes(harness)
@@ -322,13 +509,65 @@ function legacyPublicationManifestPath(id: string, harness: NativeHarness, targe
 }
 
 function readPublicationManifest(path: string, id: string, harness: NativeHarness, target: string, homeDir: string): { value?: ManagedSkillPublication; raw?: string } {
-  if (!existsSync(path)) return {};
-  if (lstatSync(path).isSymbolicLink() || !statSync(path).isFile() || statSync(path).size > 128 * 1024) throw new Error('Managed native publication record is unreadable; refusing to modify the target.');
-  const raw = readFileSync(path, 'utf8');
+  let stat;
+  try { stat = lstatSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {}; throw error; }
+  if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1 || stat.size > 128 * 1024) throw new Error('Managed native publication record is unreadable; refusing to modify the target.');
+  const raw = readBoundedCapabilityFile(join(realpathSync(dirname(path)), basename(path))).contents.toString('utf8');
   const value = JSON.parse(raw) as ManagedSkillPublication;
-  const safeFiles = Array.isArray(value.files) && value.files.length <= 256 && value.files.every(file => file && typeof file.path === 'string' && file.path.length <= 1024 && !file.path.includes('\\') && file.path.split('/').every(part => !!part && part !== '.' && part !== '..') && /^[a-f0-9]{64}$/.test(file.sha256));
+  const safeFiles = Array.isArray(value.files) && value.files.length <= 256 && new Set(value.files.map(file => file?.path)).size === value.files.length && value.files.every(file => file && typeof file.path === 'string' && file.path.length <= 1024 && !file.path.includes('\\') && file.path.split('/').every(part => !!part && part !== '.' && part !== '..') && /^[a-f0-9]{64}$/.test(file.sha256));
   if (![1, 2].includes(value.version) || value.id !== id || value.version === 1 && value.harness !== harness || !/^[0-9a-f-]{36}$/.test(value.transaction) || resolve(value.homeDir) !== resolve(homeDir) || resolve(value.target) !== resolve(target) || !/^[a-f0-9]{64}$/.test(value.contentHash) || !safeFiles || !value.permissions || typeof value.permissions.supportingResources !== 'boolean' || typeof value.permissions.executableResources !== 'boolean') throw new Error('Managed native publication record does not match the requested skill and target.');
   return { value, raw };
+}
+
+function assertHistoricalPublicationInventory(publication: ManagedSkillPublication, verified: ReturnType<typeof getSkill>): Map<string, SkillFile> {
+  const skill = verified.skill;
+  if (publication.id !== skill.id || publication.contentHash !== skill.sha256) throw new Error('Managed native publication does not match immutable historical package identity.');
+  const allowed = new Set(skillResourcePathsForPermissions(verified, publication.permissions));
+  const expected = new Map(skill.files.filter(file => file.path === 'SKILL.md' || allowed.has(file.path)).map(file => [join(skill.name, file.path), file]));
+  if (expected.size !== publication.files.length || publication.files.some(file => expected.get(file.path)?.sha256 !== file.sha256)) throw new Error('Managed native publication inventory does not match immutable historical package bytes and recorded permissions; refusing cleanup.');
+  return expected;
+}
+function publicationRecordPresent(path: string): boolean {
+  try { lstatSync(path); return true; } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
+}
+// Package removal considers durable publication records in all project scopes,
+// without reading any project content or accepting caller-supplied empty lists.
+export function nativePublicationRemovalInventory(ids: ReadonlySet<string>, home: string): { labels: string[]; uncertain: boolean } {
+  if (!ids.size) return { labels: [], uncertain: false };
+  const labels = new Set<string>();
+  let uncertain = false, entries = 0, bytes = 0;
+  try {
+    const dir = join(home, 'backups');
+    if (!publicationRecordPresent(dir)) return { labels: [], uncertain: false };
+    const stat = lstatSync(dir);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Unverifiable publication backup directory.');
+    const physical = realpathSync(dir);
+    const handle = opendirSync(physical);
+    try {
+      for (let entry = handle.readSync(); entry; entry = handle.readSync()) {
+        if (++entries > 100_000) throw new Error('Publication inventory review bound exceeded.');
+        if (!entry.name.startsWith('native-skill-')) continue;
+        if (!/^native-skill-[a-f0-9]{64}\.json$/.test(entry.name) || !entry.isFile() || entry.isSymbolicLink()) { uncertain = true; continue; }
+        try {
+          const path = join(physical, entry.name);
+          const stat = lstatSync(path);
+          if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 128 * 1024) throw new Error();
+          bytes += stat.size;
+          if (bytes > 64 * 1024 * 1024) throw new Error('Publication inventory review bound exceeded.');
+          const raw = JSON.parse(readBoundedCapabilityFile(path).contents.toString('utf8')) as Partial<ManagedSkillPublication>;
+          if (!raw || typeof raw.id !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(raw.id) || typeof raw.homeDir !== 'string' || !isAbsolute(raw.homeDir) || typeof raw.target !== 'string' || !isAbsolute(raw.target)) throw new Error();
+          const candidates = (Object.keys(nativeRoots) as NativeHarness[]).flatMap(harness => (['global','project'] as const).filter(scope => nativeCapabilityTarget('skill', harness, raw.homeDir!, scope) === raw.target).map(scope => ({ harness, scope })));
+          const owner = raw.version === 1 ? candidates.find(row => row.harness === ('harness' in raw ? raw.harness : undefined)) : candidates[0];
+          if (!owner || basename(raw.version === 1 ? legacyPublicationManifestPath(raw.id, owner.harness, raw.target, home) : publicationManifestPath(raw.id, owner.harness, raw.target, home)) !== entry.name) throw new Error();
+          const record = readPublicationManifest(path, raw.id, owner.harness, raw.target, raw.homeDir).value;
+          if (!record) throw new Error();
+          if (!ids.has(raw.id)) continue;
+          for (const candidate of candidates) labels.add(candidate.harness + ':' + candidate.scope);
+        } catch { uncertain = true; if (bytes > 64 * 1024 * 1024) break; }
+      }
+    } finally { handle.closeSync(); }
+  } catch { uncertain = true; }
+  return { labels: [...labels].sort(), uncertain };
 }
 
 function writePublicationManifest(path: string, value: ManagedSkillPublication): string {
@@ -340,6 +579,24 @@ function writePublicationManifest(path: string, value: ManagedSkillPublication):
   return createHash('sha256').update(raw).digest('hex');
 }
 
+function assertAntigravityRulePath(destination: string, desired?: Buffer, label = 'Antigravity rule', maxBytes = 24000): void {
+  if (desired && desired.length > maxBytes) throw new Error(label + ' exceeds the checked text size limit.');
+  for (let dir = dirname(resolve(destination)); ; dir = dirname(dir)) {
+    try {
+      const row = lstatSync(dir);
+      if (!row.isDirectory() || row.isSymbolicLink() || realpathSync(dir) !== dir) throw new Error(label + ' parent is not an ordinary, canonical directory.');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    if (dir === dirname(dir)) break;
+  }
+  try {
+    const row = lstatSync(destination);
+    if (!row.isFile() || row.isSymbolicLink() || row.nlink !== 1 || realpathSync(destination) !== destination || row.size > maxBytes || (desired && !readBoundedCapabilityFile(destination,true).contents.equals(desired))) throw new Error(label + ' destination already exists; refusing to overwrite an unrelated file.');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
 function assertNoSymlinkPath(root: string, target: string): void {
   let current = root;
   for (const segment of relative(root, target).split(sep).filter(Boolean)) {
@@ -362,12 +619,37 @@ function readJsonObject(path: string): Record<string, unknown> {
     : record(JSON.parse(raw) as unknown, 'harness');
 }
 
-function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness, homeDir: string, packageRoot: string, scope: WiringScope = 'global', skillResourcePaths?: Set<string>): { path: string; content: Buffer; mode?: number }[] {
+// OpenCode reads AGENTS.md in preference to CLAUDE.md. Never create an
+// instruction file that silently hides another existing instruction source.
+function openCodeRuleDestination(homeDir: string, scope: WiringScope): string {
+  const env = selectedHostEnvironment(homeDir);
+  if (scope === 'project' && process.env.OPENCODE_DISABLE_PROJECT_CONFIG === '1') throw new Error('OpenCode project instructions are disabled for the active host.');
+  if (scope === 'global' && (env.OPENCODE_CONFIG_DIR || env.OPENCODE_CONFIG_CONTENT !== undefined)) throw new Error('OpenCode global instruction configuration is ambiguous; no rule was written.');
+  const configRoot = scope === 'project' ? homeDir : openCodeGlobalConfigRoot(homeDir, env);
+  const target = resolve(configRoot, 'AGENTS.md');
+  if (!target.startsWith(resolve(homeDir) + sep)) throw new Error('OpenCode rule target is outside the selected home.');
+  assertNoSymlinkPath(homeDir, dirname(target));
+  const whenPresent = (path: string) => {
+    try { return lstatSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
+  };
+  const existing = whenPresent(target);
+  if (existing && (!existing.isFile() || existing.isSymbolicLink() || existing.nlink !== 1 || realpathSync(target) !== target || existing.size > 2 * 1024 * 1024)) throw new Error('OpenCode instructions are linked, non-regular or too large; no rule was written.');
+  const fallbacks = scope === 'project' ? [join(homeDir, 'CLAUDE.md')] : [join(homeDir, '.claude/CLAUDE.md')];
+  if (!existing && fallbacks.some(path => whenPresent(path) !== undefined)) throw new Error('OpenCode AGENTS.md would shadow an existing CLAUDE.md fallback; preserve that guidance before adding a rule.');
+  return relative(homeDir, target);
+}
+
+function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness, homeDir: string, packageRoot: string, scope: WiringScope = 'global', skillResourcePaths?: Set<string>, missingOnly=false): { path: string; content: Buffer; mode?: number }[] {
   if (capability.kind === 'plugin' && harness === 'claude') {
     const manifestPath = join(packageRoot, '.claude-plugin', 'plugin.json');
     if (!existsSync(manifestPath)) throw new Error('Claude plugin packages require .claude-plugin/plugin.json.');
     const manifest = record(JSON.parse(readFileSync(manifestPath, 'utf8')) as unknown, 'Claude plugin manifest');
     if (manifest.name !== capability.name) throw new Error('Claude plugin manifest name must match the capability name.');
+    if (Object.hasOwn(manifest,'workflows') || capability.files.some(file => file.path.startsWith('workflows/') && file.path.endsWith('.js'))) {
+      const scripts = new Map(capability.files.filter(file=>file.path.endsWith('.js')).map(file=>[file.path,new TextDecoder('utf-8',{fatal:true}).decode(readFileSync(join(packageRoot,file.path)))]));
+      inspectClaudePluginWorkflows(manifest,scripts);
+      throw new Error('Claude namespaced workflow plugin needs native plugin loading; copying into the skill directory does not install it. No workflow plugin was wired.');
+    }
   }
   if (capability.kind === 'plugin' && harness === 'gemini') {
     const manifestPath = join(packageRoot, 'gemini-extension.json');
@@ -408,13 +690,39 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
       if (capability.kind === 'rule') {
         if (payloadFiles.length !== 1 || !/\.(?:md|mdc)$/i.test(file.path)) throw new Error('Rule wiring requires one Markdown rule file.');
         const rawText = readFileSync(join(packageRoot, file.path), 'utf8');
-        if (harness === 'codex' || harness === 'gemini' || harness === 'freebuff') {
-          const relFile = harness === 'freebuff'
+        if (harness === 'goose') {
+          if (!file.path.toLowerCase().endsWith('.md')) throw new Error('Goose hints rules require plain Markdown, not host-specific activation metadata.');
+          const target = gooseRuleAuthority(homeDir, scope);
+          const decoder = new TextDecoder('utf-8', { fatal: true });
+          const existing = readNativeDefinitionForMerge(join(target, '.goosehints'),'Goose hints',missingOnly);
+          const original = existing === undefined ? '' : decoder.decode(existing);
+          // TextDecoder strips a UTF-8 BOM; preserve every original byte instead.
+          if (existing && !Buffer.from(original, 'utf8').equals(existing)) throw new Error('Goose hints encoding cannot be preserved byte-for-byte.');
+          const rule = decoder.decode(readFileSync(join(packageRoot, file.path)));
+          assertNoRawSecrets(rule, 'Goose hints rule');
+          const content = Buffer.from(mergeGooseHintsRule(original, capability.name, rule), 'utf8');
+          if (content.length > MAX_CAPABILITY_FILE_BYTES) throw new Error('Goose hints exceeds the checked text size limit.');
+          return { path: '.goosehints', content };
+        }
+        if (harness === 'codex' || harness === 'gemini' || harness === 'freebuff' || harness === 'opencode') {
+          const relFile = harness === 'opencode' ? openCodeRuleDestination(homeDir, scope)
+            : harness === 'freebuff'
             ? 'AGENTS.md'
             : harness === 'codex'
               ? (scope === 'project' ? 'AGENTS.md' : '.codex/AGENTS.md')
               : (scope === 'project' ? 'GEMINI.md' : '.gemini/GEMINI.md');
           const destPath = join(homeDir, relFile);
+          if (harness === 'opencode') {
+            const original = readNativeDefinitionForMerge(destPath,'OpenCode instructions',missingOnly);
+            const decoder = new TextDecoder('utf-8', { fatal: true });
+            const ownerText = original === undefined ? '' : decoder.decode(original);
+            if (original && !Buffer.from(ownerText,'utf8').equals(original)) throw new Error('OpenCode instructions encoding cannot be preserved byte-for-byte.');
+            const rule = decoder.decode(readFileSync(join(packageRoot, file.path)));
+            assertNoRawSecrets(rule, 'OpenCode rule');
+            const bytes = Buffer.from(mergeGooseHintsRule(ownerText, capability.name, rule, 'OpenCode instructions'), 'utf8');
+            if (bytes.length > MAX_CAPABILITY_FILE_BYTES) throw new Error('OpenCode instructions exceeds the checked text size limit.');
+            return { path: relFile, content: bytes };
+          }
           let existingText = '';
           if (existsSync(destPath)) {
             if (lstatSync(destPath).isSymbolicLink()) throw new Error(`Refusing symlinked harness rule file: ${destPath}`);
@@ -423,22 +731,67 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
           const merged = mergeManagedRuleBlock(existingText, capability.name, rawText);
           return { path: relFile, content: Buffer.from(merged, 'utf8') };
         }
+        if (harness === 'antigravity') {
+          if (!file.path.toLowerCase().endsWith('.md')) throw new Error('Antigravity modular rule requires a Markdown definition with native trigger metadata.');
+          const raw = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(join(packageRoot, file.path)));
+          const rendered = Buffer.from(renderAntigravityRule(raw, capability.description), 'utf8');
+          const path = capability.name + '.md';
+          const destination=join(nativeCapabilityTarget('rule',harness,homeDir,scope)!,path);
+          if (missingOnly) assertNativeDestinationAbsent(destination,'Antigravity rule'); else assertAntigravityRulePath(destination,rendered);
+          return { path, content: rendered };
+        }
         if (harness === 'cursor') {
           const rendered = renderCursorMdcRule(rawText, capability.name);
           return { path: `${capability.name}.mdc`, content: Buffer.from(rendered, 'utf8') };
         }
         return { path: `${capability.name}.md`, content: Buffer.from(rawText, 'utf8') };
       }
+      if (isPiPrompt(capability.kind, harness)) {
+        if (capability.files.length !== 1 || !file.path.toLowerCase().endsWith('.md')) throw new Error('Pi prompt templates require one Markdown definition.');
+        const target = nativeCapabilityTarget(capability.kind, harness, homeDir, scope)!;
+        assertPiPromptDirectory(target);
+        const raw = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(join(packageRoot, file.path)));
+        const content = Buffer.from(renderPiPrompt(raw, capability.description), 'utf8');
+        const path = capability.name + '.md';
+        if (missingOnly) assertNativeDestinationAbsent(join(target,path),'Pi prompt'); else assertPiPromptDestination(join(target, path), content);
+        return { path, content };
+      }
+      if (harness === 'gemini' && (capability.kind === 'workflow' || capability.kind === 'prompt-command')) {
+        if (capability.files.length !== 1 || !/\.(?:md|toml)$/i.test(file.path)) throw new Error('Gemini commands require one Markdown or native TOML definition.');
+        const extension = file.path.toLowerCase().endsWith('.toml') ? '.toml' : '.md';
+        const raw = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(join(packageRoot, file.path)));
+        const content = renderGeminiCommand(raw, extension, capability.description);
+        const path = capability.name + '.toml';
+        const bytes = Buffer.from(content, 'utf8');
+        const destination=join(nativeCapabilityTarget(capability.kind,harness,homeDir,scope)!,path);
+        if (missingOnly) assertNativeDestinationAbsent(destination,'Gemini command'); else assertAntigravityRulePath(destination,bytes,'Gemini command',MAX_CAPABILITY_FILE_BYTES);
+        return { path, content: bytes };
+      }
+      if (isClaudeWorkflow(capability.kind,harness)) {
+        if (capability.files.length !== 1 || !file.path.endsWith('.js')) throw new Error('Claude saved workflows require one native JavaScript definition, not Markdown.');
+        const content = readFileSync(join(packageRoot,file.path));
+        parseClaudeWorkflow(new TextDecoder('utf-8',{fatal:true}).decode(content),capability.name);
+        const path = nativeWorkflowDefinitionPath(capability.kind,capability.name,harness)!;
+        const destination=join(nativeCapabilityTarget(capability.kind,harness,homeDir,scope)!,path);
+        if (missingOnly) assertNativeDestinationAbsent(destination,'Claude workflow'); else assertAntigravityRulePath(destination,content,'Claude workflow',MAX_CAPABILITY_FILE_BYTES);
+        return {path,content};
+      }
+      if (isGooseRecipe(capability.kind,harness)) {
+        if (capability.files.length !== 1 || !/\.(?:md|yaml|yml)$/i.test(file.path)) throw new Error('Goose recipes require one native YAML file or approved Markdown prompt template.');
+        const raw = readFileSync(join(packageRoot,file.path));
+        const source = new TextDecoder('utf-8',{fatal:true}).decode(raw);
+        const content = /\.md$/i.test(file.path) ? Buffer.from(renderGooseYamlRecipe(source,capability.name),'utf8') : raw;
+        parseGooseRecipe(new TextDecoder('utf-8',{fatal:true}).decode(content));
+        const path = nativeWorkflowDefinitionPath(capability.kind,capability.name,harness)!;
+        const destination=join(nativeCapabilityTarget(capability.kind,harness,homeDir,scope)!,path);
+        if (missingOnly) assertNativeDestinationAbsent(destination,'Goose recipe'); else assertAntigravityRulePath(destination,content,'Goose recipe',MAX_CAPABILITY_FILE_BYTES);
+        return {path,content};
+      }
       if (capability.kind === 'workflow') {
         if (capability.files.length !== 1 || !/\.(?:md|toml|yaml|yml)$/i.test(file.path)) throw new Error('Workflow wiring requires one native Markdown, TOML, or YAML workflow file.');
         const extension = file.path.slice(file.path.lastIndexOf('.')).toLowerCase();
         const rawBytes = readFileSync(join(packageRoot, file.path));
-        if (harness === 'goose') {
-          if (extension === '.yaml' || extension === '.yml') return { path: `${capability.name}.yaml`, content: rawBytes };
-          return { path: `${capability.name}.yaml`, content: Buffer.from(renderGooseYamlRecipe(rawBytes.toString('utf8'), capability.name), 'utf8') };
-        }
-        if (harness === 'gemini' && extension !== '.md') throw new Error('Gemini CLI workflow commands require Markdown.');
-        if (harness !== 'gemini' && extension !== '.md') throw new Error(`${harness} workflow definitions require Markdown.`);
+        if (extension !== '.md') throw new Error(`${harness} workflow definitions require Markdown.`);
         return { path: `${capability.name}${extension}`, content: rawBytes };
       }
       if (capability.kind === 'tool') {
@@ -449,18 +802,22 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
       if (['agent', 'subagent', 'prompt-command', 'shell-command'].includes(capability.kind)) {
         if (capability.files.length !== 1 || !/\.(?:md|toml)$/i.test(file.path)) throw new Error(`${capability.kind} wiring requires one native definition file.`);
         const extension = file.path.slice(file.path.lastIndexOf('.')).toLowerCase();
-        if (harness === 'gemini' && capability.kind === 'prompt-command' && extension !== '.md') throw new Error('Gemini CLI prompt commands require Markdown.');
         const content = readFileSync(join(packageRoot, file.path));
         if (harness === 'codex' && ['agent', 'subagent'].includes(capability.kind)) {
           if (extension === '.toml') return { path: `${capability.name}.toml`, content };
           // Deterministically convert standard premade Markdown agent definitions to Codex TOML.
           return { path: `${capability.name}.toml`, content: Buffer.from(renderMarkdownAgentToCodexToml(content.toString('utf8'), capability.name), 'utf8') };
         }
-        if (harness === 'goose' && capability.kind === 'prompt-command') {
-          return { path: `${capability.name}.yaml`, content: Buffer.from(renderGooseYamlRecipe(content.toString('utf8'), capability.name), 'utf8') };
-        }
         if (capability.kind === 'shell-command' && (harness !== 'opencode' || extension !== '.md' || !/!\s*`[^`\n]+`/.test(content.toString('utf8')))) throw new Error('OpenCode shell commands require one Markdown command containing an explicit !`...` shell block.');
-        if (capability.kind !== 'shell-command' && !(harness === 'gemini' && capability.kind === 'prompt-command') && extension !== '.md') throw new Error(`${harness} ${capability.kind} definitions require Markdown.`);
+        if (capability.kind !== 'shell-command' && extension !== '.md') throw new Error(`${harness} ${capability.kind} definitions require Markdown.`);
+        if (harness === 'gemini' && capability.kind === 'subagent') {
+          const definition = new TextDecoder('utf-8', { fatal: true }).decode(content);
+          const path = capability.name + '.md';
+          const bytes = Buffer.from(renderGeminiSubagent(definition, capability.name), 'utf8');
+          const destination=join(nativeCapabilityTarget(capability.kind,harness,homeDir,scope)!,path);
+          if (missingOnly) assertNativeDestinationAbsent(destination,'Gemini subagent'); else assertAntigravityRulePath(destination,bytes,'Gemini subagent',MAX_CAPABILITY_FILE_BYTES);
+          return { path, content: bytes };
+        }
         const definition = content.toString('utf8');
         if ((harness === 'gemini' || harness === 'antigravity') && ['agent', 'subagent'].includes(capability.kind)) {
           const frontmatter = /^---\s*\n([\s\S]*?)\n---(?:\s*\n|$)/.exec(definition)?.[1];
@@ -638,7 +995,7 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
     const patched = patchJsoncTopLevelKey(rawExisting, topKey, current[topKey]);
     return [{ path: relative(homeDir, outputPath), content: Buffer.from(patched.endsWith('\n') ? patched : `${patched}\n`, 'utf8') }];
   }
-  return [{ path: relative(homeDir, outputPath), content: Buffer.from(`${JSON.stringify(current, null, 2)}\n`) }];
+  return [{ path: harness==='freebuff' && capability.kind==='mcp' ? 'mcp.json' : relative(homeDir, outputPath), content: Buffer.from(`${JSON.stringify(current, null, 2)}\n`) }];
 }
 
 export function previewCapabilityWiring(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome(), scope: WiringScope = 'global', allowDeclarativeAgents = false): { harness: NativeHarness; scope: WiringScope; id: string; kind: CapabilityKind; name: string; support: string; target: string; destinations: { path: string; existed: boolean; bytes: number }[]; permissions: string[]; health: NativeConfigHealthReport } {
@@ -661,12 +1018,19 @@ export function previewCapabilityWiring(id: string, harness: NativeHarness, home
   return {
     harness, scope, id, kind: capability.kind, name: capability.name, support, target,
     destinations: payloads.map(p => ({ path: p.path, existed: existsSync(resolve(target, p.path)), bytes: p.content.byteLength })),
-    permissions: impliedPermissionsForKind(capability.kind),
+    permissions: impliedPermissionsForKind(capability.kind,harness),
     health
   };
 }
 
-export function wireCapability(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome(), scope: WiringScope = 'global', allowDeclarativeAgents = false): { transaction: string; harness: NativeHarness; scope: WiringScope; id: string; target: string; support: string; health: NativeConfigHealthReport } {
+type NativeMissingRepair = { path:string; sha256:string; transaction:string; receiptSha256:string; inventorySha256:string; authority:ResolvedNativeDriftAuthority; };
+export function wireCapability(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome(), scope: WiringScope = 'global', allowDeclarativeAgents = false, writer?: NativeWriterToken, missingRepair?:NativeMissingRepair): { transaction: string; harness: NativeHarness; scope: WiringScope; id: string; target: string; support: string; health: NativeConfigHealthReport } {
+  if (missingRepair) assertNativeRepairInventoryCurrent(missingRepair,home,id,harness,scope,homeDir);
+  if (!writer && readRegistry(home,true).skills.some(skill => skill.id === id)) {
+    const target = nativeCapabilityTarget('skill', harness, homeDir, scope);
+    if (!target) throw new Error('Unsupported native skill target.');
+    return withNativeWriter(home, target, 'wire-skill', lease => wireCapability(id,harness,homeDir,home,scope,allowDeclarativeAgents,lease,missingRepair));
+  }
   if (!harnessAdapterEnabled(harness)) throw new Error(`The ${harness} adapter is disabled.`);
   let capability: CapabilityRecord;
   let packageRoot: string;
@@ -685,16 +1049,23 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
     packageRoot = verified.path;
   }
   if ((capability.kind === 'agent' || capability.kind === 'subagent') && !allowDeclarativeAgents) throw new Error('Agent and subagent capabilities are disabled; delegation is not supported.');
-  if (capability.kind !== 'skill' && (capability.runtimeTrust !== 'trusted' || capability.trustHash !== capability.sha256 || capability.activationHash !== capability.sha256)) throw new Error('Native activation requires exact-hash trust and activation approval.');
+  if (capability.kind !== 'skill' && (capability.runtimeTrust !== 'trusted' || capability.trustHash !== capability.sha256 || !capabilityActivationCurrent(capability,harness))) throw new Error('Native activation requires exact-hash trust and current permission-contract activation approval.');
   const support = capabilitySupport(capability.kind, harness, scope, allowDeclarativeAgents);
   const target = nativeCapabilityTarget(capability.kind, harness, homeDir, scope);
   const relativeRoot = rootsForScope(scope)[harness][capability.kind];
   if (!relativeRoot || support !== 'native') throw new Error(`${capability.kind} wiring is not implemented for ${harness} (${scope}); support is ${support}.`);
   if (!target) throw new Error(`${capability.kind} wiring is not implemented for ${harness}.`);
-  if (target !== resolve(homeDir) && !target.startsWith(`${resolve(homeDir)}${sep}`)) throw new Error('Harness target escapes the target directory.');
-  assertNoSymlinkPath(resolve(homeDir), target);
+  if (capability.kind === 'skill') assertNativeWriter(writer,home,target);
+  const authority = isPiPrompt(capability.kind, harness) ? piPromptAuthority(homeDir, scope) : isGooseRule(capability.kind, harness) ? gooseRuleAuthority(homeDir, scope) : isNativeWorkflow(capability.kind,harness) ? workflowAuthority(harness,homeDir,scope) : resolve(homeDir);
+  if (target !== authority && !target.startsWith(`${authority}${sep}`)) throw new Error('Harness target escapes the target directory.');
+  if (isPiPrompt(capability.kind, harness)) assertPiPromptDirectory(target);
+  else if (isGooseRule(capability.kind, harness)) assertGooseRuleDirectory(target);
+  else if (isNativeWorkflow(capability.kind,harness)) assertGooseRuleDirectory(target,namedLabel(harness));
+  else assertNoSymlinkPath(authority, target);
   if (existsSync(target) && lstatSync(target).isSymbolicLink()) throw new Error(`Refusing to replace a symlinked harness target: ${target}`);
-  const payloads = capabilityPayloads(capability, harness, resolve(homeDir), packageRoot, scope, skillResourcePaths);
+  if (missingRepair && !isCheckedSingleFile(capability.kind,harness)) throw new Error('Doctor missing-only repair requires a checked native definition.');
+  const payloads = capabilityPayloads(capability, harness, resolve(homeDir), packageRoot, scope, skillResourcePaths,Boolean(missingRepair));
+  if (missingRepair && (payloads.length!==1 || resolve(target,payloads[0]!.path)!==missingRepair.path || createHash('sha256').update(payloads[0]!.content).digest('hex')!==missingRepair.sha256)) throw new Error('Native repair payload no longer matches the confirmed publication.');
   const health = verifyNativeConfigHealth(harness, capability.kind, payloads);
   if (!health.ok) {
     const failed = health.checks.filter(c => !c.passed).map(c => `${c.check}: ${c.detail}`).join('; ');
@@ -704,6 +1075,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
   const backupDir = join(home, 'backups');
   mkdirSync(backupDir, { recursive: true, mode: 0o700 });
   const snapshot: WiringSnapshot = { version: 1, id, kind: capability.kind, harness, scope, homeDir: resolve(homeDir), target, createdAt: new Date().toISOString(), files: [] };
+  let confirmedNamedIdentity: NamedFileIdentity | undefined;
   let publication: ManagedSkillPublication | undefined;
   let publicationPath: string | undefined;
   let previousManifest: string | undefined;
@@ -722,7 +1094,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
     const previous = canonicalPrevious.value ? canonicalPrevious : legacyPrevious;
     priorPublication = previous.value;
     previousManifest = canonicalPrevious.raw;
-    if (previous.value && previous.value.contentHash !== capability.sha256) throw new Error('Managed publication content identity changed; inspect the previous copy before republishing.');
+    if (previous.value) assertHistoricalPublicationInventory(previous.value, getSkill(id, home));
     const oldFiles = new Map((previous.value?.files ?? []).map(file => [file.path, file.sha256]));
     const desired = new Map(payloads.map(payload => [payload.path, createHash('sha256').update(payload.content).digest('hex')]));
     const skillRoot = join(target, capability.name);
@@ -757,20 +1129,97 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
     const destination = resolve(target, payload.path);
     if (!destination.startsWith(`${target}${sep}`)) throw new Error('Capability file path escapes the harness target.');
     assertNoSymlinkPath(target, destination);
+    if (isGooseRule(capability.kind, harness) || isOpenCodeRule(capability.kind, harness)) {
+      const label = isGooseRule(capability.kind, harness) ? 'Goose hints' : 'OpenCode instructions';
+      if (harness === 'opencode' && openCodeRuleDestination(resolve(homeDir), scope) !== payload.path) throw new Error('OpenCode rule target changed while preparing the checked merge.');
+      const existing = readNativeDefinitionForMerge(destination,label,Boolean(missingRepair));
+      const current = existing ? new TextDecoder('utf-8', { fatal: true }).decode(existing) : '';
+      const ruleFile = capability.sources.some(source => source.harness === 'pinned GitHub rule') ? capability.files.find(file => file.path === capability.name + '.instructions.md') : capability.files[0];
+      if (!ruleFile) throw new Error('Managed rule source identity is unavailable.');
+      const originalRule = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(join(packageRoot, ruleFile.path)));
+      if (existing && !Buffer.from(current,'utf8').equals(existing) || !Buffer.from(mergeGooseHintsRule(current, capability.name, originalRule, label),'utf8').equals(payload.content)) throw new Error(label + ' changed while preparing the checked merge; no write performed.');
+      snapshot.files.push(existing === undefined
+        ? { path: payload.path, existed: false, afterSha256: createHash('sha256').update(payload.content).digest('hex') }
+        : { path: payload.path, existed: true, content: existing.toString('base64'), mode: statSync(destination).mode & 0o777, afterSha256: createHash('sha256').update(payload.content).digest('hex') });
+      continue;
+    }
+    if (isNamedExclusive(capability.kind, harness)) {
+      const label = namedLabel(harness);
+      if (missingRepair) assertNativeDestinationAbsent(destination,label);
+      else if (harness === 'pi') assertPiPromptDestination(destination, payload.content);
+      else assertAntigravityRulePath(destination, payload.content, label, harness === 'antigravity' ? 24000 : MAX_CAPABILITY_FILE_BYTES);
+      const existing = readNativeDefinitionForMerge(destination,label,Boolean(missingRepair));
+      if (existing && !existing.equals(payload.content)) throw new Error(label + ' changed before checked publication.');
+      if (existing) confirmedNamedIdentity = checkedNamedIdentity(destination,createHash('sha256').update(payload.content).digest('hex'));
+      snapshot.files.push(existing === undefined
+        ? { path: payload.path, existed: false, afterSha256: createHash('sha256').update(payload.content).digest('hex') }
+        : { path: payload.path, existed: true, content: existing.toString('base64'), mode: statSync(destination).mode & 0o777, afterSha256: createHash('sha256').update(payload.content).digest('hex') });
+      continue;
+    }
     if (existsSync(destination)) {
       if (lstatSync(destination).isSymbolicLink() || !statSync(destination).isFile()) throw new Error(`Refusing to overwrite non-file harness target: ${destination}`);
       snapshot.files.push({ path: payload.path, existed: true, content: readFileSync(destination).toString('base64'), mode: statSync(destination).mode & 0o777, afterSha256: createHash('sha256').update(payload.content).digest('hex') });
     } else snapshot.files.push({ path: payload.path, existed: false, afterSha256: createHash('sha256').update(payload.content).digest('hex') });
   }
+  if (missingRepair) assertNativeRepairInventoryCurrent(missingRepair,home,id,harness,scope,homeDir);
   const backup = join(backupDir, `capability-wire-${transaction}.json`);
   writeFileSync(backup, `${JSON.stringify(snapshot, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+  if (capability.kind === 'skill') { assertNativeWriter(writer,home,target); markNativeWriterMutation(writer); }
+  const checkedSingleFile = isCheckedSingleFile(capability.kind, harness);
   try {
     for (const payload of payloads) {
       const destination = join(target, payload.path);
-      mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
-      writeFileSync(destination, payload.content, { mode: payload.mode ? 0o700 : 0o600 });
+      if (isPiPrompt(capability.kind, harness)) {
+        assertPiPromptDirectory(dirname(destination));
+        const prior = snapshot.files.find(file => file.path === payload.path)!;
+        if (prior.existed) {
+          assertPiPromptDestination(destination, payload.content);
+          if (!existsSync(destination)) throw new Error('Existing Pi prompt disappeared before publication.');
+        } else {
+          mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
+          assertPiPromptDirectory(dirname(destination));
+          confirmedNamedIdentity = writeGooseHints(destination, undefined, payload.content, 0o600, 'Pi prompt', true,Boolean(missingRepair));
+        }
+        if (!missingRepair) assertPiPromptDestination(destination, payload.content);
+        if (!existsSync(destination)) throw new Error('Pi prompt publication could not be verified.');
+      } else if ((harness === 'antigravity' && capability.kind === 'rule') || isGeminiNamed(capability.kind, harness) || isNativeWorkflow(capability.kind,harness)) {
+        const label = namedLabel(harness);
+        const limit = harness === 'antigravity' ? 24000 : MAX_CAPABILITY_FILE_BYTES;
+        if (isNativeWorkflow(capability.kind,harness) && nativeCapabilityTarget(capability.kind,harness,homeDir,scope) !== target) throw new Error(label + ' target changed before publication.');
+        if (missingRepair) assertNativeDestinationAbsent(destination,label); else assertAntigravityRulePath(destination, payload.content, label, limit);
+        const prior = snapshot.files.find(file => file.path === payload.path)!;
+        if (prior.existed) {
+          if (!existsSync(destination)) throw new Error('Existing ' + label + ' disappeared before publication.');
+        } else {
+          mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
+          if (missingRepair) assertNativeDestinationAbsent(destination,label); else assertAntigravityRulePath(destination, payload.content, label, limit);
+          confirmedNamedIdentity = writeGooseHints(destination, undefined, payload.content, 0o600, label, true,Boolean(missingRepair));
+        }
+        if (!missingRepair) assertAntigravityRulePath(destination, payload.content, label, limit);
+        if (!existsSync(destination)) throw new Error(label + ' publication could not be verified.');
+      } else if (isGooseRule(capability.kind, harness) || isOpenCodeRule(capability.kind, harness)) {
+        const label = harness === 'goose' ? 'Goose hints' : 'OpenCode instructions';
+        if (harness === 'opencode' && openCodeRuleDestination(resolve(homeDir), scope) !== payload.path) throw new Error('OpenCode rule target changed before publication.');
+        const prior = snapshot.files.find(file => file.path === payload.path)!;
+        const identity=writeGooseHints(destination, prior.existed ? Buffer.from(prior.content ?? '', 'base64') : undefined, payload.content, prior.mode ?? 0o600, label,false,Boolean(missingRepair));
+        if (missingRepair) confirmedNamedIdentity=identity;
+      } else {
+        mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
+        writeFileSync(destination, payload.content, { mode: payload.mode ? 0o700 : 0o600 });
+      }
     }
-    const postWritePayloads = payloads.map(p => ({ path: p.path, content: readFileSync(join(target, p.path)) }));
+    const postWritePayloads = payloads.map(p => {
+      const destination = join(target, p.path);
+      if (checkedSingleFile) {
+        const bytes = missingRepair ? (confirmedNamedIdentity ? readBoundedCapabilityFile(destination,true,MAX_CAPABILITY_FILE_BYTES,confirmedNamedIdentity).contents : undefined) : readGooseHints(destination, 'Native managed definition');
+        if (!bytes) throw new Error('Native definition disappeared before readback.');
+        return { path: p.path, content: bytes };
+      }
+      return { path: p.path, content: readFileSync(destination) };
+    });
+    if (isPiPrompt(capability.kind, harness) && postWritePayloads.some((written, index) => !written.content.equals(payloads[index]!.content))) throw new Error('Pi prompt publication changed before readback.');
+    if (harness === 'antigravity' && capability.kind === 'rule' && postWritePayloads.some((written,index)=>!written.content.equals(payloads[index]!.content))) throw new Error('Antigravity rule publication changed before readback.');
+    if (checkedSingleFile && postWritePayloads.some((written,index)=>!written.content.equals(payloads[index]!.content))) throw new Error('Native definition changed before readback.');
     const postHealth = verifyNativeConfigHealth(harness, capability.kind, postWritePayloads);
     if (!postHealth.ok) throw new Error('Post-write native configuration health verification failed.');
     if (publication) {
@@ -785,8 +1234,27 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
       if (publicationAfterHash !== createHash('sha256').update(readFileSync(publicationPath!)).digest('hex')) throw new Error('Managed publication record failed its write check.');
       if (snapshot.publicationManifest?.legacyPath) rmSync(snapshot.publicationManifest.legacyPath, { force: true });
     }
+    {
+      const snapshotSha256 = createHash('sha256').update(readFileSync(backup)).digest('hex');
+      let confirmed = snapshotSha256;
+      if (isNamedExclusive(capability.kind,harness)) {
+        const file = snapshot.files[0];
+        if (!confirmedNamedIdentity || snapshot.files.length !== 1 || !file) throw new Error('Named native definition has no verified physical identity.');
+        assertNamedIdentity(join(target,file.path),file.afterSha256,confirmedNamedIdentity);
+        confirmed = JSON.stringify({ version: 2, snapshotSha256, identity: confirmedNamedIdentity });
+      }
+      const fd = openSync(backup + '.confirmed', 'wx', 0o600);
+      try { writeFileSync(fd, confirmed); fsyncSync(fd); } finally { closeSync(fd); }
+    }
   } catch (error) {
-    restoreWiring(transaction, home, resolve(homeDir));
+    // A checked single-file publication may refuse because a different owner
+    // won an exclusive create or a checked merge changed concurrently.
+    // Generic rollback cannot establish our mutation, so preserve the winner
+    // and the private backup rather than implicitly changing either.
+    if (checkedSingleFile) {
+      throw new Error('Native checked publication did not complete; verify the destination before any recovery. Transaction: ' + transaction, { cause: error });
+    }
+    restoreWiring(transaction, home, resolve(homeDir), writer);
     throw error;
   }
   return { transaction, harness, scope, id, target, support, health };
@@ -854,11 +1322,11 @@ export function nativeSkillLinked(id: string, harness: NativeHarness, homeDir = 
   } catch { return false; }
 }
 
-export function knownNativeSkillPublications(id: string, homeDir = process.env.HOME ?? process.cwd(), home = dataHome()): NativeHarness[] {
+export function knownNativeSkillPublications(id: string, homeDir = process.env.HOME ?? process.cwd(), home = dataHome(), scope: WiringScope = 'global'): NativeHarness[] {
   const skill = readRegistry(home).skills.find(item => item.id === id);
   if (!skill) return [];
   return (['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'pi', 'cursor', 'goose', 'freebuff'] as NativeHarness[]).filter(harness => {
-    const target = nativeCapabilityTarget('skill', harness, homeDir);
+    const target = nativeCapabilityTarget('skill', harness, homeDir, scope);
     if (!target) return false;
     try {
       const manifestPath = publicationManifestPath(id, harness, target, home);
@@ -870,41 +1338,45 @@ export function knownNativeSkillPublications(id: string, homeDir = process.env.H
   });
 }
 
-export function managedNativeSkillPublications(harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome()): string[] {
-  const target = nativeCapabilityTarget('skill', harness, homeDir);
+export function managedNativeSkillPublications(harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome(), scope: WiringScope = 'global'): string[] {
+  const target = nativeCapabilityTarget('skill', harness, homeDir, scope);
   if (!target) return [];
   const registry = readRegistry(home);
   return registry.skills.filter(skill => {
-    try {
-      const canonical = readPublicationManifest(publicationManifestPath(skill.id, harness, target, home), skill.id, harness, target, resolve(homeDir)).value;
-      if (canonical) return true;
-      return (Object.keys(nativeRoots) as NativeHarness[]).some(owner => {
-        const path = legacyPublicationManifestPath(skill.id, owner, target, home);
-        return existsSync(path) && !!readPublicationManifest(path, skill.id, owner, target, resolve(homeDir)).value;
-      });
-    } catch { return false; }
+    const canonical = readPublicationManifest(publicationManifestPath(skill.id, harness, target, home), skill.id, harness, target, resolve(homeDir)).value;
+    const legacy = (Object.keys(nativeRoots) as NativeHarness[]).map(owner => ({ owner, path: legacyPublicationManifestPath(skill.id, owner, target, home) })).filter(row => publicationRecordPresent(row.path));
+    if (legacy.length > 1 || canonical && legacy.length) throw new Error('Multiple managed publication records claim this native destination.');
+    const publication = canonical ?? (legacy[0] && readPublicationManifest(legacy[0].path, skill.id, legacy[0].owner, target, resolve(homeDir)).value);
+    if (!publication) return false;
+    assertHistoricalPublicationInventory(publication, getSkill(skill.id, home));
+    return true;
   }).map(skill => skill.id);
 }
 
-export function unpublishNativeSkill(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome()): number {
-  const target = nativeCapabilityTarget('skill', harness, homeDir);
+export function unpublishNativeSkill(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome(), scope: WiringScope = 'global', dryRun = false, writer?: NativeWriterToken): number {
+  const target = nativeCapabilityTarget('skill', harness, homeDir, scope);
   if (!target) throw new Error(`Skill publication is not implemented for ${harness}.`);
+  if (!dryRun && !writer) return withNativeWriter(home,target,'unpublish-skill',lease=>unpublishNativeSkill(id,harness,homeDir,home,scope,false,lease));
+  if (!dryRun) assertNativeWriter(writer,home,target);
   const canonicalPath = publicationManifestPath(id, harness, target, home);
   const canonical = readPublicationManifest(canonicalPath, id, harness, target, resolve(homeDir)).value;
-  const legacy = (Object.keys(nativeRoots) as NativeHarness[]).map(owner => ({ owner, path: legacyPublicationManifestPath(id, owner, target, home) })).filter(item => item.path !== canonicalPath && existsSync(item.path));
+  const legacy = (Object.keys(nativeRoots) as NativeHarness[]).map(owner => ({ owner, path: legacyPublicationManifestPath(id, owner, target, home) })).filter(item => item.path !== canonicalPath && publicationRecordPresent(item.path));
   if (legacy.length > 1 || canonical && legacy.length) throw new Error('Multiple managed publication records claim this native destination; inspect them before reconciliation.');
   const publicationPath = canonical ? canonicalPath : legacy[0]?.path;
   const publication = canonical ?? (legacy[0] && readPublicationManifest(legacy[0].path, id, legacy[0].owner, target, resolve(homeDir)).value);
   if (!publication || !publicationPath) return 0;
   const skill = readRegistry(home).skills.find(item => item.id === id);
   if (!skill) throw new Error('Managed native skill identity is unavailable; refusing to remove an unknown destination.');
+  const expected = assertHistoricalPublicationInventory(publication, getSkill(id, home));
   const skillRoot = resolve(target, skill.name);
   for (const file of publication.files) {
     const destination = resolve(target, file.path);
     if (!destination.startsWith(`${skillRoot}${sep}`)) throw new Error('Managed publication record contains a path outside its skill directory.');
     assertNoSymlinkPath(target, destination);
-    if (existsSync(destination) && (lstatSync(destination).isSymbolicLink() || !statSync(destination).isFile() || createHash('sha256').update(readFileSync(destination)).digest('hex') !== file.sha256)) throw new Error(`Managed native file was modified; refusing to remove it: ${file.path}`);
+    if (publicationRecordPresent(destination) && (lstatSync(destination).isSymbolicLink() || !statSync(destination).isFile() || createHash('sha256').update(readFileSync(destination)).digest('hex') !== file.sha256 || process.platform !== 'win32' && skill.packageFormatVersion === 2 && Boolean(statSync(destination).mode & 0o111) !== Boolean(expected.get(file.path)?.mode))) throw new Error(`Managed native file was modified; refusing to remove it: ${file.path}`);
   }
+  if (dryRun) return publication.files.filter(file => publicationRecordPresent(resolve(target, file.path))).length;
+  assertNativeWriter(writer,home,target); markNativeWriterMutation(writer);
   let removed = 0;
   for (const file of publication.files) {
     const destination = resolve(target, file.path);
@@ -917,11 +1389,279 @@ export function unpublishNativeSkill(id: string, harness: NativeHarness, homeDir
   return removed;
 }
 
-export function restoreWiring(transaction: string, home = dataHome(), homeDir = process.env.HOME ?? process.cwd()): { transaction: string; restored: number } {
+function checkedPublicationConfirmation(backup: string, snapshot: WiringSnapshot, snapshotBytes: Buffer): NamedFileIdentity | undefined {
+  let confirmedNamedIdentity: NamedFileIdentity | undefined;
+  if (isCheckedSingleFile(snapshot.kind, snapshot.harness)) {
+    const confirmed = readGooseHints(backup + '.confirmed', 'Native publication confirmation');
+    const snapshotSha256 = createHash('sha256').update(snapshotBytes).digest('hex');
+    if (isNamedExclusive(snapshot.kind,snapshot.harness)) {
+      // Older hash-only markers do not identify the file. Do not infer or
+      // migrate an ambiguous owner from matching bytes.
+      try {
+        if (!confirmed || confirmed.length > 2048) throw new Error();
+        const value = JSON.parse(confirmed.toString('utf8')) as {version?:number;snapshotSha256?:string;identity?:NamedFileIdentity};
+        const identity = value.identity;
+        const keys = ['dev','ino','ctimeNs','mtimeNs','birthtimeNs','size','mode'] as const;
+        if (value.version !== 2 || value.snapshotSha256 !== snapshotSha256 || !identity || Object.keys(identity).length !== keys.length ||
+            keys.some(key => typeof identity[key] !== 'string' || !/^-?\d{1,32}$/.test(identity[key]))) throw new Error();
+        confirmedNamedIdentity = { dev:identity.dev,ino:identity.ino,ctimeNs:identity.ctimeNs,mtimeNs:identity.mtimeNs,birthtimeNs:identity.birthtimeNs,size:identity.size,mode:identity.mode };
+      } catch { throw new Error('Native checked publication was not confirmed with physical identity; automatic repair/rollback refused.'); }
+    } else if (!confirmed || confirmed.toString('ascii') !== snapshotSha256 || confirmed.length !== 64) throw new Error('Native checked publication was not confirmed; automatic repair/rollback refused.');
+  }
+  return confirmedNamedIdentity;
+}
+
+
+
+const MAX_DRIFT_SNAPSHOT_BYTES=16*1024*1024;
+export type NativeDriftAuthority = {globalHome?:string;projectRoot?:string};
+type ResolvedNativeDriftAuthority = {globalHome:string;projectRoot:string};
+export function resolveNativeDriftAuthority(authority:NativeDriftAuthority={}):ResolvedNativeDriftAuthority {
+  return {globalHome:resolve(authority.globalHome??process.env.HOME??homedir()),projectRoot:resolve(authority.projectRoot??process.cwd())};
+}
+type DriftSnapshotCandidate = {
+  transaction: string; createdAt: string; harness: NativeHarness; scope: WiringScope;
+  capabilityId: string; kind: CapabilityKind; destination: string; relativePath: string;
+  expectedSha256: string; expectedAbsent: boolean; originallyCreated:boolean; receiptSha256:string; baseDir:string; filePath:string; identity?: NamedFileIdentity;
+};
+export type { DriftSnapshotCandidate };
+
+function nativeDriftAllowedPaths(capability: {kind:CapabilityKind;name:string;files:SkillFile[]}, harness:NativeHarness, scope:WiringScope, base:string): string[] {
+  const {kind,name,files}=capability;
+  if (kind==='skill' || kind==='plugin') return files.map(file=>join(name,file.path));
+  if (isPiPrompt(kind,harness)) return [name+'.md'];
+  if (isGeminiNamed(kind,harness)) return [name+(kind==='subagent'?'.md':'.toml')];
+  if (kind==='rule') {
+    if (harness==='goose') return ['.goosehints'];
+    if (harness==='opencode') return [openCodeRuleDestination(base,scope)];
+    if (harness==='codex') return [scope==='project'?'AGENTS.md':join('.codex','AGENTS.md')];
+    if (harness==='gemini') return [scope==='project'?'GEMINI.md':join('.gemini','GEMINI.md')];
+    if (harness==='freebuff') return ['AGENTS.md'];
+    return [name+(harness==='cursor'?'.mdc':'.md')];
+  }
+  if (kind==='tool') return files.length===1 ? [name+(files[0]!.path.toLowerCase().endsWith('.ts')?'.ts':'.js')] : [];
+  const workflowPath=nativeWorkflowDefinitionPath(kind,name,harness);
+  if (workflowPath) return [workflowPath];
+  if (kind==='workflow' || kind==='prompt-command') return [name+'.md'];
+  if (kind==='agent' || kind==='subagent' || kind==='shell-command') return [name+(harness==='codex'?'.toml':'.md')];
+  // These are exact fixed files from the native config renderer, not arbitrary
+  // snapshot-supplied paths. Both OpenCode JSON variants are historical
+  // legitimate destinations, but repair rechecks the currently selected one.
+  const project=scope==='project';
+  const openCode=[join(project?'.opencode':'.config/opencode','opencode.json'),join(project?'.opencode':'.config/opencode','opencode.jsonc')];
+  const hook:Record<NativeHarness,string[]> = {
+    codex:['.codex/hooks.json'],claude:['.claude/settings.json'],gemini:['.gemini/settings.json'],
+    opencode:openCode,antigravity:[project?'.agents/hooks.json':'.gemini/config/hooks.json'],
+    cursor:['.cursor/hooks.json'],pi:[project?'.pi/hooks.json':'.pi/agent/hooks.json'],
+    goose:[project?'.goose/hooks.json':'.config/goose/hooks.json'],freebuff:[]
+  };
+  const mcp:Record<NativeHarness,string[]> = {
+    codex:['.codex/config.toml'],claude:[project?'.mcp.json':'.claude.json'],gemini:['.gemini/settings.json'],
+    opencode:openCode,antigravity:[project?'.agents/mcp_config.json':'.gemini/config/mcp_config.json'],
+    cursor:['.cursor/mcp.json'],pi:[project?'.pi/mcp.json':'.pi/agent/mcp.json'],
+    goose:[project?'.goose/config.yaml':'.config/goose/config.yaml'],freebuff:['mcp.json']
+  };
+  const lsp:Record<NativeHarness,string[]> = {
+    codex:['.codex/lsp.json'],claude:[project?'.lsp.json':'.claude/lsp.json'],gemini:['.gemini/lsp.json'],
+    opencode:openCode,antigravity:[project?'.agents/lsp_config.json':'.gemini/config/lsp_config.json'],
+    cursor:['.cursor/lsp.json'],pi:[project?'.pi/lsp.json':'.pi/agent/lsp.json'],
+    goose:[project?'.goose/lsp.json':'.config/goose/lsp.json'],freebuff:[]
+  };
+  return (kind==='hook'?hook[harness]:kind==='mcp'?mcp[harness]:kind==='lsp'?lsp[harness]:[]).map(path=>path.split(/[\\/]/).join(sep));
+}
+
+// A snapshot is data, never authority to read a path. Establish current
+// registered package, supported native adapter/scope, exact route and a
+// successful publication receipt before returning any destination for IO.
+export function readNativeDriftCandidates(transaction:string,home:string,registry:Registry,authority:ResolvedNativeDriftAuthority): DriftSnapshotCandidate[] {
+  if (!/^[0-9a-f-]{36}$/.test(transaction)) throw new Error('Invalid native drift transaction.');
+  const backup=join(resolve(home),'backups','capability-wire-'+transaction+'.json');
+  assertGooseRuleDirectory(dirname(backup),'Native drift backup');
+  const bytes=readBoundedCapabilityFile(backup,true,MAX_DRIFT_SNAPSHOT_BYTES).contents;
+  const snapshot=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)) as WiringSnapshot;
+  if (snapshot?.version!==1 || typeof snapshot.id!=='string' || typeof snapshot.harness!=='string' ||
+      !Object.hasOwn(nativeRoots,snapshot.harness) || typeof snapshot.homeDir!=='string' || typeof snapshot.target!=='string' ||
+      !['global','project'].includes(snapshot.scope??'global') || typeof snapshot.createdAt!=='string' || !Number.isFinite(Date.parse(snapshot.createdAt)) || new Date(snapshot.createdAt).toISOString()!==snapshot.createdAt ||
+      !Array.isArray(snapshot.files) || snapshot.files.length===0 || snapshot.files.length>512) throw new Error('Native drift backup is malformed.');
+  const scope=snapshot.scope??'global';
+  const base=resolve(snapshot.homeDir);
+  const selected=scope==='global'?authority.globalHome:authority.projectRoot;
+  // Compare to caller-selected authority before lstat/realpath of any
+  // snapshot-derived owner root or native destination.
+  if (base!==snapshot.homeDir || base!==selected) throw new Error('Native drift owner root is outside the independently selected scope.');
+  const cap=registry.capabilities.find(row=>row.id===snapshot.id);
+  const skill=registry.skills.find(row=>row.id===snapshot.id);
+  const registered=cap??(skill?{...skill,kind:'skill' as const}:undefined);
+  if (!registered || registered.kind!==snapshot.kind) throw new Error('Native drift package is no longer registered or owner kind changed.');
+  if (snapshot.operation==='plugin-state') {
+    const config=snapshot.harness==='codex'?['.codex','config.toml']:snapshot.harness==='opencode'?['.config/opencode','opencode.json']:snapshot.harness==='antigravity'?['.gemini/config','config.json']:undefined;
+    if (registered.kind!=='plugin' || !config || snapshot.target!==resolve(snapshot.homeDir,config[0]!) || snapshot.files.length!==1 || snapshot.files[0]?.path!==config[1]) throw new Error('Native plugin-state receipt is malformed.');
+    return []; // valid distinct enable/disable state; no native file IO
+  }
+  if (snapshot.operation!==undefined) throw new Error('Unknown native drift operation.');
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(registered.name) || registered.name.length>64) throw new Error('Native drift package name is malformed.');
+  if (!harnessAdapterEnabled(snapshot.harness) || capabilitySupport(registered.kind,snapshot.harness,scope,true)!=='native') throw new Error('Native drift adapter is disabled or unsupported for its recorded scope.');
+  if (!lstatSync(base).isDirectory() || realpathSync(base)!==base) throw new Error('Native drift owner root is unavailable or aliased.');
+  assertGooseRuleDirectory(base,'Native drift owner');
+  const target=nativeCapabilityTarget(registered.kind,snapshot.harness,base,scope);
+  if (!target || target!==snapshot.target) throw new Error('Native drift target is not the current adapter authority.');
+  assertGooseRuleDirectory(target,'Native drift target');
+  let identity:NamedFileIdentity|undefined;
+  if (isCheckedSingleFile(snapshot.kind,snapshot.harness)) {
+    if (snapshot.files.length!==1) throw new Error('Checked native drift snapshot must contain exactly one file.');
+    identity=checkedPublicationConfirmation(backup,snapshot,bytes);
+  } else {
+    const marker=readGooseHints(backup+'.confirmed','Native publication confirmation');
+    if (!marker || marker.length!==64 || marker.toString('ascii')!==createHash('sha256').update(bytes).digest('hex')) throw new Error('Native publication was not confirmed; review its legacy or interrupted receipt before inspection.');
+  }
+  const allowed=new Set(nativeDriftAllowedPaths(registered,snapshot.harness,scope,base).map(path=>path.split(/[\\/]/).join(sep)));
+  const seen=new Set<string>();
+  return snapshot.files.map(file=>{
+    if (!file || typeof file.path!=='string' || !file.path || isAbsolute(file.path) || /[\0:]/.test(file.path) ||
+        file.path.split(/[\\/]/).some(part=>!part||part==='.'||part==='..') || !allowed.has(file.path.split(/[\\/]/).join(sep)) || seen.has(file.path.split(/[\\/]/).join(sep)) ||
+        !/^[a-f0-9]{64}$/.test(file.afterSha256) || (file.afterExists!==undefined && typeof file.afterExists!=='boolean')) throw new Error('Native drift file is not an exact registered adapter destination.');
+    seen.add(file.path.split(/[\\/]/).join(sep));
+    const destination=resolve(target,file.path);
+    if (!destination.startsWith(target+sep)) throw new Error('Native drift destination escaped the recorded target.');
+    const rel=relative(base,destination).split(sep).join('/');
+    return { transaction,createdAt:snapshot.createdAt,harness:snapshot.harness,scope,capabilityId:snapshot.id,kind:snapshot.kind,
+      destination,relativePath:rel.startsWith('..')?basename(destination):rel,expectedSha256:file.afterSha256,expectedAbsent:file.afterExists===false,originallyCreated:file.existed===false,receiptSha256:createHash('sha256').update(bytes).digest('hex'),baseDir:base,filePath:file.path,...(identity?{identity}:{}) };
+  });
+}
+
+
+type DriftInventory = { latest:DriftSnapshotCandidate[]; conflicts:{transaction:string;detail:string}[]; ambiguous:Set<string>; complete:boolean; sha256:string };
+/** Collect current receipt authority without reading a native target file.
+ * Any unverified receipt could be newer for an unresolved physical slot. Do
+ * not allow a valid older receipt to stand in for unknown latest ownership. */
+export function readNativeDriftInventory(home:string,authority:NativeDriftAuthority={}):DriftInventory {
+  const selected=resolveNativeDriftAuthority(authority);
+  const backupDir=join(resolve(home),'backups');
+  const conflicts:DriftInventory['conflicts']=[];
+  const candidates:DriftSnapshotCandidate[]=[];
+  const conflict=(transaction:string,detail:string)=>conflicts.push({transaction,detail});
+  try {
+    let directory;
+    try { directory=lstatSync(backupDir); }
+    catch(error) {
+      if ((error as NodeJS.ErrnoException).code==='ENOENT') return {latest:[],conflicts,ambiguous:new Set(),complete:true,sha256:createHash('sha256').update('[]').digest('hex')};
+      throw error;
+    }
+    if (!directory.isDirectory() || directory.isSymbolicLink() || realpathSync(backupDir)!==backupDir) throw new Error('Native backup directory is not canonical.');
+    const registry=readRegistry(home,true);
+    const handle=opendirSync(backupDir);
+    let entries=0,aggregate=0;
+    try {
+      for(let entry=handle.readSync();entry;entry=handle.readSync()){
+        if (++entries>20000) throw new Error('Native drift backup inventory exceeds its review limit.');
+        const match=/^capability-wire-([0-9a-f-]{36})\.json$/.exec(entry.name);
+        if (!match) { if (entry.name.startsWith('capability-wire-') && entry.name.endsWith('.json')) conflict('unverified','Native publication receipt has an invalid transaction identity.'); continue; }
+        const transaction=match[1]!;
+        try {
+          const row=lstatSync(join(backupDir,entry.name));
+          if (!row.isFile() || row.isSymbolicLink() || row.nlink!==1 || row.size>MAX_DRIFT_SNAPSHOT_BYTES) throw new Error('Unverified backup.');
+          aggregate+=row.size;
+          if (aggregate>128*1024*1024) throw new Error('Native backup inventory exceeds its review limit.');
+          candidates.push(...readNativeDriftCandidates(transaction,home,registry,selected));
+        } catch(error) {
+          const detail=error instanceof Error && /not confirmed/i.test(error.message)
+            ? 'Native publication was not confirmed; review its receipt.'
+            : 'Native publication receipt, registry owner, adapter, or destination is invalid or unavailable; inspection refused.';
+          conflict(transaction,detail);
+          if (aggregate>128*1024*1024) break;
+        }
+      }
+    } finally { handle.closeSync(); }
+  } catch { conflict('unverified','Native drift inventory is unavailable, aliased or exceeds its review limit.'); }
+  candidates.sort((a,b)=>Date.parse(a.createdAt)-Date.parse(b.createdAt));
+  const latest=new Map<string,DriftSnapshotCandidate>();
+  const ambiguous=new Set<string>();
+  for (const candidate of candidates) {
+    const prior=latest.get(candidate.destination);
+    if (prior?.createdAt===candidate.createdAt &&
+        (prior.receiptSha256!==candidate.receiptSha256 || prior.originallyCreated!==candidate.originallyCreated || prior.transaction!==candidate.transaction ||
+         prior.capabilityId!==candidate.capabilityId || prior.expectedSha256!==candidate.expectedSha256 || prior.expectedAbsent!==candidate.expectedAbsent || JSON.stringify(prior.identity)!==JSON.stringify(candidate.identity))) ambiguous.add(candidate.destination);
+    else if (prior && prior.createdAt!==candidate.createdAt) ambiguous.delete(candidate.destination);
+    latest.set(candidate.destination,candidate);
+  }
+  // Digest covers every verified receipt occurrence, including superseded
+  // entries, so a change between repair revalidation and write is refused.
+  // Never expose the private paths included in these internal hash inputs.
+  const receipts=candidates.map(row=>[row.transaction,row.receiptSha256,row.destination,row.createdAt]).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  return {latest:[...latest.values()],conflicts,ambiguous,complete:conflicts.length===0&&ambiguous.size===0,sha256:createHash('sha256').update(JSON.stringify(receipts)).digest('hex')};
+}
+
+function assertNativeRepairInventoryCurrent(repair:NativeMissingRepair,home:string,id:string,harness:NativeHarness,scope:WiringScope,baseDir:string):void {
+  const inventory=readNativeDriftInventory(home,repair.authority);
+  const current=inventory.latest.find(row=>row.destination===repair.path);
+  if (!inventory.complete || inventory.sha256!==repair.inventorySha256 || !current ||
+      current.transaction!==repair.transaction || current.receiptSha256!==repair.receiptSha256 || current.capabilityId!==id ||
+      current.harness!==harness || current.scope!==scope || current.baseDir!==resolve(baseDir) ||
+      current.expectedSha256!==repair.sha256 || !current.originallyCreated || current.expectedAbsent) throw new Error('Native repair latest receipt inventory changed or ownership is unresolved.');
+}
+
+// Read only a validated exact destination, and for named definitions compare
+// descriptor identity *before* opening any file to hash it.
+export function observeNativeDriftCandidate(candidate:DriftSnapshotCandidate): {status:'clean'|'missing'|'drifted'|'conflict';actualSha256:string|null;detail?:string} {
+  const path=candidate.destination;
+  try {
+    assertGooseRuleDirectory(dirname(path),'Native drift destination');
+    let row:BigIntStats;
+    try { row=lstatSync(path,{bigint:true}); }
+    catch(error) {
+      if ((error as NodeJS.ErrnoException).code==='ENOENT') return {status:candidate.expectedAbsent?'clean':'missing',actualSha256:null};
+      throw error;
+    }
+    if (candidate.expectedAbsent) return {status:'conflict',actualSha256:null,detail:'A removed native destination reappeared; doctor will not overwrite owner bytes.'};
+    if (!row.isFile() || row.nlink!==1n || row.isSymbolicLink() || realpathSync(path)!==path || row.size>BigInt(MAX_CAPABILITY_FILE_BYTES)) return {status:'conflict',actualSha256:null,detail:'Native destination is linked, non-regular or exceeds its inspection limit; doctor will not overwrite it.'};
+    if (candidate.identity && JSON.stringify(namedIdentity(row))!==JSON.stringify(candidate.identity)) return {status:'conflict',actualSha256:null,detail:'Native definition physical identity changed; doctor will not overwrite owner bytes.'};
+    const bytes=readBoundedCapabilityFile(path,true,MAX_CAPABILITY_FILE_BYTES,candidate.identity).contents;
+    if (candidate.identity && JSON.stringify(namedIdentity(lstatSync(path,{bigint:true})))!==JSON.stringify(candidate.identity)) return {status:'conflict',actualSha256:null,detail:'Native definition identity changed during inspection; doctor will not overwrite it.'};
+    const actualSha256=createHash('sha256').update(bytes).digest('hex');
+    return {status:actualSha256===candidate.expectedSha256?'clean':'drifted',actualSha256};
+  } catch { return {status:'conflict',actualSha256:null,detail:'Native destination authority or bounded file inspection failed; doctor will not overwrite it.'}; }
+}
+
+/** Doctor does not gain overwrite authority from a drift hash or a previous
+ * backup. A checked single-file definition can only be recreated when its
+ * confirmed transaction originally created it, it is still absent, and the
+ * exact currently approved source renders the same bytes. */
+export function assertNativeDriftRepair(item: { transaction: string; capabilityId: string; harness: string; scope: string; relativePath: string; status: string; expectedSha256: string; receiptSha256?:string }, authority:NativeDriftAuthority, home = dataHome()): {baseDir:string;scope:WiringScope;missing:NativeMissingRepair} {
+  const registry=readRegistry(home,true);
+  const registered=registry.capabilities.find(row=>row.id===item.capabilityId);
+  const kind=registered?.kind??(registry.skills.some(row=>row.id===item.capabilityId)?'skill':undefined);
+  const harness=item.harness as NativeHarness;
+  const scope=item.scope==='project'?'project':'global';
+  if (!kind || !['global','project'].includes(item.scope)) throw new Error('Native drift package is no longer registered or its scope is invalid.');
+  if (!harnessAdapterEnabled(harness) || capabilitySupport(kind,harness,scope,false)!=='native') throw new Error('Native drift adapter is disabled, unsupported, or needs explicit declarative-agent activation.');
+  if (item.status!=='missing') throw new Error('Changed native definition belongs to the current file owner; doctor will not overwrite it.');
+  if (!registered || !isCheckedSingleFile(kind,harness)) throw new Error('This native configuration requires explicit reviewed re-wiring; doctor cannot establish safe whole-operation repair.');
+  const selected=resolveNativeDriftAuthority(authority);
+  const inventory=readNativeDriftInventory(home,selected);
+  if (!inventory.complete) throw new Error('Native repair latest receipt inventory is unresolved; explicit review required.');
+  const candidates=inventory.latest.filter(row=>row.transaction===item.transaction && row.relativePath===item.relativePath);
+  const candidate=candidates.length===1?candidates[0]:undefined;
+  if (!candidate || candidate.capabilityId!==item.capabilityId || candidate.harness!==harness || candidate.scope!==scope ||
+      candidate.relativePath!==item.relativePath || candidate.expectedSha256!==item.expectedSha256 || candidate.receiptSha256!==item.receiptSha256 ||
+      !candidate.originallyCreated || candidate.expectedAbsent) throw new Error('Native drift latest receipt changed or does not establish a manager-created definition.');
+  // A dangling symlink or any existing file is a conflict, regardless of
+  // bytes. Do not open it to decide whether prior publication is still ours.
+  assertNativeDestinationAbsent(candidate.destination,'Native drift destination');
+  const {capability,path:packageRoot}=inspectCapability(item.capabilityId,home,true);
+  if (capability.runtimeTrust!=='trusted' || capability.trustHash!==capability.sha256 || !capabilityActivationCurrent(capability,harness)) throw new Error('Native drift repair needs current exact-hash trust and activation approval.');
+  const payloads=capabilityPayloads(capability,harness,candidate.baseDir,packageRoot,scope,undefined,true);
+  if (payloads.length!==1 || payloads[0]!.path!==candidate.filePath || createHash('sha256').update(payloads[0]!.content).digest('hex')!==candidate.expectedSha256 || !verifyNativeConfigHealth(harness,capability.kind,payloads).ok) throw new Error('Current native definition no longer matches the original confirmed publication.');
+  assertNativeDestinationAbsent(candidate.destination,'Native drift destination');
+  return {baseDir:candidate.baseDir,scope,missing:{path:candidate.destination,sha256:candidate.expectedSha256,transaction:candidate.transaction,receiptSha256:candidate.receiptSha256,inventorySha256:inventory.sha256,authority:selected}};
+}
+
+export function restoreWiring(transaction: string, home = dataHome(), homeDir = process.env.HOME ?? process.cwd(), writer?: NativeWriterToken): { transaction: string; restored: number } {
   if (!/^[0-9a-f-]{36}$/.test(transaction)) throw new Error('Invalid wiring transaction identifier.');
   const backup = join(home, 'backups', `capability-wire-${transaction}.json`);
   if (!existsSync(backup)) throw new Error('No matching capability wiring backup exists.');
-  const snapshot = JSON.parse(readFileSync(backup, 'utf8')) as WiringSnapshot;
+  const snapshotBytes = readFileSync(backup);
+  const snapshot = JSON.parse(snapshotBytes.toString('utf8')) as WiringSnapshot;
+  const confirmedNamedIdentity = checkedPublicationConfirmation(backup,snapshot,snapshotBytes);
   const snapshotScope: WiringScope = snapshot.scope === 'project' ? 'project' : 'global';
   const expectedRoot = rootsForScope(snapshotScope)[snapshot.harness]?.[snapshot.kind];
   const expectedTarget = snapshot.operation === 'plugin-state' && snapshot.harness === 'opencode' && snapshot.kind === 'plugin'
@@ -930,11 +1670,28 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
       ? resolve(snapshot.homeDir, '.gemini/config')
       : snapshot.operation === 'plugin-state' && snapshot.harness === 'codex' && snapshot.kind === 'plugin'
         ? resolve(snapshot.homeDir, '.codex')
-        : expectedRoot ? resolve(snapshot.homeDir, expectedRoot) : undefined;
+        : expectedRoot ? (isPiPrompt(snapshot.kind, snapshot.harness) || isGooseRule(snapshot.kind, snapshot.harness) || isNativeWorkflow(snapshot.kind,snapshot.harness) ? nativeCapabilityTarget(snapshot.kind, snapshot.harness, snapshot.homeDir, snapshotScope) : resolve(snapshot.homeDir, expectedRoot)) : undefined;
   const legacyGeminiSkillTarget = snapshot.harness === 'gemini' && snapshot.kind === 'skill' ? resolve(snapshot.homeDir, '.gemini/skills') : undefined;
   const expectedPluginStateFile = snapshot.harness === 'antigravity' ? 'config.json' : snapshot.harness === 'codex' ? 'config.toml' : 'opencode.json';
   if (snapshot.version !== 1 || typeof snapshot.target !== 'string' || typeof snapshot.homeDir !== 'string' || resolve(snapshot.homeDir) !== resolve(homeDir) || !expectedTarget || resolve(snapshot.target) !== expectedTarget && resolve(snapshot.target) !== legacyGeminiSkillTarget || !Array.isArray(snapshot.files) || snapshot.operation === 'plugin-state' && (snapshot.files.length !== 1 || snapshot.files[0]?.path !== expectedPluginStateFile)) throw new Error('Invalid wiring backup.');
-  assertNoSymlinkPath(resolve(snapshot.homeDir), resolve(snapshot.target));
+  if (snapshot.kind === 'skill') {
+    const target = resolve(snapshot.target);
+    if (!writer) return withNativeWriter(home,target,'restore-skill',lease=>restoreWiring(transaction,home,homeDir,lease));
+    assertNativeWriter(writer,home,target);
+  }
+  if (isPiPrompt(snapshot.kind, snapshot.harness)) {
+    const name = /^(?:prompt-command|workflow)--([a-z0-9]+(?:-[a-z0-9]+)*)--[a-f0-9]{16}$/.exec(snapshot.id)?.[1];
+    if (!name || snapshot.files.length !== 1 || snapshot.files[0]?.path !== name + '.md') throw new Error('Invalid Pi prompt rollback record.');
+    assertPiPromptDirectory(snapshot.target);
+  } else if (isNativeWorkflow(snapshot.kind,snapshot.harness)) {
+    const name = /^(?:workflow|prompt-command)--([a-z0-9]+(?:-[a-z0-9]+)*)--[a-f0-9]{16}$/.exec(snapshot.id)?.[1];
+    const extension = snapshot.harness === 'claude' ? '.js' : '.yaml';
+    if (!name || snapshot.files.length !== 1 || snapshot.files[0]?.path !== name + extension) throw new Error('Invalid native workflow rollback record.');
+    assertGooseRuleDirectory(snapshot.target,namedLabel(snapshot.harness));
+  } else if (isGooseRule(snapshot.kind, snapshot.harness)) {
+    if (!/^rule--[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(snapshot.id) || snapshot.files.length !== 1 || snapshot.files[0]?.path !== '.goosehints') throw new Error('Invalid Goose hints rollback record.');
+    assertGooseRuleDirectory(snapshot.target);
+  } else assertNoSymlinkPath(resolve(snapshot.homeDir), resolve(snapshot.target));
   const publicationChange = snapshot.publicationManifest;
   if (publicationChange) {
     const backupRoot = resolve(home, 'backups');
@@ -954,23 +1711,69 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
   for (const file of snapshot.files) {
     const target = resolve(snapshot.target, file.path);
     if (!target.startsWith(`${resolve(snapshot.target)}${sep}`)) throw new Error('Unsafe path in wiring backup.');
+    if (isGeminiNamed(snapshot.kind, snapshot.harness)) {
+      const name = /^(?:workflow|prompt-command|subagent)--([a-z0-9]+(?:-[a-z0-9]+)*)--[a-f0-9]{16}$/.exec(snapshot.id)?.[1];
+      const extension = snapshot.kind === 'subagent' ? '.md' : '.toml';
+      if (!name || snapshot.files.length !== 1 || file.path !== name + extension) throw new Error('Invalid Gemini named definition rollback record.');
+      assertAntigravityRulePath(target, undefined, 'Gemini named definition', MAX_CAPABILITY_FILE_BYTES);
+    }
+    if (isOpenCodeRule(snapshot.kind, snapshot.harness)) {
+      if (!/^rule--[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(snapshot.id) || snapshot.files.length !== 1 || file.path !== openCodeRuleDestination(resolve(snapshot.homeDir), snapshotScope)) throw new Error('Invalid or changed OpenCode rule rollback target.');
+      readGooseHints(target, 'OpenCode instructions');
+    }
+    if (snapshot.harness === 'antigravity' && snapshot.kind === 'rule') {
+      const name = /^rule--([a-z0-9]+(?:-[a-z0-9]+)*)--[a-f0-9]{16}$/.exec(snapshot.id)?.[1];
+      if (!name || snapshot.files.length !== 1 || file.path !== name + '.md') throw new Error('Invalid Antigravity rule rollback record.');
+      assertAntigravityRulePath(target);
+    }
+    if (confirmedNamedIdentity) assertNamedIdentity(target,file.afterSha256,confirmedNamedIdentity);
     if (!existsSync(target)) {
       if (file.afterExists === false) { if (file.existed) restoreFiles.push(file); continue; }
       if (file.existed) throw new Error(`Harness file changed after activation; rollback stopped: ${target}`);
       continue;
     }
+    if (isPiPrompt(snapshot.kind, snapshot.harness) && (lstatSync(target).nlink !== 1 || realpathSync(target) !== target)) throw new Error('Pi prompt identity changed after activation; rollback stopped.');
+    if (isGooseRule(snapshot.kind, snapshot.harness)) readGooseHints(target);
     if (lstatSync(target).isSymbolicLink() || !statSync(target).isFile()) throw new Error(`Harness file changed after activation; rollback stopped: ${target}`);
-    const actual = createHash('sha256').update(readFileSync(target)).digest('hex');
+    const currentBytes = isCheckedSingleFile(snapshot.kind,snapshot.harness) ? readGooseHints(target, 'Native managed definition') : readFileSync(target);
+    if (!currentBytes) throw new Error('Native definition disappeared before rollback.');
+    const actual = createHash('sha256').update(currentBytes).digest('hex');
     if (actual !== file.afterSha256) {
       const original = file.existed ? createHash('sha256').update(Buffer.from(file.content ?? '', 'base64')).digest('hex') : undefined;
       if (actual !== original) throw new Error(`Harness file changed after activation; rollback stopped: ${target}`);
       continue;
     }
+    if (isNamedExclusive(snapshot.kind, snapshot.harness) && file.existed) {
+      // Identical-byte idempotent publication never rewrites an existing file.
+      if (createHash('sha256').update(Buffer.from(file.content ?? '', 'base64')).digest('hex') !== actual) throw new Error('Invalid named-definition rollback record.');
+      continue;
+    }
     restoreFiles.push(file);
   }
+  if (snapshot.kind === 'skill') { assertNativeWriter(writer,home,snapshot.target); markNativeWriterMutation(writer); }
   for (const file of restoreFiles) {
     const target = resolve(snapshot.target, file.path);
-    if (file.existed) {
+    if (isGooseRule(snapshot.kind, snapshot.harness) || isOpenCodeRule(snapshot.kind, snapshot.harness)) {
+      const label = snapshot.harness === 'goose' ? 'Goose hints' : 'OpenCode instructions';
+      if (snapshot.harness === 'opencode' && file.path !== openCodeRuleDestination(resolve(snapshot.homeDir), snapshotScope)) throw new Error('OpenCode rule rollback target changed.');
+      const current = readGooseHints(target, label);
+      if (!current || createHash('sha256').update(current).digest('hex') !== file.afterSha256) throw new Error(label + ' changed after activation; rollback stopped.');
+      if (file.existed) writeGooseHints(target, current, Buffer.from(file.content ?? '', 'base64'), file.mode ?? 0o600, label);
+      else { verifyGooseHints(target, current, label); unlinkSync(target); }
+    } else if (isNamedExclusive(snapshot.kind, snapshot.harness)) {
+      const label = namedLabel(snapshot.harness);
+      if (isNativeWorkflow(snapshot.kind,snapshot.harness) && nativeCapabilityTarget(snapshot.kind,snapshot.harness,resolve(snapshot.homeDir),snapshotScope) !== snapshot.target) throw new Error(label + ' rollback target changed.');
+      if (snapshot.harness === 'pi') {
+        if (nativeCapabilityTarget(snapshot.kind,snapshot.harness,resolve(snapshot.homeDir),snapshotScope) !== snapshot.target) throw new Error('Pi prompt rollback target changed.');
+        assertPiPromptDirectory(dirname(target));
+      } else assertAntigravityRulePath(target, undefined, label, snapshot.harness === 'antigravity' ? 24000 : MAX_CAPABILITY_FILE_BYTES);
+      const current = readGooseHints(target, label);
+      if (!current || createHash('sha256').update(current).digest('hex') !== file.afterSha256) throw new Error(label + ' changed after activation; rollback stopped.');
+      verifyGooseHints(target,current,label);
+      if (!confirmedNamedIdentity) throw new Error('Named native definition physical identity is unavailable; rollback stopped.');
+      assertNamedIdentity(target,file.afterSha256,confirmedNamedIdentity);
+      unlinkSync(target);
+    } else if (file.existed) {
       mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
       writeFileSync(target, Buffer.from(file.content ?? '', 'base64'), { mode: file.mode ?? 0o600 });
     } else rmSync(target, { force: true });
@@ -999,11 +1802,12 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
     }
   }
   rmSync(backup, { force: true });
+  rmSync(backup + '.confirmed', { force: true });
   return { transaction, restored: snapshot.files.length };
 }
 
 export function capabilityStatus(registry: Registry = readRegistry()): { id: string; kind: CapabilityKind; name: string; trusted: boolean; activationApproved: boolean; targets: Record<NativeHarness, string> }[] {
-  const rows = registry.capabilities.map(item => ({ id: item.id, kind: item.kind, name: item.name, trusted: item.packageFormatVersion===2 && item.runtimeTrust === 'trusted' && item.trustHash === item.sha256, activationApproved: item.packageFormatVersion===2 && item.activationHash === item.sha256 }));
+  const rows = registry.capabilities.map(item => ({ id: item.id, kind: item.kind, name: item.name, trusted: item.packageFormatVersion===2 && item.runtimeTrust === 'trusted' && item.trustHash === item.sha256, activationApproved: item.packageFormatVersion===2 && capabilityActivationCurrent(item) }));
   rows.push(...registry.skills.map(item => ({ id: item.id, kind: 'skill' as const, name: item.name, trusted: runtimeEligibility(registry, item).eligible, activationApproved: runtimeEligibility(registry, item).eligible })));
   return rows.map(item => ({ ...item, targets: Object.fromEntries((Object.keys(nativeRoots) as NativeHarness[]).map(harness => [harness, capabilitySupport(item.kind, harness)])) as Record<NativeHarness, string> }));
 }

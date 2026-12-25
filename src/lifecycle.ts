@@ -3,6 +3,8 @@ import { join, resolve, sep } from 'node:path';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import semver from 'semver';
 import { getSkill } from './skills.js';
+import { nativePublicationRemovalInventory } from './capabilities.js';
+import { assertNativeWriter, markNativeWriterMutation, withNativeWriter, type NativeWriterToken } from './native_writer.js';
 import { parseDependencyDeclarations } from './dependencies.js';
 import { dataHome, readRegistry, registryRevision, skillPermissions, writeRegistry } from './store.js';
 import { runtimeEligibility } from './lifecycle-state.js';
@@ -103,6 +105,9 @@ function makePlan(intent: LifecycleIntent, home: string, knownNativePublications
       const remaining = registry.packageVersions.filter(row => !(row.logicalId === intent.logicalId && row.contentId === intent.contentId));
       const sharedReferences = remaining.filter(row => row.contentId === intent.contentId).map(row => ({ logicalId: row.logicalId, version: row.version }));
       const removesContent = sharedReferences.length === 0;
+      const publicationInventory = removesContent ? nativePublicationRemovalInventory(new Set([intent.contentId!]), home) : { labels: [], uncertain: false };
+      if (removesContent && (knownNativePublications.length || publicationInventory.labels.length)) blockers.push('The target has managed native publications; explicitly unpublish them from their original scopes before uninstalling.');
+      if (removesContent && publicationInventory.uncertain) blockers.push('Native publication ownership inventory is incomplete or malformed; removal is refused until reviewed.');
       const dependents: { contentId: string; name: string; dependency: string }[] = [];
       if (removesContent && skill) {
         for (const dependent of registry.skills) {
@@ -142,7 +147,8 @@ function makePlan(intent: LifecycleIntent, home: string, knownNativePublications
         dependencyReferences: dependents,
         preferredSkillReferences: preferredSkills,
         preferredPackReferences: preferredPacks,
-        knownNativePublications: [...new Set(knownNativePublications)].sort(),
+        knownNativePublications: [...new Set([...knownNativePublications, ...publicationInventory.labels])].sort(),
+        nativePublicationInventoryUncertain: publicationInventory.uncertain,
         filesEligibleForRemoval: removesContent && skill ? skill.files.map(file => file.path).sort() : [],
         trustAndApprovalBefore: trustBefore,
         trustAndApprovalAfter: trustAfter,
@@ -169,6 +175,11 @@ export function planPackageLifecycle(intent: LifecycleIntent, home = dataHome(),
 }
 
 export function applyPackageLifecycle(intent: LifecycleIntent, planId: string, home = dataHome(), knownNativePublications: string[] = []): { applied: true; operation: LifecycleOperation; logicalId: string; contentId?: string } {
+  if (intent.operation === 'uninstall') return withNativeWriter(home,undefined,'uninstall-package',writer=>applyPackageLifecycleLocked(intent,planId,home,knownNativePublications,writer));
+  return applyPackageLifecycleLocked(intent,planId,home,knownNativePublications);
+}
+
+function applyPackageLifecycleLocked(intent: LifecycleIntent, planId: string, home: string, knownNativePublications: string[], writer?: NativeWriterToken): { applied: true; operation: LifecycleOperation; logicalId: string; contentId?: string } {
   if (!/^[a-f0-9]{32}$/.test(planId)) throw new Error('An exact plan ID from a dry run is required.');
   const plan = makePlan(intent, home, knownNativePublications);
   if (plan.planId !== planId) throw new Error('Lifecycle plan is stale or does not match this operation; preview again.');
@@ -198,8 +209,14 @@ export function applyPackageLifecycle(intent: LifecycleIntent, planId: string, h
     ? [{ kind: 'remove' as const, target: `library/${intent.contentId}/${removedRelation.name}`, rollback: `transactions/${transactionId}/rollback/${intent.contentId}/${removedRelation.name}` }]
     : undefined;
   if (operations) {
+    const inventory = nativePublicationRemovalInventory(new Set([intent.contentId!]), home);
+    if (inventory.uncertain || inventory.labels.length) throw new Error('Native publication ownership changed or is uncertain; removal refused.');
+    assertNativeWriter(writer,home); markNativeWriterMutation(writer);
     writeRegistry(registry, home, plan.expectedRevision, { id: transactionId, operations });
-  } else writeRegistry(registry, home, plan.expectedRevision);
+  } else {
+    if (intent.operation === 'uninstall') { assertNativeWriter(writer,home); markNativeWriterMutation(writer); }
+    writeRegistry(registry, home, plan.expectedRevision);
+  }
   return { applied: true, operation: intent.operation, logicalId: intent.logicalId, ...(intent.contentId ? { contentId: intent.contentId } : {}) };
 }
 
@@ -217,6 +234,8 @@ function untrustedRemovalSnapshot(home: string): { plan: UntrustedRemovalPlan; r
   const targetIds = new Set(targets.map(skill => skill.id));
   const targetVersions = registry.packageVersions.filter(version => targetIds.has(version.contentId));
   const blockers: string[] = [];
+  const publicationInventory = nativePublicationRemovalInventory(targetIds, home);
+  if (publicationInventory.labels.length || publicationInventory.uncertain) blockers.push('An untrusted target may have a managed native publication; explicitly resolve publication ownership before bulk removal.');
   if (targets.some(skill => !targetVersions.some(version => version.contentId === skill.id))) blockers.push('An untrusted package is missing immutable version metadata.');
   const packages = targetVersions.map(version => {
     const skill = targets.find(item => item.id === version.contentId)!;
@@ -249,7 +268,7 @@ function untrustedRemovalSnapshot(home: string): { plan: UntrustedRemovalPlan; r
       blockers.push(`Trusted package ${skill.id} failed integrity or dependency validation.`);
     }
   }
-  const planId = createHash('sha256').update(JSON.stringify({ expectedRevision, packages: packages.map(({ contentId, sha256 }) => ({ contentId, sha256 })).sort((a, b) => a.contentId.localeCompare(b.contentId)) })).digest('hex').slice(0, 32);
+  const planId = createHash('sha256').update(JSON.stringify({ expectedRevision, publicationInventory, packages: packages.map(({ contentId, sha256 }) => ({ contentId, sha256 })).sort((a, b) => a.contentId.localeCompare(b.contentId)) })).digest('hex').slice(0, 32);
   if (registryRevision(home) !== expectedRevision) throw new Error('Registry changed during removal planning; retry.');
   return { plan: { formatVersion: 1, planId, expectedRevision, packages, blockers: [...new Set(blockers)] }, registry };
 }
@@ -259,6 +278,10 @@ export function planUntrustedRemoval(home = dataHome()): UntrustedRemovalPlan {
 }
 
 export function applyUntrustedRemoval(planId: string, home = dataHome()): { applied: true; removedVersions: number; removedPackages: number; transaction: string } {
+  return withNativeWriter(home,undefined,'uninstall-untrusted',writer=>applyUntrustedRemovalLocked(planId,home,writer));
+}
+
+function applyUntrustedRemovalLocked(planId: string, home: string, writer: NativeWriterToken): { applied: true; removedVersions: number; removedPackages: number; transaction: string } {
   if (!/^[a-f0-9]{32}$/.test(planId)) throw new Error('An exact plan ID from a dry run is required.');
   const { plan, registry } = untrustedRemovalSnapshot(home);
   if (plan.planId !== planId) throw new Error('Untrusted removal plan is stale; preview again.');
@@ -287,6 +310,9 @@ export function applyUntrustedRemoval(planId: string, home = dataHome()): { appl
   }
   for (const version of removedVersions) registry.packageLifecycle.history.push({ operation: 'uninstall', logicalId: version.logicalId, contentId: version.contentId, occurredAt: new Date().toISOString() });
   registry.packageLifecycle.history = registry.packageLifecycle.history.slice(-1000);
+  const inventory = nativePublicationRemovalInventory(targetIds, home);
+  if (inventory.uncertain || inventory.labels.length) throw new Error('Native publication ownership changed or is uncertain; removal refused.');
+  assertNativeWriter(writer,home); markNativeWriterMutation(writer);
   writeRegistry(registry, home, plan.expectedRevision, { id: transaction, operations });
   return { applied: true, removedVersions: removedVersions.length, removedPackages: targetIds.size, transaction };
 }

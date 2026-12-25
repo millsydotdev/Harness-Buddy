@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { approveCapabilityActivation, importCapability, restoreWiring, trustCapability, wireCapability } from './capabilities.js';
@@ -199,7 +199,7 @@ test('Phase 1: Warm LSP session pool reuses initialized child, supports workspac
 });
 
 test('Phase 1: Drift reconciler previews and repairs tampered native configs; JSONC/TOML/YAML MCP merges & headers work cleanly', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'sm-phase1-cfg-'));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'sm-phase1-cfg-')));
   const home = join(root, 'sm-home');
   const fakeHome = join(root, 'user-home');
   const project = join(root, 'project');
@@ -214,20 +214,40 @@ test('Phase 1: Drift reconciler previews and repairs tampered native configs; JS
     const ruleCap = importCapability('rule', ruleDir, { name: 'strict-rule', description: 'Strict test rule', home });
     trustCapability(ruleCap.id, home);
     approveCapabilityActivation(ruleCap.id, home);
-    wireCapability(ruleCap.id, 'antigravity', fakeHome, home, 'global');
+    const originalWire=wireCapability(ruleCap.id, 'antigravity', fakeHome, home, 'global');
 
     const targetRule = join(fakeHome, '.gemini/config/rules/strict-rule.md');
     writeFileSync(targetRule, '# TAMPERED\n');
-    assert.equal(checkNativeDrift(home).ok, false);
+    assert.equal(checkNativeDrift(home,{globalHome:fakeHome,projectRoot:project}).ok, false);
 
-    const plan = reconcileNativeDrift({ apply: false, home });
+    const plan = reconcileNativeDrift({ apply: false, home, authority:{globalHome:fakeHome,projectRoot:project} });
     assert.equal(plan.applied, false);
-    assert.equal(plan.reconciled[0]?.action, 'would-reconcile');
+    assert.equal(plan.reconciled[0]?.action, 'skipped');
+    assert.match(plan.reconciled[0]?.detail ?? '', /will not overwrite/);
+    const refused = reconcileNativeDrift({ apply: true, home, authority:{globalHome:fakeHome,projectRoot:project} });
+    assert.equal(refused.reconciled[0]?.action, 'skipped');
+    assert.equal(checkNativeDrift(home,{globalHome:fakeHome,projectRoot:project}).ok, false);
+    assert.equal(readFileSync(targetRule,'utf8'),'# TAMPERED\n');
 
-    const fixed = reconcileNativeDrift({ apply: true, home });
+    // Confirmed manager-created but now absent definition is repairable.
+    // The test owner explicitly removes the competing bytes; doctor does not.
+    rmSync(targetRule);
+    const confirmation=join(home,'backups','capability-wire-'+originalWire.transaction+'.json.confirmed');
+    const confirmed=readFileSync(confirmation);
+    rmSync(confirmation);
+    const missingUnconfirmed = reconcileNativeDrift({ apply: false, home, authority:{globalHome:fakeHome,projectRoot:project} });
+    assert.equal(missingUnconfirmed.reconciled[0]?.action,'skipped');
+    assert.match(missingUnconfirmed.reconciled[0]?.detail ?? '', /not confirmed/);
+    assert.equal(reconcileNativeDrift({ apply: true, home, authority:{globalHome:fakeHome,projectRoot:project} }).reconciled[0]?.action,'skipped');
+    assert.equal(existsSync(targetRule),false);
+    writeFileSync(confirmation,confirmed,{flag:'wx',mode:0o600});
+    const missingPlan = reconcileNativeDrift({ apply: false, home, authority:{globalHome:fakeHome,projectRoot:project} });
+    assert.equal(missingPlan.reconciled[0]?.action,'would-reconcile');
+    assert.equal(existsSync(targetRule),false);
+    const fixed = reconcileNativeDrift({ apply: true, home, authority:{globalHome:fakeHome,projectRoot:project} });
     assert.equal(fixed.applied, true);
     assert.equal(fixed.reconciled[0]?.action, 'reconciled');
-    assert.equal(checkNativeDrift(home).ok, true);
+    assert.equal(checkNativeDrift(home,{globalHome:fakeHome,projectRoot:project}).ok, true);
     assert.match(readFileSync(targetRule, 'utf8'), /Never skip tests/);
 
     // 2. JSONC OpenCode merge + rollback

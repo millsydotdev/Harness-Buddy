@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { dataHome } from './store.js';
+import { assertNoIncompleteRestore, dataHome } from './store.js';
 
 export type MemoryScope = 'user' | 'project' | 'profile';
 export type MemoryEntry = {
@@ -30,6 +30,7 @@ const secret = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?:gh[pousr]
 const rawTranscript = /<(?:USER_REQUEST|SYSTEM_MESSAGE|conversation_transcript)>|(?:^|\n)\s*(?:User|Human)\s*:[\s\S]{10,}\n\s*(?:Assistant|AI|Model)\s*:/i;
 
 function dbFor(home: string): DatabaseSync {
+  assertNoIncompleteRestore(home);
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(join(home, 'memory.sqlite'));
   db.exec(`
@@ -71,6 +72,7 @@ function dbFor(home: string): DatabaseSync {
 }
 
 function readDbFor(home: string): DatabaseSync | undefined {
+  assertNoIncompleteRestore(home);
   const path = join(home, 'memory.sqlite');
   return existsSync(path) ? new DatabaseSync(path, { readOnly: true }) : undefined;
 }

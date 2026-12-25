@@ -24,7 +24,8 @@ import { evaluateResolver, evaluateSkillUse, runSkillUseEvaluation } from './eva
 import { routeSkillTask, searchSkillBatch } from './routing.js';
 import { SkillSessions } from './skill_sessions.js';
 import { canonicalSource, legacyPackageVersions, logicalPackageId, packageVersionFor } from './packages.js';
-import { applyPackageLifecycle, planPackageLifecycle } from './lifecycle.js';
+import { applyPackageLifecycle, planPackageLifecycle, applyUntrustedRemoval, planUntrustedRemoval } from './lifecycle.js';
+import { withNativeWriter, markNativeWriterMutation } from './native_writer.js';
 import { dynamicToolDefinitions, dynamicToolNames, runtimeToolNames, tools } from './tool_catalog.js';
 import { retrievalWorkflow } from './guidance.js';
 import { SkillRetrievalService } from './retrieval_service.js';
@@ -341,11 +342,33 @@ test('bounds symlink traversal to the configured root and avoids cycles', () => 
 
 test('marks skills from project Git repositories for review before sync', () => {
   const project = temp();
-  mkdirSync(join(project, '.git'));
+  execFileSync('git', ['init', '--quiet', project], { stdio: 'pipe' });
   const root = join(project, '.agents', 'skills');
   createSkill(root, 'project-only', 'project-only', 'Instructions for this project.');
   const scan = scanSkills(project, [{ path: root, harness: 'project' }]);
   assert.ok(scan.skills[0]?.reviewReasons.includes('Project-specific source location.'));
+});
+
+test('empty project-marker directories are not repositories, but ambiguous and real markers remain high risk', () => {
+  const root = temp();
+  const marker = join(root, '.git');
+  mkdirSync(marker);
+  const skills = join(root, 'skills');
+  createSkill(skills, 'ordinary-source', 'ordinary-source', 'Standalone authored fixture.');
+  const scan = () => scanSkills(root, [{ path: skills, harness: 'fixture' }]).skills[0]!;
+  const reason = 'Project-specific source location.';
+  assert.equal(scan().reviewReasons.includes(reason), false);
+  writeFileSync(join(marker, 'partial-marker'), 'incomplete fixture');
+  assert.equal(scan().reviewReasons.includes(reason), true);
+  rmSync(marker, { recursive: true });
+  writeFileSync(marker, 'gitdir: missing-worktree-authority');
+  assert.equal(scan().reviewReasons.includes(reason), true);
+  rmSync(marker);
+  execFileSync('git', ['init', '--quiet', root], { stdio: 'pipe' });
+  assert.equal(scan().reviewReasons.includes(reason), true);
+  const imported = importSkills(scanSkills(root, [{ path: skills, harness: 'fixture' }]), join(temp(), 'library')).skills[0]!;
+  assert.equal(imported.runtimeTrust, 'untrusted');
+  assert.equal(imported.reviewReasons.includes(reason), true);
 });
 
 test('CLI JSON output stays machine-readable', () => {
@@ -2958,11 +2981,156 @@ test('project native catalogue resolves selected versions and dependency closure
   assert.equal(existsSync(join(project, '.agents/skills/catalogue-dependency/SKILL.md')), true);
   const emptyCatalogue = { version: 1 as const, packages: [] };
   assert.deepEqual(reconcileNativeCatalogue(emptyCatalogue, 'codex', project, library).stalePublications, imported.map(skill => skill.id).sort());
+  writeNativeCatalogue(project, emptyCatalogue);
   const reconciled = reconcileNativeCatalogue(emptyCatalogue, 'codex', project, library, true);
   assert.ok('unpublished' in reconciled);
   assert.equal(reconciled.unpublished.length, 2);
   assert.equal(existsSync(join(project, '.agents/skills/catalogue-parent')), false);
   assert.equal(existsSync(join(project, '.agents/skills/catalogue-dependency')), false);
+});
+
+test('project catalogue publishes, rolls back and reconciles each main host at its actual project native skill root', () => {
+  const root = temp();
+  createSkill(root, 'scoped-native', 'scoped-native', 'An authored native project fixture.');
+  const library = join(temp(), 'library');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), library).skills[0]!;
+  trustSkill(skill.id, library);
+  const catalogue = { version: 1 as const, packages: [{ logicalId: readRegistry(library).packageVersions[0]!.logicalId, required: false }] };
+  const empty = { version: 1 as const, packages: [] };
+  for (const [harness, relativeRoot] of [
+    ['codex', '.agents/skills'], ['claude', '.claude/skills'], ['gemini', '.agents/skills'],
+    ['cursor', '.cursor/skills'], ['opencode', '.opencode/skills'], ['pi', '.pi/skills'],
+    ['antigravity', '.agents/skills'],
+  ] as const) {
+    const project = temp();
+    const target = join(project, relativeRoot);
+    writeNativeCatalogue(project, catalogue);
+    const plan = saveNativeCataloguePlan(catalogue, harness, project, library);
+    assert.equal(plan.plan.scope, 'project');
+    assert.equal(plan.plan.target, target);
+    const result = applySavedNativeCataloguePlan(plan.planId, harness, project, library);
+    assert.equal(result.transactions.length, 1);
+    assert.ok(existsSync(join(target, 'scoped-native/SKILL.md')));
+    assert.equal(nativeSkillLinked(skill.id, harness, project, library, 'project'), true);
+    assert.equal(planNativeCatalogue(catalogue, harness, project, library).unchanged.length, 1);
+    assert.equal(planNativeCatalogue(catalogue, harness, project, library).legacyProjectPublications.length, 0);
+    restoreWiring(result.transactions[0]!, library, project);
+    assert.equal(existsSync(join(target, 'scoped-native/SKILL.md')), false);
+    assert.equal(nativeSkillLinked(skill.id, harness, project, library, 'project'), false);
+    const again = saveNativeCataloguePlan(catalogue, harness, project, library);
+    applySavedNativeCataloguePlan(again.planId, harness, project, library);
+    writeFileSync(join(target, 'unrelated.txt'), 'Keep unrelated user content.');
+    writeNativeCatalogue(project, empty);
+    const remove = saveNativeCataloguePlan(empty, harness, project, library);
+    assert.deepEqual(remove.plan.removals, [skill.id]);
+    applySavedNativeCataloguePlan(remove.planId, harness, project, library);
+    assert.equal(existsSync(join(target, 'scoped-native')), false);
+    assert.equal(readFileSync(join(target, 'unrelated.txt'), 'utf8'), 'Keep unrelated user content.');
+    if (harness === 'opencode') assert.equal(existsSync(join(project, '.config/opencode/skills')), false);
+    if (harness === 'pi') assert.equal(existsSync(join(project, '.pi/agent/skills')), false);
+    if (harness === 'antigravity') assert.equal(existsSync(join(project, '.gemini/config/skills')), false);
+  }
+  const oldProject = temp();
+  wireCapability(skill.id, 'opencode', oldProject, library, 'global');
+  writeNativeCatalogue(oldProject, catalogue);
+  const legacy = planNativeCatalogue(catalogue, 'opencode', oldProject, library);
+  assert.deepEqual(legacy.legacyProjectPublications, [skill.id]);
+  assert.throws(() => saveNativeCataloguePlan(catalogue, 'opencode', oldProject, library), /conflicting/);
+  assert.equal(existsSync(join(oldProject, '.config/opencode/skills/scoped-native/SKILL.md')), true);
+  assert.equal(existsSync(join(oldProject, '.opencode/skills')), false);
+  const legacyManifest = readdirSync(join(library, 'backups')).filter(name => /^native-skill-/.test(name)).map(name => join(library, 'backups', name)).find(path => JSON.parse(readFileSync(path, 'utf8')).homeDir === oldProject)!;
+  const legacyBytes = readFileSync(legacyManifest, 'utf8');
+  writeFileSync(legacyManifest, '{');
+  assert.throws(() => planNativeCatalogue(catalogue, 'opencode', oldProject, library));
+  assert.ok(existsSync(join(oldProject, '.config/opencode/skills/scoped-native/SKILL.md')));
+  writeFileSync(legacyManifest, legacyBytes);
+
+  const tampered = temp();
+  writeNativeCatalogue(tampered, catalogue);
+  const saved = saveNativeCataloguePlan(catalogue, 'opencode', tampered, library);
+  const savedPath = join(library, 'native-catalogue-plans', saved.planId + '.json');
+  const raw = JSON.parse(readFileSync(savedPath, 'utf8'));
+  raw.plan.target = join(tampered, '.config/opencode/skills');
+  writeFileSync(savedPath, JSON.stringify(raw));
+  assert.throws(() => applySavedNativeCataloguePlan(saved.planId, 'opencode', tampered, library), /stale/);
+  assert.equal(existsSync(join(tampered, '.opencode/skills')), false);
+  const tamperedRemoval = saveNativeCataloguePlan(catalogue, 'opencode', tampered, library);
+  applySavedNativeCataloguePlan(tamperedRemoval.planId, 'opencode', tampered, library);
+  const noRemoval = saveNativeCataloguePlan(catalogue, 'opencode', tampered, library);
+  const noRemovalPath = join(library, 'native-catalogue-plans', noRemoval.planId + '.json');
+  const tamperedPlan = JSON.parse(readFileSync(noRemovalPath, 'utf8'));
+  tamperedPlan.plan.removals = [skill.id];
+  writeFileSync(noRemovalPath, JSON.stringify(tamperedPlan));
+  assert.throws(() => applySavedNativeCataloguePlan(noRemoval.planId, 'opencode', tampered, library), /plan changed/);
+  assert.equal(existsSync(join(tampered, '.opencode/skills/scoped-native/SKILL.md')), true);
+});
+
+test('unfinished native catalogue mutation fences another save or reconciliation', () => {
+  const root = temp(); createSkill(root, 'recover-native', 'recover-native', 'An authored recovery fixture.');
+  const library = join(temp(), 'library');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), library).skills[0]!;
+  trustSkill(skill.id, library);
+  const project = temp();
+  const catalogue = { version: 1 as const, packages: [{ logicalId: readRegistry(library).packageVersions[0]!.logicalId, required: false }] };
+  writeNativeCatalogue(project, catalogue);
+  const prepared = saveNativeCataloguePlan(catalogue, 'codex', project, library);
+  const path = join(library, 'native-catalogue-plans', prepared.planId + '.json');
+  const receipt = JSON.parse(readFileSync(path, 'utf8'));
+  receipt.state = 'applying';
+  writeFileSync(path, JSON.stringify(receipt));
+  for (const host of ['codex', 'gemini', 'antigravity', 'goose', 'freebuff'] as const) {
+    assert.throws(() => saveNativeCataloguePlan(catalogue, host, project, library), /needs recovery/);
+    assert.throws(() => applyNativeCatalogue(catalogue, host, project, library), /needs recovery/);
+    assert.throws(() => reconcileNativeCatalogue(catalogue, host, project, library, true), /needs recovery/);
+  }
+  assert.equal(existsSync(join(project, '.agents/skills')), false);
+  assert.equal(saveNativeCataloguePlan(catalogue, 'opencode', project, library).plan.target, join(project, '.opencode/skills'));
+  delete receipt.plan.scope; // unresolved older receipt must fence the project
+  writeFileSync(path, JSON.stringify(receipt));
+  assert.throws(() => saveNativeCataloguePlan(catalogue, 'opencode', project, library), /legacy or unknown/);
+  assert.equal(existsSync(join(project, '.opencode/skills')), false);
+});
+
+test('project publication fences global CLI uninstall and immutable inventory refuses foreign-file manifest tampering', () => {
+  const source = temp(); createSkill(source, 'publication-fence', 'publication-fence', 'An authored managed publication.');
+  const library = join(temp(), 'library');
+  const skill = importSkills(scanSkills(source, [{ path: source, harness: 'fixture' }]), library).skills[0]!;
+  trustSkill(skill.id, library);
+  const logical = readRegistry(library).packageVersions.find(row => row.contentId === skill.id)!.logicalId;
+  const project = temp(); const other = temp();
+  const catalogue = { version: 1 as const, packages: [{ logicalId: logical, required: false }] };
+  writeNativeCatalogue(project, catalogue);
+  applySavedNativeCataloguePlan(saveNativeCataloguePlan(catalogue, 'opencode', project, library).planId, 'opencode', project, library);
+  const installed = join(project, '.opencode/skills/publication-fence/SKILL.md');
+  const manifestPath = join(library, 'backups', readdirSync(join(library, 'backups')).find(name => name.startsWith('native-skill-'))!);
+  const original = readFileSync(manifestPath, 'utf8');
+  const foreign = join(project, '.opencode/skills/publication-fence/foreign.md');
+  writeFileSync(foreign, 'Unrelated user content.');
+  const tampered = JSON.parse(original);
+  tampered.files.push({ path: 'publication-fence/foreign.md', sha256: createHash('sha256').update(readFileSync(foreign)).digest('hex') });
+  writeFileSync(manifestPath, JSON.stringify(tampered));
+  assert.throws(() => unpublishNativeSkill(skill.id, 'opencode', project, library, 'project'), /immutable historical package/);
+  assert.ok(existsSync(installed));
+  assert.equal(readFileSync(foreign, 'utf8'), 'Unrelated user content.');
+  writeFileSync(manifestPath, original);
+  const cli = join(process.cwd(), 'dist/cli.js');
+  const run = (...args: string[]) => spawnSync(process.execPath, [cli, 'packages', 'uninstall', logical, skill.id, '--json', ...args], { cwd: other, encoding: 'utf8', env: { ...process.env, HOME: other, HARNESS_BUDDY_HOME: library } });
+  const blocked = JSON.parse(run('--dry-run').stdout);
+  assert.match(blocked.blockers.join(' '), /managed native publications/);
+  assert.notEqual(run('--apply', '--plan-id', blocked.planId).status, 0);
+  assert.ok(readRegistry(library).skills.some(row => row.id === skill.id));
+  writeFileSync(manifestPath, '{');
+  const uncertain = JSON.parse(run('--dry-run').stdout);
+  assert.match(uncertain.blockers.join(' '), /inventory is incomplete or malformed/);
+  writeFileSync(manifestPath, original);
+  assert.equal(unpublishNativeSkill(skill.id, 'opencode', project, library, 'project'), 1);
+  assert.equal(existsSync(installed), false);
+  assert.equal(readFileSync(foreign, 'utf8'), 'Unrelated user content.');
+  const ready = JSON.parse(run('--dry-run').stdout);
+  assert.equal(ready.blockers.length, 0, ready.blockers.join(' '));
+  assert.equal(run('--apply', '--plan-id', ready.planId).status, 0);
+  assert.equal(readRegistry(library).skills.some(row => row.id === skill.id), false);
+  assert.equal(readFileSync(foreign, 'utf8'), 'Unrelated user content.');
 });
 
 test('native cleanup uses current ownership records and catalogue writes reject symlink targets', () => {
@@ -2973,6 +3141,7 @@ test('native cleanup uses current ownership records and catalogue writes reject 
   trustSkill(skill.id, library);
   const project = temp();
   const catalogue = { version: 1 as const, packages: [{ logicalId: readRegistry(library).packageVersions[0]!.logicalId, required: false }] };
+  writeNativeCatalogue(project, catalogue);
   applyNativeCatalogue(catalogue, 'codex', project, library);
   const manifestPath = join(library, 'backups', readdirSync(join(library, 'backups')).find(name => name.startsWith('native-skill-'))!);
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { transaction: string };
@@ -3389,7 +3558,8 @@ test('static review orders higher-risk groups first', () => {
   const medium = createSkill(root, 'medium-risk', 'medium-risk', 'A medium-risk package.');
   writeFileSync(join(medium, 'LICENSE'), 'GPL-3.0');
   const project = join(root, 'project');
-  mkdirSync(join(project, '.git'), { recursive: true });
+  mkdirSync(project);
+  execFileSync('git', ['init', '--quiet', project], { stdio: 'pipe' });
   createSkill(project, 'high-risk', 'high-risk', 'A high-risk package.');
   const home = join(temp(), 'review-order-data');
   importSkills(scanSkills(root, [{ path: low, harness: 'fixture' }, { path: medium, harness: 'fixture' }, { path: project, harness: 'fixture' }]), home);
@@ -4341,4 +4511,94 @@ test('connectUserGateways and connectHarnessMcpAll wire Antigravity, Gemini, Cla
     if (oldClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = oldClaudeDir;
   }
+});
+
+
+test('native catalogue writers share a real registry and physical-target lease with direct wiring, restore and uninstall', () => {
+  const source = temp();
+  createSkill(source, 'lease-skill', 'lease-skill', 'Authored catalogue lease fixture.');
+  createSkill(source, 'unused-skill', 'unused-skill', 'Authored removable package fixture.');
+  const library = join(temp(),'library'), otherLibrary=join(temp(),'library');
+  const first=importSkills(scanSkills(source,[{path:source,harness:'fixture'}]),library).skills;
+  const other=importSkills(scanSkills(source,[{path:source,harness:'fixture'}]),otherLibrary).skills;
+  const skill=first.find(row=>row.name==='lease-skill')!;
+  const unused=first.find(row=>row.name==='unused-skill')!;
+  const otherSkill=other.find(row=>row.name==='lease-skill')!;
+  trustSkill(skill.id,library); trustSkill(otherSkill.id,otherLibrary);
+  const logical=readRegistry(library).packageVersions.find(row=>row.contentId===skill.id)!.logicalId;
+  assert.equal(readRegistry(otherLibrary).packageVersions.find(row=>row.contentId===otherSkill.id)!.logicalId,logical);
+  const unusedLogical=readRegistry(library).packageVersions.find(row=>row.contentId===unused.id)!.logicalId;
+  const intent={operation:'uninstall' as const,logicalId:unusedLogical,contentId:unused.id};
+  const uninstall=planPackageLifecycle(intent,library);
+  assert.deepEqual(uninstall.blockers,[]);
+  const bulk=planUntrustedRemoval(library);
+  assert.deepEqual(bulk.blockers,[]);
+  const project=temp(), previousProject=temp();
+  const catalogue={version:1 as const,packages:[{logicalId:logical,required:false}]};
+  writeNativeCatalogue(project,catalogue);
+  const firstPlan=saveNativeCataloguePlan(catalogue,'codex',project,library);
+  const secondPlan=saveNativeCataloguePlan(catalogue,'gemini',project,library);
+  const independentPlan=saveNativeCataloguePlan(catalogue,'antigravity',project,otherLibrary);
+  const old=wireCapability(skill.id,'codex',previousProject,library,'project');
+  const oldFile=join(old.target,'lease-skill/SKILL.md');
+  const oldBytes=readFileSync(oldFile);
+  const target=firstPlan.plan.target!;
+  const revision=registryRevision(library), otherRevision=registryRevision(otherLibrary);
+  withNativeWriter(library,target,'fixture-overlap',writer=>{
+    // The second registry is independently unlocked but the physical slot is
+    // held by the first. Host labels cannot establish different locks.
+    assert.throws(()=>applySavedNativeCataloguePlan(firstPlan.planId,'codex',project,library),/writer is busy/);
+    assert.throws(()=>applySavedNativeCataloguePlan(secondPlan.planId,'gemini',project,library),/writer is busy/);
+    assert.throws(()=>applySavedNativeCataloguePlan(independentPlan.planId,'antigravity',project,otherLibrary),/writer is busy/);
+    assert.throws(()=>wireCapability(otherSkill.id,'gemini',project,otherLibrary,'project'),/writer is busy/);
+    assert.throws(()=>wireCapability(skill.id,'codex',project,library,'project'),/writer is busy/);
+    assert.throws(()=>unpublishNativeSkill(skill.id,'codex',previousProject,library,'project'),/writer is busy/);
+    assert.throws(()=>restoreWiring(old.transaction,library,previousProject),/writer is busy/);
+    assert.throws(()=>applyPackageLifecycle(intent,uninstall.planId,library),/writer is busy/);
+    assert.throws(()=>applyUntrustedRemoval(bulk.planId,library),/writer is busy/);
+    // A separate real Node CLI process has no access to the in-memory token.
+    const cli=join(process.cwd(),'dist/cli.js');
+    for (const [home,args] of [
+      [library,['packages','uninstall',unusedLogical,unused.id,'--json','--apply','--plan-id',uninstall.planId]],
+      [otherLibrary,['capability','wire',otherSkill.id,'gemini','--scope','project','--project',project,'--json']],
+    ] as const) {
+      const child=spawnSync(process.execPath,[cli,...args],{cwd:project,encoding:'utf8',timeout:15000,env:{...process.env,HOME:project,HARNESS_BUDDY_HOME:home}});
+      assert.equal(child.error,undefined);
+      assert.notEqual(child.status,0);
+      assert.match(child.stdout+child.stderr,/writer is busy/);
+    }
+    assert.throws(()=>wireCapability(skill.id,'codex',previousProject,library,'project',false,writer),/Exact native writer lease/);
+    assert.equal(existsSync(join(target,'lease-skill/SKILL.md')),false);
+    assert.deepEqual(readFileSync(oldFile),oldBytes);
+    assert.equal(registryRevision(library),revision);
+    assert.equal(registryRevision(otherLibrary),otherRevision);
+    for(const [home,plan] of [[library,firstPlan],[library,secondPlan],[otherLibrary,independentPlan]] as const) {
+      assert.equal(JSON.parse(readFileSync(join(home,'native-catalogue-plans',plan.planId+'.json'),'utf8')).state,'prepared');
+    }
+  });
+  const result=applySavedNativeCataloguePlan(firstPlan.planId,'codex',project,library);
+  assert.equal(result.transactions.length,1);
+  assert.ok(existsSync(join(target,'lease-skill/SKILL.md')));
+  assert.throws(()=>applySavedNativeCataloguePlan(secondPlan.planId,'gemini',project,library),/stale|changed/);
+  assert.throws(()=>applySavedNativeCataloguePlan(independentPlan.planId,'antigravity',project,otherLibrary),/stale|changed/);
+  // A deliberately interrupted fixture after the mutation boundary retains
+  // both exact lease fences and refuses direct actions. No expiry/takeover.
+  assert.throws(()=>withNativeWriter(library,target,'fixture-interrupted',writer=>{
+    markNativeWriterMutation(writer); throw new Error('Authored interruption');
+  }),/Authored interruption/);
+  const registryReceipt=JSON.parse(readFileSync(join(library,'.native-package-writer.lock'),'utf8'));
+  const targetKey=createHash('sha256').update(target).digest('hex');
+  const targetReceipt=JSON.parse(readFileSync(join(dirname(target),'.hb-native-target-'+targetKey+'.lock'),'utf8'));
+  assert.equal(registryReceipt.operationId,targetReceipt.operationId);
+  assert.equal(registryReceipt.registryKey,targetReceipt.registryKey);
+  assert.equal(registryReceipt.targetKey,targetKey);
+  assert.equal(targetReceipt.targetKey,targetKey);
+  assert.equal(registryReceipt.role,'registry'); assert.equal(targetReceipt.role,'target');
+  assert.throws(()=>wireCapability(skill.id,'codex',project,library,'project'),/writer is busy/);
+  assert.throws(()=>wireCapability(otherSkill.id,'gemini',project,otherLibrary,'project'),/writer is busy/);
+  assert.throws(()=>unpublishNativeSkill(skill.id,'codex',project,library,'project'),/writer is busy/);
+  assert.throws(()=>restoreWiring(result.transactions[0]!,library,project),/writer is busy/);
+  assert.throws(()=>applyPackageLifecycle(intent,uninstall.planId,library),/writer is busy/);
+  assert.ok(existsSync(join(target,'lease-skill/SKILL.md')));
+  assert.deepEqual(readFileSync(oldFile),oldBytes);
 });

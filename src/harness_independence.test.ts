@@ -47,6 +47,11 @@ test('every declared adapter has an independent capability entry, including MCP-
     if (adapter.integration === 'mcp-only') {
       assert.equal(caps.mcp, 'partial');
       assert.equal(caps.skill, 'unsupported');
+    } else if (adapter.integration === 'manual-native') {
+      assert.equal(adapter.id, 'aider');
+      assert.equal(caps.rule, 'native');
+      assert.equal(caps.mcp, 'unsupported');
+      assert.equal(caps.skill, 'unsupported');
     } else assert.equal(caps.skill, 'native');
   }
 });
@@ -167,7 +172,7 @@ test('guided setup refuses a linked native configuration parent without changing
   assert.equal(existsSync(join(home, '.claude/CLAUDE.md')), false);
 });
 
-test('guided setup describes MCP-only clients without fabricating native setup', () => {
+test('guided setup describes manual native clients without fabricating automatic setup', () => {
   const root = temp();
   const cli = join(process.cwd(), 'dist/cli.js');
   for (const harness of ['aider']) {
@@ -179,9 +184,10 @@ test('guided setup describes MCP-only clients without fabricating native setup',
     assert.equal(result.status, 0, result.stderr);
     const plan = JSON.parse(result.stdout) as { harnesses: string[]; harnessChecks: Record<string, { integration: string; automaticClientConfiguration: boolean; capabilities: Record<string, string> }> };
     assert.deepEqual(plan.harnesses, [harness]);
-    assert.equal(plan.harnessChecks[harness]?.integration, 'mcp-only');
+    assert.equal(plan.harnessChecks[harness]?.integration, 'manual-native');
     assert.equal(plan.harnessChecks[harness]?.automaticClientConfiguration, false);
-    assert.equal(plan.harnessChecks[harness]?.capabilities.mcp, 'partial');
+    assert.equal(plan.harnessChecks[harness]?.capabilities.rule, 'native');
+    assert.equal(plan.harnessChecks[harness]?.capabilities.mcp, 'unsupported');
     assert.equal(existsSync(join(root, 'data')), false);
   }
 });

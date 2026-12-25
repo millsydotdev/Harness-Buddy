@@ -1,10 +1,10 @@
 import { activeGooseConfigDirectory } from './host_config_paths.js';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, symlinkSync, realpathSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { approveCapabilityActivation, capabilitySupport, importCapability, restoreWiring, trustCapability, wireCapability } from './capabilities.js';
+import { approveCapabilityActivation, capabilitySupport, importCapability, previewCapabilityWiring, restoreWiring, trustCapability, wireCapability } from './capabilities.js';
 import { connectGuardHooksAll, disconnectGuardHooksAll } from './harness.js';
 import { createLocalBackup, restoreLocalBackupInPlace } from './maintenance.js';
 import { parseJsoncObject, patchJsoncTopLevelKey } from './native_config.js';
@@ -83,6 +83,40 @@ test('Phase 6: native renderers wire Cursor .mdc/skills, Codex AGENTS.md, Gemini
     rmSync(ruleSrc, { recursive: true, force: true });
     rmSync(wfSrc, { recursive: true, force: true });
   }
+});
+
+test('OpenCode native rule uses only actual AGENTS.md targets and preserves fallback guidance and rollback', () => {
+  const home = tempDir('opencode-rule-library');
+  const hostHome = tempDir('opencode-rule-host');
+  const project = tempDir('opencode-rule-project');
+  const ruleSrc = tempDir('opencode-rule-source');
+  try {
+    writeFileSync(join(ruleSrc, 'check.md'), 'Verify the authored fixture.\n');
+    const cap = importCapability('rule', ruleSrc, { name: 'check', home });
+    trustCapability(cap.id, home); approveCapabilityActivation(cap.id, home);
+    mkdirSync(join(hostHome, '.claude'));
+    writeFileSync(join(hostHome, '.claude/CLAUDE.md'), 'Existing global fallback.\n');
+    writeFileSync(join(project, 'CLAUDE.md'), 'Existing project fallback.\n');
+    assert.throws(() => wireCapability(cap.id, 'opencode', hostHome, home), /shadow an existing CLAUDE/);
+    assert.throws(() => wireCapability(cap.id, 'opencode', project, home, 'project'), /shadow an existing CLAUDE/);
+    assert.equal(existsSync(join(hostHome, '.config/opencode/AGENTS.md')), false);
+    assert.equal(existsSync(join(project, 'AGENTS.md')), false);
+    mkdirSync(join(hostHome, '.config/opencode'), { recursive: true });
+    const global = join(hostHome, '.config/opencode/AGENTS.md');
+    const local = join(project, 'AGENTS.md');
+    writeFileSync(global, 'Global instructions.\n');
+    writeFileSync(local, 'Project instructions.\n');
+    const globalTx = wireCapability(cap.id, 'opencode', hostHome, home);
+    const localTx = wireCapability(cap.id, 'opencode', project, home, 'project');
+    assert.match(readFileSync(global, 'utf8'), /^Global instructions\.\n[\s\S]*harness-buddy-rule:check:begin/);
+    assert.match(readFileSync(local, 'utf8'), /^Project instructions\.\n[\s\S]*Verify the authored fixture/);
+    restoreWiring(globalTx.transaction, home, hostHome);
+    restoreWiring(localTx.transaction, home, project);
+    assert.equal(readFileSync(global, 'utf8'), 'Global instructions.\n');
+    assert.equal(readFileSync(local, 'utf8'), 'Project instructions.\n');
+    assert.equal(readFileSync(join(hostHome, '.claude/CLAUDE.md'), 'utf8'), 'Existing global fallback.\n');
+    assert.equal(readFileSync(join(project, 'CLAUDE.md'), 'utf8'), 'Existing project fallback.\n');
+  } finally { for (const dir of [home, hostHome, project, ruleSrc]) rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('Phase 6: comment-preserving JSONC patcher preserves // and /* */ comments when wiring OpenCode MCP', () => {
@@ -220,7 +254,7 @@ test('Phase 6: Ed25519 publisher signatures sign, verify, detect tampering, and 
   }
 });
 
-test('Phase 6: staged in-place backup restore creates safety snapshot, restores verified state, and requires confirmation', () => {
+test('Phase 6: in-place backup restore refuses even confirmed unsafe replacement and leaves exact live state unchanged', () => {
   const home = tempDir('restore-home');
   const srcA = tempDir('restore-src-a');
   const srcB = tempDir('restore-src-b');
@@ -241,15 +275,60 @@ test('Phase 6: staged in-place backup restore creates safety snapshot, restores 
     // Wrong confirmation ID fails closed.
     assert.throws(() => restoreLocalBackupInPlace(backup.id, { confirmBackupId: 'wrong-id', home }), /Confirmation backup ID mismatch/);
 
-    // Confirmed staged in-place restore reverts to backup state & records a safety backup.
-    const restored = restoreLocalBackupInPlace(backup.id, { confirmBackupId: backup.id, home });
-    assert.equal(restored.id, backup.id);
-    assert.ok(restored.safetyBackupId && restored.safetyBackupId !== backup.id);
-    assert.equal(readRegistry(home).skills.length, 1);
+    // Confirmation alone cannot authorize an unsafe non-transactional replacement.
+    const before = readFileSync(join(home, 'registry.json'));
+    assert.throws(() => restoreLocalBackupInPlace(backup.id, { confirmBackupId: backup.id, home }), /In-place backup restore is disabled/);
+    assert.deepEqual(readFileSync(join(home, 'registry.json')), before);
+    assert.equal(readRegistry(home).skills.length, 2);
     assert.equal(readRegistry(home).skills[0]?.name, 'alpha');
+    assert.equal(existsSync(join(home, 'restore-transaction.json')), false);
   } finally {
     rmSync(home, { recursive: true, force: true });
     rmSync(srcA, { recursive: true, force: true });
     rmSync(srcB, { recursive: true, force: true });
   }
+});
+
+test('OpenCode managed AGENTS merge refuses links, invalid UTF-8 or BOM and preserves owner text on rollback conflict', () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'hb-opencode-owner-')));
+  try {
+    const home = join(root, 'registry'), project = join(root, 'project'), source = join(root, 'source');
+    mkdirSync(project); mkdirSync(source);
+    writeFileSync(join(source, 'rule.md'), 'Verify the authored fixture.\n');
+    const cap = importCapability('rule', source, { name: 'check', home });
+    trustCapability(cap.id, home); approveCapabilityActivation(cap.id, home);
+    const target = join(project, 'AGENTS.md');
+    for (const bytes of [Buffer.from([0xff, 0x0a]), Buffer.from([0xef,0xbb,0xbf,0x78])]) {
+      writeFileSync(target, bytes);
+      assert.throws(() => previewCapabilityWiring(cap.id, 'opencode', project, home, 'project'), /UTF-8|utf-8|encoding/i);
+      assert.throws(() => wireCapability(cap.id, 'opencode', project, home, 'project'), /UTF-8|utf-8|encoding/i);
+      assert.deepEqual(readFileSync(target), bytes);
+    }
+    rmSync(target);
+    const owner = join(root, 'owner.md');
+    const original = Buffer.from('Owner notes.\r\n\r\n');
+    writeFileSync(owner, original);
+    if (process.platform !== 'win32') {
+      for (const create of [linkSync, symlinkSync]) {
+        create(owner, target);
+        assert.throws(() => previewCapabilityWiring(cap.id, 'opencode', project, home, 'project'), /linked|symlink/);
+        assert.throws(() => wireCapability(cap.id, 'opencode', project, home, 'project'), /linked|symlink/);
+        assert.deepEqual(readFileSync(owner), original);
+        assert.deepEqual(readFileSync(target), original);
+        rmSync(target);
+      }
+    }
+    writeFileSync(target, original);
+    const receipt = wireCapability(cap.id, 'opencode', project, home, 'project');
+    const written = readFileSync(target);
+    assert.deepEqual(written.subarray(0, original.length), original);
+    assert.match(written.toString('utf8'), /Verify the authored fixture/);
+    const later = Buffer.concat([written,Buffer.from('Owner later edit.')]);
+    writeFileSync(target, later);
+    assert.throws(() => restoreWiring(receipt.transaction, home, project), /rollback stopped/);
+    assert.deepEqual(readFileSync(target), later);
+    writeFileSync(target, written);
+    restoreWiring(receipt.transaction, home, project);
+    assert.deepEqual(readFileSync(target), original);
+  } finally { rmSync(root, { force: true, recursive: true }); }
 });

@@ -31,6 +31,7 @@ export type CapabilityRecord = {
   runtimeTrust: 'untrusted' | 'trusted' | 'quarantined';
   trustHash?: string;
   activationHash?: string;
+  activationPermissionsHash?: string;
   syncApprovalHash?: string;
   importedAt: string;
 };

@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { previewProjectBlueprint } from './blueprints.js';
+import { capabilityActivationCurrent, impliedPermissionsForKind } from './native_config.js';
 import { companionStatus, promptBudgetReport, reconcileNativeDrift } from './companion.js';
 import { checkGoalAndVerificationGate, createGoal, getLatestCheckpoint, goalProjectKey, listGoals, listVerifications, updateGoal, type GoalStatus } from './goals.js';
 import { diffPackageVersions } from './lifecycle.js';
@@ -648,7 +649,7 @@ export async function startControlCenterServer(options: {
             status: companionStatus({ projectPath, home }),
             budget: promptBudgetReport({ projectPath, home }),
             telemetry: buildTelemetrySummary({ projectPath, home }),
-            drift: checkNativeDrift(home),
+            drift: checkNativeDrift(home,{projectRoot:projectPath}),
             blueprint: previewProjectBlueprint(projectPath, home)
           });
           return;
@@ -657,7 +658,7 @@ export async function startControlCenterServer(options: {
           const registry = readRegistry(home);
           sendJson(res, 200, {
             skills: registry.skills.map(({ id, name, description, sha256, runtimeTrust, reviewRequired }) => ({ id, name, description, sha256, runtimeTrust, reviewRequired })),
-            capabilities: registry.capabilities.map(({ id, kind, name, description, sha256, runtimeTrust, activationHash }) => ({ id, kind, name, description, sha256, runtimeTrust, activationApproved: activationHash === sha256 })),
+            capabilities: registry.capabilities.map(item => ({id:item.id,kind:item.kind,name:item.name,description:item.description,sha256:item.sha256,runtimeTrust:item.runtimeTrust,activationApproved:capabilityActivationCurrent(item),permissions:impliedPermissionsForKind(item.kind)})),
             packs: listInstalledPacks(home).packs
           });
           return;
@@ -749,7 +750,7 @@ export async function startControlCenterServer(options: {
           return;
         }
         if (req.method === 'POST' && pathname === '/api/doctor/fix') {
-          const fixed = reconcileNativeDrift({ apply: true, home });
+          const fixed = reconcileNativeDrift({ apply: true, home, authority:{projectRoot:projectPath} });
           broadcastUpdate('drift-fix');
           sendJson(res, 200, fixed);
           return;

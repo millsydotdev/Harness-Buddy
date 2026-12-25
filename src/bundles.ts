@@ -3,7 +3,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import semver from 'semver';
 import { approveCapabilityActivation, capabilitySupportInfo, importCapability, nativeCapabilityTarget, previewCapabilityWiring, restoreWiring, trustCapability, wireCapability, type CapabilitySupport, type NativeHarness, type WiringScope } from './capabilities.js';
-import { assertNoRawSecrets, impliedPermissionsForKind } from './native_config.js';
+import { assertNoRawSecrets, impliedPermissionsForKind, workflowDefinitionFormatIssue, workflowProjectedFilename } from './native_config.js';
 import { importSkills, scanSkills, trustSkill } from './skills.js';
 import { dataHome } from './store.js';
 import type { CapabilityKind } from './types.js';
@@ -54,10 +54,12 @@ export type BundleComponentPreview = {
 };
 
 export type BundlePreviewPlan = {
-  schemaVersion: 1;
+  schemaVersion: 2;
   planId: string;
   createdAt: string;
   bundleDir: string;
+  manifestSha256: string;
+  homeDir: string;
   bundleName: string;
   bundleVersion: string;
   publisher: string;
@@ -135,10 +137,10 @@ function hashDirectorySafe(rootDir: string, relPath: string): { fullPath: string
   if (physical !== base && !physical.startsWith(`${base}${sep}`)) {
     throw new Error(`Bundle component path resolves outside bundle root: ${relPath}`);
   }
-  const files: { rel: string; sha256: string; size: number }[] = [];
+  const files: { rel: string; sha256: string; size: number; mode: number }[] = [];
   const referenced = new Set<string>();
   const walk = (dir: string): void => {
-    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
       const target = join(dir, entry.name);
       if (entry.isSymbolicLink()) throw new Error(`Bundle component cannot contain symlinks: ${target}`);
       if (entry.isDirectory()) { walk(target); continue; }
@@ -151,18 +153,19 @@ function hashDirectorySafe(rootDir: string, relPath: string): { fullPath: string
       } else {
         assertNoRawSecrets(bytes.toString('utf8'), `${relPath}/${rel}`);
       }
-      files.push({ rel, sha256: createHash('sha256').update(bytes).digest('hex'), size: bytes.byteLength });
+      files.push({ rel, sha256: createHash('sha256').update(bytes).digest('hex'), size: bytes.byteLength, mode: lstatSync(target).mode & 0o777 });
     }
   };
   walk(physical);
   if (!files.length) throw new Error(`Bundle component directory is empty: ${relPath}`);
-  const digest = createHash('sha256').update(files.map(f => `${f.rel}\0${f.sha256}\0${f.size}`).join('\n')).digest('hex');
+  const digest = createHash('sha256').update(files.map(f => `${f.rel}\0${f.sha256}\0${f.size}\0${f.mode}`).join('\n')).digest('hex');
   return { fullPath: physical, sha256: digest, referencedCredentials: [...referenced].sort(), files: files.map(file => file.rel) };
 }
 
 function projectedDefinitionPath(kind: CapabilityKind, name: string, harness: NativeHarness, files: string[]): string | undefined {
   if (kind === 'skill') return `${name}/`;
   if (!['rule', 'workflow', 'prompt-command', 'shell-command', 'agent', 'subagent'].includes(kind) || files.length !== 1) return undefined;
+  if(kind==='workflow'||kind==='prompt-command') return workflowProjectedFilename(kind,name,harness,files);
   const sourcePath = files[0]!;
   const sourceExtension = sourcePath.slice(sourcePath.lastIndexOf('.')).toLowerCase();
   if (kind === 'agent' || kind === 'subagent') return `${name}.${harness === 'codex' ? 'toml' : sourceExtension.slice(1)}`;
@@ -176,12 +179,15 @@ function loadBundleManifest(bundleDir: string): BundleManifest {
     throw new Error(`Bundle directory does not exist: ${bundleDir}`);
   }
   const manifestPath = join(dir, 'bundle.json');
-  if (!existsSync(manifestPath) || lstatSync(manifestPath).isSymbolicLink()) {
+  if (!existsSync(manifestPath) || !lstatSync(manifestPath).isFile() || lstatSync(manifestPath).size > 2 * 1024 * 1024) {
     throw new Error('Bundle directory must contain a regular bundle.json manifest.');
   }
   const parsed = JSON.parse(readFileSync(manifestPath, 'utf8')) as Partial<BundleManifest>;
   if (!parsed || parsed.schemaVersion !== 1 || typeof parsed.name !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(parsed.name) || typeof parsed.version !== 'string' || !semver.valid(parsed.version) || typeof parsed.description !== 'string' || !parsed.description.trim() || !Array.isArray(parsed.components) || !parsed.components.length) {
     throw new Error('Invalid bundle.json manifest (requires schemaVersion 1, name, valid SemVer version, description, and non-empty components array).');
+  }
+  if (parsed.minHostVersions !== undefined && (!parsed.minHostVersions || typeof parsed.minHostVersions !== 'object' || Array.isArray(parsed.minHostVersions) || Object.values(parsed.minHostVersions).some(version => typeof version !== 'string' || semver.valid(version) === null))) {
+    throw new Error('Invalid bundle minimum host versions; use exact SemVer floors.');
   }
   const seenIds = new Set<string>();
   for (const component of parsed.components) {
@@ -196,7 +202,18 @@ function loadBundleManifest(bundleDir: string): BundleManifest {
   return parsed as BundleManifest;
 }
 
-export function previewBundlePlan(
+function bundleTargetRoot(path: string): string {
+  const absolute = resolve(path);
+  if (!existsSync(absolute)) return absolute;
+  if (!lstatSync(absolute).isDirectory()) throw new Error('Bundle target must be an actual directory.');
+  return realpathSync(absolute);
+}
+
+function bundlePlanIdentity(plan: Omit<BundlePreviewPlan, 'planId' | 'createdAt'>): string {
+  return `bundle-plan--${createHash('sha256').update(JSON.stringify(plan)).digest('hex')}`;
+}
+
+function buildBundlePlan(
   bundleDir: string,
   options: {
     harness: NativeHarness;
@@ -209,18 +226,23 @@ export function previewBundlePlan(
     home?: string;
   }
 ): BundlePreviewPlan {
-  const home = options.home ?? dataHome();
   const scope: WiringScope = options.scope ?? 'global';
   const allowAgents = options.allowDeclarativeAgents === true;
-  const homeDir = resolve(options.homeDir ?? (scope === 'project' ? process.cwd() : process.env.HOME ?? process.cwd()));
+  const homeDir = bundleTargetRoot(options.homeDir ?? (scope === 'project' ? process.cwd() : process.env.HOME ?? process.cwd()));
   const manifest = loadBundleManifest(bundleDir);
+  const physicalBundleDir = realpathSync(resolve(bundleDir));
+  const manifestSha256 = createHash('sha256').update(JSON.stringify(manifest)).digest('hex');
   const harness = options.harness;
   const minHostVersion = manifest.minHostVersions?.[harness] ?? null;
   const hostVersion = options.hostVersion ?? null;
-  const hostCompatible = !minHostVersion || !hostVersion ? true : semver.gte(semver.coerce(hostVersion) ?? '0.0.0', semver.coerce(minHostVersion) ?? '0.0.0');
+  const hostCompatible = minHostVersion === null
+    ? hostVersion === null || semver.valid(hostVersion) !== null
+    : hostVersion !== null && semver.valid(hostVersion) !== null && semver.gte(hostVersion, minHostVersion);
   const blockers: string[] = [];
   if (!hostCompatible) {
-    blockers.push(`Host ${harness} version ${hostVersion} does not meet minimum required floor ${minHostVersion}.`);
+    blockers.push(minHostVersion === null
+      ? `Host ${harness} declared version must be exact SemVer.`
+      : `Host ${harness} declared version ${hostVersion ?? 'not supplied'} does not meet minimum required floor ${minHostVersion}; provide an exact SemVer version.`);
   }
 
   const includeOptional = options.includeOptional ? new Set(options.includeOptional) : null;
@@ -230,7 +252,7 @@ export function previewBundlePlan(
   const previews: BundleComponentPreview[] = manifest.components.map(component => {
     const required = component.required !== false;
     const supportInfo = capabilitySupportInfo(component.kind, harness, scope, allowAgents);
-    const rawSupport = (component.kind === 'agent' || component.kind === 'subagent') && !allowAgents
+    const adapterSupport = (component.kind === 'agent' || component.kind === 'subagent') && !allowAgents
       ? 'disabled-by-policy' as const
       : supportInfo.support;
     const issues: string[] = [];
@@ -238,7 +260,7 @@ export function previewBundlePlan(
     let referencedCredentials: string[] = [];
     let files: string[] = [];
     try {
-      const hashed = hashDirectorySafe(bundleDir, component.path);
+      const hashed = hashDirectorySafe(physicalBundleDir, component.path);
       sha256 = hashed.sha256;
       referencedCredentials = hashed.referencedCredentials;
       files = hashed.files;
@@ -246,6 +268,9 @@ export function previewBundlePlan(
       issues.push(error instanceof Error ? error.message : 'Component validation failed.');
     }
 
+    const formatIssue=sha256&&adapterSupport==='native'?workflowDefinitionFormatIssue(component.kind,harness,files):undefined;
+    const rawSupport=formatIssue?'unsupported' as const:adapterSupport;
+    if(formatIssue) issues.push(formatIssue);
     let selected: boolean;
     if (required) {
       selected = true;
@@ -277,9 +302,9 @@ export function previewBundlePlan(
       selected,
       support: rawSupport,
       adapterEvidence: supportInfo.evidence,
-      supportReason: supportInfo.reason,
+      supportReason: formatIssue ?? supportInfo.reason,
       destination,
-      permissions: impliedPermissionsForKind(component.kind),
+      permissions: impliedPermissionsForKind(component.kind,harness),
       referencedCredentials,
       dependsOn: component.dependsOn ?? [],
       conflictsWith: component.conflictsWith ?? [],
@@ -289,9 +314,9 @@ export function previewBundlePlan(
 
   const projected = new Map<string, BundleComponentPreview>();
   for (const preview of previews) {
-    if (!preview.selected || preview.support !== 'native') continue;
+    if (!preview.selected || preview.support !== 'native' || !preview.sha256) continue;
     const manifestComponent = componentMap.get(preview.id)!;
-    const hash = hashDirectorySafe(bundleDir, manifestComponent.path);
+    const hash = hashDirectorySafe(physicalBundleDir, manifestComponent.path);
     const relativePath = projectedDefinitionPath(preview.kind, preview.name, harness, hash.files);
     if (!relativePath || !preview.destination) continue;
     const key = `${preview.destination}/${relativePath}`;
@@ -321,19 +346,11 @@ export function previewBundlePlan(
     blockers.push(...preview.issues);
   }
 
-  const planId = `bundle-plan--${createHash('sha256').update(JSON.stringify({
-    bundleName: manifest.name,
-    bundleVersion: manifest.version,
-    harness,
-    scope,
-    components: previews.filter(c => c.selected).map(c => ({ id: c.id, sha256: c.sha256 }))
-  })).digest('hex').slice(0, 16)}`;
-
-  const plan: BundlePreviewPlan = {
-    schemaVersion: 1,
-    planId,
-    createdAt: new Date().toISOString(),
-    bundleDir: resolve(bundleDir),
+  const material: Omit<BundlePreviewPlan, 'planId' | 'createdAt'> = {
+    schemaVersion: 2,
+    bundleDir: physicalBundleDir,
+    manifestSha256,
+    homeDir,
     bundleName: manifest.name,
     bundleVersion: manifest.version,
     publisher: manifest.publisher ?? 'not-asserted',
@@ -349,16 +366,29 @@ export function previewBundlePlan(
     components: previews
   };
 
+  return { ...material, planId: bundlePlanIdentity(material), createdAt: new Date().toISOString() };
+}
+
+export function previewBundlePlan(bundleDir: string, options: Parameters<typeof buildBundlePlan>[1]): BundlePreviewPlan {
+  const home = options.home ?? dataHome();
+  const plan = buildBundlePlan(bundleDir, options);
   mkdirSync(bundlePlansDir(home), { recursive: true, mode: 0o700 });
-  writeFileSync(join(bundlePlansDir(home), `${planId}.json`), `${JSON.stringify(plan, null, 2)}\n`, { mode: 0o600 });
+  const path = join(bundlePlansDir(home), `${plan.planId}.json`);
+  if (existsSync(path)) return loadPreparedBundlePlan(plan.planId, home);
+  writeFileSync(path, `${JSON.stringify(plan, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
   return plan;
 }
 
 function loadPreparedBundlePlan(planId: string, home: string): BundlePreviewPlan {
-  if (!/^bundle-plan--[a-f0-9]{16}$/.test(planId)) throw new Error(`Invalid bundle plan ID: ${planId}`);
+  if (!/^bundle-plan--[a-f0-9]{64}$/.test(planId)) throw new Error('Invalid or legacy bundle plan ID; run preview again.');
   const path = join(bundlePlansDir(home), `${planId}.json`);
   if (!existsSync(path)) throw new Error(`Prepared bundle plan not found: ${planId}`);
-  return JSON.parse(readFileSync(path, 'utf8')) as BundlePreviewPlan;
+  if (!lstatSync(path).isFile() || lstatSync(path).size > 2 * 1024 * 1024) throw new Error('Prepared bundle plan is not a bounded regular file.');
+  const plan = JSON.parse(readFileSync(path, 'utf8')) as BundlePreviewPlan;
+  if (!plan || plan.schemaVersion !== 2 || plan.planId !== planId) throw new Error('Invalid prepared bundle plan; run preview again.');
+  const { planId: _id, createdAt: _createdAt, ...material } = plan;
+  if (bundlePlanIdentity(material) !== planId) throw new Error('Prepared bundle plan identity changed; run preview again.');
+  return plan;
 }
 
 export function applyBundlePlan(
@@ -374,7 +404,8 @@ export function applyBundlePlan(
   const plan = loadPreparedBundlePlan(planId, home);
   const scope: WiringScope = plan.scope ?? 'global';
   const allowAgents = plan.allowDeclarativeAgents === true;
-  const homeDir = resolve(options.homeDir ?? (scope === 'project' ? process.cwd() : process.env.HOME ?? process.cwd()));
+  const homeDir = bundleTargetRoot(options.homeDir ?? (scope === 'project' ? process.cwd() : process.env.HOME ?? process.cwd()));
+  if (homeDir !== plan.homeDir) throw new Error('Bundle target differs from the reviewed plan; run preview again.');
   if (!plan.valid || plan.blockers.length) {
     throw new Error(`Cannot apply invalid bundle plan (${plan.blockers.join('; ')})`);
   }
@@ -393,6 +424,17 @@ export function applyBundlePlan(
     }
     verifiedPaths.set(component.id, fresh.fullPath);
   }
+
+  // Re-evaluate manifest, all selected and unselected components, permissions, support and destinations
+  // against the current adapter before any import/trust/native writes. Host version here is declared,
+  // not a verified native handshake or executable observation.
+  const freshPlan = buildBundlePlan(plan.bundleDir, {
+    harness: plan.harness, scope, allowDeclarativeAgents: allowAgents,
+    ...(plan.hostVersion === null ? {} : { hostVersion: plan.hostVersion }),
+    includeOptional: plan.components.filter(component => !component.required && component.selected).map(component => component.id),
+    homeDir
+  });
+  if (!freshPlan.valid || freshPlan.planId !== planId) throw new Error('Bundle manifest or reviewed wiring plan changed; run preview again.');
 
   // Handle upgrade cleanly: if an older applied version of this bundle exists on the same harness, remember it.
   const state = readBundleState(home);
@@ -430,7 +472,7 @@ export function applyBundlePlan(
           allowDeclarativeAgents: allowAgents
         });
         trustCapability(imported.id, home);
-        approveCapabilityActivation(imported.id, home);
+        approveCapabilityActivation(imported.id, home, plan.harness);
         registryId = imported.id;
       }
       // Run dry preview health check before wiring each component.
@@ -504,7 +546,8 @@ export function rollbackBundle(
   const record = state.transactions.find(tx => tx.transactionId === transactionId);
   if (!record) throw new Error(`Unknown bundle transaction: ${transactionId}`);
   if (record.state === 'rolled-back') throw new Error(`Bundle transaction is already rolled back: ${transactionId}`);
-  const targetHome = resolve(options.homeDir ?? record.homeDir);
+  const targetHome = bundleTargetRoot(options.homeDir ?? record.homeDir);
+  if (targetHome !== bundleTargetRoot(record.homeDir)) throw new Error('Bundle rollback target differs from the recorded transaction.');
   for (const comp of [...record.components].reverse()) {
     restoreWiring(comp.wiringTransaction, home, targetHome);
   }

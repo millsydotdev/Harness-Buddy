@@ -1,6 +1,6 @@
 # Harness compatibility
 
-The following table is the machine-specific status recorded on 3 December 2026. Phase 6A.1 did not repeat live harness checks. Fixture-tested wiring, MCP protocol/tool discovery, live content delivery, and permission verification are distinct forms of evidence.
+The following table is the historical machine-specific status recorded on 3 December 2026; it is not the current runtime support matrix. Later adapter work adds bounded Aider conventions handling, but does not add native Aider skills or MCP. OpenAI Agents SDK is an external SDK example only. Phase 6A.1 did not repeat live harness checks. Fixture-tested wiring, MCP protocol/tool discovery, live content delivery, and permission verification are distinct forms of evidence.
 
 | Harness | Installed / detected | Connected | Live verification | Shared mechanism |
 |---|---|---|---|---|
@@ -13,9 +13,10 @@ The following table is the machine-specific status recorded on 3 December 2026. 
 | Cursor | App present | Yes; native skill and MCP entry | Not verified; `cursor-agent` CLI is absent | Native skill and MCP |
 | Goose | Yes | `goose skills list` discovers the shared guide; MCP entry is configured | Live-verified 3 Dec 2026 with local-model MCP delivery and allowed/denied resource reads. | Shared Agent Skills root and MCP extension |
 | Freebuff Desktop / CLI | Yes | `harness connect freebuff` writes the shared `~/.agents/mcp.json`; Desktop approval is separate | Not live-verified | Native `.agents/skills`, project `AGENTS.md`, and stdio MCP |
-| Aider | Binary detected | Unknown; no documented native skill or MCP route | Not verified | No supported route identified |
-| OpenAI Agents SDK | Not installed in host; earlier temporary check used SDK 0.26.2 | Earlier 8-tool allowlist was discovered over local stdio MCP (MCP 2.3.0); current 12-tool allowlist was not rechecked with the SDK | No model session | See [examples](OPENAI-AGENTS-SDK.md) |
+| Aider | Binary detected | Historical: no documented native skill or MCP route | Not verified | Current explicit [read-only conventions plan](AIDER-NATIVE-CONVENTIONS.md) is not native skill or MCP support |
 | Custom | Environment marker only | No | No | Unsupported |
+
+External MCP SDK example only: a separate historical OpenAI Agents SDK 0.26.2 / MCP 2.3.0 stdio probe discovered the then-current eight allowlisted tools. It was not a model session or a native Harness Buddy adapter, and does not qualify current tools or host support.
 
 Installed, detected, connected, and live-verified are separate states. The private local verification record identifies the test skill and exact hash, route, harness version, timestamp, and whether resource permissions were checked. `harness list` marks a harness verified only while that recorded route remains configured. A configured MCP entry or native skill directory alone is not proof of live delivery. Read-only client checks on 3 December confirmed Harness Buddy connections in Claude Code, OpenCode, and Pi; Gemini reported MCP disabled because the workspace is untrusted, and Goose's CLI discovered its shared native skill. OpenCode's live check used a temporary V1 config because that installed build rejected the V2 provider shape. Goose, OpenCode, and Pi used local Ollama model sessions; no hosted model was used.
 

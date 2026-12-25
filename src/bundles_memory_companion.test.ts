@@ -85,6 +85,13 @@ test('Rank 5: mixed native bundle enforces preview, host floor, dependencies, ex
     assert.equal(tooOld.valid, false);
     assert.ok(tooOld.blockers.some(b => /minimum required floor/.test(b)));
 
+    for (const hostVersion of [undefined, 'not-a-version', '2.0.0-rc.1']) {
+      const bad = previewBundlePlan(bundleV1, { harness: 'antigravity', ...(hostVersion === undefined ? {} : { hostVersion }), homeDir: fakeHome, home: library });
+      assert.equal(bad.hostCompatible, false);
+      assert.equal(bad.valid, false);
+      assert.notEqual(bad.planId, tooOld.planId);
+    }
+
     // 2. Unsupported required component (OpenCode-only JS tool on Codex) is clearly separated from optional components.
     const unsupportedDir = join(base, 'bundle-unsupported');
     writeMixedBundleFixture(unsupportedDir, '1.0.0', 'V1 rule text.');
@@ -110,6 +117,27 @@ test('Rank 5: mixed native bundle enforces preview, host floor, dependencies, ex
     assert.equal(planV1.components.find(c => c.id === 'quick-cmd')?.selected, false);
     assert.equal(planV1.components.find(c => c.id === 'guard-hook')?.selected, true);
     assert.deepEqual(planV1.components.find(c => c.id === 'docs-mcp')?.referencedCredentials, ['BUNDLE_DOCS_KEY']);
+
+    const alternateHome = join(base, 'other-home');
+    mkdirSync(alternateHome);
+    const alternate = previewBundlePlan(bundleV1, { harness: 'antigravity', hostVersion: '2.0.0', excludeOptional: ['quick-cmd'], homeDir: alternateHome, home: library });
+    assert.notEqual(alternate.planId, planV1.planId);
+    const approvals = Object.fromEntries(planV1.components.filter(c => c.selected).map(c => [c.id, c.sha256]));
+    assert.throws(() => applyBundlePlan(planV1.planId, { approveComponentHashes: approvals, homeDir: alternateHome, home: library }), /target differs/);
+    assert.deepEqual(listBundleStatus(library).transactions, []);
+    const planFile = join(library, 'bundles/plans', planV1.planId + '.json');
+    const originalPlan = readFileSync(planFile, 'utf8');
+    writeFileSync(planFile, JSON.stringify({ ...planV1, homeDir: alternateHome }));
+    assert.throws(() => applyBundlePlan(planV1.planId, { approveComponentHashes: approvals, homeDir: alternateHome, home: library }), /identity changed/);
+    writeFileSync(planFile, originalPlan);
+
+    const manifestFile = join(bundleV1, 'bundle.json');
+    const originalManifest = readFileSync(manifestFile, 'utf8');
+    writeFileSync(manifestFile, JSON.stringify({ ...JSON.parse(originalManifest), license: 'changed-license' }));
+    assert.throws(() => applyBundlePlan(planV1.planId, { approveComponentHashes: approvals, homeDir: fakeHome, home: library }), /manifest or reviewed wiring plan changed/);
+    writeFileSync(manifestFile, originalManifest);
+    assert.deepEqual(listBundleStatus(library).transactions, []);
+    assert.equal(existsSync(join(alternateHome, '.gemini')), false);
 
     // 4. Zero trust inheritance: approving only one component hash fails apply without writing anything.
     const selectedV1 = planV1.components.filter(c => c.selected);
@@ -181,10 +209,29 @@ test('bundle preview rejects components that project to the same native filename
     manifest.components.find(component => component.id === 'quick-cmd')!.name = 'verify-workflow';
     writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
 
-    const plan = previewBundlePlan(bundle, { harness: 'claude', homeDir: join(base, 'project'), home: join(base, 'manager') });
-    assert.equal(plan.valid, false);
-    assert.ok(plan.blockers.some(issue => /Destination collision/.test(issue)));
-    assert.ok(plan.components.find(component => component.id === 'quick-cmd')?.issues.some(issue => /verify-workflow\.md/.test(issue)));
+    const baseOptions={homeDir:join(base,'project'),home:join(base,'manager'),excludeOptional:['guard-hook','docs-mcp']};
+    // Markdown and native TOML both become the same Gemini command path.
+    rmSync(join(bundle,'components/quick-cmd/quick-cmd.md'));
+    writeFileSync(join(bundle,'components/quick-cmd/definition.toml'),'description = "Authored command"\nprompt = "Return an inert marker"\n');
+    const collision=previewBundlePlan(bundle,{...baseOptions,harness:'gemini'});
+    assert.equal(collision.valid,false);
+    assert.ok(collision.blockers.some(issue=>/Destination collision/.test(issue)));
+    assert.ok(collision.components.find(c=>c.id==='quick-cmd')?.issues.some(issue=>/verify-workflow\.toml/.test(issue)));
+
+    // Claude workflow and prompt command have distinct native formats and
+    // roots. An old Markdown workflow is invalid, not a fictional collision.
+    rmSync(join(bundle,'components/quick-cmd/definition.toml'));
+    writeFileSync(join(bundle,'components/quick-cmd/quick-cmd.md'),'# Authored prompt\n\nReturn an inert marker.\n');
+    const invalid=previewBundlePlan(bundle,{...baseOptions,harness:'claude'});
+    assert.equal(invalid.valid,false);
+    assert.ok(invalid.blockers.some(issue=>/Claude saved workflows require one native JavaScript definition/.test(issue)));
+    assert.ok(!invalid.blockers.some(issue=>/Destination collision/.test(issue)));
+
+    rmSync(join(bundle,'components/verify-workflow/verify-workflow.md'));
+    writeFileSync(join(bundle,'components/verify-workflow/definition.js'),"export const meta = {name:'verify-workflow',description:'Authored inert workflow'};\nreturn 'marker';\n");
+    const distinct=previewBundlePlan(bundle,{...baseOptions,harness:'claude'});
+    assert.equal(distinct.valid,true,distinct.blockers.join('; '));
+    assert.notEqual(distinct.components.find(c=>c.id==='verify-workflow')?.destination,distinct.components.find(c=>c.id==='quick-cmd')?.destination);
   } finally {
     rmSync(base, { recursive: true, force: true });
   }
@@ -199,10 +246,10 @@ test('harness support differentiates official contracts from unsupported adapter
   assert.equal(capabilitySupport('prompt-command', 'codex', 'project'), 'preview-only');
   assert.equal(capabilitySupport('rule', 'gemini', 'global'), 'native');
   assert.equal(capabilitySupport('rule', 'gemini', 'project'), 'native');
-  assert.equal(capabilitySupport('rule', 'opencode', 'global'), 'unsupported');
-  assert.equal(capabilitySupport('rule', 'opencode', 'project'), 'unsupported');
+  assert.equal(capabilitySupport('rule', 'opencode', 'global'), 'native');
+  assert.equal(capabilitySupport('rule', 'opencode', 'project'), 'native');
   assert.equal(nativeCapabilityTarget('rule', 'codex', '/tmp/unused-home', 'global'), '/tmp/unused-home');
-  assert.equal(nativeCapabilityTarget('rule', 'opencode', '/tmp/unused-project-root', 'project'), undefined);
+  assert.equal(nativeCapabilityTarget('rule', 'opencode', '/tmp/unused-project-root', 'project'), resolve('/tmp/unused-project-root'));
 });
 
 test('Rank 8: opt-in scoped context and memory enforces isolation, consent, provenance, redaction, retention, disable, and delete', () => {

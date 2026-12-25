@@ -2,16 +2,19 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import {
+  assertNativeDriftRepair,
   capabilitySupport,
   nativeCapabilityTarget,
   previewCapabilityWiring,
   restoreWiring,
   wireCapability,
   type NativeHarness,
+  type NativeDriftAuthority,
   type WiringScope
 } from './capabilities.js';
 import { harnessStatus } from './harness.js';
 import { runtimeEligibility } from './lifecycle-state.js';
+import { capabilityActivationCurrent } from './native_config.js';
 import { listMemories } from './memory.js';
 import { listInstalledPacks } from './packs.js';
 import { checkNativeDrift, recordAuditEvent, type DriftItem } from './security_guard.js';
@@ -199,11 +202,11 @@ export function previewCompanionSync(options: {
     }
     const kind: CapabilityKind = cap ? cap.kind : 'skill';
     const name = cap ? cap.name : skill!.name;
-    const isTrustedAndApproved = cap
-      ? (cap.runtimeTrust === 'trusted' && cap.trustHash === cap.sha256 && cap.activationHash === cap.sha256)
-      : runtimeEligibility(registry, skill!).eligible;
-
     for (const harness of harnesses) {
+      const isTrustedAndApproved = cap
+        ? (cap.runtimeTrust === 'trusted' && cap.trustHash === cap.sha256 && capabilityActivationCurrent(cap,harness))
+        : runtimeEligibility(registry, skill!).eligible;
+
       if (!isTrustedAndApproved) {
         const reason = `Item ${id} is not trusted/activation-approved for native projection.`;
         items.push({ id, kind, name, harness, action: 'blocked-untrusted', destination: null, permissions: [], referencedCredentials: [], reason });
@@ -516,7 +519,7 @@ export function promptBudgetReport(options: {
  * Drift Reconciler (`companion doctor --plan` / `--fix`).
  * Previews or restores drifted/missing managed native harness files from their exact-hash trusted central capabilities.
  */
-export function reconcileNativeDrift(options: { apply?: boolean; home?: string } = {}): {
+export function reconcileNativeDrift(options: { apply?: boolean; home?: string; authority?:NativeDriftAuthority } = {}): {
   schemaVersion: 1;
   applied: boolean;
   checkedFiles: number;
@@ -524,38 +527,34 @@ export function reconcileNativeDrift(options: { apply?: boolean; home?: string }
   reconciled: { capabilityId: string; harness: string; scope: string; relativePath: string; status: string; action: 'would-reconcile' | 'reconciled' | 'skipped'; detail: string; transaction?: string }[];
 } {
   const home = options.home ?? dataHome();
-  const report = checkNativeDrift(home);
+  const report = checkNativeDrift(home,options.authority);
   const broken = report.items.filter(item => item.status !== 'clean');
   const seen = new Set<string>();
   const reconciled: { capabilityId: string; harness: string; scope: string; relativePath: string; status: string; action: 'would-reconcile' | 'reconciled' | 'skipped'; detail: string; transaction?: string }[] = [];
-  const backupDir = join(home, 'backups');
-
   for (const item of broken as DriftItem[]) {
     const key = `${item.transaction}:${item.capabilityId}:${item.harness}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    const snapPath = join(backupDir, `capability-wire-${item.transaction}.json`);
-    if (!existsSync(snapPath)) {
-      reconciled.push({ capabilityId: item.capabilityId, harness: item.harness, scope: item.scope, relativePath: item.relativePath, status: item.status, action: 'skipped', detail: 'Original snapshot metadata not found.' });
+    if (item.status==='conflict') {
+      reconciled.push({capabilityId:item.capabilityId,harness:item.harness,scope:item.scope,relativePath:item.relativePath,status:item.status,action:'skipped',detail:item.detail??'Native publication ownership is unresolved.'});
       continue;
     }
-    const snap = JSON.parse(readFileSync(snapPath, 'utf8')) as { homeDir?: string; scope?: WiringScope; harness: NativeHarness; id: string };
-    const baseDir = snap.homeDir ?? process.env.HOME ?? process.cwd();
-    const scope: WiringScope = snap.scope === 'project' ? 'project' : 'global';
-    if (!options.apply) {
-      reconciled.push({
-        capabilityId: item.capabilityId,
-        harness: item.harness,
-        scope,
-        relativePath: item.relativePath,
-        status: item.status,
-        action: 'would-reconcile',
-        detail: `Would re-wire exact trusted capability ${item.capabilityId} to restore ${item.relativePath}.`
-      });
-      continue;
-    }
+    const scope=item.scope==='project'?'project':'global';
     try {
-      const wired = wireCapability(item.capabilityId, item.harness as NativeHarness, baseDir, home, scope, true);
+      const repair=assertNativeDriftRepair(item,options.authority??{},home);
+      if (!options.apply) {
+        reconciled.push({
+          capabilityId: item.capabilityId,
+          harness: item.harness,
+          scope,
+          relativePath: item.relativePath,
+          status: item.status,
+          action: 'would-reconcile',
+          detail: `Would re-wire exact trusted capability ${item.capabilityId} to restore ${item.relativePath}.`
+        });
+        continue;
+      }
+      const wired = wireCapability(item.capabilityId,item.harness as NativeHarness,repair.baseDir,home,repair.scope,false,undefined,repair.missing);
       reconciled.push({
         capabilityId: item.capabilityId,
         harness: item.harness,

@@ -1,5 +1,12 @@
 import { parse as parseYaml, parseDocument, stringify as stringifyYaml } from 'yaml';
-import type { CapabilityKind } from './types.js';
+import { parseGeminiCommand } from './gemini_command.js';
+import { parsePiPrompt } from './pi_prompt.js';
+import { parseAntigravityRule } from './antigravity_rule.js';
+import { createHash } from 'node:crypto';
+import type { CapabilityKind, CapabilityRecord } from './types.js';
+import { parseGeminiSubagent } from './gemini_subagent.js';
+import { parseClaudeWorkflow } from './claude_workflow.js';
+import { parseGooseRecipe } from './goose_recipe.js';
 import { parseCodexMcpTables } from './mcp_config_parse.js';
 
 /**
@@ -671,7 +678,30 @@ export function renderGooseYamlRecipe(markdown: string, recipeName: string): str
   });
 }
 
-export function impliedPermissionsForKind(kind: CapabilityKind): string[] {
+export function nativeWorkflowDefinitionPath(kind:CapabilityKind,name:string,harness:string):string|undefined {
+  if(harness==='claude'&&kind==='workflow') return name+'.js';
+  if(harness==='goose'&&(kind==='workflow'||kind==='prompt-command')) return name+'.yaml';
+  return undefined;
+}
+
+/** Exact source-shape boundary for a workflow/command projection. Generic
+ * kind support never implies that every definition format is portable. */
+export function workflowDefinitionFormatIssue(kind:CapabilityKind,harness:string,files:readonly string[]):string|undefined {
+  if(kind!=='workflow'&&kind!=='prompt-command') return undefined;
+  if(files.length!==1) return 'Workflow/command native wiring requires exactly one definition file.';
+  const path=files[0]!;
+  if(harness==='claude'&&kind==='workflow') return path.endsWith('.js')?undefined:'Claude saved workflows require one native JavaScript definition, not Markdown.';
+  if(harness==='goose') return /\.(?:md|yaml|yml)$/i.test(path)?undefined:'Goose recipes require one native YAML file or approved Markdown prompt template.';
+  if(harness==='gemini') return /\.(?:md|toml)$/i.test(path)?undefined:'Gemini commands require one Markdown or native TOML definition.';
+  return /\.md$/i.test(path)?undefined:`${harness} workflow/command definitions require Markdown.`;
+}
+export function workflowProjectedFilename(kind:CapabilityKind,name:string,harness:string,files:readonly string[]):string|undefined {
+  if(kind!=='workflow'&&kind!=='prompt-command'||workflowDefinitionFormatIssue(kind,harness,files)) return undefined;
+  return nativeWorkflowDefinitionPath(kind,name,harness) ?? name+(harness==='gemini'?'.toml':'.md');
+}
+
+/** Without a selected harness, disclose every supported execution authority. */
+export function impliedPermissionsForKind(kind: CapabilityKind, harness?: string): string[] {
   switch (kind) {
     case 'skill':
       return ['data-only:instructions-on-demand'];
@@ -679,7 +709,9 @@ export function impliedPermissionsForKind(kind: CapabilityKind): string[] {
       return ['prompt-scope:always-on-or-directory-rule'];
     case 'workflow':
     case 'prompt-command':
-      return ['prompt-scope:invoked-workflow-template'];
+      return ['prompt-scope:invoked-workflow-template',
+        ...(kind==='workflow' && (harness===undefined||harness==='claude') ? ['executable:claude-workflow-script-and-subagents'] : []),
+        ...(harness===undefined||harness==='goose' ? ['host:model-and-agent-recipe-execution'] : [])];
     case 'shell-command':
       return ['executable:shell-command-invocation'];
     case 'tool':
@@ -698,6 +730,27 @@ export function impliedPermissionsForKind(kind: CapabilityKind): string[] {
   }
 }
 
+/** Version the exact conservative permission contract independently of package bytes. An old prompt-only approval cannot authorize newly supported native execution. */
+export function workflowActivationPermissionsHash(kind:CapabilityKind,harness?:string):string|undefined {
+  if(kind!=='workflow'&&kind!=='prompt-command') return undefined;
+  // Preserve the explicitly disclosed all-harness contract. A bundle only
+  // reviews one harness, so its digest also binds that exact host.
+  const contract=harness===undefined
+    ? ['native-workflow-permissions-v1',kind,impliedPermissionsForKind(kind)]
+    : ['native-workflow-permissions-v1',kind,harness,impliedPermissionsForKind(kind,harness)];
+  return createHash('sha256').update(JSON.stringify(contract)).digest('hex');
+}
+export function capabilityActivationCurrent(capability:Pick<CapabilityRecord,'kind'|'sha256'|'activationHash'|'activationPermissionsHash'>,harness?:string):boolean {
+  if(capability.activationHash!==capability.sha256) return false;
+  const all=workflowActivationPermissionsHash(capability.kind);
+  if(!all||capability.activationPermissionsHash===all) return true;
+  if(harness===undefined) return false;
+  // Legacy prompt-only approvals preserve their pre-existing non-execution
+  // routes, but new scoped approvals never grant a different host.
+  if(capability.activationPermissionsHash===undefined) return !nativeWorkflowDefinitionPath(capability.kind,'fixture',harness);
+  return capability.activationPermissionsHash===workflowActivationPermissionsHash(capability.kind,harness);
+}
+
 /**
  * Harmless, isolated verification of rendered native config payloads before or after staging.
  * Never executes third-party commands and never touches live credentials or network endpoints.
@@ -709,10 +762,87 @@ export function verifyNativeConfigHealth(
 ): NativeConfigHealthReport {
   const checks: NativeConfigHealthCheck[] = [];
   const referencedCredentials = new Set<string>();
-  const impliedPermissions = impliedPermissionsForKind(kind);
+  const impliedPermissions = impliedPermissionsForKind(kind,harness);
 
   for (const payload of payloads) {
     const normalizedPath = payload.path.replaceAll('\\', '/');
+    if (harness === 'claude' && kind === 'workflow') {
+      try {
+        if (!/^[a-z0-9]+(?:-[a-z0-9]+)*\.js$/.test(normalizedPath)) throw new Error('Claude workflow output must be a direct JS child.');
+        const source = new TextDecoder('utf-8',{fatal:true}).decode(payload.content);
+        parseClaudeWorkflow(source,normalizedPath.slice(0,-3));
+        for (const ref of assertNoRawSecrets(source,normalizedPath)) referencedCredentials.add(ref);
+        checks.push({check:'claude-workflow-meta:'+normalizedPath,passed:true,detail:'Literal workflow metadata and exact payload only; body execution and host discovery are unverified.'});
+      } catch { checks.push({check:'claude-workflow-meta:'+normalizedPath,passed:false,detail:'Invalid or unsupported Claude workflow metadata.'}); }
+      continue;
+    }
+    if (harness === 'goose' && (kind === 'workflow' || kind === 'prompt-command')) {
+      try {
+        if (!/^[a-z0-9]+(?:-[a-z0-9]+)*\.yaml$/.test(normalizedPath)) throw new Error('Goose recipe output must be a direct YAML child.');
+        const source = new TextDecoder('utf-8',{fatal:true}).decode(payload.content);
+        const parsed = parseGooseRecipe(source);
+        for (const ref of assertNoRawSecrets(parsed,normalizedPath)) referencedCredentials.add(ref);
+        for (const ref of assertNoRawSecrets(source,normalizedPath)) referencedCredentials.add(ref);
+        checks.push({check:'goose-recipe-schema:'+normalizedPath,passed:true,detail:'Bounded declarative native YAML recipe; host discovery and model execution are unverified.'});
+      } catch { checks.push({check:'goose-recipe-schema:'+normalizedPath,passed:false,detail:'Invalid or unsupported declarative Goose recipe.'}); }
+      continue;
+    }
+    if (harness === 'gemini' && (kind === 'workflow' || kind === 'prompt-command')) {
+      try {
+        if (!normalizedPath.endsWith('.toml')) throw new Error('Gemini command output must be TOML.');
+        const parsed = parseGeminiCommand(new TextDecoder('utf-8', { fatal: true }).decode(payload.content));
+        for (const ref of assertNoRawSecrets(parsed, normalizedPath)) referencedCredentials.add(ref);
+        checks.push({ check: 'gemini-command-schema:' + normalizedPath, passed: true, detail: 'Valid declarative Gemini TOML command without shell or file injection.' });
+      } catch {
+        checks.push({ check: 'gemini-command-schema:' + normalizedPath, passed: false, detail: 'Invalid, unsupported or unsafe declarative Gemini TOML command.' });
+      }
+      continue;
+    }
+    if (harness === 'gemini' && kind === 'subagent') {
+      try {
+        if (!/^[a-z0-9]+(?:-[a-z0-9]+)*\.md$/.test(normalizedPath)) throw new Error('Invalid Gemini subagent destination.');
+        const parsed = parseGeminiSubagent(new TextDecoder('utf-8', { fatal: true }).decode(payload.content), normalizedPath.slice(0, -3));
+        for (const ref of assertNoRawSecrets(parsed, normalizedPath)) referencedCredentials.add(ref);
+        checks.push({ check: 'gemini-subagent-schema:' + normalizedPath, passed: true, detail: 'Valid local Gemini subagent with explicit bounded tools.' });
+      } catch {
+        checks.push({ check: 'gemini-subagent-schema:' + normalizedPath, passed: false, detail: 'Invalid, unsupported or unsafe Gemini subagent.' });
+      }
+      continue;
+    }
+    if (harness === 'pi' && (kind === 'prompt-command' || kind === 'workflow')) {
+      try {
+        if (!/^[a-z0-9]+(?:-[a-z0-9]+)*\.md$/.test(normalizedPath)) throw new Error('Pi prompt template must be a direct Markdown child.');
+        const parsed = parsePiPrompt(new TextDecoder('utf-8', { fatal: true }).decode(payload.content));
+        for (const ref of assertNoRawSecrets(parsed, normalizedPath)) referencedCredentials.add(ref);
+        checks.push({ check: 'pi-prompt-schema:' + normalizedPath, passed: true, detail: 'Valid declarative Pi prompt template.' });
+      } catch {
+        checks.push({ check: 'pi-prompt-schema:' + normalizedPath, passed: false, detail: 'Invalid, unsupported or unsafe Pi prompt template.' });
+      }
+      continue;
+    }
+    if (harness === 'antigravity' && kind === 'rule') {
+      try {
+        if (!/^[a-z0-9]+(?:-[a-z0-9]+)*\.md$/.test(normalizedPath)) throw new Error('Antigravity modular rule must be a direct Markdown child.');
+        const parsed = parseAntigravityRule(new TextDecoder('utf-8', { fatal: true }).decode(payload.content));
+        for (const ref of assertNoRawSecrets(parsed, normalizedPath)) referencedCredentials.add(ref);
+        checks.push({ check: 'antigravity-rule-schema:' + normalizedPath, passed: true, detail: 'Valid named Antigravity rule with explicit native trigger.' });
+      } catch {
+        checks.push({ check: 'antigravity-rule-schema:' + normalizedPath, passed: false, detail: 'Invalid, unsupported or unsafe Antigravity modular rule.' });
+      }
+      continue;
+    }
+    if (harness === 'goose' && kind === 'rule') {
+      try {
+        if (normalizedPath !== '.goosehints') throw new Error('Goose rule must target .goosehints.');
+        const text = new TextDecoder('utf-8', { fatal: true }).decode(payload.content);
+        if (!/^<!-- harness-buddy-rule:[a-z0-9]+(?:-[a-z0-9]+)*:begin -->\r?$/m.test(text)) throw new Error('Managed Goose rule boundary is missing.');
+        for (const ref of assertNoRawSecrets(text, 'Goose hints')) referencedCredentials.add(ref);
+        checks.push({ check: 'goose-hints-schema', passed: true, detail: 'Plain Goose hints containing a managed declarative rule; Developer extension admission is separate.' });
+      } catch {
+        checks.push({ check: 'goose-hints-schema', passed: false, detail: 'Invalid, unsupported or unsafe Goose hints payload.' });
+      }
+      continue;
+    }
     const isJson = normalizedPath.endsWith('.json') || normalizedPath.endsWith('.jsonc');
     if (isJson) {
       try {

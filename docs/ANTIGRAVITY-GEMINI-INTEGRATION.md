@@ -122,4 +122,4 @@ harness-buddy memory prune --json
 | Loopback HTTP MCP & completions | `mcp serve --http [--port 3847]`, `completion bash\|zsh\|fish` | Streamable HTTP (`127.0.0.1` + Bearer token) |
 | Local Web Control Center & telemetry | `ui [--port 3850]`, `telemetry` / `companion telemetry` | `companion_telemetry` |
 | E2E-encrypted state sync | `state export\|inspect\|import [--apply]` (AES-256-GCM + scrypt, zero trust inheritance) | CLI-only |
-| Safe isolated restore & orphan GC | `maintenance restore <backup-id> --to <empty-dir>`, `maintenance prune-stages [--apply]` | CLI-only |
+| Verified isolated restore & orphan diagnostics | `maintenance restore <backup-id> --to <new-directory>`, `maintenance prune-stages` (diagnostic only; in-place restore and deletion disabled) | CLI-only |

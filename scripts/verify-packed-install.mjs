@@ -70,6 +70,8 @@ try {
   const canonicalBundle=verifyBundleReceipt(canonicalLock,canonicalShrinkwrap,stage);
   const pack = JSON.parse(run(['pack', '--ignore-scripts', '--pack-destination', temp, '--json'],{cwd:stage}))[0];
   assert.ok(pack.files.some(file => file.path === 'npm-shrinkwrap.json'), 'packed archive omitted canonical npm-shrinkwrap');
+  assert.ok(pack.files.some(file => file.path === 'dist/native_writer.js'), 'packed archive omitted native writer authority implementation');
+  assert.ok(pack.files.some(file=>file.path==='scripts/verify-native-host-discovery.mjs'),'packed archive omitted explicit native host qualification operator');
   assert.ok(pack.files.some(file=>file.path==='licenses/third-party/yoga-layout-3.2.1-LICENSE.txt'),'packed archive omitted supplemental Yoga notice');
   assert.ok(pack.files.some(file=>file.path==='licenses/third-party/production-bundle.json'),'packed archive omitted production receipt');
   const prefix = join(temp, 'prefix');
@@ -85,6 +87,12 @@ try {
   assert.deepEqual(readFileSync(installedShrinkwrap),canonicalShrinkwrap,'installed shrinkwrap bytes differ');
   const dependencyGraph=assertInstalledProductionGraph(canonicalLock,JSON.parse(readFileSync(join(prefix,'node_modules','.package-lock.json'),'utf8')),'harness-buddy');
   const bundledRoot=join(prefix,'node_modules','harness-buddy');
+  assert.deepEqual(readFileSync(join(bundledRoot,'dist','native_writer.js')),readFileSync(join(root,'dist','native_writer.js')),'installed native writer bytes differ from the qualified build');
+  const nativeOperator=join(bundledRoot,'scripts','verify-native-host-discovery.mjs');
+  assert.deepEqual(readFileSync(nativeOperator),readFileSync(join(root,'scripts','verify-native-host-discovery.mjs')),'installed native host operator bytes differ');
+  const noHost=spawnSync(process.execPath,[nativeOperator],{cwd:temp,env,encoding:'utf8',timeout:10_000});
+  assert.equal(noHost.status,1,'native host operator must refuse without explicit manifest');
+  assert.match(noHost.stderr,/usage-native-host-verification-manifest-required/);
   const installedBundle=verifyBundleReceipt(canonicalLock,canonicalShrinkwrap,bundledRoot);
   assert.deepEqual(installedBundle,canonicalBundle,'Installed bundled bytes differ from independently clean canonical package tree.');
   assert.deepEqual(readFileSync(join(bundledRoot,'licenses','third-party','production-bundle.json')),readFileSync(join(root,'licenses','third-party','production-bundle.json')));

@@ -84,7 +84,8 @@ test('Rank 4: supported-harness capability matrix declares support, floors, veri
     assert.equal((codex.capabilities as Record<string, string>).workflow, 'partial');
 
     const opencode = matrix.harnesses.find(h => h.id === 'opencode') as Record<string, unknown>;
-    assert.equal((opencode.capabilities as Record<string, string>).rule, 'unsupported');
+    assert.equal((opencode.capabilities as Record<string, string>).rule, 'native');
+    assert.equal((opencode.componentHostVerification as Record<string, string>).rule, 'unobserved');
 
     const custom = matrix.harnesses.find(h => h.id === 'custom') as Record<string, unknown>;
     assert.equal(custom.declaredSupport, 'unsupported');
@@ -284,9 +285,9 @@ test('Rank 4 & 6: Antigravity and Gemini native rules, workflows, hooks, MCPs, p
     approveCapabilityActivation(command.id, library);
     assert.equal(capabilitySupport('prompt-command', 'gemini'), 'native');
     const commandTx = wireCapability(command.id, 'gemini', fakeHome, library);
-    assert.ok(existsSync(join(fakeHome, '.gemini/commands/summarize.md')));
+    assert.ok(existsSync(join(fakeHome, '.gemini/commands/summarize.toml')));
     restoreWiring(commandTx.transaction, library, fakeHome);
-    assert.equal(existsSync(join(fakeHome, '.gemini/commands/summarize.md')), false);
+    assert.equal(existsSync(join(fakeHome, '.gemini/commands/summarize.toml')), false);
 
     // Safe MCP merge with credential reference (${DOCS_TOKEN}) preserves unrelated server and rolls back cleanly.
     const mcpSrc = join(base, 'mcp-safe');

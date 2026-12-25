@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { extname } from 'node:path';
 import { unpackSkillArchive } from './archive.js';
 import { fetchNpmArchiveWithIntegrity, fetchPublicHttps, type HttpsTransport } from './sources.js';
-import { dataHome, readRegistry, readRegistryReadOnly, indexedTrustedSkill, writeRegistry, rebuildIndex, readTrustPolicy, skillPermissions, isExecutableResource } from './store.js';
+import { assertNoIncompleteRestore, dataHome, readRegistry, readRegistryReadOnly, indexedTrustedSkill, writeRegistry, rebuildIndex, readTrustPolicy, skillPermissions, isExecutableResource } from './store.js';
 import { recordAuditEvent } from './security_guard.js';
 import { syncSkillVectorIncremental } from './vector_search.js';
 import { piAgentDirectory } from './host_config_paths.js';
@@ -71,7 +71,7 @@ function rootsForScan(cwd = process.cwd()): { path: string; harness: string }[] 
     [join(cwd, '.pi/skills'), 'Pi project skills'],
     [join(cwd, '.cursor/skills'), 'Cursor project skills'],
     [join(cwd, '.opencode/skills'), 'OpenCode project skills'],
-    [join(cwd, '.config/opencode/skills'), 'OpenCode project skills'],
+    [join(cwd, '.config/opencode/skills'), 'Legacy OpenCode project candidate (not active native route)'],
     [join(home, '.codex/plugins/cache'), 'Codex plugins'],
     [join(home, '.claude/plugins'), 'Claude plugins'],
     [join(home, '.gemini/extensions'), 'Gemini extensions']
@@ -133,7 +133,27 @@ function isProjectSpecificSource(path: string): boolean {
   const pluginRoots = [join(home, '.codex/plugins/cache'), join(home, '.claude/plugins'), join(home, '.gemini/config/plugins'), join(home, '.gemini/extensions')].map(path => resolve(path));
   if (pluginRoots.some(root => current.startsWith(`${root}${sep}`))) return false;
   while (current !== dirname(current)) {
-    try { lstatSync(join(current, '.git')); return current !== home; } catch { current = dirname(current); }
+    const marker = join(current, '.git');
+    let observedMarker = false;
+    try {
+      const before = lstatSync(marker);
+      observedMarker = true;
+      // An ordinary, provably empty directory cannot be a Git repository.
+      // Nonempty, linked, file-based (including worktree gitdir), malformed
+      // or unreadable markers remain project-specific rather than guessing.
+      if (!before.isDirectory() || before.isSymbolicLink()) return current !== home;
+      const handle = opendirSync(marker);
+      let empty: boolean;
+      try { empty = handle.readSync() === null; } finally { handle.closeSync(); }
+      const after = lstatSync(marker);
+      if (!empty || !after.isDirectory() || after.isSymbolicLink() ||
+          before.dev !== after.dev || before.ino !== after.ino ||
+          before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) return current !== home;
+    } catch (error) {
+      // Absence is not evidence of a project. All other uncertainty is.
+      if (observedMarker || (error as NodeJS.ErrnoException).code !== 'ENOENT') return current !== home;
+    }
+    current = dirname(current);
   }
   return false;
 }
@@ -496,6 +516,7 @@ export function importSkills(scan = scanSkills(), home = dataHome(), expectedRev
 }
 
 function verifySkillPackage(skill: SkillRecord, home: string): { skill: SkillRecord; path: string; content: string; resources: string[] } {
+  assertNoIncompleteRestore(home);
   const id = skill.id;
   const path = join(home, 'library', skill.id, skill.name);
   const current = packageFiles(path);
@@ -509,6 +530,7 @@ function verifySkillPackage(skill: SkillRecord, home: string): { skill: SkillRec
 }
 
 export function getSkill(id: string, home = dataHome(), registry = readRegistryReadOnly(home)): { skill: SkillRecord; path: string; content: string; resources: string[] } {
+  assertNoIncompleteRestore(home);
   if (!/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id)) throw new RetrievalError('INVALID_ARGUMENTS', 'Skill content ID is invalid.');
   const skill = registry.skills.find(record => record.id === id);
   if (!skill) throw new RetrievalError('UNKNOWN_PACKAGE', `Unknown skill content ID: ${id}`);
@@ -664,7 +686,10 @@ export function trustedSkill(id: string, home = dataHome(), logicalId?: string):
 }
 
 export function trustedSkillResourcePaths(skill: ReturnType<typeof trustedSkill>, home = dataHome()): string[] {
-  const permissions = skillPermissions(skill.skill, home);
+  return skillResourcePathsForPermissions(skill, skillPermissions(skill.skill, home));
+}
+// Verify historical publication permissions without granting current trust.
+export function skillResourcePathsForPermissions(skill: ReturnType<typeof getSkill>, permissions: { supportingResources: boolean; executableResources: boolean }): string[] {
   return skill.resources.filter(path => resourceAuthorized(skill, path, permissions.supportingResources, permissions.executableResources));
 }
 
@@ -704,6 +729,7 @@ export function readTrustedSkillResource(id: string, path: string, home = dataHo
 }
 
 export function registryCounts(registry = readRegistry(), home = dataHome()): Record<string, number> {
+  assertNoIncompleteRestore(home);
   const policy = registry.trustPolicy ?? { version: 1 as const, skills: {} };
   return { total: registry.skills.length, pendingReview: registry.skills.filter(skill => skill.reviewRequired || skill.syncApprovalHash !== skill.sha256).length, approvedForSync: registry.skills.filter(skill => skill.syncApprovalHash === skill.sha256 && skillPermissions(skill, home, policy).privateGithubBackup).length, runtimeTrusted: registry.skills.filter(skill => runtimeEligibility(registry, skill).eligible && skillPermissions(skill, home, policy).instructionLoading).length, quarantined: registry.skills.filter(skill => skill.runtimeTrust === 'quarantined').length };
 }

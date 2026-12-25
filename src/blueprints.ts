@@ -5,7 +5,7 @@ import { getCompanionProfile, setCompanionProfile } from './companion.js';
 import { createGoal, listGoals } from './goals.js';
 import { runtimeEligibility } from './lifecycle-state.js';
 import { listLspServers, registerLspPreset } from './lsp.js';
-import { assertNoRawSecrets } from './native_config.js';
+import { assertNoRawSecrets, capabilityActivationCurrent, impliedPermissionsForKind } from './native_config.js';
 import { getProjectSecurityPolicy, setProjectSecurityPolicy, type SecurityPolicyProfile } from './security_guard.js';
 import { dataHome, readRegistry } from './store.js';
 import type { CapabilityKind } from './types.js';
@@ -167,7 +167,7 @@ export function previewProjectBlueprint(projectPath = process.cwd(), home = data
   securityProfile: SecurityPolicyProfile | null;
   lockfilePresent: boolean;
   lockfileInSync: boolean;
-  matched: { kind: string; name: string; id: string; trusted: boolean; lockMatched: boolean }[];
+  matched: { kind: string; name: string; id: string; trusted: boolean; lockMatched: boolean; activationApproved?: boolean; permissions?: string[] }[];
   missing: { kind: string; name: string }[];
   untrusted: { kind: string; name: string; id: string }[];
   hashMismatches: { kind: string; name: string; expectedSha256: string; actualSha256: string }[];
@@ -191,7 +191,7 @@ export function previewProjectBlueprint(projectPath = process.cwd(), home = data
     : null;
   const currentBpHash = createHash('sha256').update(JSON.stringify(blueprint)).digest('hex');
 
-  const matched: { kind: string; name: string; id: string; trusted: boolean; lockMatched: boolean }[] = [];
+  const matched: { kind: string; name: string; id: string; trusted: boolean; lockMatched: boolean; activationApproved?: boolean; permissions?: string[] }[] = [];
   const missing: { kind: string; name: string }[] = [];
   const untrusted: { kind: string; name: string; id: string }[] = [];
   const hashMismatches: { kind: string; name: string; expectedSha256: string; actualSha256: string }[] = [];
@@ -217,7 +217,7 @@ export function previewProjectBlueprint(projectPath = process.cwd(), home = data
     if (!trusted) untrusted.push({ kind: ref.kind, name: ref.name, id: local.id });
     const lockMatched = !locked || locked.sha256 === local.sha256;
     if (!lockMatched && locked) hashMismatches.push({ kind: ref.kind, name: ref.name, expectedSha256: locked.sha256, actualSha256: local.sha256 });
-    matched.push({ kind: ref.kind, name: ref.name, id: local.id, trusted, lockMatched });
+    matched.push({ kind: ref.kind, name: ref.name, id: local.id, trusted, lockMatched, activationApproved:capabilityActivationCurrent(local),permissions:impliedPermissionsForKind(local.kind) });
   }
 
   const lspStatuses = blueprint.lspPresets.map(name => {

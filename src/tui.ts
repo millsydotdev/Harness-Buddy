@@ -51,7 +51,7 @@ export function renderTuiSnapshot(options: {
     const status = companionStatus({ projectPath, home });
     const anti = status.antiOverload as { totalTrustedAssets: number; servedOnDemandViaCompanion: number };
     const tel = buildTelemetrySummary({ projectPath, home });
-    const drift = checkNativeDrift(home);
+    const drift = checkNativeDrift(home,{projectRoot:projectPath});
     const budget = promptBudgetReport({ projectPath, home });
     lines.push(style('Overview & Telemetry', '1', color));
     lines.push(fit(`Trusted Assets: ${anti.totalTrustedAssets} (${anti.servedOnDemandViaCompanion} served on-demand)`, width));

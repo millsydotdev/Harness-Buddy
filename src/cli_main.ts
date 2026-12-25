@@ -18,7 +18,7 @@ import { connectGuardHooksAll, antigravityConsolidateApply, antigravityConsolida
 import { syncDryRun, syncPull, syncPush } from './remote.js';
 import { runMcpServer } from './mcp.js';
 import { initializeProject } from './project.js';
-import { capabilitySupport, nativeCapabilityTarget, knownNativeSkillPublications, restoreWiring, wireCapability, type NativeHarness } from './capabilities.js';
+import { capabilitySupport, nativeCapabilityTarget, restoreWiring, wireCapability, type NativeHarness } from './capabilities.js';
 import { syncNativeTodoToolEvent } from './tasks.js';
 import { startMcpHttpServer } from './mcp_http.js';
 import { verifyLiveHarnesses } from './live_verify.js';
@@ -173,6 +173,7 @@ Review and permissions
 Harness integrations
   harness status | harness detect | harness adapters | harness matrix | harness inventory [--project PATH] | harness mcp-inventory [--project PATH] [--harness NAME]
   harness connect <name> | harness disconnect <name>
+  aider-rule plan|verify <rule-id> [--project PATH] [--plan-id SHA256]  Native read-only Aider conventions (manual launch)
   mcp serve [--admin]
 
 Projects and dependencies
@@ -600,10 +601,9 @@ async function main(): Promise<void> {
         const operation = action as LifecycleIntent['operation'];
         const intent: LifecycleIntent = { operation, logicalId: identity, ...(contentId ? { contentId } : {}) };
         const planIdArg = flagValue('--plan-id', '');
-        const native = operation === 'uninstall' && contentId ? knownNativeSkillPublications(contentId, process.env.HOME ?? process.cwd(), home) : [];
-        if (rest.includes('--apply')) { if (!planIdArg) throw new Error('Applying lifecycle changes requires --plan-id from a dry run.'); output(applyPackageLifecycle(intent, planIdArg, home, native)); return; }
+        if (rest.includes('--apply')) { if (!planIdArg) throw new Error('Applying lifecycle changes requires --plan-id from a dry run.'); output(applyPackageLifecycle(intent, planIdArg, home)); return; }
         if (!rest.includes('--dry-run') || rest.includes('--apply')) throw new Error(`Usage: harness-buddy packages ${operation} <logical-id> [<content-id>] --dry-run|--apply --plan-id <id>`);
-        output({ ...planPackageLifecycle(intent, home, native), action: 'dry-run' }); return;
+        output({ ...planPackageLifecycle(intent, home), action: 'dry-run' }); return;
       }
       if (action === 'status') {
         if (!identity) throw new Error('Usage: harness-buddy packages status <logical-id> [--offset N --limit N]');
@@ -724,10 +724,10 @@ async function main(): Promise<void> {
       if (command === 'setup' && rest.includes('--guided')) {
         const includeHooks = rest.includes('--enable-hooks');
         const requestedHarnesses = rest.filter((value, index) => rest[index - 1] === '--harness');
-        const mcpOnlyHarnesses = listHarnessAdapters().filter(adapter => adapter.integration === 'mcp-only').map(adapter => adapter.id);
-        const selectedHarnesses = rest.includes('--all') ? [...nativeHarnesses, ...mcpOnlyHarnesses] : [...new Set(requestedHarnesses)];
-        const unsupportedHarnesses = selectedHarnesses.filter(name => !nativeHarnesses.includes(name as NativeHarness) && !mcpOnlyHarnesses.includes(name));
-        if (unsupportedHarnesses.length) throw new Error(`Unsupported or disabled harness adapter(s): ${unsupportedHarnesses.join(', ')}. Choose from: ${[...nativeHarnesses, ...mcpOnlyHarnesses].join(', ')}.`);
+        const manualHarnesses = listHarnessAdapters().filter(adapter => adapter.integration !== 'native').map(adapter => adapter.id);
+        const selectedHarnesses = rest.includes('--all') ? [...nativeHarnesses, ...manualHarnesses] : [...new Set(requestedHarnesses)];
+        const unsupportedHarnesses = selectedHarnesses.filter(name => !nativeHarnesses.includes(name as NativeHarness) && !manualHarnesses.includes(name));
+        if (unsupportedHarnesses.length) throw new Error(`Unsupported or disabled harness adapter(s): ${unsupportedHarnesses.join(', ')}. Choose from: ${[...nativeHarnesses, ...manualHarnesses].join(', ')}.`);
         const selectedLibraries = rest.flatMap((value, index) => value === '--library' && rest[index + 1] ? [resolve(rest[index + 1]!)] : []);
         const projectArg = flagValue('--project', '');
         const projectPath = projectArg ? resolve(projectArg) : undefined;
@@ -742,7 +742,7 @@ async function main(): Promise<void> {
         const harnessChecks = Object.fromEntries(selectedHarnesses.map(name => {
           const declaration = declaredHarnesses.find(row => row.id === name);
           return [name, {
-            integration: nativeHarnesses.includes(name as NativeHarness) ? 'native' : 'mcp-only',
+            integration: listHarnessAdapters().find(adapter => adapter.id === name)?.integration ?? 'mcp-only',
             capabilities: declaration?.capabilities ?? { mcp: 'unsupported' },
             capabilityEvidence: declaration?.capabilityEvidence ?? {},
             nativeConfigPaths: declaration?.nativeConfigPaths ?? [],
@@ -788,7 +788,7 @@ async function main(): Promise<void> {
           return Object.entries(row).flatMap(([key, item]) => connectorProblems(item, [...location, key]));
         };
         const blockedIntegrations = connectorProblems(connectorPreview);
-        const manualPending = selectedHarnesses.filter(name => mcpOnlyHarnesses.includes(name));
+        const manualPending = selectedHarnesses.filter(name => manualHarnesses.includes(name));
         const planCore = {
           action: 'preview', core: { dataHome: home, initialize: !existsSync(join(home, 'registry.json')), nodeCompatible: semver.satisfies(process.versions.node, NODE_ENGINE), filesystem: 'Creates a private data home and local SQLite index on apply.' },
           storageCompatibility: { registryState: storageCompatibility.registryState, registrySchema: storageCompatibility.detectedRegistrySchema, registryCompatible: storageCompatibility.registryCompatible, migrationRequired: storageCompatibility.migrationRequired, recoveryRequired: storageCompatibility.recoveryRequired },
@@ -1272,7 +1272,7 @@ async function main(): Promise<void> {
         output(restoreLocalBackup(id, home));
         return;
       }
-      throw new Error('Usage: harness-buddy maintenance run|backup|backups|verify <backup-id>|stages|prune-stages [--apply]|restore <backup-id> [--to <empty-dir>|--in-place --confirm-backup <backup-id>]');
+      throw new Error('Usage: harness-buddy maintenance run|backup|backups|verify <backup-id>|stages|prune-stages|restore <backup-id> --to <new-directory> (in-place restore and automatic pruning are disabled)');
     }
     case 'trust-key': {
       const [action, arg] = rest;
@@ -1453,8 +1453,8 @@ async function main(): Promise<void> {
         const userGateways = target === '--all' ? connectUserGateways(undefined, dryRun) : [];
         const promptHooks = target === '--all' && includeHooks ? [...connectPromptHooksAll(undefined, dryRun), ...connectGuardHooksAll(undefined, dryRun), connectAntigravityHooks(undefined, dryRun)] : [];
         const harnessMcp = target === '--all' ? connectHarnessMcpAll(undefined, dryRun) : [];
-        const mcpOnly = target === '--all' ? harnessStatus().filter(item => item.id === 'aider').map(item => ({ id: item.id, configured: item.mcpConfigured, connection: item.connected, reason: 'No client-specific MCP auto-link is implemented.' })) : [];
-        output({ codex: { gateway: codexGateway, mcp: codexMcp }, nativeLinks, userGateways, promptHooks, harnessMcp, mcpOnly });
+        const manualNative = target === '--all' ? harnessStatus().filter(item => item.id === 'aider').map(item => ({ id: item.id, configured: false, connection: null, reason: 'Use aider-rule plan for explicit native --read conventions; no automatic host configuration.' })) : [];
+        output({ codex: { gateway: codexGateway, mcp: codexMcp }, nativeLinks, userGateways, promptHooks, harnessMcp, manualNative });
         return;
       }
       if (action === 'disconnect') {

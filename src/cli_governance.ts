@@ -1,3 +1,4 @@
+import { impliedPermissionsForKind } from './native_config.js';
 import { execFileSync } from 'node:child_process';
 import { applyProjectBlueprint, generateBlueprintLock, initProjectBlueprint, previewProjectBlueprint } from './blueprints.js';
 import { applyBundlePlan, listBundleStatus, previewBundlePlan, rollbackBundle } from './bundles.js';
@@ -11,6 +12,7 @@ import { clearLoopBreaker, getProjectSecurityPolicy, listAuditEvents, setProject
 import { readRegistry } from './store.js';
 import type { CapabilityKind } from './types.js';
 import { applyReviewedCandidate, previewReviewedCandidate } from './reviewed_candidate_intake.js';
+import { planAiderRuleLaunch, verifyAiderRuleLaunchPlan } from './aider_rule.js';
 
 const nativeHarnesses: NativeHarness[] = ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'pi', 'cursor', 'goose', 'freebuff'];
 
@@ -22,6 +24,13 @@ export function handleGovernanceCliCommand(ctx: CliCommandContext): boolean {
   const { command, rest, home, flagValue, flagValues, taskText, output } = ctx;
 
   switch (command) {
+    case 'aider-rule': {
+      const [action, id] = rest;
+      const project = flagValue('--project', process.cwd());
+      if (!id || !['plan', 'verify'].includes(action ?? '')) throw new Error('Usage: harness-buddy aider-rule plan|verify ID [--project DIR] [--plan-id SHA256]');
+      output(action === 'plan' ? planAiderRuleLaunch(id, project, home) : verifyAiderRuleLaunchPlan(id, project, flagValue('--plan-id', ''), home));
+      return true;
+    }
     case 'reviewed-intake': {
       const [action,snapshot,manifest]=rest;
       const manifestSha256=flagValue('--manifest-sha256',''),reviewReceipt=flagValue('--review-receipt',''),acquisitionReceipt=flagValue('--acquisition-receipt','');
@@ -136,7 +145,11 @@ export function handleGovernanceCliCommand(ctx: CliCommandContext): boolean {
         return true;
       }
       if (action === 'trust' && first) { output(trustCapability(first, home)); return true; }
-      if (action === 'approve-activation' && first) { output(approveCapabilityActivation(first, home)); return true; }
+      if (action === 'approve-activation' && first) {
+        const {capability}=inspectCapability(first,home);
+        if ((capability.kind==='workflow'||capability.kind==='prompt-command') && !rest.includes('--approve-workflow-execution')) throw new Error('Review the exact package and native workflow execution permissions first: '+impliedPermissionsForKind(capability.kind).join(', ')+'. Explicitly acknowledge with --approve-workflow-execution; this does not execute the workflow.');
+        output(approveCapabilityActivation(first, home)); return true;
+      }
       if (action === 'approve-sync' && first) { output(approveCapabilitySync(first, home)); return true; }
       if (action === 'wire' && first && second) {
         if (!nativeHarnesses.includes(second as NativeHarness)) throw new Error(`Supported harnesses: ${nativeHarnesses.join(', ')}.`);

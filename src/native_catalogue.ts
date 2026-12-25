@@ -1,6 +1,7 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, readdirSync, realpathSync, writeFileSync, renameSync, unlinkSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, opendirSync, readFileSync, readlinkSync, readdirSync, realpathSync, writeFileSync, renameSync, unlinkSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import { assertNativeWriter, markNativeWriterMutation, withNativeWriter, type NativeWriterToken } from './native_writer.js';
 import { resolveDependencyPlan } from './dependency_service.js';
 import type { DependencyLimits } from './dependencies.js';
 import { managedNativeSkillPublications, nativeCapabilityTarget, nativeSkillLinked, restoreWiring, unpublishNativeSkill, wireCapability, type NativeHarness } from './capabilities.js';
@@ -36,6 +37,9 @@ function nativeTreeHash(target: string): string {
   return hash.digest('hex');
 }
 const nativeTargetHash = (target?: string): string => target ? nativeTreeHash(target) : createHash('sha256').update('unsupported-native-target').digest('hex');
+function nativeEntryExists(path: string): boolean {
+  try { lstatSync(path); return true; } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
+}
 
 function assertSafeNativeTarget(project: string, target?: string): void {
   if (!target) return;
@@ -44,8 +48,8 @@ function assertSafeNativeTarget(project: string, target?: string): void {
   let current = root;
   for (const part of relative(root, target).split(sep).filter(Boolean)) {
     current = join(current, part);
-    if (!existsSync(current)) break;
-    const stat = lstatSync(current);
+    let stat;
+    try { stat = lstatSync(current); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') break; throw error; }
     if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error('Native publication target crosses a symlink or non-directory path.');
   }
 }
@@ -99,8 +103,14 @@ export function planNativeCatalogue(catalogue: NativeCatalogue, harness: NativeH
     registryRevision: registryRevision(home)
   };
   const physicalProject = realpathSync(project);
-  const target = nativeCapabilityTarget('skill', harness, physicalProject);
+  const target = nativeCapabilityTarget('skill', harness, physicalProject, 'project');
   assertSafeNativeTarget(physicalProject, target);
+  // Older releases incorrectly used global-layout paths inside the project.
+  // Never silently remove or migrate those publications in an ordinary plan.
+  const legacyTarget = nativeCapabilityTarget('skill', harness, physicalProject, 'global');
+  const legacyProjectPublications = legacyTarget !== target
+    ? managedNativeSkillPublications(harness, physicalProject, home, 'global')
+    : [];
   const names = new Map<string, string>();
   const nameConflicts: { name: string; contentIds: string[] }[] = [];
   for (const pkg of plan.packages) {
@@ -116,9 +126,9 @@ export function planNativeCatalogue(catalogue: NativeCatalogue, harness: NativeH
     const row = registry.packageVersions.find(pkg => pkg.logicalId === item.logicalId && (!item.contentId || pkg.contentId === item.contentId));
     return row ? [] : [{ logicalId: item.logicalId, contentId: item.contentId, reason: 'selected package version is unavailable' }];
   });
-  const packages = plan.packages.map(pkg => ({ ...pkg, state: nativeSkillLinked(pkg.contentId, harness, physicalProject, home) ? 'already-published' as const : 'would-publish' as const }));
+  const packages = plan.packages.map(pkg => ({ ...pkg, state: nativeSkillLinked(pkg.contentId, harness, physicalProject, home, 'project') ? 'already-published' as const : 'would-publish' as const }));
   const desired = new Set(plan.packages.map(pkg => pkg.contentId));
-  const currentManaged = managedNativeSkillPublications(harness, physicalProject, home);
+  const currentManaged = managedNativeSkillPublications(harness, physicalProject, home, 'project');
   const stalePublications = currentManaged.filter(id => !desired.has(id));
   const managedRows = registry.skills.filter(skill => stalePublications.includes(skill.id));
   const replacements = packages.flatMap(pkg => {
@@ -127,7 +137,7 @@ export function planNativeCatalogue(catalogue: NativeCatalogue, harness: NativeH
   });
   const replacementIds = new Set(replacements.map(item => item.previousContentId));
   const removals = stalePublications.filter(id => !replacementIds.has(id));
-  const foreignConflicts = target ? packages.filter(pkg => pkg.state !== 'already-published' && existsSync(join(target, pkg.name)) && !currentManaged.includes(pkg.contentId) && !replacements.some(item => item.contentId === pkg.contentId)).map(pkg => ({ name: pkg.name, contentId: pkg.contentId, reason: 'native destination exists without a matching manager ownership record' })) : [];
+  const foreignConflicts = target ? packages.filter(pkg => pkg.state !== 'already-published' && nativeEntryExists(join(target, pkg.name)) && !currentManaged.includes(pkg.contentId) && !replacements.some(item => item.contentId === pkg.contentId)).map(pkg => ({ name: pkg.name, contentId: pkg.contentId, reason: 'native destination exists without a matching manager ownership record' })) : [];
   const additions = packages.filter(pkg => pkg.state === 'would-publish' && !replacements.some(item => item.contentId === pkg.contentId) && !foreignConflicts.some(item => item.contentId === pkg.contentId));
   const permissionChanges = packages.filter(pkg => pkg.state === 'would-publish' && currentManaged.includes(pkg.contentId));
   const unchanged = packages.filter(pkg => pkg.state === 'already-published');
@@ -135,13 +145,58 @@ export function planNativeCatalogue(catalogue: NativeCatalogue, harness: NativeH
     ...nameConflicts.map(item => ({ reason: 'same native name selected for different immutable content', ...item })),
     ...replacements,
     ...foreignConflicts,
+    ...legacyProjectPublications.map(contentId => ({ contentId, reason: 'legacy global-layout publication exists inside this project; inspect and explicitly migrate before republishing' })),
     ...(!target ? [{ reason: `native publication is unsupported for ${harness}` }] : [])
   ];
-  return { version: 1 as const, harness, project: resolve(project), projectIdentity: realpathSync(project), target, unsupportedTarget: !target, catalogueHash: catalogueHash({ version: 1, packages: catalogue.packages }), targetStateHash: nativeTargetHash(target), roots: catalogue.packages, status: plan.status, packages, additions, replacements, permissionChanges, removals, unchanged, stalePublications, publicationConflicts, conflicts: plan.conflicts, unavailable, registryRevision: plan.registryRevision };
+  return { version: 1 as const, scope: 'project' as const, harness, project: resolve(project), projectIdentity: physicalProject, target, legacyProjectPublications, unsupportedTarget: !target, catalogueHash: catalogueHash({ version: 1, packages: catalogue.packages }), targetStateHash: nativeTargetHash(target), roots: catalogue.packages, status: plan.status, packages, additions, replacements, permissionChanges, removals, unchanged, stalePublications, publicationConflicts, conflicts: plan.conflicts, unavailable, registryRevision: plan.registryRevision };
+}
+
+// An interrupted mutation may leave native files changed before its last
+// receipt was written. Do not start another publication for that project/harness
+// until the outstanding exact transaction has been explicitly recovered.
+function assertCatalogueRecoveryClear(home: string, project: string, harness: NativeHarness): void {
+  const target = nativeCapabilityTarget('skill', harness, project, 'project');
+  if (!target) throw new Error('Unsupported native catalogue project target.');
+  assertSafeNativeTarget(project, target);
+  const directory = publicationPlansPath(home);
+  let stat;
+  try { stat = lstatSync(directory); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+  if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Native catalogue recovery storage is not a regular directory.');
+  const handle = opendirSync(directory);
+  let entries = 0, bytes = 0;
+  try {
+    for (let entry = handle.readSync(); entry; entry = handle.readSync()) {
+      if (++entries > 20_000) throw new Error('Native catalogue recovery inventory exceeds its review limit.');
+      if (!/^[a-f0-9-]{36}\.json$/.test(entry.name)) continue;
+      const path = join(directory, entry.name);
+      const row = lstatSync(path);
+      if (!row.isFile() || row.isSymbolicLink() || row.size > 8 * 1024 * 1024) throw new Error('Native catalogue recovery record is unreadable.');
+      bytes += row.size;
+      if (bytes > 128 * 1024 * 1024) throw new Error('Native catalogue recovery inventory exceeds its review limit.');
+      const saved = JSON.parse(readFileSync(path, 'utf8')) as { version?: number; state?: string; plan?: { harness?: string; projectIdentity?: string; target?: string; scope?: string } };
+      if (saved.version !== 1 || !['prepared','applying','applied','recovery-required'].includes(saved.state ?? '') || !saved.plan || typeof saved.plan.harness !== 'string' || typeof saved.plan.projectIdentity !== 'string') throw new Error('Native catalogue recovery record is malformed; inspect it before publication.');
+      if (saved.plan.projectIdentity === project && (saved.state === 'applying' || saved.state === 'recovery-required')) {
+        // Several hosts (Codex, Gemini, Antigravity, Goose, Freebuff) share
+        // the same physical project skill directory. Fence the slot, not the
+        // host label. An incomplete legacy record cannot establish its slot.
+        let priorTarget: string | undefined;
+        try { priorTarget = nativeCapabilityTarget('skill', saved.plan.harness as NativeHarness, project, 'project'); } catch { /* unknown adapter */ }
+        if (saved.plan.scope !== 'project' || !priorTarget || saved.plan.target !== priorTarget) throw new Error('A legacy or unknown native catalogue mutation needs recovery; do not retry project publication until reviewed.');
+        if (priorTarget === target) throw new Error('A previous native catalogue mutation needs recovery for this physical target; do not retry publication until reviewed.');
+      }
+    }
+  } finally { handle.closeSync(); }
+}
+
+function persistPublicationState(path: string, value: unknown): void {
+  const temp = path + '.' + randomUUID() + '.tmp';
+  try { writeFileSync(temp, JSON.stringify(value, null, 2) + '\n', { flag: 'wx', mode: 0o600 }); renameSync(temp, path); }
+  catch (error) { try { unlinkSync(temp); } catch {} throw error; }
 }
 
 export function saveNativeCataloguePlan(catalogue: NativeCatalogue, harness: NativeHarness, project: string, home: string): { planId: string; state: 'prepared'; expiresAt: string; plan: ReturnType<typeof planNativeCatalogue> } {
   if (catalogueHash(catalogue) !== catalogueHash(readNativeCatalogue(project))) throw new Error('Save the native catalogue selection before preparing its publication plan.');
+  assertCatalogueRecoveryClear(home, realpathSync(project), harness);
   const plan = planNativeCatalogue(catalogue, harness, project, home);
   if (plan.status !== 'resolved' || plan.unsupportedTarget || plan.unavailable.length || plan.conflicts.length || plan.publicationConflicts.length) throw new Error('Cannot save an incomplete, conflicting, or unsupported native catalogue plan.');
   const planId = randomUUID();
@@ -156,7 +211,23 @@ export function saveNativeCataloguePlan(catalogue: NativeCatalogue, harness: Nat
   return { planId, state: 'prepared', expiresAt, plan };
 }
 
-export function applySavedNativeCataloguePlan(planId: string, harness: NativeHarness, project: string, home: string) {
+type NativeCatalogueOperationResult = ReturnType<typeof applyNativeCatalogueOperation>;
+export type NativeCatalogueApplyResult = NativeCatalogueOperationResult & {
+  planId: string;
+  state: 'applied';
+  unpublished: { id: string; count: number }[];
+};
+
+export function applySavedNativeCataloguePlan(planId: string, harness: NativeHarness, project: string, home: string): NativeCatalogueApplyResult {
+  if (!/^[a-f0-9-]{36}$/.test(planId)) throw new Error('Invalid native catalogue plan ID.');
+  const physicalProject = realpathSync(project);
+  const target = nativeCapabilityTarget('skill', harness, physicalProject, 'project');
+  if (!target) throw new Error('Unsupported native catalogue project target.');
+  assertSafeNativeTarget(physicalProject,target);
+  return withNativeWriter(home,target,'apply-catalogue',writer=>applySavedNativeCataloguePlanLocked(planId,harness,physicalProject,home,writer));
+}
+
+function applySavedNativeCataloguePlanLocked(planId: string, harness: NativeHarness, project: string, home: string, writer: NativeWriterToken): NativeCatalogueApplyResult {
   if (!/^[a-f0-9-]{36}$/.test(planId)) throw new Error('Invalid native catalogue plan ID.');
   const directory = publicationPlansPath(home);
   if (existsSync(directory) && (lstatSync(directory).isSymbolicLink() || !lstatSync(directory).isDirectory())) throw new Error('Native catalogue plan storage must be a regular directory.');
@@ -164,45 +235,74 @@ export function applySavedNativeCataloguePlan(planId: string, harness: NativeHar
   if (!existsSync(path) || lstatSync(path).isSymbolicLink() || !lstatSync(path).isFile() || lstatSync(path).size > 8 * 1024 * 1024) throw new Error('Saved native catalogue plan is unavailable.');
   const saved = JSON.parse(readFileSync(path, 'utf8')) as { version: number; planId: string; state: string; expiresAt: string; catalogue: NativeCatalogue; plan: ReturnType<typeof planNativeCatalogue> };
   if (saved.version !== 1 || saved.planId !== planId || saved.state !== 'prepared' || !Number.isFinite(Date.parse(saved.expiresAt)) || Date.parse(saved.expiresAt) <= Date.now()) throw new Error('Saved native catalogue plan is stale or expired.');
-  if (saved.plan.unsupportedTarget || !saved.plan.target || saved.plan.harness !== harness || saved.plan.projectIdentity !== realpathSync(project) || saved.plan.catalogueHash !== catalogueHash(readNativeCatalogue(project)) || saved.plan.registryRevision !== registryRevision(home) || saved.plan.targetStateHash !== nativeTargetHash(saved.plan.target)) throw new Error('Saved native catalogue plan is stale; preview and review a new plan.');
-  const current = planNativeCatalogue(saved.catalogue, harness, project, home);
-  if (current.catalogueHash !== saved.plan.catalogueHash || current.targetStateHash !== saved.plan.targetStateHash || current.registryRevision !== saved.plan.registryRevision) throw new Error('Saved native catalogue plan changed; preview and review a new plan.');
   const physicalProject = realpathSync(project);
-  const result = applyNativeCatalogue(saved.catalogue, harness, physicalProject, home, saved.plan);
-  let unpublished: { id: string; count: number }[];
-  try { unpublished = saved.plan.removals.map(id => ({ id, count: unpublishNativeSkill(id, harness, physicalProject, home) })); }
-  catch (error) {
-    const recovery = `${path}.${randomUUID()}.tmp`;
-    try { writeFileSync(recovery, `${JSON.stringify({ ...saved, state: 'recovery-required' }, null, 2)}\n`, { flag: 'wx', mode: 0o600 }); renameSync(recovery, path); }
-    catch { try { unlinkSync(recovery); } catch {} }
-    throw new Error(`Native catalogue publication needs recovery after a cleanup failure: ${error instanceof Error ? error.message : 'unknown error'}`);
+  const target = nativeCapabilityTarget('skill', harness, physicalProject, 'project');
+  // Do not hash a path supplied by a saved plan until the actual owner/scope
+  // and current native target have been independently established.
+  if (saved.plan.scope !== 'project' || saved.plan.unsupportedTarget || !target || saved.plan.target !== target || saved.plan.harness !== harness || saved.plan.projectIdentity !== physicalProject || saved.plan.catalogueHash !== catalogueHash(readNativeCatalogue(project)) || saved.plan.registryRevision !== registryRevision(home)) throw new Error('Saved native catalogue plan is stale; preview and review a new plan.');
+  assertSafeNativeTarget(physicalProject, target);
+  assertNativeWriter(writer,home,target);
+  if (saved.plan.targetStateHash !== nativeTargetHash(target)) throw new Error('Saved native catalogue plan is stale; preview and review a new plan.');
+  const current = planNativeCatalogue(saved.catalogue, harness, physicalProject, home);
+  if (current.scope !== saved.plan.scope || current.target !== target || current.catalogueHash !== saved.plan.catalogueHash || current.targetStateHash !== saved.plan.targetStateHash || current.registryRevision !== saved.plan.registryRevision || JSON.stringify(current.removals) !== JSON.stringify(saved.plan.removals) || JSON.stringify(current.legacyProjectPublications) !== JSON.stringify(saved.plan.legacyProjectPublications)) throw new Error('Saved native catalogue plan changed; preview and review a new plan.');
+  assertCatalogueRecoveryClear(home, physicalProject, harness);
+  // Validate all removable owners/bytes before the first publication write.
+  // Each actual unpublish independently revalidates the same exact inventory.
+  for (const id of current.removals) unpublishNativeSkill(id, harness, physicalProject, home, 'project', true);
+  let result: NativeCatalogueOperationResult | undefined;
+  const unpublished: { id: string; count: number }[] = [];
+  const record = (state: 'applying' | 'recovery-required' | 'applied') => persistPublicationState(path, { ...saved, state,
+    publishedTransactions: result?.transactions ?? [], unpublished });
+  markNativeWriterMutation(writer);
+  record('applying');
+  try {
+    result = applyNativeCatalogueOperation(saved.catalogue, harness, physicalProject, home, writer, saved.plan);
+    record('applying');
+    for (const id of current.removals) {
+      unpublished.push({ id, count: unpublishNativeSkill(id, harness, physicalProject, home, 'project', false, writer) });
+      record('applying');
+    }
+    record('applied');
+    return { planId, state: 'applied' as const, ...result, unpublished };
+  } catch (error) {
+    // The existing applying journal remains a recovery fence if recording the
+    // failure itself is interrupted. Never describe a partial cleanup as atomic.
+    try { record('recovery-required'); } catch { /* retain applying fence */ }
+    throw new Error('Native catalogue mutation needs recovery; inspect recorded publication/cleanup progress before retrying.', { cause: error });
   }
-  const temp = `${path}.${randomUUID()}.tmp`;
-  try { writeFileSync(temp, `${JSON.stringify({ ...saved, state: 'applied' }, null, 2)}\n`, { flag: 'wx', mode: 0o600 }); renameSync(temp, path); }
-  catch (error) { try { unlinkSync(temp); } catch {} throw error; }
-  return { planId, state: 'applied' as const, ...result, unpublished };
 }
 
-export function applyNativeCatalogue(catalogue: NativeCatalogue, harness: NativeHarness, project: string, home: string, reviewedPlan?: ReturnType<typeof planNativeCatalogue>) {
+function applyNativeCatalogueOperation(catalogue: NativeCatalogue, harness: NativeHarness, project: string, home: string, writer: NativeWriterToken, reviewedPlan?: ReturnType<typeof planNativeCatalogue>) {
   const plan = planNativeCatalogue(catalogue, harness, project, home);
-  if (reviewedPlan && (plan.catalogueHash !== reviewedPlan.catalogueHash || plan.registryRevision !== reviewedPlan.registryRevision || plan.targetStateHash !== reviewedPlan.targetStateHash || JSON.stringify(plan.packages) !== JSON.stringify(reviewedPlan.packages))) throw new Error('Saved native catalogue plan changed; preview and review a new plan.');
+  if (reviewedPlan && (reviewedPlan.scope !== 'project' || plan.target !== reviewedPlan.target || plan.harness !== reviewedPlan.harness || plan.projectIdentity !== reviewedPlan.projectIdentity || plan.catalogueHash !== reviewedPlan.catalogueHash || plan.registryRevision !== reviewedPlan.registryRevision || plan.targetStateHash !== reviewedPlan.targetStateHash || JSON.stringify(plan.packages) !== JSON.stringify(reviewedPlan.packages) || JSON.stringify(plan.removals) !== JSON.stringify(reviewedPlan.removals) || JSON.stringify(plan.legacyProjectPublications) !== JSON.stringify(reviewedPlan.legacyProjectPublications))) throw new Error('Saved native catalogue plan changed; preview and review a new plan.');
   if (plan.status !== 'resolved' || plan.unavailable.length || plan.conflicts.length || plan.publicationConflicts.length) throw new Error('Native catalogue cannot be published: selected skills, dependencies, or native destinations are unavailable or conflicting.');
   const transactions: string[] = [];
   try {
-    for (const pkg of plan.packages) if (pkg.state !== 'already-published') transactions.push(wireCapability(pkg.contentId, harness, realpathSync(project), home).transaction);
+    for (const pkg of plan.packages) if (pkg.state !== 'already-published') transactions.push(wireCapability(pkg.contentId, harness, realpathSync(project), home, 'project', false, writer).transaction);
   } catch (error) {
-    for (const transaction of transactions.reverse()) restoreWiring(transaction, home, realpathSync(project));
+    for (const transaction of transactions.reverse()) restoreWiring(transaction, home, realpathSync(project), writer);
     throw error;
   }
   return { ...plan, packages: plan.packages.map(pkg => ({ ...pkg, state: 'published' as const })), transactions };
 }
 
+export function applyNativeCatalogue(catalogue: NativeCatalogue, harness: NativeHarness, project: string, home: string, reviewedPlan?: ReturnType<typeof planNativeCatalogue>): NativeCatalogueApplyResult {
+  // All exported mutation paths must carry a durable applying receipt.
+  // Existing callers with a previously reviewed plan cannot use it to bypass
+  // a stale target or replace the saved selection.
+  if (reviewedPlan) {
+    const current = planNativeCatalogue(catalogue, harness, project, home);
+    if (JSON.stringify(current) !== JSON.stringify(reviewedPlan)) throw new Error('Reviewed native catalogue plan changed; preview and review a new plan.');
+  }
+  const saved = saveNativeCataloguePlan(catalogue, harness, project, home);
+  return applySavedNativeCataloguePlan(saved.planId, harness, project, home);
+}
+
 export function reconcileNativeCatalogue(catalogue: NativeCatalogue, harness: NativeHarness, project: string, home: string, apply = false) {
   const plan = planNativeCatalogue(catalogue, harness, project, home);
   if (!apply) return plan;
-  if (plan.status !== 'resolved' || plan.unavailable.length || plan.conflicts.length) throw new Error('Native catalogue cannot be reconciled: selected skills or dependencies are unavailable.');
-  const physicalProject = realpathSync(project);
-  const published = applyNativeCatalogue(catalogue, harness, physicalProject, home);
-  const unpublished = plan.stalePublications.map(id => ({ id, count: unpublishNativeSkill(id, harness, physicalProject, home) }));
-  return { ...published, stalePublications: plan.stalePublications, unpublished };
+  // Reconciliation is a saved selection mutation, not an unjournaled direct
+  // cleanup. The caller must persist the desired catalogue before applying.
+  const reviewed = saveNativeCataloguePlan(catalogue, harness, project, home);
+  return applySavedNativeCataloguePlan(reviewed.planId, harness, project, home);
 }
