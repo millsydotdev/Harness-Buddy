@@ -1,0 +1,290 @@
+import assert from 'node:assert/strict';
+import childProcess, { spawnSync } from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { ensureWindowsPrivateDirectory,moveWindowsAclNewFile,windowsPrivateAcl,writePrivateNewFile } from './windows_acl.js';
+import { readRegistry,writeRegistry,rebuildIndex,searchIndex } from './store.js';
+import { editNativeInstruction } from './native_writer.js';
+import { approveCapabilityActivation,importCapability,nativeSkillLinked,restoreWiring,trustCapability,unpublishNativeSkill,wireCapability } from './capabilities.js';
+import { importSkills,scanSkills,setSkillPermission,trustSkill } from './skills.js';
+import fs from 'node:fs';
+
+// Explicit authored ACL fixture, never operates on a real profile or harness.
+// Actual Windows PowerShell / .NET applies synthetic local owner grants.
+// Unknown SID is intentionally fictional and never resolved to an account.
+function setFixtureAcl(path:string,kind:'file'|'directory',mode:'private'|'different-private'|'broad'|'unknown'):void{
+  const script=String.raw`
+$ErrorActionPreference='Stop'
+$req=Microsoft.PowerShell.Utility\ConvertFrom-Json -InputObject $env:HB_TEST_ACL
+$user=[System.Security.Principal.WindowsIdentity]::GetCurrent().User
+$system=[System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+$admin=[System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+$sections=[System.Security.AccessControl.AccessControlSections]::Owner -bor [System.Security.AccessControl.AccessControlSections]::Group -bor [System.Security.AccessControl.AccessControlSections]::Access
+if($req.kind -eq 'directory'){$acl=[System.IO.Directory]::GetAccessControl($req.path,$sections);$flags=[System.Security.AccessControl.InheritanceFlags]::ObjectInherit -bor [System.Security.AccessControl.InheritanceFlags]::ContainerInherit}
+else{$acl=[System.IO.File]::GetAccessControl($req.path,$sections);$flags=[System.Security.AccessControl.InheritanceFlags]::None}
+$acl.SetAccessRuleProtection($true,$false)
+foreach($rule in @($acl.GetAccessRules($true,$false,[System.Security.Principal.SecurityIdentifier]))){$acl.RemoveAccessRuleSpecific($rule)}
+$acl.SetOwner($user)
+$ids=@($user,$system)
+if($req.mode -ne 'different-private'){$ids+=,$admin}
+foreach($id in $ids){
+  $rule=[System.Security.AccessControl.FileSystemAccessRule]::new($id,[System.Security.AccessControl.FileSystemRights]::FullControl,$flags,[System.Security.AccessControl.PropagationFlags]::None,[System.Security.AccessControl.AccessControlType]::Allow)
+  $acl.AddAccessRule($rule)
+}
+if($req.mode -eq 'broad' -or $req.mode -eq 'unknown'){
+  if($req.mode -eq 'broad'){$sid='S-1-1-0'}else{$sid='S-1-5-21-111111111-222222222-333333333-4444'}
+  $foreign=[System.Security.Principal.SecurityIdentifier]::new($sid)
+  $rule=[System.Security.AccessControl.FileSystemAccessRule]::new($foreign,[System.Security.AccessControl.FileSystemRights]::ReadAndExecute,$flags,[System.Security.AccessControl.PropagationFlags]::None,[System.Security.AccessControl.AccessControlType]::Allow)
+  $acl.AddAccessRule($rule)
+}
+if($req.kind -eq 'directory'){[System.IO.Directory]::SetAccessControl($req.path,$acl)}else{[System.IO.File]::SetAccessControl($req.path,$acl)}
+`;
+  const root=process.env.SystemRoot;
+  assert.ok(root);
+  const system=join(root,'System32');
+  const shell=join(system,'WindowsPowerShell','v1.0','powershell.exe');
+  const result=spawnSync(shell,['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')],{env:{SystemRoot:root,WINDIR:root,PATH:system,PSModulePath:join(system,'WindowsPowerShell','v1.0','Modules'),HB_TEST_ACL:JSON.stringify({path,kind,mode})},encoding:'utf8',timeout:15_000,killSignal:'SIGKILL',windowsHide:true});
+  assert.equal(result.status,0,result.stderr);
+}
+const winOnly={skip:process.platform!=='win32'?'Requires actual Windows NTFS owner/DACL and ReplaceFileW behavior':false} as const;
+test('native Windows private store refuses broad and unknown DACL grants before registry read or mutation',winOnly,()=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-win-private-store-')));
+  try{
+    setFixtureAcl(root,'directory','private');
+    assert.ok(windowsPrivateAcl(root,'directory',true));
+    const home=join(root,'store');ensureWindowsPrivateDirectory(home);
+    const empty={version:4 as const,skills:[],capabilities:[],packageVersions:[]};
+    writeRegistry(empty,home);
+    const registry=join(home,'registry.json'),original=readFileSync(registry),initial=windowsPrivateAcl(registry);
+    assert.ok(initial);assert.deepEqual(readRegistry(home,true).skills,[]);
+    const originalNames=readdirSync(home).sort();
+    const index=join(home,'index.sqlite'),indexBytes=readFileSync(index);
+    setFixtureAcl(registry,'file','broad');
+    assert.throws(()=>readRegistry(home,true),/owner\/DACL authority/);
+    assert.throws(()=>writeRegistry(empty,home),/owner\/DACL authority/);
+    assert.throws(()=>searchIndex('fixture',5,home),/owner\/DACL authority/);
+    assert.deepEqual(readFileSync(index),indexBytes);
+    assert.deepEqual(readFileSync(registry),original);
+    assert.deepEqual(readdirSync(home).sort(),originalNames);
+    setFixtureAcl(registry,'file','private');
+    setFixtureAcl(home,'directory','unknown');
+    assert.throws(()=>readRegistry(home,true),/owner\/DACL authority/);
+    const unsafeChild=join(home,'unqualified-child');
+    assert.throws(()=>ensureWindowsPrivateDirectory(unsafeChild),/owner\/DACL authority/);
+    assert.equal(existsSync(unsafeChild),false);
+    assert.deepEqual(readFileSync(registry),original);
+    setFixtureAcl(home,'directory','private');
+    assert.deepEqual(readRegistry(home,true).skills,[]);
+    // A broad existing SQLite sidecar must refuse BEFORE new database creation.
+    rmSync(index);
+    const sidecar=index+'-wal';
+    writePrivateNewFile(sidecar,'authored non-database sentinel');
+    setFixtureAcl(sidecar,'file','broad');
+    assert.throws(()=>rebuildIndex(home),/owner\/DACL authority/);
+    assert.equal(existsSync(index),false);
+    assert.equal(readFileSync(sidecar,'utf8'),'authored non-database sentinel');
+
+  }finally{rmSync(root,{recursive:true,force:true});}
+});
+
+test('native Windows checked text replacement and real Pi rollback preserve exact prior owner bytes and DACL',winOnly,()=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-win-acl-native-')));
+  try{
+    setFixtureAcl(root,'directory','private');
+    const project=join(root,'project'),data=join(root,'library'),source=join(root,'source');
+    for(const dir of [project,data,source])ensureWindowsPrivateDirectory(dir);
+    const stage=join(project,'stage'),occupied=join(project,'occupied'),newTarget=join(project,'new-native');
+    const stagedBytes=Buffer.from('Authored new native configuration.');
+    writePrivateNewFile(stage,stagedBytes);const stageAcl=windowsPrivateAcl(stage);assert.ok(stageAcl);
+    writePrivateNewFile(occupied,'Existing owner bytes');
+    assert.throws(()=>moveWindowsAclNewFile(stage,occupied,stagedBytes),/already exists/);
+    assert.deepEqual(readFileSync(stage),stagedBytes);assert.equal(readFileSync(occupied,'utf8'),'Existing owner bytes');
+    moveWindowsAclNewFile(stage,newTarget,stagedBytes);
+    assert.equal(existsSync(stage),false);assert.deepEqual(readFileSync(newTarget),stagedBytes);assert.equal(windowsPrivateAcl(newTarget),stageAcl);
+    const file=join(project,'AGENTS.md'),owner=Buffer.from('# Existing context\r\nOwner retained.\r\n');
+    writePrivateNewFile(file,owner);
+    setFixtureAcl(file,'file','different-private');
+    const acl=windowsPrivateAcl(file);assert.ok(acl);
+    assert.equal(editNativeInstruction(file,false,'fixture-acl-edit',text=>text+'New gateway text.\r\n'),'update');
+    assert.equal(windowsPrivateAcl(file),acl);
+    assert.equal(readFileSync(file,'utf8'),owner.toString('utf8')+'New gateway text.\r\n');
+    assert.equal(editNativeInstruction(file,false,'fixture-acl-restore',()=>owner.toString('utf8')),'update');
+    assert.deepEqual(readFileSync(file),owner);assert.equal(windowsPrivateAcl(file),acl);
+    assert.equal(readdirSync(project).some(name=>name.startsWith('.hb-acl-backup-')),false);
+    setFixtureAcl(file,'file','broad');
+    assert.throws(()=>editNativeInstruction(file,false,'fixture-unsafe-edit',text=>text+'wrong'),/owner\/DACL authority/);
+    assert.deepEqual(readFileSync(file),owner);
+    setFixtureAcl(file,'file','different-private');assert.equal(windowsPrivateAcl(file),acl);
+    writePrivateNewFile(join(source,'context.md'),'# Authored private context\n\nExact fixture rule.\n');
+    const rule=importCapability('rule',source,{home:data,name:'acl-fixture'});
+    trustCapability(rule.id,data);approveCapabilityActivation(rule.id,data,'pi');
+    const wired=wireCapability(rule.id,'pi',project,data,'project');
+    const published=readFileSync(file);
+    assert.ok(published.toString('utf8').includes('Exact fixture rule.'));
+    assert.equal(windowsPrivateAcl(file),acl);
+    setFixtureAcl(file,'file','private');
+    const changedAcl=windowsPrivateAcl(file);assert.notEqual(changedAcl,acl);
+    assert.throws(()=>restoreWiring(wired.transaction,data,project),/physical owner\/DACL or bytes changed/);
+    assert.deepEqual(readFileSync(file),published);
+    assert.equal(windowsPrivateAcl(file),changedAcl);
+    setFixtureAcl(file,'file','different-private');
+    assert.equal(windowsPrivateAcl(file),acl);
+    restoreWiring(wired.transaction,data,project);
+    assert.deepEqual(readFileSync(file),owner);
+    assert.equal(windowsPrivateAcl(file),acl);
+    assert.equal(readdirSync(project).some(name=>name.startsWith('.hb-acl-backup-')),false);
+  }finally{rmSync(root,{recursive:true,force:true});}
+});
+
+test('POSIX private-file mode assertion remains unchanged; Windows ACL claims are not inferred', {skip:process.platform==='win32'?'POSIX permission bits are not NTFS DACLs':false},()=>{
+  const root=mkdtempSync(join(tmpdir(),'hb-posix-private-file-'));
+  try{
+    const file=join(root,'private');
+    writePrivateNewFile(file,'authored inert');
+    assert.equal(statSync(file).mode&0o777,0o600);
+    assert.equal(windowsPrivateAcl(file),undefined);
+  }finally{rmSync(root,{recursive:true,force:true});}
+});
+
+test('Windows ACL operator refuses forged SystemRoot before attempting any executable',winOnly,()=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-win-acl-fake-root-')));
+  const previous=process.env.SystemRoot;
+  const originalSpawn=childProcess.spawnSync;
+  let launches=0;
+  try{
+    setFixtureAcl(root,'directory','private');
+    const fake=join(root,'System32','WindowsPowerShell','v1.0');
+    mkdirSync(fake,{recursive:true});
+    writeFileSync(join(fake,'powershell.exe'),'Inert fake; must never launch.');
+    process.env.SystemRoot=root;
+    childProcess.spawnSync=((..._args:unknown[])=>{launches++;throw new Error('Unexpected fake root execution');}) as typeof childProcess.spawnSync;
+    syncBuiltinESMExports();
+    assert.throws(()=>windowsPrivateAcl(root,'directory',true),/machine system location is not qualified/);
+    assert.equal(launches,0);
+  }finally{
+    childProcess.spawnSync=originalSpawn;syncBuiltinESMExports();
+    if(previous===undefined)delete process.env.SystemRoot;else process.env.SystemRoot=previous;
+    rmSync(root,{recursive:true,force:true});
+  }
+});
+
+test('native Windows skill and newly created rule rollback require exact private post-publication owner receipts',winOnly,()=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-win-publication-owner-')));
+  try{
+    setFixtureAcl(root,'directory','private');
+    const project=join(root,'project'),data=join(root,'data'),source=join(root,'source','marker'),ruleSource=join(root,'rule');
+    for(const dir of [project,data,source,ruleSource])ensureWindowsPrivateDirectory(dir);
+    writePrivateNewFile(join(source,'SKILL.md'),'---\\nname: marker\\ndescription: Authored fixture only\\n---\\nReview local fixture.\\n'.replaceAll('\\n','\n'));
+    const skill=importSkills(scanSkills(source,[{path:source,harness:'fixture'}]),data).skills[0]!;
+    trustSkill(skill.id,data);
+    const tx=wireCapability(skill.id,'gemini',project,data,'project');
+    const native=join(project,'.agents','skills','marker','SKILL.md'),backupDir=join(data,'backups');
+    const manifestName=readdirSync(backupDir).find(name=>/^native-skill-[a-f0-9]{64}\.json$/.test(name))!;
+    const publication=join(backupDir,manifestName),backup=join(backupDir,'capability-wire-'+tx.transaction+'.json'),confirmation=backup+'.confirmed';
+    const nativeBytes=readFileSync(native),manifestBytes=readFileSync(publication),receiptBytes=readFileSync(confirmation);
+    assert.equal(JSON.parse(receiptBytes.toString('utf8')).version,3);
+    assert.equal(nativeSkillLinked(skill.id,'gemini',project,data,'project'),true);
+    setFixtureAcl(publication,'file','broad');
+    assert.equal(nativeSkillLinked(skill.id,'gemini',project,data,'project'),false);
+    assert.throws(()=>unpublishNativeSkill(skill.id,'gemini',project,data,'project',true),/owner\/DACL authority/);
+    assert.throws(()=>restoreWiring(tx.transaction,data,project),/owner\/DACL authority/);
+    assert.deepEqual(readFileSync(native),nativeBytes);assert.deepEqual(readFileSync(publication),manifestBytes);assert.deepEqual(readFileSync(confirmation),receiptBytes);
+    // Use a separate exact manifest to isolate the changed native-file owner.
+    const skillOther=join(root,'second-skill-project');ensureWindowsPrivateDirectory(skillOther);
+    const skillTx=wireCapability(skill.id,'gemini',skillOther,data,'project');
+    const skillFile=join(skillOther,'.agents','skills','marker','SKILL.md');
+    const skillBytes=readFileSync(skillFile),skillAcl=windowsPrivateAcl(skillFile);assert.ok(skillAcl);
+    setFixtureAcl(skillFile,'file','different-private');assert.notEqual(windowsPrivateAcl(skillFile),skillAcl);
+    assert.equal(nativeSkillLinked(skill.id,'gemini',skillOther,data,'project'),false);
+    assert.throws(()=>unpublishNativeSkill(skill.id,'gemini',skillOther,data,'project',true),/physical owner\/DACL or bytes changed/);
+    assert.throws(()=>restoreWiring(skillTx.transaction,data,skillOther),/physical owner\/DACL or bytes changed/);
+    assert.deepEqual(readFileSync(skillFile),skillBytes);
+    const cleanSkill=join(root,'clean-skill-project');ensureWindowsPrivateDirectory(cleanSkill);
+    wireCapability(skill.id,'gemini',cleanSkill,data,'project');assert.equal(unpublishNativeSkill(skill.id,'gemini',cleanSkill,data,'project'),1);
+    assert.equal(existsSync(join(cleanSkill,'.agents','skills','marker','SKILL.md')),false);
+    writePrivateNewFile(join(ruleSource,'rule.md'),'# Authored private context\n\nExact fixture rule.\n');
+    const rule=importCapability('rule',ruleSource,{home:data,name:'acl-new-owner'});
+    trustCapability(rule.id,data);approveCapabilityActivation(rule.id,data,'pi');
+    const created=wireCapability(rule.id,'pi',project,data,'project'),ruleFile=join(project,'AGENTS.md'),ruleBytes=readFileSync(ruleFile);
+    const ruleBackup=join(backupDir,'capability-wire-'+created.transaction+'.json');
+    assert.equal(JSON.parse(readFileSync(ruleBackup+'.confirmed','utf8')).version,3);
+    const initial=windowsPrivateAcl(ruleFile);assert.ok(initial);
+    setFixtureAcl(ruleFile,'file','different-private');assert.notEqual(windowsPrivateAcl(ruleFile),initial);
+    assert.throws(()=>restoreWiring(created.transaction,data,project),/physical owner\/DACL or bytes changed/);
+    assert.deepEqual(readFileSync(ruleFile),ruleBytes);assert.equal(existsSync(ruleBackup),true);
+    // A separate fresh owner/transaction demonstrates actual successful created-file rollback.
+    const other=join(root,'second-project');ensureWindowsPrivateDirectory(other);
+    const second=wireCapability(rule.id,'pi',other,data,'project'),secondFile=join(other,'AGENTS.md'),secondBackup=join(backupDir,'capability-wire-'+second.transaction+'.json');
+    assert.equal(existsSync(secondFile),true);restoreWiring(second.transaction,data,other);
+    assert.equal(existsSync(secondFile),false);assert.equal(existsSync(secondBackup),false);assert.equal(existsSync(secondBackup+'.confirmed'),false);
+  }finally{rmSync(root,{recursive:true,force:true});}
+});
+
+test('native Windows republish restores exact prior skill bytes, DACL and refreshed physical receipt before retirement',winOnly,()=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-win-publication-refresh-')));
+  try{
+    setFixtureAcl(root,'directory','private');
+    const data=join(root,'data'),project=join(root,'project'),source=join(root,'source','refresh');
+    for(const dir of [data,project,source])ensureWindowsPrivateDirectory(dir);
+    writePrivateNewFile(join(source,'SKILL.md'),'---\nname: refresh\ndescription: Authored fixture only\n---\nReview local fixture.\n');
+    writePrivateNewFile(join(source,'notes.txt'),'Authored supporting bytes.');
+    const skill=importSkills(scanSkills(source,[{path:source,harness:'fixture'}]),data).skills[0]!;
+    trustSkill(skill.id,data);setSkillPermission(skill.id,'supportingResources',true,data);
+    const first=wireCapability(skill.id,'gemini',project,data,'project');
+    const installed=join(project,'.agents','skills','refresh'),native=join(installed,'SKILL.md'),notes=join(installed,'notes.txt');
+    const oldNative=readFileSync(native),oldNotes=readFileSync(notes),oldAcl=windowsPrivateAcl(native),oldNotesAcl=windowsPrivateAcl(notes);
+    const backupDir=join(data,'backups'),manifest=join(backupDir,readdirSync(backupDir).find(name=>/^native-skill-[a-f0-9]{64}\.json$/.test(name))!);
+    const oldManifest=readFileSync(manifest),oldManifestAcl=windowsPrivateAcl(manifest),firstBackup=join(backupDir,'capability-wire-'+first.transaction+'.json'),oldReceipt=readFileSync(firstBackup+'.confirmed');
+    setSkillPermission(skill.id,'supportingResources',false,data);
+    const second=wireCapability(skill.id,'gemini',project,data,'project');
+    const secondBackup=join(backupDir,'capability-wire-'+second.transaction+'.json');
+    assert.equal(existsSync(notes),false);assert.equal(nativeSkillLinked(skill.id,'gemini',project,data,'project'),true);
+    restoreWiring(second.transaction,data,project);
+    assert.deepEqual(readFileSync(native),oldNative);assert.deepEqual(readFileSync(notes),oldNotes);
+    assert.equal(windowsPrivateAcl(native),oldAcl);assert.equal(windowsPrivateAcl(notes),oldNotesAcl);
+    assert.deepEqual(readFileSync(manifest),oldManifest);assert.equal(windowsPrivateAcl(manifest),oldManifestAcl);
+    assert.notDeepEqual(readFileSync(firstBackup+'.confirmed'),oldReceipt);
+    assert.equal(existsSync(secondBackup),false);assert.equal(existsSync(secondBackup+'.confirmed'),false);
+    setSkillPermission(skill.id,'supportingResources',true,data);
+    assert.equal(nativeSkillLinked(skill.id,'gemini',project,data,'project'),true);
+    restoreWiring(first.transaction,data,project);
+    assert.equal(existsSync(native),false);assert.equal(existsSync(notes),false);assert.equal(existsSync(manifest),false);
+    assert.equal(existsSync(firstBackup),false);assert.equal(existsSync(firstBackup+'.confirmed'),false);
+  }finally{rmSync(root,{recursive:true,force:true});}
+});
+
+test('native Windows same-byte competing named owner during confirmation is never adopted or rolled back',winOnly,()=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-win-confirm-race-'))),originalOpen=fs.openSync;
+  let intercepted=false;
+  try{
+    setFixtureAcl(root,'directory','private');
+    const data=join(root,'data'),project=join(root,'project'),source=join(root,'source');
+    for(const dir of [data,project,source])ensureWindowsPrivateDirectory(dir);
+    writePrivateNewFile(join(source,'template.md'),'Review authored local fixture.');
+    const prompt=importCapability('prompt-command',source,{home:data,name:'review-notes',description:'Authored fixture.'});
+    trustCapability(prompt.id,data);approveCapabilityActivation(prompt.id,data,'pi');
+    const native=join(project,'.pi','prompts','review-notes.md'),retired=native+'.retired-fixture',backupDir=join(data,'backups');
+    let expected:Buffer|undefined;
+    Object.assign(fs,{openSync:(...args:Parameters<typeof fs.openSync>)=>{
+      if(!intercepted&&typeof args[0]==='string'&&args[0].startsWith(backupDir)&&args[0].endsWith('.confirmed')&&args[1]==='wx'){
+        intercepted=true;expected=readFileSync(native);
+        fs.renameSync(native,retired);writePrivateNewFile(native,expected);
+      }
+      return Reflect.apply(originalOpen,fs,args);
+    }});syncBuiltinESMExports();
+    assert.throws(()=>wireCapability(prompt.id,'pi',project,data,'project'),/Native checked publication did not complete/);
+    Object.assign(fs,{openSync:originalOpen});syncBuiltinESMExports();
+    assert.equal(intercepted,true);assert.ok(expected);
+    assert.deepEqual(readFileSync(native),expected);assert.deepEqual(readFileSync(retired),expected);
+    assert.notEqual(fs.statSync(native,{bigint:true}).ino,fs.statSync(retired,{bigint:true}).ino);
+    const backup=readdirSync(backupDir).find(name=>/^capability-wire-[0-9a-f-]{36}\.json$/.test(name))!;
+    assert.ok(backup);assert.equal(existsSync(join(backupDir,backup+'.confirmed')),false);
+    const transaction=backup.slice('capability-wire-'.length,-'.json'.length);
+    assert.throws(()=>restoreWiring(transaction,data,project));
+    assert.deepEqual(readFileSync(native),expected);assert.deepEqual(readFileSync(retired),expected);
+    assert.equal(existsSync(join(backupDir,backup)),true);
+  }finally{Object.assign(fs,{openSync:originalOpen});syncBuiltinESMExports();rmSync(root,{recursive:true,force:true});}
+});

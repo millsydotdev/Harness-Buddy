@@ -73,29 +73,41 @@ test('opt-in installation diagnostics report duplicate PATH entries without runn
     const second = join(home, 'bin-b');
     mkdirSync(first);
     mkdirSync(second);
+    const windows=process.platform==='win32';
+    const name=windows?'harness-buddy.cmd':'harness-buddy';
+    const marker=join(home,'must-not-execute.txt');
+    const payload=windows?`@echo unexpected > "${marker}"\r\nexit /b 99\r\n`:`#!/bin/sh\nprintf unexpected > "${marker}"\nexit 99\n`;
     for (const directory of [first, second]) {
-      const candidate = join(directory, 'harness-buddy');
-      writeFileSync(candidate, '#!/bin/sh\nexit 99\n');
-      chmodSync(candidate, 0o755);
+      const candidate=join(directory,name);
+      writeFileSync(candidate,payload);
+      if(!windows)chmodSync(candidate,0o755);
     }
-    const result = runWithEnv({ PATH: `${first}${delimiter}${second}` }, 'doctor', '--installations', '--json');
+    const pathEnv=windows?{PATHEXT:'.EXE;.CMD;.BAT'}:{};
+    const result = runWithEnv({ ...pathEnv, PATH: `${first}${delimiter}${second}` }, 'doctor', '--installations', '--json');
     assert.equal(result.status, 0, result.stderr);
     const report = JSON.parse(result.stdout).installations;
-    assert.equal(report.pathCandidates.length, 2);
+    assert.deepEqual(report.pathCandidates,[realpathSync(join(first,name)),realpathSync(join(second,name))]);
     assert.equal(report.duplicateCount, 1);
     assert.match(report.runningCli, /dist[\\/]cli\.js$/);
-    if (process.platform !== 'win32') {
-      const linkedA = join(home, 'linked-a');
-      const linkedB = join(home, 'linked-b');
-      const alias = join(home, 'linked-alias');
-      for (const directory of [linkedA, linkedB, alias]) mkdirSync(directory);
-      symlinkSync(join(first, 'harness-buddy'), join(linkedA, 'harness-buddy'));
-      symlinkSync(join(second, 'harness-buddy'), join(linkedB, 'harness-buddy'));
-      symlinkSync(join(first, 'harness-buddy'), join(alias, 'harness-buddy'));
-      const linkedReport = JSON.parse(runWithEnv({ PATH: [linkedA, linkedB, alias].join(delimiter) }, 'doctor', '--installations', '--json').stdout).installations;
-      assert.deepEqual(linkedReport.pathCandidates, [realpathSync(join(first, 'harness-buddy')), realpathSync(join(second, 'harness-buddy'))]);
-      assert.equal(linkedReport.duplicateCount, 1);
+    const linkedA=join(home,'linked-a'),linkedB=join(home,'linked-b'),alias=join(home,'linked-alias');
+    if(windows){
+      // Actual Windows directory junctions exercise canonical alias collapse
+      // without requiring elevated symbolic-link privileges.
+      symlinkSync(first,linkedA,'junction');
+      symlinkSync(second,linkedB,'junction');
+      symlinkSync(first,alias,'junction');
+    }else{
+      for(const directory of [linkedA,linkedB,alias])mkdirSync(directory);
+      symlinkSync(join(first,name),join(linkedA,name));
+      symlinkSync(join(second,name),join(linkedB,name));
+      symlinkSync(join(first,name),join(alias,name));
     }
+    const linked=runWithEnv({...pathEnv,PATH:[linkedA,linkedB,alias].join(delimiter)},'doctor','--installations','--json');
+    assert.equal(linked.status,0,linked.stderr);
+    const linkedReport=JSON.parse(linked.stdout).installations;
+    assert.deepEqual(linkedReport.pathCandidates,[realpathSync(join(first,name)),realpathSync(join(second,name))]);
+    assert.equal(linkedReport.duplicateCount,1);
+    assert.equal(existsSync(marker),false,'Installation diagnostics must not execute PATH candidates.');
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 

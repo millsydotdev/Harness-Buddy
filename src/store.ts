@@ -1,4 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
+import { homedir } from 'node:os';
+import { ensureWindowsPrivateDirectory,ensureWindowsPrivateFile,verifyWindowsPrivateFile,windowsPrivateAcls,writePrivateNewFile } from './windows_acl.js';
 import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
@@ -211,11 +213,26 @@ function syncTree(path: string, budget = { entries: 0 }): void {
   else throw new Error('Staged package transaction contains a special file.');
 }
 
+function assertWindowsRegistryAuthority(home:string):void{
+  if(process.platform!=='win32')return;
+  const files=['registry.json','registry-transaction.json','registry-lock.sqlite','registry-lock.sqlite-wal','registry-lock.sqlite-shm','registry-lock.sqlite-journal'];
+  windowsPrivateAcls([{path:home,kind:'directory',children:true,optional:true},...files.map(name=>({path:join(home,name),kind:'file' as const,optional:true}))]);
+}
+function openPrivateStoreDb(path:string,options?:{readOnly?:boolean}):DatabaseSync{
+  if(process.platform==='win32'){
+    const sidecars=['-wal','-shm','-journal'].map(suffix=>({path:path+suffix,kind:'file' as const,optional:true}));
+    windowsPrivateAcls([{path:dirname(path),kind:'directory',children:true,optional:!options?.readOnly},...sidecars]);
+    if(options?.readOnly)windowsPrivateAcls([{path:dirname(path),kind:'directory',children:true},{path,kind:'file'}]);
+    else ensureWindowsPrivateFile(path);
+    windowsPrivateAcls(sidecars);
+  }
+  return options===undefined?new DatabaseSync(path):new DatabaseSync(path,options);
+}
 function recoverRegistryTransaction(home: string): void {
   if (publishingHomes.has(home)) return;
   const journal = transactionFile(home);
   if (!existsSync(journal)) return;
-  const lock = new DatabaseSync(join(home, 'registry-lock.sqlite'));
+  const lock = openPrivateStoreDb(join(home, 'registry-lock.sqlite'));
   let committed = false;
   try {
     lock.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE;');
@@ -240,7 +257,7 @@ function recoverRegistryTransaction(home: string): void {
     } else if (entry.state !== 'prepared') reconcileOperations(home, operations, commitDecision);
     const temporary = `${target}.${process.pid}.${randomUUID()}.recovery.tmp`;
     if (selected === null) rmSync(target, { force: true });
-    else if (current !== selected) { writeFileSync(temporary, selected, { mode: 0o600, flag: 'wx' }); syncFile(temporary); renameSync(temporary, target); syncDirectory(home); }
+    else if (current !== selected) { writePrivateNewFile(temporary,selected); syncFile(temporary); renameSync(temporary,target); verifyWindowsPrivateFile(target); syncDirectory(home); }
     if (selected !== null) {
       publishingHomes.add(home);
       transactionFault('before-index-reconciliation');
@@ -261,7 +278,9 @@ function validTrustPreferences(policy: TrustPolicy): boolean {
   return policy.preferredPacks === undefined || (!!policy.preferredPacks && typeof policy.preferredPacks === 'object' && !Array.isArray(policy.preferredPacks) && Object.entries(policy.preferredPacks).every(([name, ids]) => /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name) && Array.isArray(ids) && ids.every(validId)));
 }
 
-export const dataHome = (): string => process.env.HARNESS_BUDDY_HOME ?? join(process.env.HOME ?? '.', '.local', 'share', 'harness-buddy');
+export const dataHome = (): string => process.env.HARNESS_BUDDY_HOME ?? (process.platform==='win32'
+  ?join(process.env.LOCALAPPDATA&&isAbsolute(process.env.LOCALAPPDATA)?process.env.LOCALAPPDATA:homedir(),'HarnessBuddy')
+  :join(process.env.HOME??'.','.local','share','harness-buddy'));
 
 export function estimateTokens(text: string): number {
   // shortcut: UTF-8/code-point ratio is approximate, use a host tokenizer if one is later made available locally.
@@ -291,6 +310,7 @@ export function assertNoIncompleteRestore(home: string): void {
 }
 
 export function readRegistryReadOnly(home = dataHome()): Registry {
+  assertWindowsRegistryAuthority(home);
   assertNoIncompleteRestore(home);
   const registryPath = join(home, 'registry.json');
   if (!existsSync(transactionFile(home))) {
@@ -316,6 +336,7 @@ export function readRegistryReadOnly(home = dataHome()): Registry {
 }
 
 export function readRegistry(home = dataHome(), refuseRecovery = false): Registry {
+  assertWindowsRegistryAuthority(home);
   assertNoIncompleteRestore(home);
   const assertNoPending = (): void => {
     if (!refuseRecovery) return;
@@ -461,6 +482,7 @@ function assertUniqueCapabilityReferences(records:Registry['capabilities']):void
 }
 
 export function writeRegistry(registry: Registry, home = dataHome(), expectedRevision?: string | null, packageTransaction?: { id: string; moves?: { staged: string; target: string }[]; operations?: PackageOperation[]; reviewedRuleAdmission?:object }): void {
+  assertWindowsRegistryAuthority(home);
   assertNoIncompleteRestore(home);
   readOnlyRegistryCache.delete(home);
   if (registry.version !== 4 || !Array.isArray(registry.packageVersions)) throw new Error('Registry writes require the current versioned package schema.');
@@ -479,12 +501,13 @@ export function writeRegistry(registry: Registry, home = dataHome(), expectedRev
     coveredSkills.add(item.contentId);
   }
   if (registry.skills.some(skill => !coveredSkills.has(skill.id))) throw new Error('Registry skill is missing immutable package version metadata.');
+  ensureWindowsPrivateDirectory(home);
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const target = join(home, 'registry.json');
   const expected = expectedRevision === undefined
     ? registrySnapshots.get(registry)?.home === home ? registrySnapshots.get(registry)!.revision : null
     : expectedRevision;
-  const lock = new DatabaseSync(join(home, 'registry-lock.sqlite'));
+  const lock = openPrivateStoreDb(join(home, 'registry-lock.sqlite'));
   let transaction = false;
   const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
   const journal = transactionFile(home);
@@ -535,7 +558,7 @@ export function writeRegistry(registry: Registry, home = dataHome(), expectedRev
     if (Buffer.byteLength(journalContents) > 34 * 1024 * 1024) throw new Error('Registry transaction journal exceeds its 34 MiB limit.');
     const publishJournal = (contents: string): void => {
       const next = `${journal}.${process.pid}.${randomUUID()}.tmp`;
-      writeFileSync(next, contents, { mode: 0o600, flag: 'wx' }); syncFile(next); renameSync(next, journal); syncDirectory(home);
+      writePrivateNewFile(next,contents); syncFile(next); renameSync(next,journal); verifyWindowsPrivateFile(journal); syncDirectory(home);
     };
     publishJournal(journalContents);
     transactionFault('after-journal-publication');
@@ -543,9 +566,10 @@ export function writeRegistry(registry: Registry, home = dataHome(), expectedRev
     transactionFault('before-package-moves');
     reconcileOperations(home, operations, true);
     transactionFault('before-registry-publication');
-    writeFileSync(temporary, after, { mode: 0o600, flag: 'wx' });
+    writePrivateNewFile(temporary,after);
     syncFile(temporary);
-    renameSync(temporary, target);
+    renameSync(temporary,target);
+    verifyWindowsPrivateFile(target);
     syncDirectory(home);
     transactionFault('after-registry-publication');
     const signature = fileSignature(target);
@@ -597,6 +621,7 @@ function currentRegistryRevision(home: string): string | null {
   return existsSync(path) ? fileSignature(path) : null;
 }
 const registrySignature = (home: string): string => {
+  assertWindowsRegistryAuthority(home);
   assertNoIncompleteRestore(home);
   return fileSignature(join(home, 'registry.json'));
 };
@@ -627,7 +652,7 @@ function updateIndexMetadata(db: DatabaseSync, registry: Registry, signature: st
 function syncRegistryIndex(registry: Registry, home: string, signature: string): void {
   const path = join(home, 'index.sqlite');
   if (!existsSync(path)) { rebuildIndex(home); return; }
-  const db = new DatabaseSync(path);
+  const db = openPrivateStoreDb(path);
   let rebuild = false;
   try {
     db.exec('PRAGMA busy_timeout = 5000;');
@@ -647,8 +672,9 @@ function syncRegistryIndex(registry: Registry, home: string, signature: string):
 }
 
 function syncIndexIfStale(home: string): void {
+  assertWindowsRegistryAuthority(home);
   assertNoIncompleteRestore(home);
-  const db = new DatabaseSync(join(home, 'index.sqlite'));
+  const db = openPrivateStoreDb(join(home, 'index.sqlite'));
   let needsRebuild = false;
   try {
     db.exec('PRAGMA busy_timeout = 5000;');
@@ -733,7 +759,7 @@ export function indexSkills(skills: SkillRecord[], home = dataHome()): void {
   const signature = registrySignature(home);
   if (before !== signature) throw new Error('Registry changed during incremental indexing; retry the import.');
   const records = new Map(registry.skills.map(skill => [skill.id, skill]));
-  const db = new DatabaseSync(join(home, 'index.sqlite'));
+  const db = openPrivateStoreDb(join(home, 'index.sqlite'));
   let needsRebuild = false;
   try {
     db.exec('PRAGMA busy_timeout = 5000;');
@@ -760,11 +786,12 @@ export function indexSkills(skills: SkillRecord[], home = dataHome()): void {
 }
 
 export function rebuildIndex(home = dataHome()): void {
+  ensureWindowsPrivateDirectory(home);
   mkdirSync(dirname(join(home, 'index.sqlite')), { recursive: true, mode: 0o700 });
   const signature = registrySignature(home);
   const registry = readRegistry(home);
   if (registrySignature(home) !== signature) throw new Error('Registry changed during index rebuild; retry the rebuild.');
-  const db = new DatabaseSync(join(home, 'index.sqlite'));
+  const db = openPrivateStoreDb(join(home, 'index.sqlite'));
   try {
     db.exec('PRAGMA busy_timeout = 5000;');
     ensureIndexSchema(db);
@@ -852,8 +879,9 @@ export function recordSkillToolTrace(trace: Omit<SkillToolTrace, 'id' | 'occurre
   const validDelivery = !delivery || (['instructions', 'package', 'resource'].includes(delivery.kind) && validSkillId(delivery.skillId) && (delivery.logicalId === undefined || /^pkg--[a-f0-9]{32}$/.test(delivery.logicalId)) && /^[a-f0-9]{64}$/.test(delivery.sha256) && Number.isSafeInteger(delivery.offset) && Number.isSafeInteger(delivery.totalCharacters) && Number.isSafeInteger(delivery.deliveredCharacters) && delivery.offset >= 0 && delivery.totalCharacters >= 0 && delivery.deliveredCharacters >= 0 && delivery.offset + delivery.deliveredCharacters <= delivery.totalCharacters && (delivery.kind !== 'resource' || typeof delivery.path === 'string' && !!delivery.path && delivery.path.length <= 240 && !delivery.path.includes('\\') && !delivery.path.startsWith('/') && !delivery.path.split('/').some(part => !part || part === '.' || part === '..')) && trace.skillIds.includes(delivery.skillId));
   if (!validDelivery || !uuid.test(trace.runId) || (trace.id !== undefined && !uuid.test(trace.id)) || (trace.caseId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(trace.caseId)) || (trace.occurredAt !== undefined && !Number.isFinite(Date.parse(trace.occurredAt))) || !/^[a-z][a-z0-9-]{0,31}$/.test(trace.harness) || !/^[a-z][a-z0-9_]{0,63}$/.test(trace.tool) || !Array.isArray(trace.skillIds) || trace.skillIds.length > 20 || trace.skillIds.some(id => !validSkillId(id)) || (trace.resourcePath !== undefined && (!trace.resourcePath || trace.resourcePath.length > 240 || /[\u0000-\u001f]/.test(trace.resourcePath) || trace.resourcePath.includes('\\') || trace.resourcePath.split('/').some(part => !part || part === '.' || part === '..') || trace.resourcePath.startsWith('/'))) || !Number.isSafeInteger(trace.budgetUsedTokens) || trace.budgetUsedTokens < 0 || !Number.isSafeInteger(trace.budgetLimitTokens) || trace.budgetLimitTokens < 1 || trace.budgetUsedTokens > trace.budgetLimitTokens || typeof trace.success !== 'boolean') throw new Error('Invalid skill tool trace.');
   const record: SkillToolTrace = { ...trace, id: trace.id ?? randomUUID(), occurredAt: trace.occurredAt ?? new Date().toISOString(), activityVersion: 2, event: skillActivityEvent(trace.tool, trace.success, trace.delivery) };
+  ensureWindowsPrivateDirectory(home);
   mkdirSync(home, { recursive: true, mode: 0o700 });
-  const db = new DatabaseSync(join(home, 'hook-activity.sqlite'));
+  const db = openPrivateStoreDb(join(home, 'hook-activity.sqlite'));
   try {
     db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS skill_tool_activity (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, case_id TEXT, occurred_at TEXT NOT NULL, harness TEXT NOT NULL, tool TEXT NOT NULL, skill_ids TEXT NOT NULL, resource_path TEXT, budget_used_tokens INTEGER NOT NULL, budget_limit_tokens INTEGER NOT NULL, success INTEGER NOT NULL CHECK(success IN (0,1)));');
     const columns = new Set((db.prepare('PRAGMA table_info(skill_tool_activity)').all() as { name: string }[]).map(column => column.name));
@@ -873,7 +901,7 @@ export function recentSkillToolTraces(limit = 100, home = dataHome(), caseId?: s
   if (!existsSync(path)) return [];
   const boundedLimit = Number.isSafeInteger(limit) ? Math.max(1, Math.min(limit, 2000)) : 100;
   const boundedOffset = Number.isSafeInteger(offset) ? Math.max(0, offset) : 0;
-  const db = new DatabaseSync(path, { readOnly: true });
+  const db = openPrivateStoreDb(path, { readOnly: true });
   try {
     if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_tool_activity'").get()) return [];
     const rows = caseId
@@ -948,7 +976,7 @@ function hookActivity(home: string, limit: number, sessionHash?: string): HookAc
   const rows: HookActivityRow[] = [];
   for (const path of [join(home, 'hook-activity.sqlite'), join(home, 'index.sqlite')]) {
     if (!existsSync(path)) continue;
-    const db = new DatabaseSync(path, { readOnly: true });
+    const db = openPrivateStoreDb(path, { readOnly: true });
     try {
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hook_activity'").get()) continue;
       const query = sessionHash
@@ -966,8 +994,9 @@ export function isExecutableResource(path: string, packagePath?: string): boolea
 }
 
 export function recordHookActivity(activity: HookActivity, home = dataHome()): void {
+  ensureWindowsPrivateDirectory(home);
   mkdirSync(home, { recursive: true, mode: 0o700 });
-  const db = new DatabaseSync(join(home, 'hook-activity.sqlite'));
+  const db = openPrivateStoreDb(join(home, 'hook-activity.sqlite'));
   try {
     db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS hook_activity (id INTEGER PRIMARY KEY, invoked_at TEXT NOT NULL, session_hash TEXT, selected TEXT NOT NULL, delivered TEXT NOT NULL, skipped TEXT NOT NULL, estimated_tokens INTEGER NOT NULL, latency_ms REAL NOT NULL, error TEXT, fallback TEXT); CREATE INDEX IF NOT EXISTS hook_activity_session_id ON hook_activity(session_hash, id)');
     db.prepare('INSERT INTO hook_activity (invoked_at, session_hash, selected, delivered, skipped, estimated_tokens, latency_ms, error, fallback) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(activity.invokedAt, activity.sessionHash ?? null, JSON.stringify(activity.selected), JSON.stringify(activity.delivered), JSON.stringify(activity.skipped), activity.estimatedTokens, activity.latencyMs, activity.error ?? null, activity.fallback ?? null);
@@ -995,7 +1024,7 @@ export type SearchHit = Pick<SkillRecord, 'id' | 'name' | 'description' | 'sha25
 function searchRows(query: string, limit: number, home: string, trustedOnly: boolean, includePartialMatches = false): IndexedSearchRow[] {
   if (!query.trim()) throw new Error('Search query cannot be empty.');
   syncIndexIfStale(home);
-  const db = new DatabaseSync(join(home, 'index.sqlite'), { readOnly: true });
+  const db = openPrivateStoreDb(join(home, 'index.sqlite'), { readOnly: true });
   try {
     return withCurrentIndex(db, home, () => {
       const rawTerms = [...new Set(query.match(/[\p{L}\p{N}_-]+/gu) ?? [])];
@@ -1049,7 +1078,7 @@ export function searchTrustedSkills(query: string, limit = 100, home = dataHome(
     return { ...hit, preferred: preferred === 1, skill: JSON.parse(record_json) as SkillRecord, textMatches, searchText: search_body };
   });
   syncIndexIfStale(home);
-  const db = new DatabaseSync(join(home, 'index.sqlite'), { readOnly: true });
+  const db = openPrivateStoreDb(join(home, 'index.sqlite'), { readOnly: true });
   try {
     const metadata = withCurrentIndex(db, home, () => {
       const prefixes = [...new Set(terms.flatMap(term => term.length >= 5 ? [term, term.slice(0, -1)] : [term]).filter(term => term.length >= 2))].slice(0, 36);
@@ -1068,7 +1097,7 @@ export function searchTrustedSkills(query: string, limit = 100, home = dataHome(
 
 export function indexedTrustedSkill(id: string, home = dataHome()): SkillRecord | undefined {
   syncIndexIfStale(home);
-  const db = new DatabaseSync(join(home, 'index.sqlite'), { readOnly: true });
+  const db = openPrivateStoreDb(join(home, 'index.sqlite'), { readOnly: true });
   try { return withCurrentIndex(db, home, () => {
     const row = db.prepare('SELECT record_json FROM skills WHERE id = ? AND runtime_trusted = 1 AND instruction_loading = 1 AND runtime_eligible = 1').get(id) as { record_json: string } | undefined;
     if (!row) return undefined;
@@ -1079,7 +1108,7 @@ export function indexedTrustedSkill(id: string, home = dataHome()): SkillRecord 
 
 export function findIndexedTrustedSkill(reference: string, home = dataHome()): SkillRecord | undefined {
   syncIndexIfStale(home);
-  const db = new DatabaseSync(join(home, 'index.sqlite'), { readOnly: true });
+  const db = openPrivateStoreDb(join(home, 'index.sqlite'), { readOnly: true });
   try { return withCurrentIndex(db, home, () => {
     const row = db.prepare('SELECT record_json FROM skills WHERE (id = ? OR name = ?) AND runtime_trusted = 1 AND instruction_loading = 1 AND runtime_eligible = 1 ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, id LIMIT 1').get(reference, reference, reference) as { record_json: string } | undefined;
     if (!row) return undefined;

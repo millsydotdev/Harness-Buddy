@@ -1,6 +1,7 @@
 import { activeGooseConfigDirectory } from './host_config_paths.js';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { windowsPrivateAcl, writePrivateNewFile } from './windows_acl.js';
 import { authoredNativeHostFixture, fixtureHostPath } from './test_native_host_fixture.test-helper.js';
 import { DatabaseSync } from 'node:sqlite';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
@@ -3117,7 +3118,7 @@ test('project publication fences global CLI uninstall and immutable inventory re
   const tampered = JSON.parse(original);
   tampered.files.push({ path: 'publication-fence/foreign.md', sha256: createHash('sha256').update(readFileSync(foreign)).digest('hex') });
   writeFileSync(manifestPath, JSON.stringify(tampered));
-  assert.throws(() => unpublishNativeSkill(skill.id, 'opencode', project, library, 'project'), /immutable historical package/);
+  assert.throws(() => unpublishNativeSkill(skill.id, 'opencode', project, library, 'project'), process.platform === 'win32' ? /Windows skill receipt does not match the publication owner/ : /immutable historical package/);
   assert.ok(existsSync(installed));
   assert.equal(readFileSync(foreign, 'utf8'), 'Unrelated user content.');
   writeFileSync(manifestPath, original);
@@ -3154,9 +3155,22 @@ test('native cleanup uses current ownership records and catalogue writes reject 
   const manifestPath = join(library, 'backups', readdirSync(join(library, 'backups')).find(name => name.startsWith('native-skill-'))!);
   const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as { transaction: string };
   const backupPath = join(library, 'backups', `capability-wire-${manifest.transaction}.json`);
-  const snapshot = JSON.parse(readFileSync(backupPath, 'utf8')) as { id: string };
+  const originalSnapshot = readFileSync(backupPath);
+  const snapshot = JSON.parse(originalSnapshot.toString('utf8')) as { id: string };
   snapshot.id = 'different--0000000000000000';
   writeFileSync(backupPath, JSON.stringify(snapshot));
+  if (process.platform === 'win32') {
+    // The active Windows snapshot is part of the current owner/DACL receipt,
+    // not optional publication history. Corruption must stop cleanup.
+    const installed = join(project, '.agents/skills/guarded-native/SKILL.md');
+    const before = readFileSync(installed);
+    assert.throws(() => unpublishNativeSkill(skill.id, 'codex', project, library, 'global', true), /Windows skill receipt does not match the publication owner/);
+    assert.throws(() => unpublishNativeSkill(skill.id, 'codex', project, library), /Windows skill receipt does not match the publication owner/);
+    assert.deepEqual(readFileSync(installed), before);
+    assert.equal(JSON.parse(readFileSync(backupPath,'utf8')).id, snapshot.id);
+    // Restore only the exact authored fixture's original snapshot bytes.
+    writeFileSync(backupPath, originalSnapshot);
+  }
   assert.equal(unpublishNativeSkill(skill.id, 'codex', project, library), 1);
   assert.equal(existsSync(join(project, '.agents/skills/guarded-native/SKILL.md')), false);
 
@@ -3317,7 +3331,7 @@ test('native publication refuses modified managed files and unmanaged legacy col
   const guide = join(wired.target, skill.name, 'references/guide.md');
   writeFileSync(guide, 'foreign edit');
   setSkillPermission(skill.id, 'supportingResources', false, library);
-  assert.throws(() => wireCapability(skill.id, 'codex', harnessHome, library), /modified; refusing/);
+  assert.throws(() => wireCapability(skill.id, 'codex', harnessHome, library), process.platform === 'win32' ? /Windows native file physical owner\/DACL or bytes changed/ : /modified; refusing/);
   assert.equal(readFileSync(guide, 'utf8'), 'foreign edit');
 
   const legacyHome = temp();
@@ -3341,12 +3355,24 @@ test('legacy Gemini skill wiring backups still restore from the old Gemini-only 
   const transaction = '123e4567-e89b-12d3-a456-426614174000';
   const backupDir = join(library, 'backups');
   mkdirSync(backupDir, { recursive: true });
-  writeFileSync(join(backupDir, `capability-wire-${transaction}.json`), JSON.stringify({
+  const backupPath = join(backupDir, `capability-wire-${transaction}.json`);
+  writePrivateNewFile(backupPath, JSON.stringify({
     version: 1, id: skill.id, kind: 'skill', harness: 'gemini', homeDir: harnessHome, target: legacyTarget,
     createdAt: new Date().toISOString(), files: [{ path: `${skill.name}/SKILL.md`, existed: false, afterSha256: createHash('sha256').update(getSkill(skill.id, library).content).digest('hex') }]
   }));
-  restoreWiring(transaction, library, harnessHome);
-  assert.equal(existsSync(destination), false);
+  if (process.platform === 'win32') {
+    assert.ok(windowsPrivateAcl(backupPath));
+    assert.equal(existsSync(backupPath + '.confirmed'), false);
+    const before = readFileSync(destination);
+    const savedSnapshot = readFileSync(backupPath);
+    assert.throws(() => restoreWiring(transaction, library, harnessHome), /ENOENT|Windows native publication lacks exact owner confirmation/);
+    assert.deepEqual(readFileSync(destination), before);
+    assert.deepEqual(readFileSync(backupPath), savedSnapshot);
+    assert.equal(existsSync(backupPath + '.confirmed'), false);
+  } else {
+    restoreWiring(transaction, library, harnessHome);
+    assert.equal(existsSync(destination), false);
+  }
 });
 
 test('MCP and hook wiring merges harness JSON and rollback preserves existing configuration', () => {
@@ -3662,6 +3688,18 @@ test('Codex consolidation preserves native skills and plugin and project routes'
   assert.equal(plan[1]?.reason, 'The Harness Buddy gateway is always kept.');
   assert.equal(plan[2]?.action, 'keep');
   assert.equal(plan[3]?.action, 'keep');
+  // Native path separators and actual cwd boundaries, not simple slash
+  // suffix/prefix checks; an unrelated sibling never becomes project-local.
+  const isolatedProject = join(root, 'project');
+  const classified = codexConsolidationPlan([
+    { name: 'child', path: join(isolatedProject, '.agents', 'skills', 'child', 'SKILL.md'), scope: 'user', enabled: true },
+    { name: 'sibling', path: join(root, 'project-sibling', '.agents', 'skills', 'child', 'SKILL.md'), scope: 'user', enabled: true },
+  ], isolatedProject, home);
+  assert.deepEqual(classified.map(item => [item.category,item.action]), [['project-local','keep'],['user-managed','keep']]);
+  if (process.platform === 'win32') {
+    const forwardSlashPath = native[0]!.path.replaceAll('\\','/');
+    assert.match(codexConsolidationPlan([{...native[0]!,path:forwardSlashPath}],isolatedProject,home)[0]?.reason??'',/preserved/);
+  }
   writeFileSync(join(source, 'SKILL.md'), '---\nname: managed-copy\ndescription: Changed native copy.\n---\n');
   plan = codexConsolidationPlan(native, '/project', home);
   assert.equal(plan[0]?.action, 'keep');
@@ -3853,7 +3891,8 @@ test('manual host observations require exact trusted content and never fabricate
   assert.equal(row().verified, false);
   trustSkill(skill.id, library);
   const receiptPath = join(library, 'harness-verifications.json');
-  assert.equal(statSync(receiptPath).mode & 0o777, 0o600);
+  if(process.platform==='win32')assert.ok(windowsPrivateAcl(receiptPath),'actual Windows receipt DACL must be private');
+  else assert.equal(statSync(receiptPath).mode & 0o777, 0o600);
   writeFileSync(receiptPath, JSON.stringify({ version: 1, records: [{ ...record, recordedBuildId: 'stale-build' }] }));
   assert.equal(row().verification?.currentBuild, false);
   assert.equal(row().verified, false);
@@ -4478,8 +4517,13 @@ test('prompt hook setup preserves existing harness settings and is idempotent', 
   assert.equal(geminiSettings.model.name, 'test');
   assert.equal(claudeSettings.hooks.UserPromptSubmit[0]?.hooks[0]?.command, 'other-hook');
   assert.equal(geminiSettings.hooks.BeforeAgent[0]?.hooks[0]?.command, 'other-hook');
-  assert.match(claudeSettings.hooks.UserPromptSubmit[1]?.hooks[0]?.command ?? '', new RegExp(`${runtimeLaunchDescriptor().entryPoint.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}.*'hook' 'prompt' '--harness' 'claude'$`));
-  assert.match(geminiSettings.hooks.BeforeAgent[1]?.hooks[0]?.command ?? '', /'hook' 'prompt' '--harness' 'gemini'$/);
+  const launch=runtimeLaunchDescriptor();
+  const posix=(value:string)=>"'"+value.replaceAll("'","'\\''")+"'";
+  const expectedCommand=(harness:string)=>process.platform==='win32'
+    ? 'set "HARNESS_BUDDY_HOME='+launch.env.HARNESS_BUDDY_HOME+'" && "'+launch.node+'" "'+launch.entryPoint+'" "hook" "prompt" "--harness" "'+harness+'"'
+    : 'HARNESS_BUDDY_HOME='+posix(launch.env.HARNESS_BUDDY_HOME)+' '+[launch.node,launch.entryPoint,'hook','prompt','--harness',harness].map(posix).join(' ');
+  assert.equal(claudeSettings.hooks.UserPromptSubmit[1]?.hooks[0]?.command,expectedCommand('claude'));
+  assert.equal(geminiSettings.hooks.BeforeAgent[1]?.hooks[0]?.command,expectedCommand('gemini'));
   assert.ok(connectPromptHooksAll(home).every(item => item.action === 'already-configured'));
   } finally {
     if (oldClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;

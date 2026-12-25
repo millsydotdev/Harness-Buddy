@@ -324,17 +324,20 @@ test('Pi gateway follows actual first existing v1 context precedence and refuses
       const later=join(dir,name.startsWith('AGENTS')?'CLAUDE.md':'later-note.md');
       writeFileSync(later,'Unselected context remains.\n');
       const before=readdirSync(dir).sort();
-      const refused=name==='AGENTS.override.md'||(name==='AGENTS.MD'&&existsSync(join(dir,'AGENTS.md'))&&realpathSync(join(dir,'AGENTS.md'))!==join(dir,'AGENTS.md'))||(name==='CLAUDE.MD'&&existsSync(join(dir,'CLAUDE.md'))&&realpathSync(join(dir,'CLAUDE.md'))!==join(dir,'CLAUDE.md'));
+      const aliasOf=name==='AGENTS.MD'?'AGENTS.md':name==='CLAUDE.MD'?'CLAUDE.md':null;
+      const refused=name==='AGENTS.override.md'||(aliasOf!==null&&existsSync(join(dir,aliasOf))&&!before.includes(aliasOf));
       if(refused){
         assert.throws(()=>connectUserGateways(host,true,['pi']),/override|ambiguous/i);
         assert.throws(()=>connectUserGateways(host,false,['pi']),/override|ambiguous/i);
         assert.deepEqual(readFileSync(path),owner);
       }else{
         const preview=connectUserGateways(host,true,['pi'])[0]!;
+        assert.equal(preview.path,path,'Preview selects exact on-disk context entry spelling');
         assert.deepEqual(readFileSync(preview.path),owner);
         assert.equal(preview.action,'update');assert.deepEqual(readFileSync(path),owner);
         const applied=connectUserGateways(host,false,['pi'])[0]!;
         assert.equal(applied.action,'update');
+        assert.equal(applied.path,path,'Publication preserves exact context entry spelling');
         assert.ok(readFileSync(path).subarray(0,owner.length).equals(owner));
         assert.match(readFileSync(path,'utf8'),/harness-buddy:begin/);
         assert.equal(connectUserGateways(host,false,['pi'])[0]?.action,'unchanged');

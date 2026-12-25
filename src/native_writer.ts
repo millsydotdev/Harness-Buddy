@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { ensureWindowsPrivateDirectory,prepareWindowsAclReplacement,replaceWindowsAclFile,verifyWindowsPrivateFile,windowsPrivateAcl } from './windows_acl.js';
 import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
@@ -25,6 +26,7 @@ function assertRestoreComplete(home:string):void {
 
 function canonicalDirectory(path: string, create: boolean): string {
   const full = resolve(path);
+  if(create)ensureWindowsPrivateDirectory(full);
   const chain: string[] = [];
   for (let cursor = full; ; cursor = dirname(cursor)) {
     chain.push(cursor);
@@ -41,6 +43,7 @@ function canonicalDirectory(path: string, create: boolean): string {
       if (!row.isDirectory() || row.isSymbolicLink() || realpathSync(cursor) !== cursor) throw new Error('Native writer authority changed during directory preparation.');
     }
   }
+  windowsPrivateAcl(full,'directory',true);
   return full;
 }
 
@@ -63,6 +66,7 @@ function acquire(path: string, operation: string, owner: { operationId: string; 
   }
   const receipt = JSON.stringify({ version: 1, operation, role, ...owner }) + '\n';
   try {
+    verifyWindowsPrivateFile(path);
     writeFileSync(fd, receipt);
     fsyncSync(fd);
     const stat = fstatSync(fd);
@@ -73,6 +77,7 @@ function acquire(path: string, operation: string, owner: { operationId: string; 
 }
 
 function verify(lock: Held): void {
+  verifyWindowsPrivateFile(lock.path);
   const fd = openSync(lock.path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
     const row = fstatSync(fd), current = lstatSync(lock.path);
@@ -102,6 +107,7 @@ function assertLegacyRecoveryClear(home: string): void {
       if (++entries > 20000) throw new Error('Native catalogue recovery inventory exceeds its review limit.');
       if (!/^[a-f0-9-]{36}\.json$/.test(entry.name)) continue;
       const path = join(directory, entry.name);
+      verifyWindowsPrivateFile(path);
       const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
       try {
         const row = fstatSync(fd);
@@ -206,13 +212,14 @@ function withNativeTargetWriter<T>(target: string, operation: string, run: (toke
 }
 
 const maxInstructionBytes=2*1024*1024;
-type CheckedInstruction={bytes:Buffer; mode:number; dev:bigint; ino:bigint; ctimeNs:bigint; mtimeNs:bigint};
+type CheckedInstruction={bytes:Buffer; mode:number; dev:bigint; ino:bigint; ctimeNs:bigint; mtimeNs:bigint;windowsAcl?:string};
 function checkedInstruction(path:string):CheckedInstruction|undefined {
   const directory=dirname(path);
   try{canonicalDirectory(directory,false)}catch(error){if(missing(error))return undefined;throw error}
   let initial:import('node:fs').BigIntStats;
   try{initial=lstatSync(path,{bigint:true})}catch(error){if(missing(error))return undefined;throw error}
   if(!initial.isFile()||initial.isSymbolicLink()||Number(initial.nlink)!==1||realpathSync(path)!==path)throw new Error('Native instruction must be an ordinary, canonical regular file with a single-link identity.');
+  const acl=windowsPrivateAcl(path);
   const fd=openSync(path,constants.O_RDONLY|(constants.O_NOFOLLOW??0)|(constants.O_NONBLOCK??0));
   try{
     const before=fstatSync(fd,{bigint:true});
@@ -221,12 +228,12 @@ function checkedInstruction(path:string):CheckedInstruction|undefined {
     while(offset<bytes.length){const count=readSync(fd,bytes,offset,bytes.length-offset,offset);if(!count)throw new Error('Native instruction changed during read.');offset+=count}
     const after=fstatSync(fd,{bigint:true}), current=lstatSync(path,{bigint:true});
     const same=(row:typeof before)=>row.isFile()&&row.nlink===1n&&row.dev===before.dev&&row.ino===before.ino&&row.ctimeNs===before.ctimeNs&&row.mtimeNs===before.mtimeNs&&row.size===before.size&&row.mode===before.mode;
-    if(readSync(fd,Buffer.alloc(1),0,1,offset)!==0||!same(after)||!same(current))throw new Error('Native instruction changed during read.');
-    return {bytes,mode:Number(before.mode)&0o777,dev:before.dev,ino:before.ino,ctimeNs:before.ctimeNs,mtimeNs:before.mtimeNs};
+    if(readSync(fd,Buffer.alloc(1),0,1,offset)!==0||!same(after)||!same(current)||windowsPrivateAcl(path)!==acl)throw new Error('Native instruction changed during read.');
+    return {bytes,mode:Number(before.mode)&0o777,dev:before.dev,ino:before.ino,ctimeNs:before.ctimeNs,mtimeNs:before.mtimeNs,...(acl===undefined?{}:{windowsAcl:acl})};
   }finally{closeSync(fd)}
 }
 function sameInstruction(left:CheckedInstruction|undefined,right:CheckedInstruction|undefined):boolean{
-  return left===undefined?right===undefined:right!==undefined&&left.mode===right.mode&&left.dev===right.dev&&left.ino===right.ino&&left.ctimeNs===right.ctimeNs&&left.mtimeNs===right.mtimeNs&&left.bytes.equals(right.bytes);
+  return left===undefined?right===undefined:right!==undefined&&left.windowsAcl===right.windowsAcl&&left.mode===right.mode&&left.dev===right.dev&&left.ino===right.ino&&left.ctimeNs===right.ctimeNs&&left.mtimeNs===right.mtimeNs&&left.bytes.equals(right.bytes);
 }
 
 /** Checked, exact-byte project/gateway edit. Dry run is read-only and has no
@@ -251,18 +258,19 @@ export function editNativeInstruction(path:string,dryRun:boolean,operation:strin
     if(prior===undefined){
       markNativeWriterMutation(token);
       const fd=openSync(path,'wx',mode);
-      try{writeFileSync(fd,bytes);fchmodSync(fd,mode);fsyncSync(fd)}finally{closeSync(fd)}
+      try{verifyWindowsPrivateFile(path);writeFileSync(fd,bytes);fchmodSync(fd,mode);fsyncSync(fd)}finally{closeSync(fd)}
     }else{
       const temporary=join(dirname(path),'.hb-native-instruction-'+randomUUID()+'.tmp');
       const fd=openSync(temporary,'wx',0o600);
       try{
-        try{writeFileSync(fd,bytes);fchmodSync(fd,mode);fsyncSync(fd)}finally{closeSync(fd)}
-        check();markNativeWriterMutation(token);renameSync(temporary,path);
+        try{prepareWindowsAclReplacement(temporary,prior.windowsAcl);writeFileSync(fd,bytes);fchmodSync(fd,mode);fsyncSync(fd)}finally{closeSync(fd)}
+        check();markNativeWriterMutation(token);
+        if(process.platform==='win32')replaceWindowsAclFile(temporary,path,prior.windowsAcl,prior.bytes,bytes);else renameSync(temporary,path);
       }finally{try{unlinkSync(temporary)}catch(error){if(!missing(error))throw error}}
     }
     assertAuthority?.();
     const saved=checkedInstruction(path);
-    if(!saved||!saved.bytes.equals(bytes)||saved.mode!==mode&&process.platform!=='win32')throw new Error('Native instruction changed before checked readback.');
+    if(!saved||!saved.bytes.equals(bytes)||saved.mode!==mode&&process.platform!=='win32'||process.platform==='win32'&&prior!==undefined&&saved.windowsAcl!==prior.windowsAcl)throw new Error('Native instruction changed before checked readback.');
     syncParent(path);
     return prior?'update':'create';
   };

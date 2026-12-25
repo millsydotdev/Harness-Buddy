@@ -1,8 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
-import { extname, join, relative, resolve, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { assertNoRawSecrets, redactSecretsInText } from './native_config.js';
 import { dataHome } from './store.js';
 
@@ -629,9 +629,11 @@ function summarizeLspResult(operation: LspOperation, raw: unknown, projectRoot: 
     if (typeof uri !== 'string') return undefined;
     if (uri.startsWith('file://')) {
       try {
-        const fsPath = decodeURIComponent(new URL(uri).pathname);
-        const rel = relative(projectRoot, fsPath).split(sep).join('/');
-        if (!rel.startsWith('..')) return rel;
+        const fsPath = fileURLToPath(uri);
+        const nativeRelative = relative(projectRoot, fsPath);
+        if (!isAbsolute(nativeRelative) && nativeRelative !== '..' && !nativeRelative.startsWith('..' + sep)) {
+          return nativeRelative.split(sep).join('/');
+        }
       } catch { /* fall through */ }
     }
     return redactSecretsInText(uri);
@@ -757,10 +759,17 @@ type WarmLspSession = {
 };
 
 const warmLspPool = new Map<string, WarmLspSession>();
+// Closing sessions must remain observable until the owned child and its
+// stdio have actually closed; removing a pool entry is not a process receipt.
+const retiringLspSessions = new Set<WarmLspSession>();
+function removeExactLspSession(session: WarmLspSession): void {
+  if (warmLspPool.get(session.key) === session) warmLspPool.delete(session.key);
+}
 
-export function lspPoolStats(): { activeSessions: number; sessions: { server: string; reusedCount: number; lastUsedAt: string }[] } {
+export function lspPoolStats(): { activeSessions: number; retiringSessions: number; sessions: { server: string; reusedCount: number; lastUsedAt: string }[] } {
   return {
     activeSessions: warmLspPool.size,
+    retiringSessions: retiringLspSessions.size,
     sessions: [...warmLspPool.values()].map(s => ({
       server: s.serverName,
       reusedCount: s.reusedCount,
@@ -770,9 +779,11 @@ export function lspPoolStats(): { activeSessions: number; sessions: { server: st
 }
 
 export async function closeLspPool(): Promise<number> {
-  const sessions = [...warmLspPool.values()];
-  warmLspPool.clear();
-  await Promise.allSettled(sessions.map(s => s.close()));
+  const sessions = [...new Set([...warmLspPool.values(), ...retiringLspSessions])];
+  const completed = await Promise.allSettled(sessions.map(s => s.close()));
+  if (completed.some(result => result.status === 'rejected')) {
+    throw new Error('One or more owned LSP sessions did not retire; cleanup is not complete.');
+  }
   return sessions.length;
 }
 
@@ -793,6 +804,23 @@ async function createLspSession(
   const diagnosticsByUri = new Map<string, unknown[]>();
   const diagnosticWaiters = new Map<string, () => void>();
   const openVersions = new Map<string, number>();
+  let childClosed = false;
+  let closeReceipt: Promise<void> | undefined;
+  let resolveClose!: () => void;
+  const observedClose = new Promise<void>(resolve => { resolveClose = resolve; });
+  child.once('close', () => {
+    childClosed = true;
+    resolveClose();
+  });
+  // A signalled ChildProcess.killed flag is not an exit or stdio close.
+  const awaitClose = (ms: number): Promise<boolean> => {
+    if (childClosed) return Promise.resolve(true);
+    return new Promise(resolve => {
+      const timer = setTimeout(() => resolve(false), ms);
+      void observedClose.then(() => { clearTimeout(timer); resolve(true); });
+    });
+  };
+  const ownedChildRunning = () => child.pid !== undefined && child.exitCode === null && child.signalCode === null && !childClosed;
 
   const session: WarmLspSession = {
     key: `${server.name}:${server.sha256}:${physicalProject}`,
@@ -825,21 +853,30 @@ async function createLspSession(
         child.stdin.write(encodeLspMessage({ jsonrpc: '2.0', id, method, params }));
       });
     },
-    close: async () => {
+    close: () => {
+      if (closeReceipt) return closeReceipt;
       if (session.idleTimer) clearTimeout(session.idleTimer);
-      warmLspPool.delete(session.key);
-      if (!session.closed) {
-        try { await session.sendRequest('shutdown', {}, 400); } catch { /* ignore */ }
-        session.sendNotification('exit', {});
-      }
-      session.closed = true;
-      try { child.stdin.end(); } catch { /* ignore */ }
-      if (!child.killed) {
-        try { child.kill('SIGTERM'); } catch { /* ignore */ }
-        setTimeout(() => {
-          if (!child.killed) { try { child.kill('SIGKILL'); } catch { /* ignore */ } }
-        }, 250).unref();
-      }
+      removeExactLspSession(session);
+      if (!childClosed) retiringLspSessions.add(session);
+      closeReceipt = (async () => {
+        if (!session.closed) {
+          try { await session.sendRequest('shutdown', {}, 400); } catch { /* proceed to bounded retirement */ }
+          session.sendNotification('exit', {});
+        }
+        session.closed = true;
+        failAll(new Error('LSP session is retiring.'));
+        try { child.stdin.end(); } catch { /* already closed */ }
+        if (await awaitClose(250)) return;
+        if (ownedChildRunning()) {
+          try { child.kill('SIGTERM'); } catch { /* require actual close below */ }
+        }
+        if (await awaitClose(500)) return;
+        if (ownedChildRunning()) {
+          try { child.kill('SIGKILL'); } catch { /* require actual close below */ }
+        }
+        if (!(await awaitClose(1000))) throw new Error('Owned LSP child and stdio did not close after bounded retirement.');
+      })();
+      return closeReceipt;
     }
   };
 
@@ -848,12 +885,23 @@ async function createLspSession(
     pending.clear();
   };
 
-  child.on('error', err => { session.closed = true; warmLspPool.delete(session.key); failAll(err); });
+  child.on('error', err => { session.closed = true; removeExactLspSession(session); if (!childClosed) retiringLspSessions.add(session); failAll(err); });
   child.on('exit', code => {
     session.closed = true;
-    warmLspPool.delete(session.key);
+    removeExactLspSession(session);
+    if (!childClosed) retiringLspSessions.add(session);
     if (pending.size > 0) failAll(new Error(`LSP server "${server.name}" exited early (code ${code ?? 'null'}).`));
   });
+  child.once('close', () => {
+    session.closed = true;
+    removeExactLspSession(session);
+    retiringLspSessions.delete(session);
+    if (session.idleTimer) clearTimeout(session.idleTimer);
+    failAll(new Error('LSP child and stdio closed.'));
+  });
+  child.stdin.on('error', err => failAll(err));
+  // Server stderr may be unbounded or sensitive; drain without recording it.
+  child.stderr.resume();
 
   child.stdout.on('data', (chunk: Buffer) => {
     buffer = Buffer.concat([buffer, chunk]);
@@ -1072,7 +1120,11 @@ export async function queryLspServer(options: {
     if (options.persistent) {
       if (session.idleTimer) clearTimeout(session.idleTimer);
       const idleMs = Math.max(1000, Math.min(600_000, options.idleTimeoutMs ?? 120_000));
-      session.idleTimer = setTimeout(() => { void session!.close(); }, idleMs);
+      session.idleTimer = setTimeout(() => {
+        // A failed retirement remains in retiringLspSessions for explicit
+        // closeLspPool to report; do not cause an unhandled timer rejection.
+        void session!.close().catch(() => {});
+      }, idleMs);
       session.idleTimer.unref();
     }
 

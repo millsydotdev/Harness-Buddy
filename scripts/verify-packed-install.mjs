@@ -97,6 +97,7 @@ try {
   assert.ok(pack.files.some(file => file.path === 'npm-shrinkwrap.json'), 'packed archive omitted canonical npm-shrinkwrap');
   assert.ok(pack.files.some(file => file.path === 'dist/native_writer.js'), 'packed archive omitted native writer authority implementation');
   assert.ok(pack.files.some(file => file.path === 'dist/native_host_process.js'), 'packed archive omitted native host process authority implementation');
+  assert.ok(pack.files.some(file=>file.path==='dist/windows_acl.js'),'packed archive omitted Windows ACL authority');
   assert.ok(pack.files.some(file => file.path === 'dist/gemini_skill_namespace.js'), 'packed archive omitted Gemini skill namespace authority implementation');
   assert.ok(pack.files.some(file=>file.path==='scripts/verify-native-host-discovery.mjs'),'packed archive omitted explicit native host qualification operator');
   assert.ok(pack.files.some(file=>file.path==='licenses/third-party/yoga-layout-3.2.1-LICENSE.txt'),'packed archive omitted supplemental Yoga notice');
@@ -121,6 +122,7 @@ try {
   for(const helper of testOnlyHelpers)assert.ok(!existsSync(join(bundledRoot,helper)),'installed archive included test-only helper: '+helper);
   assert.deepEqual(readFileSync(join(bundledRoot,'dist','native_writer.js')),readFileSync(join(root,'dist','native_writer.js')),'installed native writer bytes differ from the qualified build');
   assert.deepEqual(readFileSync(join(bundledRoot,'dist','native_host_process.js')),readFileSync(join(root,'dist','native_host_process.js')),'installed native host process bytes differ from the qualified build');
+  assert.deepEqual(readFileSync(join(bundledRoot,'dist','windows_acl.js')),readFileSync(join(root,'dist','windows_acl.js')),'installed Windows ACL authority bytes differ');
   assert.deepEqual(readFileSync(join(bundledRoot,'dist','gemini_skill_namespace.js')),readFileSync(join(root,'dist','gemini_skill_namespace.js')),'installed Gemini skill namespace bytes differ from the qualified build');
   const nativeOperator=join(bundledRoot,'scripts','verify-native-host-discovery.mjs');
   assert.deepEqual(readFileSync(nativeOperator),readFileSync(join(root,'scripts','verify-native-host-discovery.mjs')),'installed native host operator bytes differ');

@@ -248,8 +248,9 @@ test('harness support differentiates official contracts from unsupported adapter
   assert.equal(capabilitySupport('rule', 'gemini', 'project'), 'native');
   assert.equal(capabilitySupport('rule', 'opencode', 'global'), 'native');
   assert.equal(capabilitySupport('rule', 'opencode', 'project'), 'native');
-  assert.equal(nativeCapabilityTarget('rule', 'codex', '/tmp/unused-home', 'global'), '/tmp/unused-home');
-  assert.equal(nativeCapabilityTarget('rule', 'opencode', '/tmp/unused-project-root', 'project'), resolve('/tmp/unused-project-root'));
+  const unusedHome=resolve(tmpdir(),'unused-home'),unusedProject=resolve(tmpdir(),'unused-project-root');
+  assert.equal(nativeCapabilityTarget('rule','codex',unusedHome,'global'),unusedHome);
+  assert.equal(nativeCapabilityTarget('rule','opencode',unusedProject,'project'),unusedProject);
 });
 
 test('Rank 8: opt-in scoped context and memory enforces isolation, consent, provenance, redaction, retention, disable, and delete', () => {

@@ -66,7 +66,7 @@ test('Phase 6: native renderers wire Cursor .mdc/skills, Codex AGENTS.md, Gemini
 
     // 4. Goose YAML recipe
     const gooseWire = wireCapability(wfCap.id, 'goose', hostHome, home);
-    const recipePath = join(hostHome, '.config/goose/recipes/release-check.yaml');
+    const recipePath = join(activeGooseConfigDirectory(hostHome), 'recipes', 'release-check.yaml');
     assert.ok(existsSync(recipePath));
     const yamlText = readFileSync(recipePath, 'utf8');
     assert.match(yamlText, /version: 1\.0\.0/);

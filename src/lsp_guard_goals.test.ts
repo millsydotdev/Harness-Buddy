@@ -191,6 +191,12 @@ test('LSP: language detection, preset registration, native multi-harness wiring 
 
     const defRes = await queryLspServer({ serverName: 'mock-ts', projectPath: project, filePath: 'app.ts', operation: 'definition', line: 1, character: 12, home });
     assert.equal((defRes.result as { file: string }[])[0]?.file, 'app.ts');
+    // Native pathToFileURL encodes these names; URI conversion must preserve
+    // exact project-relative path bytes on both Windows and POSIX.
+    const encodedName = '..local space %.ts';
+    writeFileSync(join(project, encodedName), 'export const name = "fixture";\n');
+    const encodedDef = await queryLspServer({ serverName: 'mock-ts', projectPath: project, filePath: encodedName, operation: 'definition', home });
+    assert.equal((encodedDef.result as { file: string }[])[0]?.file, encodedName);
 
     const diagRes = await queryLspServer({ serverName: 'mock-ts', projectPath: project, filePath: 'app.ts', operation: 'diagnostics', home });
     assert.equal(diagRes.diagnosticsCount, 1);

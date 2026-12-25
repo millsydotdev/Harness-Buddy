@@ -1,6 +1,7 @@
-import { accessSync, chmodSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, closeSync, constants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { runNativeHostText, runNativeHostMutation } from './native_host_process.js';
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
+import { ensureWindowsPrivateDirectory,prepareWindowsAclReplacement,readWindowsPrivateBytes,moveWindowsAclNewFile,replaceWindowsAclFile,verifyWindowsPrivateFile,windowsPrivateAcl,windowsPrivateAcls,writePrivateNewFile } from './windows_acl.js';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -234,6 +235,35 @@ export function connectCodex(path = codexGatewayPath(), includePromptHook = true
 }
 
 function atomicWriteFile(filePath: string, content: string, mode = 0o600): void {
+  if(process.platform==='win32'){
+    const path=resolve(filePath),dir=dirname(path),next=Buffer.from(content,'utf8');
+    if(next.length>2*1024*1024)throw new Error('Windows native configuration exceeds checked byte limits.');
+    ensureWindowsPrivateDirectory(dir);
+    const acl=windowsPrivateAcl(path,'file',false,true);
+    if(acl===undefined){
+      const temporary=join(dir,'.hb-windows-native-'+randomUUID()+'.tmp');
+      try{
+        writePrivateNewFile(temporary,next,mode);
+        const fd=openSync(temporary,'r+');try{fsyncSync(fd);}finally{closeSync(fd);}
+        moveWindowsAclNewFile(temporary,path,next);
+      }finally{try{verifyWindowsPrivateFile(temporary);unlinkSync(temporary);}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}}
+      return;
+    }
+    const stat=lstatSync(path);
+    if(stat.size>2*1024*1024)throw new Error('Windows native configuration exceeds checked byte limits.');
+    const prior=readWindowsPrivateBytes(path,2*1024*1024,acl);
+    if(windowsPrivateAcl(path)!==acl||prior.length!==stat.size)throw new Error('Windows native configuration authority changed before staging.');
+    const temporary=join(dir,'.hb-windows-native-'+randomUUID()+'.tmp');
+    const fd=openSync(temporary,'wx',0o600);
+    try{
+      try{prepareWindowsAclReplacement(temporary,acl);writeFileSync(fd,next);fsyncSync(fd);}finally{closeSync(fd);}
+      replaceWindowsAclFile(temporary,path,acl,prior,next);
+    }finally{
+      try{verifyWindowsPrivateFile(temporary);unlinkSync(temporary);}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+    }
+    return;
+  }
+
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true });
   const tempPath = join(dir, `.harness-buddy-${randomUUID()}.tmp`);
@@ -298,6 +328,10 @@ function piGatewayTarget(home:string):string {
     let row:import('node:fs').Stats;
     try{row=lstatSync(path)}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')continue;throw error}
     if(name==='AGENTS.override.md')throw new Error('Pi AGENTS.override.md owns this context directory; no gateway was written.');
+    // lstat/realpath may accept a case-insensitive alias and return caller spelling.
+    // Enumerate only after a real entry was found; an absent Pi directory still allows creation.
+    const physicalNames=readdirSync(dir);
+    if(!physicalNames.includes(name)||(process.platform==='win32'&&physicalNames.filter(entry=>entry.toLowerCase()===name.toLowerCase()).length!==1))throw new Error('Pi gateway context filename is ambiguous; preserve its exact owner spelling.');
     if(!row.isFile()||row.isSymbolicLink()||row.nlink!==1||realpathSync(path)!==path||row.size>2*1024*1024)throw new Error('Pi gateway context is linked, ambiguous, non-regular or too large.');
     return path;
   }
@@ -1099,6 +1133,7 @@ function isLegacySdkReceipt(value: unknown): boolean {
 
 function readHarnessVerifications(home: string): Partial<Record<VerifiedHarness, HarnessVerification>> {
   try {
+    windowsPrivateAcls([{path:home,kind:'directory',children:true,optional:true},{path:harnessVerificationPath(home),kind:'file',optional:true}]);
     const value: unknown = JSON.parse(readFileSync(harnessVerificationPath(home), 'utf8'));
     if (!value || typeof value !== 'object' || (value as { version?: unknown }).version !== 1 || !Array.isArray((value as { records?: unknown }).records)) return {};
     return Object.fromEntries((value as { records: unknown[] }).records.filter(isHarnessVerification).map(record => [record.harness, record]));
@@ -1111,6 +1146,7 @@ export function recordHarnessVerification(input: { harness: string; route: strin
   if (input.route === 'native-skills' && !nativeHarnessIds.has(input.harness as NativeHarness)) throw new Error('This harness does not have a native skill adapter.');
   const current = getSkill(input.skillId, home).skill;
   if (current.sha256 !== input.sha256 || !runtimeEligibility(readRegistry(home), current, { integrityVerified: true }).eligible) throw new Error('A reported observation requires the exact currently trusted skill package.');
+  windowsPrivateAcls([{path:home,kind:'directory',children:true,optional:true},{path:harnessVerificationPath(home),kind:'file',optional:true}]);
   let records: Partial<Record<VerifiedHarness, HarnessVerification>> = {};
   let legacyReceipts: unknown[] = [];
   try {
@@ -1122,8 +1158,13 @@ export function recordHarnessVerification(input: { harness: string; route: strin
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   const record: HarnessVerification = { harness: input.harness as VerifiedHarness, route: input.route as 'native-skills' | 'mcp', version: input.version.trim(), skillId: input.skillId, sha256: input.sha256, verifiedAt: new Date().toISOString(), permissionsVerified: input.permissionsVerified === true, recordedBuildId: BUILD_ID, evidence: 'self-reported' };
   records[record.harness] = record;
+  ensureWindowsPrivateDirectory(home);
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const target = harnessVerificationPath(home);
+  if(process.platform==='win32'){
+    atomicWriteFile(target,JSON.stringify({version:1,records:[...legacyReceipts,...Object.values(records).filter(Boolean)]},null,2)+'\n');
+    return record;
+  }
   const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
   try {
     writeFileSync(temporary, `${JSON.stringify({ version: 1, records: [...legacyReceipts, ...Object.values(records).filter(Boolean)] }, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
@@ -1194,16 +1235,22 @@ export type ConsolidationItem = { name: string; path: string; category: string; 
 export function codexConsolidationPlan(skills: NativeSkill[], cwd = process.cwd(), home = dataHome()): ConsolidationItem[] {
   const userHome = process.env.HOME ?? homedir();
   const registry = readRegistry(home);
+  const descendant = (root: string, candidate: string): boolean => {
+    if (!isAbsolute(candidate)) return false;
+    const child = relative(resolve(root), resolve(candidate));
+    return child !== '' && child !== '..' && !child.startsWith('..' + sep) && !isAbsolute(child);
+  };
   return skills.map(skill => {
-    const pkgPath = skill.path.replace(/\/SKILL\.md$/i, '');
+    const pkgPath = isAbsolute(skill.path) && basename(skill.path).toLowerCase() === 'skill.md'
+      ? resolve(dirname(skill.path)) : undefined;
     let category = 'system';
     if (skill.pluginId) category = 'plugin-owned';
-    else if (skill.scope === 'project' || skill.path.startsWith(`${cwd}/`)) category = 'project-local';
-    else if (skill.path.startsWith(`${userHome}/.agents/skills/`)) category = 'shared-agent-skill';
+    else if (skill.scope === 'project' || descendant(cwd, skill.path)) category = 'project-local';
+    else if (descendant(join(userHome, '.agents', 'skills'), skill.path)) category = 'shared-agent-skill';
     else if (skill.scope === 'user') category = 'user-managed';
-    const record = registry.skills.find(item => item.sources.some(source => source.path === pkgPath));
+    const record = pkgPath === undefined ? undefined : registry.skills.find(item => item.sources.some(source => isAbsolute(source.path) && resolve(source.path) === pkgPath));
     let verified = false;
-    if (record) try { const central = getSkill(record.id, home); verified = packageMatches(pkgPath, central.skill.files, central.skill.sha256); } catch { verified = false; }
+    if (record && pkgPath !== undefined) try { const central = getSkill(record.id, home); verified = packageMatches(pkgPath, central.skill.files, central.skill.sha256); } catch { verified = false; }
     const trusted = record ? runtimeEligibility(registry, record).eligible : false;
     const reason = skill.name === 'harness-buddy' ? 'The Harness Buddy gateway is always kept.' : category === 'plugin-owned' ? 'Plugin-owned skills are left intact.' : category === 'project-local' ? 'Project-local skills are left intact.' : !record ? 'No matching central package is registered.' : !verified ? 'Native package content does not exactly match the integrity-verified central package.' : !trusted ? 'Matching central package is not runtime-trusted.' : 'Native skill is preserved; central registration does not authorize disabling this route.';
     return { name: skill.name, path: skill.path, category, enabled: skill.enabled, action: 'keep', reason };

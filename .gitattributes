@@ -1,1 +1,7 @@
 artifacts/tui-phase02/*.txt whitespace=-blank-at-eol
+# Exact first-party guidance, lock and license receipt bytes are platform-independent.
+skills/harness-buddy/SKILL.md text eol=lf
+.agents/skills/harness-buddy/SKILL.md text eol=lf
+npm-shrinkwrap.json text eol=lf
+licenses/third-party/production-bundle.json text eol=lf
+licenses/third-party/yoga-layout-3.2.1-LICENSE.txt text eol=lf

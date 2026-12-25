@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { assertNativeWriter, markNativeWriterMutation, withNativeWriter, type NativeWriterToken } from './native_writer.js';
 import { runNativeHostMutation } from './native_host_process.js';
+import { ensureWindowsPrivateDirectory,prepareWindowsAclReplacement,replaceWindowsAclFile,readWindowsPrivateBytes,verifyWindowsPrivateFile,windowsPrivateAcl,writePrivateNewFile } from './windows_acl.js';
 import { homedir } from 'node:os';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, opendirSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync, type BigIntStats } from 'node:fs';
@@ -489,6 +490,7 @@ function readGooseHints(path: string, label = 'Goose hints'): Buffer | undefined
   try {
     const row = lstatSync(path);
     if (!row.isFile() || row.isSymbolicLink() || row.nlink !== 1 || realpathSync(path) !== path) throw new Error(label + ' is not an ordinary, canonical file.');
+    if(process.platform==='win32')return windowsPrivateRecord(path,MAX_CAPABILITY_FILE_BYTES).bytes;
     return readBoundedCapabilityFile(path,true).contents;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
@@ -507,6 +509,10 @@ function readGeminiManagedSkillFile(path:string):{contents:Buffer;mode:number;na
   assertGooseRuleDirectory(dirname(path),'Gemini managed skill');
   try{const row=lstatSync(path);if(!row.isFile()||row.isSymbolicLink()||row.nlink!==1||realpathSync(path)!==path)throw new Error('Gemini managed skill file is not an ordinary canonical uniquely linked file.');}
   catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return undefined;throw error;}
+  if(process.platform==='win32'){
+    const record=windowsPrivateRecord(path,MAX_CAPABILITY_FILE_BYTES),nativeMode=Number(BigInt(record.authority.identity.mode)&0o777n);
+    return {contents:record.bytes,mode:nativeMode&0o111?1:0,nativeMode};
+  }
   return readBoundedCapabilityFile(path,true);
 }
 function assertGeminiManagedSkillBytes(path:string,expected:Buffer|undefined,nativeMode?:number):void{
@@ -543,33 +549,55 @@ function assertNamedIdentity(path: string, expectedSha256: string, expected: Nam
 // Existing file compare is best-effort filesystem revalidation, not a
 // cross-process CAS. New files are exclusively created. Replace only after
 // the private staged bytes are fsynced and original bytes rechecked.
-function writeGooseHints(path: string, expected: Buffer | undefined, bytes: Buffer, mode: number, label = 'Goose hints', captureNamed = false, missingOnly=false): NamedFileIdentity | undefined {
+function windowsAclReceipt(path:string):{windowsAcl?:string}{
+  const acl=windowsPrivateAcl(path);
+  return acl===undefined?{}:{windowsAcl:acl};
+}
+function requireWindowsAclReceipt(path:string,expected:string|undefined):void{
+  if(process.platform!=='win32')return;
+  if(typeof expected!=='string'||expected.length>16*1024||!expected.startsWith('O:')||windowsPrivateAcl(path)!==expected)throw new Error('Native Windows prior owner/DACL receipt is absent or changed; explicit review required.');
+}
+function writeGooseHints(path: string, expected: Buffer | undefined, bytes: Buffer, mode: number, label = 'Goose hints', captureNamed = false, missingOnly=false,priorWindowsAcl?:string,captureWindows?:(authority:WindowsPostAuthority)=>void): NamedFileIdentity | undefined {
   if (bytes.length > MAX_CAPABILITY_FILE_BYTES) throw new Error(label + ' exceeds the checked text size limit.');
   if (missingOnly) {
     if (expected!==undefined) throw new Error('Doctor cannot replace a native owner file.');
     assertNativeDestinationAbsent(path,label);
   } else verifyGooseHints(path, expected, label);
+  if(expected!==undefined)requireWindowsAclReceipt(path,priorWindowsAcl);
+  ensureWindowsPrivateDirectory(dirname(path));
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   assertGooseRuleDirectory(dirname(path), label);
   let identity: NamedFileIdentity | undefined;
+  let windowsWrittenIdentity:NamedFileIdentity|undefined;
+  let windowsWrittenAcl:string|undefined;
   if (expected === undefined) {
     const fd = openSync(path, 'wx', mode);
     try {
+      if(priorWindowsAcl!==undefined)prepareWindowsAclReplacement(path,priorWindowsAcl);else verifyWindowsPrivateFile(path);
+      if(process.platform==='win32')windowsWrittenAcl=windowsPrivateAcl(path);
       writeFileSync(fd, bytes); fsyncSync(fd);
-      if (captureNamed || missingOnly) identity = namedIdentity(fstatSync(fd,{bigint:true}));
+      if (captureNamed || missingOnly || process.platform==='win32') identity = namedIdentity(fstatSync(fd,{bigint:true}));
+      if(process.platform==='win32')windowsWrittenIdentity=identity;
     } finally { closeSync(fd); }
   } else {
     const temporary = join(dirname(path), '.hb-goose-hints-' + randomUUID() + '.tmp');
     const fd = openSync(temporary, 'wx', 0o600);
     try {
-      try { writeFileSync(fd, bytes); fchmodSync(fd, mode); fsyncSync(fd); } finally { closeSync(fd); }
+      try { prepareWindowsAclReplacement(temporary,priorWindowsAcl);writeFileSync(fd, bytes); fchmodSync(fd, mode); fsyncSync(fd);if(process.platform==='win32'){windowsWrittenIdentity=namedIdentity(fstatSync(fd,{bigint:true}));windowsWrittenAcl=windowsPrivateAcl(temporary);} } finally { closeSync(fd); }
       verifyGooseHints(path, expected, label);
-      renameSync(temporary, path);
+      if(process.platform==='win32')replaceWindowsAclFile(temporary,path,priorWindowsAcl,expected,bytes);else renameSync(temporary,path);
     } finally { try { unlinkSync(temporary); } catch { /* Already renamed or removed. */ } }
   }
   if (missingOnly) {
     if (!identity || JSON.stringify(namedIdentity(lstatSync(path,{bigint:true})))!==JSON.stringify(identity) || !readBoundedCapabilityFile(path,true,MAX_CAPABILITY_FILE_BYTES,identity).contents.equals(bytes)) throw new Error('Native definition identity changed before checked repair readback.');
   } else verifyGooseHints(path, bytes, label);
+  if(priorWindowsAcl!==undefined)requireWindowsAclReceipt(path,priorWindowsAcl);else verifyWindowsPrivateFile(path);
+  if(process.platform==='win32'){
+    const owner=windowsPrivateRecord(path,MAX_CAPABILITY_FILE_BYTES).authority;
+    // ReplaceFileW retains the staged file ID while preserving original creation time.
+    if(!windowsWrittenIdentity||!windowsWrittenAcl||owner.identity.dev!==windowsWrittenIdentity.dev||owner.identity.ino!==windowsWrittenIdentity.ino||(expected===undefined&&owner.identity.birthtimeNs!==windowsWrittenIdentity.birthtimeNs)||owner.aclSha256!==shaBytes(windowsWrittenAcl)||owner.sha256!==shaBytes(bytes))throw new Error('Windows native write physical owner changed before publication confirmation.');
+    captureWindows?.(owner);
+  }
   return identity;
 }
 export function nativeCapabilityTarget(kind: CapabilityKind, harness: NativeHarness, baseDir = process.env.HOME ?? process.cwd(), scope: WiringScope = 'global'): string | undefined {
@@ -698,9 +726,114 @@ export function capabilitySupport(kind: CapabilityKind, harness: NativeHarness, 
   return capabilitySupportInfo(kind, harness, scope, allowDeclarativeAgents).support;
 }
 
-type WiringSnapshot = { version: 1; id: string; kind: CapabilityKind; harness: NativeHarness; scope?: WiringScope; homeDir: string; target: string; createdAt: string; operation?: 'plugin-state'; pluginRegistration?:{entry:string;configured:boolean;packageSha256:string}; publicationManifest?: { path: string; previous?: string; previousSha256?: string; afterSha256: string; legacyPath?: string; legacyPrevious?: string; legacyPreviousSha256?: string }; files: { path: string; existed: boolean; content?: string; mode?: number; afterSha256: string; afterExists?: boolean; afterMode?:number }[] };
+type WiringSnapshot = { version: 1; id: string; kind: CapabilityKind; harness: NativeHarness; scope?: WiringScope; homeDir: string; target: string; createdAt: string; operation?: 'plugin-state'; pluginRegistration?:{entry:string;configured:boolean;packageSha256:string}; publicationManifest?: { path: string; previous?: string; previousSha256?: string; afterSha256: string; legacyPath?: string; legacyPrevious?: string; legacyPreviousSha256?: string;windowsPrior?:WindowsPriorSkillPublication }; files: { path: string; existed: boolean; content?: string; mode?: number; afterSha256: string; afterExists?: boolean; afterMode?:number; windowsAcl?:string }[] };
 type ManagedSkillPublication = { version: 1; id: string; contentHash: string; harness: NativeHarness; homeDir: string; target: string; transaction: string; permissions: { supportingResources: boolean; executableResources: boolean }; files: { path: string; sha256: string }[] } | { version: 2; id: string; contentHash: string; homeDir: string; target: string; transaction: string; permissions: { supportingResources: boolean; executableResources: boolean }; files: { path: string; sha256: string }[] };
 
+const WINDOWS_WIRE_BACKUP_MAX=16*1024*1024;
+const WINDOWS_WIRE_CONFIRM_MAX=512*1024;
+type WindowsPostAuthority={identity:NamedFileIdentity;aclSha256:string;sha256:string};
+type WindowsPriorSkillPublication={manifest:WindowsPostAuthority;manifestAcl:string;backup:WindowsPostAuthority;confirmation:WindowsPostAuthority;confirmationAcl:string;transaction:string};
+type WindowsWireConfirmation={version:3;snapshotSha256:string;files:({path:string;authority:WindowsPostAuthority}|{path:string;absent:true})[];publication?:{path:string;authority:WindowsPostAuthority}};
+function shaBytes(bytes:Buffer|string):string{return createHash('sha256').update(bytes).digest('hex');}
+function windowsPrivateRecord(path:string,max:number):{bytes:Buffer;authority:WindowsPostAuthority}{
+  const before=namedIdentity(lstatSync(path,{bigint:true}));
+  const acl=windowsPrivateAcl(path);
+  if(!acl)throw new Error('Windows private owner/DACL authority is unavailable.');
+  const bytes=readWindowsPrivateBytes(path,max,acl),after=namedIdentity(lstatSync(path,{bigint:true}));
+  if(JSON.stringify(before)!==JSON.stringify(after)||windowsPrivateAcl(path)!==acl)throw new Error('Windows private file changed during owner receipt verification.');
+  return {bytes,authority:{identity:after,aclSha256:shaBytes(acl),sha256:shaBytes(bytes)}};
+}
+function requireWindowsPost(path:string,authority:WindowsPostAuthority,max=MAX_CAPABILITY_FILE_BYTES):Buffer{
+  const fresh=windowsPrivateRecord(path,max);
+  const sameIdentity=(a:NamedFileIdentity,b:NamedFileIdentity)=>a.dev===b.dev&&a.ino===b.ino&&a.birthtimeNs===b.birthtimeNs;
+  if(!sameIdentity(fresh.authority.identity,authority.identity)||fresh.authority.aclSha256!==authority.aclSha256||fresh.authority.sha256!==authority.sha256)throw new Error('Windows native file physical owner/DACL or bytes changed after publication; explicit review required.');
+  return fresh.bytes;
+}
+function checkedWindowsPost(value:unknown,expected:string):value is WindowsPostAuthority{
+  if(!value||typeof value!=='object')return false;
+  const row=value as WindowsPostAuthority;
+  const keys=['dev','ino','ctimeNs','mtimeNs','birthtimeNs','size','mode'] as const;
+  return Object.keys(row).length===3&&!!row.identity&&Object.keys(row.identity).length===keys.length&&keys.every(key=>typeof row.identity[key]==='string'&&/^-?\d{1,32}$/.test(row.identity[key]))&&/^[a-f0-9]{64}$/.test(row.aclSha256)&&row.sha256===expected;
+}
+function windowsConfirmation(backup:string,snapshot:WiringSnapshot,bytes:Buffer):{value:WindowsWireConfirmation;authority:WindowsPostAuthority}{
+  if(!Array.isArray(snapshot.files)||snapshot.files.length>256)throw new Error('Unqualified Windows native snapshot inventory.');
+  const record=windowsPrivateRecord(backup+'.confirmed',WINDOWS_WIRE_CONFIRM_MAX);
+  const value=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(record.bytes)) as WindowsWireConfirmation;
+  if(value?.version!==3||value.snapshotSha256!==shaBytes(bytes)||!Array.isArray(value.files)||value.files.length!==snapshot.files.length||new Set(value.files.map(row=>row?.path)).size!==value.files.length)throw new Error('Windows native publication lacks exact owner confirmation; explicit review required.');
+  for(const file of snapshot.files){
+    const row=value.files.find(item=>item.path===file.path);
+    if(!row||(file.afterExists===false?(!('absent' in row)||row.absent!==true):(!('authority' in row)||!checkedWindowsPost(row.authority,file.afterSha256))))throw new Error('Windows native publication file authority is incomplete.');
+  }
+  if(snapshot.publicationManifest){
+    if(value.publication?.path!==snapshot.publicationManifest.path||!checkedWindowsPost(value.publication?.authority,snapshot.publicationManifest.afterSha256))throw new Error('Windows managed publication confirmation is incomplete.');
+  }else if(value.publication!==undefined)throw new Error('Unexpected Windows managed publication confirmation.');
+  return {value,authority:record.authority};
+}
+function writeWindowsConfirmation(backup:string,snapshot:WiringSnapshot,written:ReadonlyMap<string,WindowsPostAuthority>):void{
+  const bytes=windowsPrivateRecord(backup,WINDOWS_WIRE_BACKUP_MAX).bytes;
+  if(!bytes.equals(Buffer.from(JSON.stringify(snapshot,null,2)+'\n')))throw new Error('Windows native backup changed before confirmation.');
+  const value:WindowsWireConfirmation={version:3,snapshotSha256:shaBytes(bytes),files:snapshot.files.map(file=>{
+    const path=resolve(snapshot.target,file.path);
+    if(file.afterExists===false){if(publicationRecordPresent(path))throw new Error('Windows removed native file reappeared before confirmation.');return {path:file.path,absent:true};}
+    const authority=written.get(path);
+    if(!authority||authority.sha256!==file.afterSha256)throw new Error('Windows native publication has no actual write owner receipt.');
+    requireWindowsPost(path,authority);
+    return {path:file.path,authority};
+  })};
+  if(snapshot.publicationManifest){
+    const authority=written.get(snapshot.publicationManifest.path);
+    if(!authority||authority.sha256!==snapshot.publicationManifest.afterSha256)throw new Error('Windows managed publication has no actual write owner receipt.');
+    requireWindowsPost(snapshot.publicationManifest.path,authority,128*1024);
+    value.publication={path:snapshot.publicationManifest.path,authority};
+  }
+  const marker=backup+'.confirmed';let markerAuthority:WindowsPostAuthority|undefined;
+  writeGooseHints(marker,undefined,Buffer.from(JSON.stringify(value)),0o600,'Windows native publication confirmation',false,false,undefined,owner=>{markerAuthority=owner;});
+  try{
+    for(const row of value.files){const path=resolve(snapshot.target,row.path);if('authority' in row)requireWindowsPost(path,row.authority);else if(publicationRecordPresent(path))throw new Error('Windows removed native file reappeared during confirmation.');}
+    if(value.publication)requireWindowsPost(value.publication.path,value.publication.authority,128*1024);
+    windowsConfirmation(backup,snapshot,bytes);
+  }catch(error){
+    if(markerAuthority){requireWindowsPost(marker,markerAuthority,WINDOWS_WIRE_CONFIRM_MAX);unlinkSync(marker);}
+    throw error;
+  }
+}
+function windowsManifestConfirmation(path:string,value:ManagedSkillPublication,raw:string):WindowsWireConfirmation{
+  if(value.version!==2)throw new Error('Legacy managed Windows skill receipt lacks owner authority; explicit review required.');
+  const backup=join(dirname(path),'capability-wire-'+value.transaction+'.json');
+  const bytes=windowsPrivateRecord(backup,WINDOWS_WIRE_BACKUP_MAX).bytes;
+  const snapshot=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)) as WiringSnapshot;
+  if(snapshot.version!==1||snapshot.kind!=='skill'||snapshot.id!==value.id||snapshot.target!==value.target||snapshot.homeDir!==value.homeDir||snapshot.publicationManifest?.path!==path||snapshot.publicationManifest.afterSha256!==shaBytes(raw))throw new Error('Windows skill receipt does not match the publication owner.');
+  const {value:confirmation}=windowsConfirmation(backup,snapshot,bytes);
+  if(!confirmation.publication)throw new Error('Windows managed publication confirmation is missing.');
+  requireWindowsPost(path,confirmation.publication.authority,128*1024);
+  for(const file of value.files){const row=confirmation.files.find(candidate=>candidate.path===file.path);if(!row||!('authority' in row)||row.authority.sha256!==file.sha256)throw new Error('Windows managed publication file receipt is incomplete.');}
+  return confirmation;
+}
+function captureWindowsPriorSkill(path:string,value:ManagedSkillPublication,raw:string):WindowsPriorSkillPublication{
+  const verified=windowsManifestConfirmation(path,value,raw),backup=join(dirname(path),'capability-wire-'+value.transaction+'.json');
+  const current=windowsPrivateRecord(path,128*1024),backupRecord=windowsPrivateRecord(backup,WINDOWS_WIRE_BACKUP_MAX),confirmation=windowsPrivateRecord(backup+'.confirmed',WINDOWS_WIRE_CONFIRM_MAX);
+  if(!verified.publication||current.authority.sha256!==shaBytes(raw)||JSON.stringify(verified.publication.authority)!==JSON.stringify(current.authority)||!confirmation.bytes.equals(Buffer.from(JSON.stringify(verified))))throw new Error('Windows prior skill receipt changed during capture.');
+  const manifestAcl=windowsPrivateAcl(path),confirmationAcl=windowsPrivateAcl(backup+'.confirmed');
+  if(!manifestAcl||!confirmationAcl||shaBytes(manifestAcl)!==current.authority.aclSha256||shaBytes(confirmationAcl)!==confirmation.authority.aclSha256)throw new Error('Windows prior skill receipt owner/DACL changed during capture.');
+  return {manifest:current.authority,manifestAcl,backup:backupRecord.authority,confirmation:confirmation.authority,confirmationAcl,transaction:value.transaction};
+}
+function assertWindowsPriorSkillAux(path:string,prior:WindowsPriorSkillPublication,expected:ManagedSkillPublication):{backup:string;snapshot:WiringSnapshot;confirmation:WindowsWireConfirmation}{
+  if(prior.transaction!==expected.transaction||!/^[0-9a-f-]{36}$/.test(prior.transaction))throw new Error('Invalid Windows prior skill transaction.');
+  const backup=join(dirname(path),'capability-wire-'+prior.transaction+'.json');
+  const bytes=requireWindowsPost(backup,prior.backup,WINDOWS_WIRE_BACKUP_MAX);
+  requireWindowsPost(backup+'.confirmed',prior.confirmation,WINDOWS_WIRE_CONFIRM_MAX);
+  const snapshot=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)) as WiringSnapshot;
+  if(snapshot.version!==1||snapshot.kind!=='skill'||snapshot.id!==expected.id||snapshot.target!==expected.target||snapshot.homeDir!==expected.homeDir||snapshot.publicationManifest?.path!==path||snapshot.publicationManifest.afterSha256!==prior.manifest.sha256)throw new Error('Windows prior skill snapshot no longer matches the original owner.');
+  const {value:confirmation}=windowsConfirmation(backup,snapshot,bytes);
+  if(!confirmation.publication||JSON.stringify(confirmation.publication.authority)!==JSON.stringify(prior.manifest)||shaBytes(prior.manifestAcl)!==prior.manifest.aclSha256||shaBytes(prior.confirmationAcl)!==prior.confirmation.aclSha256)throw new Error('Windows prior skill authority no longer matches the original receipt.');
+  return {backup,snapshot,confirmation};
+}
+function assertWindowsSkillPriorFile(path:string,relativePath:string,confirmation:WindowsWireConfirmation|undefined):void{
+  if(!confirmation||!publicationRecordPresent(path))return;
+  const row=confirmation.files.find(file=>file.path===relativePath);
+  if(!row||!('authority' in row))throw new Error('Windows prior native skill file has no exact owner receipt.');
+  requireWindowsPost(path,row.authority);
+}
 function publicationManifestPath(id: string, _harness: NativeHarness, target: string, home: string): string {
   const key = createHash('sha256').update(`${id}\0${resolve(target)}`).digest('hex');
   return join(home, 'backups', `native-skill-${key}.json`);
@@ -715,10 +848,11 @@ function readPublicationManifest(path: string, id: string, harness: NativeHarnes
   let stat;
   try { stat = lstatSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {}; throw error; }
   if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1 || stat.size > 128 * 1024) throw new Error('Managed native publication record is unreadable; refusing to modify the target.');
-  const raw = readBoundedCapabilityFile(join(realpathSync(dirname(path)), basename(path))).contents.toString('utf8');
+  const raw = (process.platform==='win32'?windowsPrivateRecord(path,128*1024).bytes:readBoundedCapabilityFile(join(realpathSync(dirname(path)), basename(path))).contents).toString('utf8');
   const value = JSON.parse(raw) as ManagedSkillPublication;
   const safeFiles = Array.isArray(value.files) && value.files.length <= 256 && new Set(value.files.map(file => file?.path)).size === value.files.length && value.files.every(file => file && typeof file.path === 'string' && file.path.length <= 1024 && !file.path.includes('\\') && file.path.split('/').every(part => !!part && part !== '.' && part !== '..') && /^[a-f0-9]{64}$/.test(file.sha256));
   if (![1, 2].includes(value.version) || value.id !== id || value.version === 1 && value.harness !== harness || !/^[0-9a-f-]{36}$/.test(value.transaction) || resolve(value.homeDir) !== resolve(homeDir) || resolve(value.target) !== resolve(target) || !/^[a-f0-9]{64}$/.test(value.contentHash) || !safeFiles || !value.permissions || typeof value.permissions.supportingResources !== 'boolean' || typeof value.permissions.executableResources !== 'boolean') throw new Error('Managed native publication record does not match the requested skill and target.');
+  if(process.platform==='win32')windowsManifestConfirmation(path,value,raw);
   return { value, raw };
 }
 
@@ -726,7 +860,7 @@ function assertHistoricalPublicationInventory(publication: ManagedSkillPublicati
   const skill = verified.skill;
   if (publication.id !== skill.id || publication.contentHash !== skill.sha256) throw new Error('Managed native publication does not match immutable historical package identity.');
   const allowed = new Set(skillResourcePathsForPermissions(verified, publication.permissions));
-  const expected = new Map(skill.files.filter(file => file.path === 'SKILL.md' || allowed.has(file.path)).map(file => [join(skill.name, file.path), file]));
+  const expected = new Map(skill.files.filter(file => file.path === 'SKILL.md' || allowed.has(file.path)).map(file => [skill.name+'/'+file.path, file]));
   if (expected.size !== publication.files.length || publication.files.some(file => expected.get(file.path)?.sha256 !== file.sha256)) throw new Error('Managed native publication inventory does not match immutable historical package bytes and recorded permissions; refusing cleanup.');
   return expected;
 }
@@ -744,6 +878,7 @@ export function nativePublicationRemovalInventory(ids: ReadonlySet<string>, home
     if (!publicationRecordPresent(dir)) return { labels: [], uncertain: false };
     const stat = lstatSync(dir);
     if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Unverifiable publication backup directory.');
+    if(process.platform==='win32')windowsPrivateAcl(dir,'directory',true);
     const physical = realpathSync(dir);
     const handle = opendirSync(physical);
     try {
@@ -757,7 +892,7 @@ export function nativePublicationRemovalInventory(ids: ReadonlySet<string>, home
           if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > 128 * 1024) throw new Error();
           bytes += stat.size;
           if (bytes > 64 * 1024 * 1024) throw new Error('Publication inventory review bound exceeded.');
-          const raw = JSON.parse(readBoundedCapabilityFile(path).contents.toString('utf8')) as Partial<ManagedSkillPublication>;
+          const raw = JSON.parse((process.platform==='win32'?windowsPrivateRecord(path,128*1024).bytes:readBoundedCapabilityFile(path).contents).toString('utf8')) as Partial<ManagedSkillPublication>;
           if (!raw || typeof raw.id !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(raw.id) || typeof raw.homeDir !== 'string' || !isAbsolute(raw.homeDir) || typeof raw.target !== 'string' || !isAbsolute(raw.target)) throw new Error();
           const candidates = (Object.keys(nativeRoots) as NativeHarness[]).flatMap(harness => (['global','project'] as const).filter(scope => nativeCapabilityTarget('skill', harness, raw.homeDir!, scope) === raw.target).map(scope => ({ harness, scope })));
           const owner = raw.version === 1 ? candidates.find(row => row.harness === ('harness' in raw ? raw.harness : undefined)) : candidates[0];
@@ -773,9 +908,14 @@ export function nativePublicationRemovalInventory(ids: ReadonlySet<string>, home
   return { labels: [...labels].sort(), uncertain };
 }
 
-function writePublicationManifest(path: string, value: ManagedSkillPublication): string {
+function writePublicationManifest(path: string, value: ManagedSkillPublication,prior?:WindowsPriorSkillPublication,previous?:string,captureWindows?:(authority:WindowsPostAuthority)=>void): string {
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   const raw = `${JSON.stringify(value, null, 2)}\n`;
+  if(process.platform==='win32'){
+    const expected=prior?requireWindowsPost(path,prior.manifest,128*1024):undefined;
+    if(prior&&(!expected||expected.toString('utf8')!==previous))throw new Error('Windows managed prior publication bytes changed.');
+    writeGooseHints(path,expected,Buffer.from(raw),0o600,'Managed Windows skill publication',false,false,prior?.manifestAcl,captureWindows);return shaBytes(raw);
+  }
   const temporary = `${path}.${randomUUID()}.tmp`;
   writeFileSync(temporary, raw, { mode: 0o600, flag: 'wx' });
   renameSync(temporary, path);
@@ -813,10 +953,13 @@ function record(value: unknown, label: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+function readNativeConfigText(path:string):string{
+  return process.platform==='win32'?new TextDecoder('utf-8',{fatal:true}).decode(windowsPrivateRecord(path,MAX_CAPABILITY_FILE_BYTES).bytes):readFileSync(path,'utf8');
+}
 function readJsonObject(path: string): Record<string, unknown> {
   if (!existsSync(path)) return {};
   if (lstatSync(path).isSymbolicLink()) throw new Error(`Refusing to modify symlinked harness configuration: ${path}`);
-  const raw = readFileSync(path, 'utf8');
+  const raw = readNativeConfigText(path);
   return path.toLowerCase().endsWith('.jsonc')
     ? parseJsoncObject(raw, basename(path))
     : record(JSON.parse(raw) as unknown, 'harness');
@@ -964,9 +1107,9 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
           if(file.mode===undefined)throw new Error('Legacy Gemini skill lacks exact mode authority; re-import and explicitly review the package.');
           if(contents.length!==file.size||createHash('sha256').update(contents).digest('hex')!==file.sha256||file.mode!==mode)throw new Error('Gemini native skill requires exact verified package bytes and mode.');
           if(file.path==='SKILL.md'){if(mode!==0)throw new Error('Gemini SKILL.md must be non-executable.');assertGeminiSkillManifestName(contents,capability.name);}
-          return {path:join(capability.name,file.path),content:contents,mode};
+          return {path:capability.name+'/'+file.path,content:contents,mode};
         }
-        return { path: join(capability.name, file.path), content: readFileSync(join(packageRoot, file.path)), ...(file.mode === undefined ? {} : { mode: file.mode }) };
+        return { path: capability.kind==='skill'?capability.name+'/'+file.path:join(capability.name,file.path), content: readFileSync(join(packageRoot, file.path)), ...(file.mode === undefined ? {} : { mode: file.mode }) };
       }
       if (capability.kind === 'rule') {
         if (payloadFiles.length !== 1 || !/\.(?:md|mdc)$/i.test(file.path)) throw new Error('Rule wiring requires one Markdown rule file.');
@@ -1115,7 +1258,7 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
 
 /** Shared native configuration renderer. Bundle admission uses the exact
  * hashed source bytes through its callback, not a fabricated registry row. */
-function configurationPayloads(kind:'mcp'|'lsp'|'hook',sourceFiles:readonly {path:string}[],readSource:(path:string)=>string,harness:NativeHarness,homeDir:string,scope:WiringScope,readConfig:(path:string)=>Record<string,unknown>=readJsonObject,readConfigText:(path:string)=>string=path=>readFileSync(path,'utf8')):{path:string;content:Buffer}[]{
+function configurationPayloads(kind:'mcp'|'lsp'|'hook',sourceFiles:readonly {path:string}[],readSource:(path:string)=>string,harness:NativeHarness,homeDir:string,scope:WiringScope,readConfig:(path:string)=>Record<string,unknown>=readJsonObject,readConfigText:(path:string)=>string=readNativeConfigText):{path:string;content:Buffer}[]{
   if (kind === 'lsp') {
     const lspFile = sourceFiles.length === 1 && ['lsp.json', 'lsp_config.json', '.lsp.json'].includes(sourceFiles[0]!.path)
       ? sourceFiles[0]!.path
@@ -1170,7 +1313,7 @@ function configurationPayloads(kind:'mcp'|'lsp'|'hook',sourceFiles:readonly {pat
     let existingText = '';
     if (existsSync(outputPath)) {
       if (lstatSync(outputPath).isSymbolicLink()) throw new Error(`Refusing to modify symlinked harness configuration: ${outputPath}`);
-      existingText = readFileSync(outputPath, 'utf8');
+      existingText = readNativeConfigText(outputPath);
     }
     const mergedText = harness === 'codex'
       ? mergeCodexTomlMcp(existingText, incoming)
@@ -1447,14 +1590,18 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
   }
   const transaction = randomUUID();
   const backupDir = join(home, 'backups');
+  ensureWindowsPrivateDirectory(backupDir);
   mkdirSync(backupDir, { recursive: true, mode: 0o700 });
   const snapshot: WiringSnapshot = { version: 1, id, kind: capability.kind, harness, scope, homeDir: resolve(homeDir), target, createdAt: new Date().toISOString(), files: [] };
   let confirmedNamedIdentity: NamedFileIdentity | undefined;
+  const windowsWritten=new Map<string,WindowsPostAuthority>();
   let publication: ManagedSkillPublication | undefined;
   let publicationPath: string | undefined;
   let previousManifest: string | undefined;
   let publicationAfterHash: string | undefined;
   let priorPublication: ManagedSkillPublication | undefined;
+  let windowsPriorConfirmation:WindowsWireConfirmation|undefined;
+  let windowsPrior:WindowsPriorSkillPublication|undefined;
   if (capability.kind === 'skill') {
     const skill = capability as typeof capability & { packageFormatVersion?: 1 | 2 };
     const permissions = skillPermissionsAtPublish ?? skillPermissions(skill as never, home);
@@ -1466,6 +1613,11 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
     const legacyPrevious = legacy ? readPublicationManifest(legacy.path, id, legacy.owner, target, resolve(homeDir)) : {};
     if (canonicalPrevious.value && legacyPrevious.value) throw new Error('Canonical and legacy publication records both claim this native destination; inspect them before republishing.');
     const previous = canonicalPrevious.value ? canonicalPrevious : legacyPrevious;
+    if(process.platform==='win32'&&previous.value){
+      if(!canonicalPrevious.value||!canonicalPrevious.raw||legacy)throw new Error('Legacy Windows managed publication replacement lacks exact owner confirmation.');
+      windowsPrior=captureWindowsPriorSkill(publicationPath,canonicalPrevious.value,canonicalPrevious.raw);
+      windowsPriorConfirmation=assertWindowsPriorSkillAux(publicationPath,windowsPrior,canonicalPrevious.value).confirmation;
+    }
     priorPublication = previous.value;
     previousManifest = canonicalPrevious.raw;
     const historical=previous.value?assertHistoricalPublicationInventory(previous.value,getSkill(id,home)):undefined;
@@ -1477,9 +1629,10 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
       const destination = resolve(target, path);
       if (!destination.startsWith(`${resolve(skillRoot)}${sep}`)) throw new Error('Managed publication record contains a path outside its skill directory.');
       assertNoSymlinkPath(target, destination);
-      if(harness==='gemini'){
+      assertWindowsSkillPriorFile(destination,path,windowsPriorConfirmation);
+      if(harness==='gemini'||process.platform==='win32'){
         const current=readGeminiManagedSkillFile(destination);
-        if(current&&(createHash('sha256').update(current.contents).digest('hex')!==oldHash||historical?.get(path)?.mode!==current.mode))throw new Error('Gemini managed skill historical bytes or mode changed.');
+        if(current&&(createHash('sha256').update(current.contents).digest('hex')!==oldHash||historical?.get(path)?.mode!==undefined&&historical.get(path)?.mode!==current.mode))throw new Error('Gemini managed skill historical bytes or mode changed.');
       }else if (existsSync(destination)) {
         if (lstatSync(destination).isSymbolicLink() || !statSync(destination).isFile() || createHash('sha256').update(readFileSync(destination)).digest('hex') !== oldHash) throw new Error(`Managed native file was modified; refusing to overwrite or remove it: ${path}`);
       }
@@ -1489,12 +1642,13 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
       if (!destination.startsWith(`${resolve(skillRoot)}${sep}`)) throw new Error('Capability file path escapes the skill target.');
       assertNoSymlinkPath(target, destination);
       const oldHash = oldFiles.get(payload.path);
-      if(harness==='gemini'){
+      if(harness==='gemini'||process.platform==='win32'){
+        assertWindowsSkillPriorFile(destination,payload.path,windowsPriorConfirmation);
         if(publicationRecordPresent(destination)&&!oldHash)throw new Error('Gemini native skill file is not manager-owned; refusing to read or overwrite it.');
         const current=readGeminiManagedSkillFile(destination);
-        if(current&&(createHash('sha256').update(current.contents).digest('hex')!==oldHash||historical?.get(payload.path)?.mode!==current.mode))throw new Error('Gemini managed skill historical bytes or mode changed.');
+        if(current&&(createHash('sha256').update(current.contents).digest('hex')!==oldHash||historical?.get(payload.path)?.mode!==undefined&&historical.get(payload.path)?.mode!==current.mode))throw new Error('Gemini managed skill historical bytes or mode changed.');
         const afterMode=process.platform==='win32'?{}:{afterMode:payload.mode?0o700:0o600};
-        snapshot.files.push(current?{path:payload.path,existed:true,content:current.contents.toString('base64'),mode:current.nativeMode,afterSha256:desired.get(payload.path)!,...afterMode}:{path:payload.path,existed:false,afterSha256:desired.get(payload.path)!,...afterMode});
+        snapshot.files.push(current?{path:payload.path,existed:true,content:current.contents.toString('base64'),mode:current.nativeMode,...windowsAclReceipt(destination),afterSha256:desired.get(payload.path)!,...afterMode}:{path:payload.path,existed:false,afterSha256:desired.get(payload.path)!,...afterMode});
         continue;
       }
       if (existsSync(destination) && !oldHash) throw new Error(`Native skill file is not manager-owned; refusing to overwrite it: ${payload.path}`);
@@ -1503,10 +1657,11 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
     }
     for (const [path, oldHash] of oldFiles) if (!desired.has(path)) {
       const destination = resolve(target, path);
-      if(harness==='gemini'){
+      if(harness==='gemini'||process.platform==='win32'){
+        assertWindowsSkillPriorFile(destination,path,windowsPriorConfirmation);
         const current=readGeminiManagedSkillFile(destination);
-        if(current&&(createHash('sha256').update(current.contents).digest('hex')!==oldHash||historical?.get(path)?.mode!==current.mode))throw new Error('Gemini managed skill historical bytes or mode changed.');
-        snapshot.files.push(current?{path,existed:true,content:current.contents.toString('base64'),mode:current.nativeMode,afterSha256:oldHash,afterExists:false}:{path,existed:false,afterSha256:oldHash,afterExists:false});continue;
+        if(current&&(createHash('sha256').update(current.contents).digest('hex')!==oldHash||historical?.get(path)?.mode!==undefined&&historical.get(path)?.mode!==current.mode))throw new Error('Gemini managed skill historical bytes or mode changed.');
+        snapshot.files.push(current?{path,existed:true,content:current.contents.toString('base64'),mode:current.nativeMode,...windowsAclReceipt(destination),afterSha256:oldHash,afterExists:false}:{path,existed:false,afterSha256:oldHash,afterExists:false});continue;
       }
       if (existsSync(destination)) snapshot.files.push({ path, existed: true, content: readFileSync(destination).toString('base64'), mode: statSync(destination).mode & 0o777, afterSha256: oldHash, afterExists: false });
       else snapshot.files.push({ path, existed: false, afterSha256: oldHash, afterExists: false });
@@ -1514,7 +1669,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
     publication = { version: 2, id, contentHash: capability.sha256, homeDir: resolve(homeDir), target, transaction, permissions: { supportingResources: permissions.supportingResources, executableResources: permissions.executableResources }, files: [...desired].map(([path, sha256]) => ({ path, sha256 })) };
     const raw = `${JSON.stringify(publication, null, 2)}\n`;
     publicationAfterHash = createHash('sha256').update(raw).digest('hex');
-    snapshot.publicationManifest = { path: publicationPath, ...(previousManifest === undefined ? {} : { previous: previousManifest, previousSha256: createHash('sha256').update(previousManifest).digest('hex') }), afterSha256: publicationAfterHash, ...(legacy ? { legacyPath: legacy.path, ...(legacyPrevious.raw ? { legacyPrevious: legacyPrevious.raw, legacyPreviousSha256: createHash('sha256').update(legacyPrevious.raw).digest('hex') } : {}) } : {}) };
+    snapshot.publicationManifest = { path: publicationPath, ...(previousManifest === undefined ? {} : { previous: previousManifest, previousSha256: createHash('sha256').update(previousManifest).digest('hex') }), afterSha256: publicationAfterHash, ...(windowsPrior?{windowsPrior}:{}), ...(legacy ? { legacyPath: legacy.path, ...(legacyPrevious.raw ? { legacyPrevious: legacyPrevious.raw, legacyPreviousSha256: createHash('sha256').update(legacyPrevious.raw).digest('hex') } : {}) } : {}) };
   } else for (const payload of payloads) {
     const destination = resolve(target, payload.path);
     if (!destination.startsWith(`${target}${sep}`)) throw new Error('Capability file path escapes the harness target.');
@@ -1532,7 +1687,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
       if (existing && !Buffer.from(current,'utf8').equals(existing) || !Buffer.from(mergeCheckedManagedRule(current,capability.name,originalRule,harness,scope),'utf8').equals(payload.content)) throw new Error(label + ' changed while preparing the checked merge; no write performed.');
       snapshot.files.push(existing === undefined
         ? { path: payload.path, existed: false, afterSha256: createHash('sha256').update(payload.content).digest('hex') }
-        : { path: payload.path, existed: true, content: existing.toString('base64'), mode: statSync(destination).mode & 0o777, afterSha256: createHash('sha256').update(payload.content).digest('hex') });
+        : { path: payload.path, existed: true, content: existing.toString('base64'), mode: statSync(destination).mode & 0o777, ...windowsAclReceipt(destination),afterSha256: createHash('sha256').update(payload.content).digest('hex') });
       continue;
     }
     if (isNamedExclusive(capability.kind, harness)) {
@@ -1543,20 +1698,23 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
       else assertAntigravityRulePath(destination, payload.content, label, harness === 'antigravity' ? 24000 : MAX_CAPABILITY_FILE_BYTES);
       const existing = readNativeDefinitionForMerge(destination,label,Boolean(missingRepair)||cursorRule);
       if (existing && !existing.equals(payload.content)) throw new Error(label + ' changed before checked publication.');
-      if (existing) confirmedNamedIdentity = checkedNamedIdentity(destination,createHash('sha256').update(payload.content).digest('hex'));
+      if (existing){confirmedNamedIdentity = checkedNamedIdentity(destination,createHash('sha256').update(payload.content).digest('hex'));
+        if(process.platform==='win32'){const owner=windowsPrivateRecord(destination,MAX_CAPABILITY_FILE_BYTES).authority;if(JSON.stringify(owner.identity)!==JSON.stringify(confirmedNamedIdentity)||owner.sha256!==shaBytes(payload.content))throw new Error('Existing named definition owner changed before publication.');windowsWritten.set(destination,owner);}
+      }
       snapshot.files.push(existing === undefined
         ? { path: payload.path, existed: false, afterSha256: createHash('sha256').update(payload.content).digest('hex') }
-        : { path: payload.path, existed: true, content: existing.toString('base64'), mode: statSync(destination).mode & 0o777, afterSha256: createHash('sha256').update(payload.content).digest('hex') });
+        : { path: payload.path, existed: true, content: existing.toString('base64'), mode: statSync(destination).mode & 0o777, ...windowsAclReceipt(destination),afterSha256: createHash('sha256').update(payload.content).digest('hex') });
       continue;
     }
     if (existsSync(destination)) {
       if (lstatSync(destination).isSymbolicLink() || !statSync(destination).isFile()) throw new Error(`Refusing to overwrite non-file harness target: ${destination}`);
-      snapshot.files.push({ path: payload.path, existed: true, content: readFileSync(destination).toString('base64'), mode: statSync(destination).mode & 0o777, afterSha256: createHash('sha256').update(payload.content).digest('hex') });
+      const bytes=process.platform==='win32'?windowsPrivateRecord(destination,MAX_CAPABILITY_FILE_BYTES).bytes:readFileSync(destination);
+      snapshot.files.push({ path: payload.path, existed: true, content: bytes.toString('base64'), mode: statSync(destination).mode & 0o777,...windowsAclReceipt(destination), afterSha256: createHash('sha256').update(payload.content).digest('hex') });
     } else snapshot.files.push({ path: payload.path, existed: false, afterSha256: createHash('sha256').update(payload.content).digest('hex') });
   }
   if (missingRepair) assertNativeRepairInventoryCurrent(missingRepair,home,id,harness,scope,homeDir);
   const backup = join(backupDir, `capability-wire-${transaction}.json`);
-  writeFileSync(backup, `${JSON.stringify(snapshot, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+  writePrivateNewFile(backup,JSON.stringify(snapshot,null,2)+'\n');
   if (capability.kind === 'skill'||openCodeStagedPlugin||openCodeNamed||cursorRule||isSharedInstructionWriter(capability.kind,harness,scope)) {
     assertNativeWriter(writer,home,leaseTarget);
     if(isSharedProjectInstructions(capability.kind,harness,scope)&&(target!==resolve(homeDir)||snapshot.files[0]?.path!=='AGENTS.md'))throw new Error('Shared project instruction target changed before publication.');
@@ -1595,6 +1753,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
   try {
     for (const payload of payloads) {
       const destination = join(target, payload.path);
+      const capture=process.platform==='win32'?(owner:WindowsPostAuthority)=>windowsWritten.set(destination,owner):undefined;
       if (isPiPrompt(capability.kind, harness)) {
         assertPiPromptDirectory(dirname(destination));
         const prior = snapshot.files.find(file => file.path === payload.path)!;
@@ -1604,7 +1763,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
         } else {
           mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
           assertPiPromptDirectory(dirname(destination));
-          confirmedNamedIdentity = writeGooseHints(destination, undefined, payload.content, 0o600, 'Pi prompt', true,Boolean(missingRepair));
+          confirmedNamedIdentity = writeGooseHints(destination, undefined, payload.content, 0o600, 'Pi prompt', true,Boolean(missingRepair),undefined,capture);
         }
         if (!missingRepair) assertPiPromptDestination(destination, payload.content);
         if (!existsSync(destination)) throw new Error('Pi prompt publication could not be verified.');
@@ -1621,7 +1780,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
         } else {
           mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
           if (missingRepair||cursorRule) assertNativeDestinationAbsent(destination,label); else assertAntigravityRulePath(destination, payload.content, label, limit);
-          confirmedNamedIdentity = writeGooseHints(destination, undefined, payload.content, 0o600, label, true,Boolean(missingRepair));
+          confirmedNamedIdentity = writeGooseHints(destination, undefined, payload.content, 0o600, label, true,Boolean(missingRepair),undefined,capture);
         }
         if (!missingRepair) assertAntigravityRulePath(destination, payload.content, label, limit);
         if (!existsSync(destination)) throw new Error(label + ' publication could not be verified.');
@@ -1631,14 +1790,18 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
         if(harness==='pi'&&(piRuleAuthority(homeDir,scope)!==target||piRuleDestination(homeDir,scope)!==payload.path))throw new Error('Pi context rule target changed before publication.');
         if (harness === 'opencode' && openCodeRuleDestination(resolve(homeDir), scope) !== payload.path) throw new Error('OpenCode rule target changed before publication.');
         const prior = snapshot.files.find(file => file.path === payload.path)!;
-        const identity=writeGooseHints(destination, prior.existed ? Buffer.from(prior.content ?? '', 'base64') : undefined, payload.content, prior.mode ?? 0o600, label,false,Boolean(missingRepair));
+        const identity=writeGooseHints(destination, prior.existed ? Buffer.from(prior.content ?? '', 'base64') : undefined, payload.content, prior.mode ?? 0o600, label,false,Boolean(missingRepair),prior.windowsAcl,capture);
         if (missingRepair) confirmedNamedIdentity=identity;
-      } else if(capability.kind==='skill'&&harness==='gemini'){
+      } else if(capability.kind==='skill'&&(harness==='gemini'||process.platform==='win32')){
         assertNativeWriter(writer,home,leaseTarget);
         const prior=snapshot.files.find(file=>file.path===payload.path)!;
         const expected=prior.existed?Buffer.from(prior.content??'','base64'):undefined;
+        assertWindowsSkillPriorFile(destination,payload.path,windowsPriorConfirmation);
         assertGeminiManagedSkillBytes(destination,expected,prior.mode);
-        writeGooseHints(destination,expected,payload.content,payload.mode?0o700:0o600,'Gemini managed skill');
+        writeGooseHints(destination,expected,payload.content,payload.mode?0o700:0o600,'Gemini managed skill',false,false,prior.windowsAcl,capture);
+      } else if(process.platform==='win32'){
+        const prior=snapshot.files.find(file=>file.path===payload.path)!;
+        writeGooseHints(destination,prior.existed?Buffer.from(prior.content??'','base64'):undefined,payload.content,prior.mode??0o600,'Native Windows definition',false,false,prior.windowsAcl,capture);
       } else {
         mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
         writeFileSync(destination, payload.content, { mode: payload.mode ? 0o700 : 0o600 });
@@ -1651,13 +1814,13 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
         if (!bytes) throw new Error('Native definition disappeared before readback.');
         return { path: p.path, content: bytes };
       }
-      if(capability.kind==='skill'&&harness==='gemini'){
+      if(capability.kind==='skill'&&(harness==='gemini'||process.platform==='win32')){
         const actual=readGeminiManagedSkillFile(destination);
         const afterMode=snapshot.files.find(file=>file.path===p.path)?.afterMode;
         if(!actual||afterMode!==undefined&&actual.nativeMode!==afterMode)throw new Error('Gemini managed skill file or mode changed before readback.');
         return {path:p.path,content:actual.contents};
       }
-      return { path: p.path, content: readFileSync(destination) };
+      return { path: p.path, content: process.platform==='win32'?windowsPrivateRecord(destination,MAX_CAPABILITY_FILE_BYTES).bytes:readFileSync(destination) };
     });
     if (isPiPrompt(capability.kind, harness) && postWritePayloads.some((written, index) => !written.content.equals(payloads[index]!.content))) throw new Error('Pi prompt publication changed before readback.');
     if (harness === 'antigravity' && capability.kind === 'rule' && postWritePayloads.some((written,index)=>!written.content.equals(payloads[index]!.content))) throw new Error('Antigravity rule publication changed before readback.');
@@ -1670,21 +1833,25 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
       const desired = new Set(publication.files.map(file => file.path));
       for (const prior of priorPublication?.files ?? []) if (!desired.has(prior.path)) {
         const stale = resolve(target, prior.path);
-        if(harness==='gemini'){
+        if(harness==='gemini'||process.platform==='win32'){
+          assertWindowsSkillPriorFile(stale,prior.path,windowsPriorConfirmation);
           const priorFile=snapshot.files.find(file=>file.path===prior.path)!;
           const expected=priorFile.existed?Buffer.from(priorFile.content??'','base64'):undefined;
           assertGeminiManagedSkillBytes(stale,expected,priorFile.mode);
-          if(expected!==undefined)unlinkSync(stale);
+          if(expected!==undefined){requireWindowsAclReceipt(stale,priorFile.windowsAcl);unlinkSync(stale);}
         }else if (existsSync(stale)) rmSync(stale);
         let parent = dirname(stale);
         while (parent.startsWith(`${resolve(join(target, capability.name))}${sep}`)) { try { rmdirSync(parent); } catch { break; } parent = dirname(parent); }
       }
-      writePublicationManifest(publicationPath!, publication);
-      if (publicationAfterHash !== createHash('sha256').update(readFileSync(publicationPath!)).digest('hex')) throw new Error('Managed publication record failed its write check.');
+      if(windowsPrior&&priorPublication)assertWindowsPriorSkillAux(publicationPath!,windowsPrior,priorPublication);
+      writePublicationManifest(publicationPath!, publication,windowsPrior,previousManifest,process.platform==='win32'?owner=>{windowsWritten.set(publicationPath!,owner);}:undefined);
+      if (publicationAfterHash !== shaBytes(process.platform==='win32'?windowsPrivateRecord(publicationPath!,128*1024).bytes:readFileSync(publicationPath!))) throw new Error('Managed publication record failed its write check.');
       if (snapshot.publicationManifest?.legacyPath) rmSync(snapshot.publicationManifest.legacyPath, { force: true });
     }
     {
       if(openCodeNamed||cursorRule)assertNativeWriter(writer,home,leaseTarget);
+      if(process.platform==='win32')writeWindowsConfirmation(backup,snapshot,windowsWritten);
+      else {
       const snapshotSha256 = createHash('sha256').update(readFileSync(backup)).digest('hex');
       let confirmed = snapshotSha256;
       if (isNamedExclusive(capability.kind,harness)) {
@@ -1694,14 +1861,15 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
         confirmed = JSON.stringify({ version: 2, snapshotSha256, identity: confirmedNamedIdentity });
       }
       const fd = openSync(backup + '.confirmed', 'wx', 0o600);
-      try { writeFileSync(fd, confirmed); fsyncSync(fd); } finally { closeSync(fd); }
+      try { verifyWindowsPrivateFile(backup+'.confirmed');writeFileSync(fd, confirmed); fsyncSync(fd); } finally { closeSync(fd); }
+      }
     }
   } catch (error) {
     // A checked single-file publication may refuse because a different owner
     // won an exclusive create or a checked merge changed concurrently.
     // Generic rollback cannot establish our mutation, so preserve the winner
     // and the private backup rather than implicitly changing either.
-    if (checkedSingleFile) {
+    if (checkedSingleFile||process.platform==='win32') {
       throw new Error('Native checked publication did not complete; verify the destination before any recovery. Transaction: ' + transaction, { cause: error });
     }
     restoreWiring(transaction, home, resolve(homeDir), writer);
@@ -1764,6 +1932,12 @@ export function nativeSkillLinked(id: string, harness: NativeHarness, homeDir = 
     const manifest = readPublicationManifest(publicationManifestPath(id, harness, target, home), id, harness, target, resolve(homeDir)).value
       ?? readPublicationManifest(legacyPublicationManifestPath(id, harness, target, home), id, harness, target, resolve(homeDir)).value;
     if (!manifest || manifest.contentHash !== skill.sha256) return false;
+    if(process.platform==='win32'){
+      const path=publicationManifestPath(id,harness,target,home),raw=windowsPrivateRecord(path,128*1024).bytes.toString('utf8');
+      const confirmation=windowsManifestConfirmation(path,manifest,raw);
+      assertHistoricalPublicationInventory(manifest,getSkill(id,home));
+      for(const file of manifest.files){const row=confirmation.files.find(candidate=>candidate.path===file.path);if(!row||!('authority' in row))return false;requireWindowsPost(resolve(target,file.path),row.authority);}
+    }
     if(harness==='gemini')assertGeminiSkillNamespace(homeDir,skill.name);
     const trusted = getSkill(id, home);
     const verified = trusted.skill;
@@ -1829,28 +2003,32 @@ export function unpublishNativeSkill(id: string, harness: NativeHarness, homeDir
   const skill = readRegistry(home).skills.find(item => item.id === id);
   if (!skill) throw new Error('Managed native skill identity is unavailable; refusing to remove an unknown destination.');
   const expected = assertHistoricalPublicationInventory(publication, getSkill(id, home));
+  const windowsPost=process.platform==='win32'?windowsManifestConfirmation(publicationPath,publication,windowsPrivateRecord(publicationPath,128*1024).bytes.toString('utf8')):undefined;
   const skillRoot = resolve(target, skill.name);
   for (const file of publication.files) {
     const destination = resolve(target, file.path);
     if (!destination.startsWith(`${skillRoot}${sep}`)) throw new Error('Managed publication record contains a path outside its skill directory.');
     assertNoSymlinkPath(target, destination);
-    if(harness==='gemini'){
+    if(windowsPost&&publicationRecordPresent(destination)){const row=windowsPost.files.find(item=>item.path===file.path);if(!row||!('authority' in row))throw new Error('Windows skill removal owner receipt is missing.');requireWindowsPost(destination,row.authority);}
+    if(harness==='gemini'||process.platform==='win32'){
       const current=readGeminiManagedSkillFile(destination);
-      if(current&&(createHash('sha256').update(current.contents).digest('hex')!==file.sha256||expected.get(file.path)?.mode!==current.mode))throw new Error('Gemini managed skill historical bytes or mode changed.');
-    }else if (publicationRecordPresent(destination) && (lstatSync(destination).isSymbolicLink() || !statSync(destination).isFile() || createHash('sha256').update(readFileSync(destination)).digest('hex') !== file.sha256 || process.platform !== 'win32' && skill.packageFormatVersion === 2 && Boolean(statSync(destination).mode & 0o111) !== Boolean(expected.get(file.path)?.mode))) throw new Error(`Managed native file was modified; refusing to remove it: ${file.path}`);
+      if(current&&(createHash('sha256').update(current.contents).digest('hex')!==file.sha256||expected.get(file.path)?.mode!==undefined&&expected.get(file.path)?.mode!==current.mode))throw new Error('Gemini managed skill historical bytes or mode changed.');
+    }else if (publicationRecordPresent(destination) && (lstatSync(destination).isSymbolicLink() || !statSync(destination).isFile() || createHash('sha256').update(readFileSync(destination)).digest('hex') !== file.sha256 || skill.packageFormatVersion === 2 && Boolean(statSync(destination).mode & 0o111) !== Boolean(expected.get(file.path)?.mode))) throw new Error(`Managed native file was modified; refusing to remove it: ${file.path}`);
   }
   if (dryRun) return publication.files.filter(file => publicationRecordPresent(resolve(target, file.path))).length;
   assertNativeWriter(writer,home,target); markNativeWriterMutation(writer);
   let removed = 0;
   for (const file of publication.files) {
     const destination = resolve(target, file.path);
-    if(harness==='gemini'){
+    if(windowsPost&&publicationRecordPresent(destination)){const row=windowsPost.files.find(item=>item.path===file.path);if(!row||!('authority' in row))throw new Error('Windows skill removal owner receipt is missing.');requireWindowsPost(destination,row.authority);}
+    if(harness==='gemini'||process.platform==='win32'){
       const current=readGeminiManagedSkillFile(destination);
-      if(current){if(createHash('sha256').update(current.contents).digest('hex')!==file.sha256||expected.get(file.path)?.mode!==current.mode)throw new Error('Gemini managed skill changed before unlink.');unlinkSync(destination);removed++;}
+      if(current){if(createHash('sha256').update(current.contents).digest('hex')!==file.sha256||expected.get(file.path)?.mode!==undefined&&expected.get(file.path)?.mode!==current.mode)throw new Error('Gemini managed skill changed before unlink.');if(windowsPost){const row=windowsPost.files.find(item=>item.path===file.path);if(!row||!('authority' in row))throw new Error('Windows skill removal owner receipt is missing.');requireWindowsPost(destination,row.authority);}unlinkSync(destination);removed++;}
     }else if (existsSync(destination)) { unlinkSync(destination); removed++; }
     let parent = dirname(destination);
     while (parent.startsWith(`${skillRoot}${sep}`)) { try { rmdirSync(parent); } catch { break; } parent = dirname(parent); }
   }
+  if(windowsPost){if(!windowsPost.publication)throw new Error('Windows skill removal manifest receipt is missing.');requireWindowsPost(publicationPath,windowsPost.publication.authority,128*1024);}
   unlinkSync(publicationPath);
   try { rmdirSync(skillRoot); } catch {}
   return removed;
@@ -1858,6 +2036,14 @@ export function unpublishNativeSkill(id: string, harness: NativeHarness, homeDir
 
 function checkedPublicationConfirmation(backup: string, snapshot: WiringSnapshot, snapshotBytes: Buffer): NamedFileIdentity | undefined {
   let confirmedNamedIdentity: NamedFileIdentity | undefined;
+  if(process.platform==='win32'){
+    const {value}=windowsConfirmation(backup,snapshot,snapshotBytes);
+    if(isNamedExclusive(snapshot.kind,snapshot.harness)){
+      const row=value.files[0];if(!row||!('authority' in row))throw new Error('Windows named definition owner receipt missing.');
+      return row.authority.identity;
+    }
+    return undefined;
+  }
   if (isCheckedSingleFile(snapshot.kind,snapshot.harness,snapshot.scope==='project'?'project':'global')) {
     const confirmed = readGooseHints(backup + '.confirmed', 'Native publication confirmation');
     const snapshotSha256 = createHash('sha256').update(snapshotBytes).digest('hex');
@@ -1945,7 +2131,7 @@ export function readNativeDriftCandidates(transaction:string,home:string,registr
   if (!/^[0-9a-f-]{36}$/.test(transaction)) throw new Error('Invalid native drift transaction.');
   const backup=join(resolve(home),'backups','capability-wire-'+transaction+'.json');
   assertGooseRuleDirectory(dirname(backup),'Native drift backup');
-  const bytes=readBoundedCapabilityFile(backup,true,MAX_DRIFT_SNAPSHOT_BYTES).contents;
+  const bytes=process.platform==='win32'?windowsPrivateRecord(backup,MAX_DRIFT_SNAPSHOT_BYTES).bytes:readBoundedCapabilityFile(backup,true,MAX_DRIFT_SNAPSHOT_BYTES).contents;
   const snapshot=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)) as WiringSnapshot;
   if (snapshot?.version!==1 || typeof snapshot.id!=='string' || typeof snapshot.harness!=='string' ||
       !Object.hasOwn(nativeRoots,snapshot.harness) || typeof snapshot.homeDir!=='string' || typeof snapshot.target!=='string' ||
@@ -1979,8 +2165,9 @@ export function readNativeDriftCandidates(transaction:string,home:string,registr
     if (snapshot.files.length!==1) throw new Error('Checked native drift snapshot must contain exactly one file.');
     identity=checkedPublicationConfirmation(backup,snapshot,bytes);
   } else {
-    const marker=readGooseHints(backup+'.confirmed','Native publication confirmation');
-    if (!marker || marker.length!==64 || marker.toString('ascii')!==createHash('sha256').update(bytes).digest('hex')) throw new Error('Native publication was not confirmed; review its legacy or interrupted receipt before inspection.');
+    if(process.platform==='win32')windowsConfirmation(backup,snapshot,bytes);
+    else {const marker=readGooseHints(backup+'.confirmed','Native publication confirmation');
+    if (!marker || marker.length!==64 || marker.toString('ascii')!==createHash('sha256').update(bytes).digest('hex')) throw new Error('Native publication was not confirmed; review its legacy or interrupted receipt before inspection.');}
   }
   const allowed=new Set(nativeDriftAllowedPaths(registered,snapshot.harness,scope,base).map(path=>path.split(/[\\/]/).join(sep)));
   const seen=new Set<string>();
@@ -2127,8 +2314,10 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
   if (!/^[0-9a-f-]{36}$/.test(transaction)) throw new Error('Invalid wiring transaction identifier.');
   const backup = join(home, 'backups', `capability-wire-${transaction}.json`);
   if (!existsSync(backup)) throw new Error('No matching capability wiring backup exists.');
-  const snapshotBytes = readFileSync(backup);
+  const winBackup=process.platform==='win32'?windowsPrivateRecord(backup,WINDOWS_WIRE_BACKUP_MAX):undefined;
+  const snapshotBytes = winBackup?.bytes??readFileSync(backup);
   const snapshot = JSON.parse(snapshotBytes.toString('utf8')) as WiringSnapshot;
+  const winPost=winBackup?windowsConfirmation(backup,snapshot,snapshotBytes):undefined;
   const confirmedNamedIdentity = checkedPublicationConfirmation(backup,snapshot,snapshotBytes);
   const snapshotScope: WiringScope = snapshot.scope === 'project' ? 'project' : 'global';
   const expectedRoot = rootsForScope(snapshotScope)[snapshot.harness]?.[snapshot.kind];
@@ -2160,9 +2349,10 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
     assertOpenCodeNamedDestination(snapshot.kind,snapshot.homeDir,snapshotScope,snapshot.target,snapshot.files[0]!.path);
   }
   const restoreLeaseTarget=openCodeStagedPlugin||openCodePluginState?openCodePluginLeaseTarget(snapshot.homeDir,snapshotScope):openCodeNamed?openCodeDefinitionAuthority(snapshot.homeDir,snapshotScope):sharedInstruction?managedRuleLeaseTarget(snapshot.harness,snapshot.homeDir,snapshotScope,snapshot.target):resolve(snapshot.target);
-  if (snapshot.kind === 'skill'||openCodePluginState||openCodeStagedPlugin||openCodeNamed||cursorRule||sharedInstruction) {
+  const windowsLegacyPlugin=Boolean(winPost)&&snapshot.operation==='plugin-state'&&(snapshot.harness==='codex'||snapshot.harness==='antigravity');
+  if (snapshot.kind === 'skill'||openCodePluginState||openCodeStagedPlugin||openCodeNamed||cursorRule||sharedInstruction||windowsLegacyPlugin) {
     const target = restoreLeaseTarget;
-    if (!writer) return withNativeWriter(home,target,openCodePluginState?'restore-opencode-plugin-state':openCodeStagedPlugin?'restore-opencode-staged-plugin':openCodeNamed?'restore-opencode-named-definition':cursorRule?'restore-cursor-project-rule':sharedInstruction?'restore-shared-instruction-rule':'restore-skill',lease=>restoreWiring(transaction,home,homeDir,lease));
+    if (!writer) return withNativeWriter(home,target,openCodePluginState?'restore-opencode-plugin-state':openCodeStagedPlugin?'restore-opencode-staged-plugin':openCodeNamed?'restore-opencode-named-definition':cursorRule?'restore-cursor-project-rule':sharedInstruction?'restore-shared-instruction-rule':windowsLegacyPlugin?'restore-windows-plugin-state':'restore-skill',lease=>restoreWiring(transaction,home,homeDir,lease));
     assertNativeWriter(writer,home,target);
   }
   if (openCodePluginState) assertOpenCodePluginStateRollback(snapshot,home);
@@ -2192,10 +2382,32 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
     assertGooseRuleDirectory(snapshot.target);
   } else assertNoSymlinkPath(resolve(snapshot.homeDir), resolve(snapshot.target));
   const publicationChange = snapshot.publicationManifest;
+  let windowsPrevious:ManagedSkillPublication|undefined;
+  let windowsPreviousReceipt:ReturnType<typeof assertWindowsPriorSkillAux>|undefined;
   if (publicationChange) {
     const backupRoot = resolve(home, 'backups');
     if (snapshot.kind !== 'skill' || !resolve(publicationChange.path).startsWith(`${backupRoot}${sep}`) || publicationChange.path.includes('..') || publicationChange.legacyPath && (!resolve(publicationChange.legacyPath).startsWith(`${backupRoot}${sep}`) || publicationChange.legacyPath.includes('..'))) throw new Error('Invalid managed publication rollback record.');
-    const currentRaw = existsSync(publicationChange.path) ? readFileSync(publicationChange.path, 'utf8') : undefined;
+    if(winPost&&publicationChange.legacyPath)throw new Error('Legacy Windows prior manifest rollback requires explicit owner review.');
+    if(winPost&&publicationChange.previous!==undefined){
+      const prior=publicationChange.windowsPrior;
+      if(!prior||shaBytes(publicationChange.previous)!==publicationChange.previousSha256||prior.manifest.sha256!==publicationChange.previousSha256)throw new Error('Windows prior manifest rollback lacks exact previous receipt.');
+      windowsPrevious=JSON.parse(publicationChange.previous) as ManagedSkillPublication;
+      if(windowsPrevious.version!==2||windowsPrevious.id!==snapshot.id||windowsPrevious.target!==snapshot.target||windowsPrevious.homeDir!==snapshot.homeDir||!Array.isArray(windowsPrevious.files))throw new Error('Windows prior manifest rollback owner is invalid.');
+      const historicalSkill=getSkill(snapshot.id,home);
+      assertHistoricalPublicationInventory(windowsPrevious,historicalSkill);
+      const skillRoot=resolve(snapshot.target,historicalSkill.skill.name);
+      windowsPreviousReceipt=assertWindowsPriorSkillAux(publicationChange.path,prior,windowsPrevious);
+      for(const row of windowsPreviousReceipt.confirmation.files){
+        if(typeof row.path!=='string'||!row.path||isAbsolute(row.path)||/[\0:\\]/.test(row.path)||row.path.split('/').some(part=>!part||part==='.'||part==='..'))throw new Error('Unsafe Windows prior skill receipt destination.');
+        const native=resolve(snapshot.target,row.path);
+        if(!native.startsWith(skillRoot+sep))throw new Error('Unsafe Windows prior skill receipt destination.');
+        const changed=snapshot.files.find(file=>file.path===row.path);
+        if(changed?.existed){
+          if(!('authority' in row)||shaBytes(Buffer.from(changed.content??'','base64'))!==row.authority.sha256||typeof changed.windowsAcl!=='string'||shaBytes(changed.windowsAcl)!==row.authority.aclSha256)throw new Error('Windows prior skill payload does not match the recorded owner.');
+        }else if(!changed&&publicationRecordPresent(native))throw new Error('Windows prior skill receipt contains an unowned destination.');
+      }
+    }
+    const currentRaw = (winPost?publicationRecordPresent(publicationChange.path):existsSync(publicationChange.path)) ? (winPost?requireWindowsPost(publicationChange.path,winPost.value.publication!.authority,128*1024).toString('utf8'):readFileSync(publicationChange.path,'utf8')) : undefined;
     const currentHash = currentRaw === undefined ? undefined : createHash('sha256').update(currentRaw).digest('hex');
     const alreadyPrevious = publicationChange.previous === undefined ? currentRaw === undefined : currentHash === publicationChange.previousSha256;
     if (currentHash !== publicationChange.afterSha256 && !alreadyPrevious) throw new Error('Managed publication changed after activation; rollback stopped.');
@@ -2226,6 +2438,16 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
       assertAntigravityRulePath(target);
     }
     if (confirmedNamedIdentity) assertNamedIdentity(target,file.afterSha256,confirmedNamedIdentity);
+    if(winPost&&publicationRecordPresent(target)){
+      const row=winPost.value.files.find(item=>item.path===file.path);
+      if(!row||!('authority' in row))throw new Error('Windows native rollback post-write receipt is missing.');
+      requireWindowsPost(target,row.authority);
+    }
+    const aclChecked=Boolean(winPost)||isCheckedSingleFile(snapshot.kind,snapshot.harness,snapshotScope)||openCodePluginState||snapshot.kind==='skill'&&snapshot.harness==='gemini';
+    if(aclChecked&&process.platform==='win32'&&file.existed){
+      if(typeof file.windowsAcl!=='string'||file.windowsAcl.length>16*1024||!file.windowsAcl.startsWith('O:'))throw new Error('Native Windows rollback has no exact prior owner/DACL receipt; explicit review required.');
+      if(existsSync(target))requireWindowsAclReceipt(target,file.windowsAcl);
+    }
     const geminiOwned=snapshot.kind==='skill'&&snapshot.harness==='gemini'?readGeminiManagedSkillFile(target):undefined;
     if(snapshot.kind==='skill'&&snapshot.harness==='gemini'&&geminiOwned){
       if(file.existed&&geminiOwned.contents.equals(Buffer.from(file.content??'','base64'))&&geminiOwned.nativeMode===file.mode)continue;
@@ -2240,7 +2462,7 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
     if (isPiPrompt(snapshot.kind, snapshot.harness) && (lstatSync(target).nlink !== 1 || realpathSync(target) !== target)) throw new Error('Pi prompt identity changed after activation; rollback stopped.');
     if (isGooseRule(snapshot.kind, snapshot.harness)) readGooseHints(target);
     if (lstatSync(target).isSymbolicLink() || !statSync(target).isFile()) throw new Error(`Harness file changed after activation; rollback stopped: ${target}`);
-    const currentBytes = snapshot.kind==='skill'&&snapshot.harness==='gemini'?geminiOwned?.contents:isCheckedSingleFile(snapshot.kind,snapshot.harness,snapshotScope)||openCodePluginState ? readGooseHints(target, 'Native managed definition') : readFileSync(target);
+    const currentBytes = snapshot.kind==='skill'&&snapshot.harness==='gemini'?geminiOwned?.contents:isCheckedSingleFile(snapshot.kind,snapshot.harness,snapshotScope)||openCodePluginState ? readGooseHints(target, 'Native managed definition') : winPost?windowsPrivateRecord(target,MAX_CAPABILITY_FILE_BYTES).bytes:readFileSync(target);
     if (!currentBytes) throw new Error('Native definition disappeared before rollback.');
     const actual = createHash('sha256').update(currentBytes).digest('hex');
     if (actual !== file.afterSha256) {
@@ -2255,21 +2477,24 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
     }
     restoreFiles.push(file);
   }
-  if (snapshot.kind === 'skill'||openCodePluginState||openCodeStagedPlugin||openCodeNamed||cursorRule||isSharedInstructionWriter(snapshot.kind,snapshot.harness,snapshotScope)) { assertNativeWriter(writer,home,restoreLeaseTarget); if(sharedInstruction&&(managedRuleLeaseTarget(snapshot.harness,snapshot.homeDir,snapshotScope,snapshot.target)!==restoreLeaseTarget||managedRuleRelativePath(snapshot.harness,snapshot.homeDir,snapshotScope)!==snapshot.files[0]?.path))throw new Error('Managed instruction rollback destination changed.'); if(isSharedProjectInstructions(snapshot.kind,snapshot.harness,snapshotScope)&&(snapshot.target!==resolve(snapshot.homeDir)||snapshot.files[0]?.path!=='AGENTS.md'))throw new Error('Shared project instruction rollback target changed.'); if(isPiRule(snapshot.kind,snapshot.harness)&&(piRuleAuthority(snapshot.homeDir,snapshotScope)!==snapshot.target||piRuleDestination(snapshot.homeDir,snapshotScope)!==snapshot.files[0]?.path))throw new Error('Pi context rule rollback target changed.'); if(openCodeStagedPlugin) assertOpenCodeStagedPluginUnregistered(snapshot); if(openCodePluginState) assertOpenCodePluginStateRollback(snapshot,home); markNativeWriterMutation(writer); }
+  if (snapshot.kind === 'skill'||openCodePluginState||openCodeStagedPlugin||openCodeNamed||cursorRule||isSharedInstructionWriter(snapshot.kind,snapshot.harness,snapshotScope)||windowsLegacyPlugin) { assertNativeWriter(writer,home,restoreLeaseTarget); if(sharedInstruction&&(managedRuleLeaseTarget(snapshot.harness,snapshot.homeDir,snapshotScope,snapshot.target)!==restoreLeaseTarget||managedRuleRelativePath(snapshot.harness,snapshot.homeDir,snapshotScope)!==snapshot.files[0]?.path))throw new Error('Managed instruction rollback destination changed.'); if(isSharedProjectInstructions(snapshot.kind,snapshot.harness,snapshotScope)&&(snapshot.target!==resolve(snapshot.homeDir)||snapshot.files[0]?.path!=='AGENTS.md'))throw new Error('Shared project instruction rollback target changed.'); if(isPiRule(snapshot.kind,snapshot.harness)&&(piRuleAuthority(snapshot.homeDir,snapshotScope)!==snapshot.target||piRuleDestination(snapshot.homeDir,snapshotScope)!==snapshot.files[0]?.path))throw new Error('Pi context rule rollback target changed.'); if(openCodeStagedPlugin) assertOpenCodeStagedPluginUnregistered(snapshot); if(openCodePluginState) assertOpenCodePluginStateRollback(snapshot,home); markNativeWriterMutation(writer); }
+  const restoredWindows=new Map<string,WindowsPostAuthority>();
   for (const file of restoreFiles) {
     const target = resolve(snapshot.target, file.path);
+    const capture=winPost?(owner:WindowsPostAuthority)=>{restoredWindows.set(target,owner);}:undefined;
+    if(winPost&&publicationRecordPresent(target)){const row=winPost.value.files.find(item=>item.path===file.path);if(!row||!('authority' in row))throw new Error('Windows native rollback post-write receipt missing.');requireWindowsPost(target,row.authority);}
     if(snapshot.kind==='skill'&&snapshot.harness==='gemini'){
       assertNativeWriter(writer,home,restoreLeaseTarget);
       const current=readGeminiManagedSkillFile(target);
-      if(file.afterExists===false){if(current)throw new Error('Gemini removed skill file reappeared before rollback.');if(file.existed)writeGooseHints(target,undefined,Buffer.from(file.content??'','base64'),file.mode??0o600,'Gemini managed skill');}
+      if(file.afterExists===false){if(current)throw new Error('Gemini removed skill file reappeared before rollback.');if(file.existed)writeGooseHints(target,undefined,Buffer.from(file.content??'','base64'),file.mode??0o600,'Gemini managed skill',false,false,file.windowsAcl,capture);}
       else{
         if(!current||createHash('sha256').update(current.contents).digest('hex')!==file.afterSha256||file.afterMode!==undefined&&current.nativeMode!==file.afterMode)throw new Error('Gemini skill owner bytes or mode changed before rollback.');
-        if(file.existed)writeGooseHints(target,current.contents,Buffer.from(file.content??'','base64'),file.mode??0o600,'Gemini managed skill');else{assertGeminiManagedSkillBytes(target,current.contents,current.nativeMode);unlinkSync(target);}
+        if(file.existed)writeGooseHints(target,current.contents,Buffer.from(file.content??'','base64'),file.mode??0o600,'Gemini managed skill',false,false,file.windowsAcl,capture);else{assertGeminiManagedSkillBytes(target,current.contents,current.nativeMode);unlinkSync(target);}
       }
     }else if (openCodePluginState) {
       const current=readGooseHints(target,'OpenCode plugin configuration');
       if(!current||createHash('sha256').update(current).digest('hex')!==file.afterSha256) throw new Error('OpenCode plugin configuration changed; rollback refused.');
-      if(file.existed) writeGooseHints(target,current,Buffer.from(file.content??'','base64'),file.mode??0o600,'OpenCode plugin configuration');
+      if(file.existed) writeGooseHints(target,current,Buffer.from(file.content??'','base64'),file.mode??0o600,'OpenCode plugin configuration',false,false,file.windowsAcl,capture);
       else { verifyGooseHints(target,current,'OpenCode plugin configuration'); unlinkSync(target); }
     } else if (isCheckedManagedRule(snapshot.kind,snapshot.harness,snapshotScope)) {
       const label = managedRuleLabel(snapshot.harness);
@@ -2278,7 +2503,7 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
       if (snapshot.harness === 'opencode' && file.path !== openCodeRuleDestination(resolve(snapshot.homeDir), snapshotScope)) throw new Error('OpenCode rule rollback target changed.');
       const current = readGooseHints(target, label);
       if (!current || createHash('sha256').update(current).digest('hex') !== file.afterSha256) throw new Error(label + ' changed after activation; rollback stopped.');
-      if (file.existed) writeGooseHints(target, current, Buffer.from(file.content ?? '', 'base64'), file.mode ?? 0o600, label);
+      if (file.existed) writeGooseHints(target, current, Buffer.from(file.content ?? '', 'base64'), file.mode ?? 0o600, label,false,false,file.windowsAcl,capture);
       else { verifyGooseHints(target, current, label); unlinkSync(target); }
     } else if (isNamedExclusive(snapshot.kind, snapshot.harness)) {
       const label = namedLabel(snapshot.harness);
@@ -2295,6 +2520,10 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
       if (!confirmedNamedIdentity) throw new Error('Named native definition physical identity is unavailable; rollback stopped.');
       assertNamedIdentity(target,file.afterSha256,confirmedNamedIdentity);
       unlinkSync(target);
+    } else if(winPost){
+      const current=publicationRecordPresent(target)?windowsPrivateRecord(target,MAX_CAPABILITY_FILE_BYTES).bytes:undefined;
+      if(file.existed)writeGooseHints(target,current,Buffer.from(file.content??'','base64'),file.mode??0o600,'Native Windows definition',false,false,file.windowsAcl,capture);
+      else if(current)unlinkSync(target);
     } else if (file.existed) {
       mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
       writeFileSync(target, Buffer.from(file.content ?? '', 'base64'), { mode: file.mode ?? 0o600 });
@@ -2308,8 +2537,32 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
     }
   }
   if (publicationChange) {
-    if (publicationChange.previous === undefined) rmSync(publicationChange.path, { force: true });
-    else {
+    if (publicationChange.previous === undefined){if(winPost&&publicationRecordPresent(publicationChange.path))requireWindowsPost(publicationChange.path,winPost.value.publication!.authority,128*1024);rmSync(publicationChange.path,{force:true});}
+    else if(winPost){
+      const prior=publicationChange.windowsPrior;
+      if(!prior||!windowsPrevious||!windowsPreviousReceipt||!winPost.value.publication)throw new Error('Windows prior manifest rollback owner receipt is missing.');
+      const previousReceipt=assertWindowsPriorSkillAux(publicationChange.path,prior,windowsPrevious);
+      const oldConfirmBytes=requireWindowsPost(previousReceipt.backup+'.confirmed',prior.confirmation,WINDOWS_WIRE_CONFIRM_MAX);
+      const currentManifest=requireWindowsPost(publicationChange.path,winPost.value.publication.authority,128*1024);
+      const restoredFiles=previousReceipt.confirmation.files.map(row=>{
+        const native=resolve(snapshot.target,row.path);
+        if(!publicationRecordPresent(native))return row;
+        if(!('authority' in row))throw new Error('Windows previously absent owner file reappeared during rollback.');
+        const restored=restoredWindows.get(native)??(()=>{const unchanged=winPost.value.files.find(file=>file.path===row.path);return unchanged&&'authority' in unchanged?unchanged.authority:undefined;})();
+        if(!restored||restored.sha256!==row.authority.sha256||restored.aclSha256!==row.authority.aclSha256)throw new Error('Windows restored skill payload does not match previous actual write bytes/DACL.');
+        requireWindowsPost(native,restored);
+        return {path:row.path,authority:restored};
+      });
+      let restoredManifest:WindowsPostAuthority|undefined;
+      writeGooseHints(publicationChange.path,currentManifest,Buffer.from(publicationChange.previous),0o600,'Managed Windows prior skill publication',false,false,prior.manifestAcl,owner=>{restoredManifest=owner;});
+      if(!restoredManifest||restoredManifest.sha256!==prior.manifest.sha256||restoredManifest.aclSha256!==prior.manifest.aclSha256)throw new Error('Windows prior skill manifest restore readback failed.');
+      requireWindowsPost(publicationChange.path,restoredManifest,128*1024);
+      const refreshed:WindowsWireConfirmation={...previousReceipt.confirmation,files:restoredFiles,publication:{path:publicationChange.path,authority:restoredManifest}};
+      requireWindowsPost(previousReceipt.backup,prior.backup,WINDOWS_WIRE_BACKUP_MAX);
+      requireWindowsPost(previousReceipt.backup+'.confirmed',prior.confirmation,WINDOWS_WIRE_CONFIRM_MAX);
+      writeGooseHints(previousReceipt.backup+'.confirmed',oldConfirmBytes,Buffer.from(JSON.stringify(refreshed)),0o600,'Windows prior skill owner confirmation',false,false,prior.confirmationAcl);
+      windowsManifestConfirmation(publicationChange.path,windowsPrevious,publicationChange.previous);
+    }else {
       const temporary = `${publicationChange.path}.${randomUUID()}.tmp`;
       writeFileSync(temporary, publicationChange.previous, { mode: 0o600, flag: 'wx' });
       renameSync(temporary, publicationChange.path);
@@ -2323,8 +2576,13 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
       }
     }
   }
-  rmSync(backup, { force: true });
-  rmSync(backup + '.confirmed', { force: true });
+  if(winBackup&&winPost){
+    requireWindowsPost(backup,winBackup.authority,WINDOWS_WIRE_BACKUP_MAX);
+    requireWindowsPost(backup+'.confirmed',winPost.authority,WINDOWS_WIRE_CONFIRM_MAX);
+    unlinkSync(backup+'.confirmed');
+    requireWindowsPost(backup,winBackup.authority,WINDOWS_WIRE_BACKUP_MAX);
+    unlinkSync(backup);
+  }else{rmSync(backup,{force:true});rmSync(backup+'.confirmed',{force:true});}
   return { transaction, restored: snapshot.files.length };
 }
 
@@ -2542,18 +2800,49 @@ export function setPluginEnabled(id: string, harness: NativeHarness, enabled: bo
       const transaction=randomUUID();
       const backupDir=join(home,'backups');
       assertGooseRuleDirectory(backupDir,'OpenCode plugin backup');
+      ensureWindowsPrivateDirectory(backupDir);
       mkdirSync(backupDir,{recursive:true,mode:0o700});
       const snapshot:WiringSnapshot={version:1,id,kind:'plugin',harness,homeDir:resolve(homeDir),target,createdAt:new Date().toISOString(),operation:'plugin-state',pluginRegistration:{entry:authority.entry,configured:enabled,packageSha256:current.sha256},
-        files:[{path:'opencode.json',existed:authority.previous!==undefined,...(authority.previous===undefined?{}:{content:authority.previous.toString('base64'),mode:authority.mode}),afterSha256:createHash('sha256').update(content).digest('hex')}]};
-      writeFileSync(join(backupDir,'capability-wire-'+transaction+'.json'),JSON.stringify(snapshot,null,2)+'\n',{mode:0o600,flag:'wx'});
+        files:[{path:'opencode.json',existed:authority.previous!==undefined,...(authority.previous===undefined?{}:{content:authority.previous.toString('base64'),mode:authority.mode,...windowsAclReceipt(authority.configPath)}),afterSha256:createHash('sha256').update(content).digest('hex')}]};
+      writePrivateNewFile(join(backupDir,'capability-wire-'+transaction+'.json'),JSON.stringify(snapshot,null,2)+'\n');
       const fresh=openCodeV1PluginAuthority(current,homeDir,env);
       const sameBytes=authority.previous===undefined?fresh.previous===undefined:fresh.previous?.equals(authority.previous);
       if(fresh.entry!==authority.entry||fresh.configured!==authority.configured||!sameBytes) throw new Error('OpenCode plugin configuration changed after preview.');
       markNativeWriterMutation(writer);
-      writeGooseHints(authority.configPath,authority.previous,content,authority.mode,'OpenCode plugin configuration');
+      const written=new Map<string,WindowsPostAuthority>();
+      writeGooseHints(authority.configPath,authority.previous,content,authority.mode,'OpenCode plugin configuration',false,false,snapshot.files[0]?.windowsAcl,process.platform==='win32'?owner=>{written.set(authority.configPath,owner);}:undefined);
       const verified=openCodeV1PluginAuthority(current,homeDir,env);
       if(verified.configured!==enabled||!verified.previous?.equals(content)) throw new Error('OpenCode native registration readback failed.');
+      if(process.platform==='win32')writeWindowsConfirmation(join(backupDir,'capability-wire-'+transaction+'.json'),snapshot,written);
       return {...result,output:'Exact local OpenCode V1 registration updated; runtime not observed.',transaction};
+    });
+  }
+  if(process.platform==='win32'&&(harness==='codex'||harness==='antigravity')){
+    const target=resolve(homeDir,harness==='codex'?'.codex':'.gemini/config');
+    const name=harness==='codex'?'config.toml':'config.json',configPath=join(target,name);
+    assertNoSymlinkPath(resolve(homeDir),target);
+    return withNativeWriter(home,target,'windows-plugin-state',writer=>{
+      const fresh=inspectCapability(id,home,true).capability;
+      if(!harnessAdapterEnabled(harness)||pluginPackageIntegrity(fresh,harness,homeDir)!=='valid'||enabled&&(fresh.runtimeTrust!=='trusted'||fresh.trustHash!==fresh.sha256||!capabilityActivationCurrent(fresh,harness)))throw new Error('Windows plugin approval or exact native package changed.');
+      const prior=readGooseHints(configPath,'Windows native plugin configuration');
+      const mode=prior?statSync(configPath).mode&0o777:0o600;
+      let content:Buffer;
+      if(harness==='codex')content=Buffer.from(toggleCodexTomlPlugin(prior?new TextDecoder('utf-8',{fatal:true}).decode(prior):'',fresh.name,enabled));
+      else{
+        const current=prior?record(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(prior)) as unknown,'Antigravity configuration'):{};
+        const plugins=record(current.plugins??{},'Antigravity plugin configuration'),existing=plugins[fresh.name];
+        const nextEntry=existing&&typeof existing==='object'&&!Array.isArray(existing)?{...(existing as Record<string,unknown>),enabled}:{enabled};
+        current.plugins={...plugins,[fresh.name]:nextEntry};content=Buffer.from(JSON.stringify(current,null,2)+'\n');
+      }
+      const transaction=randomUUID(),backupDir=join(home,'backups'),backup=join(backupDir,'capability-wire-'+transaction+'.json');
+      ensureWindowsPrivateDirectory(backupDir);
+      const snapshot:WiringSnapshot={version:1,id,kind:'plugin',harness,homeDir:resolve(homeDir),target,createdAt:new Date().toISOString(),operation:'plugin-state',files:[{path:name,existed:prior!==undefined,...(prior?{content:prior.toString('base64'),mode,...windowsAclReceipt(configPath)}:{}),afterSha256:shaBytes(content)}]};
+      writePrivateNewFile(backup,JSON.stringify(snapshot,null,2)+'\n');
+      assertNativeWriter(writer,home,target);markNativeWriterMutation(writer);
+      const written=new Map<string,WindowsPostAuthority>();
+      writeGooseHints(configPath,prior,content,mode,'Windows native plugin configuration',false,false,snapshot.files[0]?.windowsAcl,owner=>{written.set(configPath,owner);});
+      writeWindowsConfirmation(backup,snapshot,written);
+      return {id,harness,enabled,output:'Exact local Windows plugin configuration updated; runtime not observed.',transaction,runtimeObserved:false as const};
     });
   }
   if (harness === 'antigravity') {

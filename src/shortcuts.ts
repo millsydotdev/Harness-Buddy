@@ -1,6 +1,8 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { delimiter, join, resolve } from 'node:path';
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync, unlinkSync, writeFileSync, type BigIntStats } from 'node:fs';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
+import { nativeHostProcess } from './native_host_process.js';
 
 const ownedMarker = 'harness-buddy-owned-shortcut-v1';
 type Platform = 'win32' | 'darwin' | 'linux';
@@ -11,6 +13,8 @@ export interface ShortcutEnvironment {
   home?: string;
   profileFiles?: string[];
   canonicalPath?: string;
+  /** Explicit internal authored fixture only; CLI never accepts this override. */
+  windowsFixtureEntryForTest?: string;
 }
 
 function platformOf(value?: string): Platform {
@@ -69,10 +73,50 @@ function profileConflict(files: string[], platform: Platform): string | undefine
   return undefined;
 }
 
-function ownedShortcut(file: string, canonicalPath: string, platform: Platform): boolean {
+type ShortcutReceipt={file:string;state:BigIntStats;bytes:Buffer};
+function sameFile(a:BigIntStats,b:BigIntStats):boolean{
+  return a.isFile()&&b.isFile()&&a.nlink===1n&&b.nlink===1n&&a.ino!==0n&&a.dev===b.dev&&a.ino===b.ino&&a.birthtimeNs===b.birthtimeNs&&a.mode===b.mode&&a.size===b.size&&a.mtimeNs===b.mtimeNs&&a.ctimeNs===b.ctimeNs;
+}
+function windowsShortcutReceipt(file:string):ShortcutReceipt{
+  const path=resolve(file),initial=lstatSync(path,{bigint:true});
+  if(!initial.isFile()||initial.isSymbolicLink()||initial.nlink!==1n||initial.size<1n||initial.size>16384n||realpathSync(path)!==path)throw new Error('Windows hb shortcut is not a bounded ordinary canonical file.');
+  const fd=openSync(path,constants.O_RDONLY|(constants.O_NOFOLLOW??0)|(constants.O_NONBLOCK??0));
+  try{
+    const before=fstatSync(fd,{bigint:true});
+    if(!sameFile(initial,before))throw new Error('Windows hb shortcut changed before read.');
+    const bytes=Buffer.alloc(Number(before.size));let read=0;
+    while(read<bytes.length){const count=readSync(fd,bytes,read,bytes.length-read,read);if(!count)break;read+=count;}
+    const after=fstatSync(fd,{bigint:true}),named=lstatSync(path,{bigint:true});
+    if(read!==bytes.length||!sameFile(before,after)||!sameFile(before,named)||realpathSync(path)!==path)throw new Error('Windows hb shortcut changed during read.');
+    return {file:path,state:named,bytes};
+  }finally{closeSync(fd);}
+}
+function sameReceipt(a:ShortcutReceipt,b:ShortcutReceipt):boolean{
+  return a.file===b.file&&sameFile(a.state,b.state)&&a.bytes.equals(b.bytes);
+}
+function windowsPathPresent(file:string):boolean{
+  try{lstatSync(file);return true;}catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return false;throw error;}
+}
+function selectedWindowsSlot(canonicalPath:string):string{
+  return join(dirname(resolve(canonicalPath)),'hb.ps1');
+}
+function windowsShortcutParent(slot:string):BigIntStats{
+  const path=dirname(slot),row=lstatSync(path,{bigint:true});
+  if(!row.isDirectory()||row.isSymbolicLink()||row.ino===0n||realpathSync(path)!==path)throw new Error('Windows hb shortcut parent is not an ordinary canonical directory.');
+  return row;
+}
+function sameParent(a:BigIntStats,b:BigIntStats):boolean{
+  return a.isDirectory()&&b.isDirectory()&&a.ino!==0n&&a.dev===b.dev&&a.ino===b.ino&&a.birthtimeNs===b.birthtimeNs&&a.mode===b.mode;
+}
+function requireWindowsBinding(canonical:string,environment:ShortcutEnvironment,slot:string,parent:BigIntStats,expected:Buffer):void{
+  if(!sameParent(parent,windowsShortcutParent(slot))||!Buffer.from(windowsLauncher(canonical,environment)).equals(expected)||!sameParent(parent,windowsShortcutParent(slot)))throw new Error('Windows hb shortcut parent or CLI identity changed.');
+}
+
+function ownedShortcut(file: string, canonicalPath: string, platform: Platform, environment:ShortcutEnvironment): boolean {
   try {
+    if(platform==='win32')return resolve(file)===selectedWindowsSlot(canonicalPath)&&windowsShortcutReceipt(file).bytes.equals(Buffer.from(windowsLauncher(canonicalPath,environment)));
     const contents = readFileSync(file, 'utf8');
-    return contents.includes(ownedMarker) && (platform === 'win32' || contents.includes(`exec ${shellQuote(realpathSync(canonicalPath))} "$@"`));
+    return contents.includes(ownedMarker) && contents.includes(`exec ${shellQuote(realpathSync(canonicalPath))} "$@"`);
   } catch { return false; }
 }
 
@@ -81,16 +125,70 @@ function shellQuote(value: string): string {
 }
 
 function installedFiles(directory: string, platform: Platform): string[] {
-  return platform === 'win32' ? [join(directory, 'hb.cmd'), join(directory, 'hb.ps1')] : [join(directory, 'hb')];
+  return platform === 'win32' ? [join(directory, 'hb.ps1')] : [join(directory, 'hb')];
 }
 
-function launcherContents(canonical: string, platform: Platform): string[] {
-  if (platform !== 'win32') return [`#!/bin/sh\n# ${ownedMarker}\nif [ "$#" -eq 0 ]; then set -- tui; fi\nexec ${shellQuote(realpathSync(canonical))} "$@"\n`];
+// Exact historical files are removable independently, but not accepted as a current launcher:
+// CALL and PowerShell->batch forwarding can reinterpret arbitrary arguments.
+function legacyWindowsLaunchers(): string[] {
   const newline = String.fromCharCode(13, 10);
   return [
     [`@rem ${ownedMarker}`, '@if "%~1"=="" goto tui', '@call "%~dp0harness-buddy.cmd" %*', '@exit /b %errorlevel%', ':tui', '@call "%~dp0harness-buddy.cmd" tui', '@exit /b %errorlevel%', ''].join(newline),
     [`# ${ownedMarker}`, String.raw`if ($args.Count -eq 0) { & "$PSScriptRoot\harness-buddy.cmd" tui } else { & "$PSScriptRoot\harness-buddy.cmd" @args }`, 'exit $LASTEXITCODE', ''].join(newline)
   ];
+}
+
+function windowsLauncher(canonical: string, environment:ShortcutEnvironment): string {
+  if(process.platform!=='win32')throw new Error('Windows hb shortcut qualification requires actual Windows.');
+  if(basename(canonical).toLowerCase()!=='harness-buddy.cmd')throw new Error('Windows hb requires the exact installed npm harness-buddy.cmd launcher.');
+  // Resolve only the standard, checked npm Node shim; do not execute the
+  // batch file at all. The launcher binds this specific Node/CLI identity.
+  const launch=nativeHostProcess(resolve(canonical),[]);
+  if(launch.args.length!==1)throw new Error('Windows hb could not verify the installed Node CLI entrypoint.');
+  // Bind to the CLI entry shipped alongside this running module, not merely
+  // any npm package declaring a command with the same name.
+  const expected=environment.windowsFixtureEntryForTest??fileURLToPath(new URL('./cli.js',import.meta.url));
+  if(realpathSync(expected)!==resolve(expected)||launch.args[0]!==resolve(expected))throw new Error('Windows hb npm launcher does not belong to this exact Harness Buddy CLI entrypoint.');
+  const encoded=Buffer.from(JSON.stringify({node:launch.command,entry:launch.args[0]}),'utf8').toString('base64');
+  return ([`# ${ownedMarker}-windows-powershell-v2`,`$binding = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded}')))`,String.raw`
+$ErrorActionPreference = 'Stop'
+# PowerShell 5.1 does not have ProcessStartInfo.ArgumentList. Quote each
+# argument for Windows native argv parsing, not for CMD or PowerShell code.
+function ConvertTo-NativeArgument([string]$value) {
+  $builder = [Text.StringBuilder]::new()
+  [void]$builder.Append('"')
+  $slashes = 0
+  foreach ($ch in $value.ToCharArray()) {
+    if ($ch -eq '\') { $slashes++; continue }
+    if ($ch -eq '"') {
+      [void]$builder.Append('\' * (2 * $slashes + 1))
+      [void]$builder.Append('"')
+    } else {
+      [void]$builder.Append('\' * $slashes)
+      [void]$builder.Append($ch)
+    }
+    $slashes = 0
+  }
+  [void]$builder.Append('\' * (2 * $slashes))
+  [void]$builder.Append('"')
+  return $builder.ToString()
+}
+if ((Get-Location).Provider.Name -ne 'FileSystem') { throw 'hb requires a filesystem working directory.' }
+$nativeArgs = @($binding.entry)
+if ($args.Count -eq 0) { $nativeArgs += 'tui' } else { $nativeArgs += @($args) }
+$start = [Diagnostics.ProcessStartInfo]::new()
+$start.FileName = $binding.node
+$start.Arguments = ($nativeArgs | ForEach-Object { ConvertTo-NativeArgument ([string]$_) }) -join ' '
+$start.UseShellExecute = $false
+$start.WorkingDirectory = (Get-Location).ProviderPath
+$child = [Diagnostics.Process]::Start($start)
+try { $child.WaitForExit(); exit $child.ExitCode } finally { $child.Dispose() }
+`.trim()].join('\r\n')+'\r\n').replace(/(?<!\r)\n/g,'\r\n');
+}
+
+function launcherContents(canonical: string, platform: Platform, environment:ShortcutEnvironment): string[] {
+  if (platform !== 'win32') return [`#!/bin/sh\n# ${ownedMarker}\nif [ "$#" -eq 0 ]; then set -- tui; fi\nexec ${shellQuote(realpathSync(canonical))} "$@"\n`];
+  return [windowsLauncher(canonical,environment)];
 }
 
 export function inspectHbShortcut(environment: ShortcutEnvironment = {}): { installed: boolean; command?: string; conflicts: string[] } {
@@ -101,7 +199,7 @@ export function inspectHbShortcut(environment: ShortcutEnvironment = {}): { inst
   const conflicts: string[] = [];
   if (!canonical) conflicts.push('Could not find harness-buddy on PATH.');
   const commands = findCommands('hb', pathValue, platform);
-  const owned = canonical ? commands.filter(file => ownedShortcut(file, canonical, platform)) : [];
+  const owned = canonical ? commands.filter(file => ownedShortcut(file, canonical, platform,environment)) : [];
   const unowned = commands.filter(file => !owned.includes(file));
   for (const file of unowned) conflicts.push(`An existing hb command is on PATH: ${file}`);
   const profile = profileConflict(environment.profileFiles ?? shellProfiles(home, platform), platform);
@@ -116,11 +214,37 @@ export function installHbShortcut(environment: ShortcutEnvironment = {}): { stat
   if (!canonical) throw new Error('Cannot install hb: harness-buddy must be available on PATH.');
   const directory = resolve(canonical, '..');
   const targetFiles = installedFiles(directory, platform);
-  const contents = launcherContents(canonical, platform);
+  const contents = launcherContents(canonical, platform,environment);
+  const originalParent=platform==='win32'?windowsShortcutParent(selectedWindowsSlot(canonical)):undefined;
   const inspection = inspectHbShortcut({ ...environment, platform, path: pathValue, canonicalPath: canonical });
-  const preexisting = targetFiles.filter(file => existsSync(file));
   if (inspection.conflicts.length) throw new Error(`Cannot install hb safely:\n${inspection.conflicts.map(conflict => `- ${conflict}`).join('\n')}`);
-  if (preexisting.some(file => !lstatSync(file).isFile() || !ownedShortcut(file, canonical, platform))) {
+  if(platform==='win32'){
+    const ps1=selectedWindowsSlot(canonical);
+    const expected=Buffer.from(contents[0]!);
+    const parent=originalParent!;
+    requireWindowsBinding(canonical,environment,ps1,parent,expected);
+    if(windowsPathPresent(ps1)){
+      const receipt=windowsShortcutReceipt(ps1);
+      requireWindowsBinding(canonical,environment,ps1,parent,expected);
+      if(!receipt.bytes.equals(expected)||!sameReceipt(receipt,windowsShortcutReceipt(ps1)))throw new Error('Cannot install hb: refusing to overwrite the selected Windows shortcut.');
+      return {status:'already-installed',path:ps1};
+    }
+    // Never open an occupied Windows slot for writing; even an exact older
+    // launcher must be explicitly removed. Exclusive create arbitrates an
+    // appearance between the absence check and publication.
+    requireWindowsBinding(canonical,environment,ps1,parent,expected);
+    const fd=openSync(ps1,'wx');
+    try{
+      writeFileSync(fd,expected);
+      const written=fstatSync(fd,{bigint:true});
+      requireWindowsBinding(canonical,environment,ps1,parent,expected);
+      const receipt=windowsShortcutReceipt(ps1);
+      if(!sameFile(written,receipt.state)||!receipt.bytes.equals(expected))throw new Error('Windows hb shortcut identity or bytes differ after exclusive creation.');
+    }finally{closeSync(fd);}
+    return {status:'installed',path:ps1};
+  }
+  const preexisting = targetFiles.filter(file => existsSync(file));
+  if (preexisting.some(file => !lstatSync(file).isFile() || !ownedShortcut(file, canonical, platform,environment))) {
     throw new Error(`Cannot install hb: refusing to overwrite ${preexisting.join(', ')}.`);
   }
   if (preexisting.length) {
@@ -131,24 +255,12 @@ export function installHbShortcut(environment: ShortcutEnvironment = {}): { stat
     }
     return { status: 'updated', path: targetFiles[0]! };
   }
-  if (platform !== 'win32' && existsSync(join(directory, 'hb'))) throw new Error(`Cannot install hb: refusing to overwrite ${join(directory, 'hb')}.`);
+  if (existsSync(join(directory, 'hb'))) throw new Error(`Cannot install hb: refusing to overwrite ${join(directory, 'hb')}.`);
   mkdirSync(directory, { recursive: true });
-  if (platform !== 'win32') {
-    const shortcut = join(directory, 'hb');
-    writeFileSync(shortcut, contents[0]!, { flag: 'wx', mode: 0o755 });
-    chmodSync(shortcut, 0o755);
-    return { status: 'installed', path: shortcut };
-  }
-  const cmd = join(directory, 'hb.cmd');
-  const ps1 = join(directory, 'hb.ps1');
-  try {
-    writeFileSync(cmd, contents[0]!, { flag: 'wx' });
-    writeFileSync(ps1, contents[1]!, { flag: 'wx' });
-  } catch (error) {
-    for (const file of [cmd, ps1]) if (existsSync(file) && ownedShortcut(file, canonical, platform)) unlinkSync(file);
-    throw error;
-  }
-  return { status: 'installed', path: cmd };
+  const shortcut = join(directory, 'hb');
+  writeFileSync(shortcut, contents[0]!, { flag: 'wx', mode: 0o755 });
+  chmodSync(shortcut, 0o755);
+  return { status: 'installed', path: shortcut };
 }
 
 export function removeHbShortcut(environment: ShortcutEnvironment = {}): { status: 'removed' | 'not-installed'; removed: string[] } {
@@ -157,11 +269,33 @@ export function removeHbShortcut(environment: ShortcutEnvironment = {}): { statu
   const canonical = environment.canonicalPath ?? findCommands('harness-buddy', pathValue, platform)[0];
   if (!canonical) throw new Error('Cannot verify hb ownership: harness-buddy must be available on PATH.');
   const directory = resolve(canonical, '..');
-  const files = installedFiles(directory, platform);
-  const existing = files.filter(existsSync);
-  const unowned = existing.filter(file => !ownedShortcut(file, canonical, platform));
-  if (unowned.length) throw new Error(`Cannot remove hb safely: refusing to remove unowned file(s): ${unowned.join(', ')}`);
-  for (const file of existing) unlinkSync(file);
+  if(platform==='win32'){
+    const slot=selectedWindowsSlot(canonical),files=[join(dirname(slot),'hb.cmd'),slot];
+    // Require selected CLI authority even when removing an exact legacy file.
+    const parent=windowsShortcutParent(slot);
+    const expected=Buffer.from(windowsLauncher(canonical,environment));
+    requireWindowsBinding(canonical,environment,slot,parent,expected);
+    const legacy=legacyWindowsLaunchers().map(value=>Buffer.from(value));
+    const receipts=files.flatMap((file,index)=>{
+      if(!windowsPathPresent(file))return [];
+      const receipt=windowsShortcutReceipt(file);
+      if(!(receipt.bytes.equals(legacy[index]!)||(index===1&&receipt.bytes.equals(expected))))throw new Error('Cannot remove hb safely: refusing to remove unowned file(s): '+file);
+      return [receipt];
+    });
+    for(const receipt of receipts){
+      requireWindowsBinding(canonical,environment,slot,parent,expected);
+      if(!sameReceipt(receipt,windowsShortcutReceipt(receipt.file)))throw new Error('Cannot remove hb: shortcut ownership changed.');
+      // Named identity is checked immediately before unlink; this is not a
+      // cross-process compare-and-delete primitive.
+      unlinkSync(receipt.file);
+    }
+    return {status:receipts.length?'removed':'not-installed',removed:receipts.map(receipt=>receipt.file)};
+  }
+  const files=installedFiles(directory,platform);
+  const existing=files.filter(existsSync);
+  const unowned=existing.filter(file=>!ownedShortcut(file,canonical,platform,environment));
+  if(unowned.length)throw new Error(`Cannot remove hb safely: refusing to remove unowned file(s): ${unowned.join(', ')}`);
+  for(const file of existing){if(!ownedShortcut(file,canonical,platform,environment))throw new Error('Cannot remove hb: shortcut ownership changed.');unlinkSync(file);}
   return { status: existing.length ? 'removed' : 'not-installed', removed: existing };
 }
 

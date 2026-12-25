@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path';
 import { approveCapabilityActivation, importCapability, restoreWiring, trustCapability, wireCapability } from './capabilities.js';
 import { reconcileNativeDrift } from './companion.js';
 import { approveLspServer, closeLspPool, lspPoolStats, queryLspServer, registerLspServer } from './lsp.js';
+import { closeOwnedMcpPools } from './mcp.js';
 import { approveProxyServer, callProxyTool, discoverProxyTools, listProxyServers, registerProxyServer, removeProxyServer } from './mcp_proxy.js';
 import { mergeCodexTomlMcp, mergeGooseYamlMcp, parseJsoncObject, parseMcpConfigText } from './native_config.js';
 import { previewOnlinePack } from './packs.js';
@@ -51,6 +52,15 @@ rl.on('line', (line) => {
 function writeWarmMockLsp(dir: string): string {
   const script = join(dir, 'warm-lsp.mjs');
   writeFileSync(script, `
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+const stubborn = process.argv[2] === 'stubborn';
+if (stubborn) {
+  writeFileSync(join(process.cwd(), 'lsp-child-pid.txt'), String(process.pid));
+  if (process.platform !== 'win32') process.on('SIGTERM', () => {});
+  setInterval(() => {}, 1000);
+}
 let buf = Buffer.alloc(0);
 let queryCount = 0;
 const send = (obj) => {
@@ -74,11 +84,17 @@ process.stdin.on('data', (chunk) => {
       queryCount++;
       send({ jsonrpc: '2.0', id: msg.id, result: [{ name: 'sym_' + queryCount, kind: 12, selectionRange: { start: { line: 0, character: 0 }, end: { line: 0, character: 4 } } }] });
     } else if (msg.method === 'workspace/symbol') {
-      send({ jsonrpc: '2.0', id: msg.id, result: [{ name: 'AuthService', kind: 5, containerName: 'auth', location: { uri: 'file://' + process.cwd() + '/index.ts', range: { start: { line: 0, character: 0 }, end: { line: 0, character: 10 } } } }] });
+      send({ jsonrpc: '2.0', id: msg.id, result: [{ name: 'AuthService', kind: 5, containerName: 'auth', location: { uri: pathToFileURL(join(process.cwd(), 'index.ts')).href, range: { start: { line: 0, character: 0 }, end: { line: 0, character: 10 } } } }] });
     } else if (msg.method === 'shutdown') {
-      send({ jsonrpc: '2.0', id: msg.id, result: null });
+      if (!stubborn) send({ jsonrpc: '2.0', id: msg.id, result: null });
     } else if (msg.method === 'exit') {
-      process.exit(0);
+      if (stubborn) continue;
+      // A real process retains its working directory until it exits. A
+      // successful shutdown reply/signalled flag is not a cleanup receipt.
+      setTimeout(() => {
+        writeFileSync(join(process.cwd(), 'lsp-exited.txt'), 'gracefully retired');
+        process.exit(0);
+      }, 100);
     }
   }
 });
@@ -188,14 +204,87 @@ test('Phase 1: Warm LSP session pool reuses initialized child, supports workspac
     const ws = await queryLspServer({ serverName: 'warm-ts', projectPath: project, operation: 'workspace_symbols', query: 'Auth', persistent: true, home });
     assert.equal(ws.warmReused, true);
     assert.equal((ws.result as { name: string }[])[0]?.name, 'AuthService');
+    assert.equal((ws.result as { file: string }[])[0]?.file, 'index.ts');
 
     const closed = await closeLspPool();
     assert.equal(closed, 1);
     assert.equal(lspPoolStats().activeSessions, 0);
+    assert.equal(readFileSync(join(project, 'lsp-exited.txt'), 'utf8'), 'gracefully retired');
+    assert.equal(await closeLspPool(), 0);
   } finally {
     await closeLspPool();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('Phase 1: unresponsive owned LSP child is actually retired before pool cleanup completes', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'sm-stubbornlsp-'));
+  const home = join(root, 'sm-home');
+  const project = join(root, 'proj');
+  mkdirSync(project, { recursive: true });
+  writeFileSync(join(project, 'index.ts'), 'export class AuthService {}\n');
+  const mockScript = writeWarmMockLsp(root);
+  try {
+    const rec = registerLspServer({ name: 'stubborn-ts', command: process.execPath, args: [mockScript, 'stubborn'], extensions: ['.ts'], home });
+    approveLspServer('stubborn-ts', rec.sha256, home);
+    const result = await queryLspServer({ serverName: 'stubborn-ts', projectPath: project, filePath: 'index.ts', operation: 'symbols', persistent: true, home });
+    assert.equal(result.ok, true);
+    const childPid = Number(readFileSync(join(project, 'lsp-child-pid.txt'), 'utf8'));
+    assert.ok(Number.isSafeInteger(childPid) && childPid > 0 && childPid !== process.pid);
+    // Signal zero only observes the actual authored process; product owns
+    // all termination. A stubborn POSIX child ignores TERM; Windows TERM
+    // terminates the same direct process, not an arbitrary process tree.
+    assert.doesNotThrow(() => process.kill(childPid, 0));
+    const closing = closeLspPool();
+    assert.equal(lspPoolStats().activeSessions, 0);
+    assert.equal(lspPoolStats().retiringSessions, 1);
+    assert.equal(await closing, 1);
+    assert.equal(lspPoolStats().retiringSessions, 0);
+    assert.throws(() => process.kill(childPid, 0), { code: 'ESRCH' });
+    assert.equal(existsSync(join(project, 'lsp-exited.txt')), false);
+    assert.equal(lspPoolStats().activeSessions, 0);
+    assert.equal(await closeLspPool(), 0);
+  } finally {
+    await closeLspPool();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+
+test('Phase 1: MCP cleanup attempts and awaits both owned pools even if either rejects', async () => {
+  const sentinel = 'private-native-output-sentinel';
+  const generic = (error: unknown) => error instanceof Error
+    && error.message === 'One or more owned MCP resources did not close; cleanup is incomplete.'
+    && !Object.hasOwn(error, 'cause') && !String(error.stack).includes(sentinel);
+
+  for (const failed of ['lsp', 'proxy'] as const) {
+    const calls: string[] = [];
+    let release!: () => void;
+    const peer = new Promise<void>(resolve => { release = resolve; });
+    let completed = false;
+    const close = closeOwnedMcpPools(
+      async () => {
+        calls.push('lsp');
+        if (failed === 'lsp') throw new Error(sentinel);
+        await peer;
+      },
+      async () => {
+        calls.push('proxy');
+        if (failed === 'proxy') throw new Error(sentinel);
+        await peer;
+      }
+    );
+    const rejected = assert.rejects(close, generic).then(() => { completed = true; });
+    await Promise.resolve();
+    assert.deepEqual(calls, ['lsp', 'proxy']);
+    assert.equal(completed, false, 'must await the independent peer cleanup');
+    release();
+    await rejected;
+    assert.equal(completed, true);
+  }
+  const both: string[] = [];
+  await closeOwnedMcpPools(async () => { both.push('lsp'); }, async () => { both.push('proxy'); });
+  assert.deepEqual(both, ['lsp', 'proxy']);
 });
 
 test('Phase 1: Drift reconciler previews and repairs tampered native configs; JSONC/TOML/YAML MCP merges & headers work cleanly', async () => {

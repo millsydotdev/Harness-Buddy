@@ -21,7 +21,7 @@ test('the packaged, project and generated Harness Buddy skills agree', () => {
     const outside = join(temporary, 'symlink-target');
     mkdirSync(outside);
     const alias = join(temporary, 'symlink-ancestor');
-    symlinkSync(outside, alias, 'dir');
+    symlinkSync(outside, alias, process.platform==='win32'?'junction':'dir');
     assert.equal(upsertGatewaySkill(join(alias, 'harness-buddy', 'SKILL.md'), false), 'skipped');
     assert.equal(existsSync(join(outside, 'harness-buddy', 'SKILL.md')), false);
   } finally {
