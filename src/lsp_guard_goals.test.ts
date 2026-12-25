@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { approveCapabilityActivation, importCapability, restoreWiring, trustCapability, wireCapability } from './capabilities.js';
@@ -123,7 +123,7 @@ async function mcpSessionCall(home: string, cwd: string, toolName: string, toolA
 }
 
 test('LSP: language detection, preset registration, native multi-harness wiring + rollback, pack discovery, and live stdio JSON-RPC queries', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'sm-lsp-'));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'sm-lsp-')));
   const home = join(root, 'sm-home');
   const fakeUserHome = join(root, 'user-home');
   const project = join(root, 'project');
@@ -255,7 +255,7 @@ test('LSP: language detection, preset registration, native multi-harness wiring 
 });
 
 test('Security Guardrails: PreToolUse blocks destructive commands, raw secrets, sensitive paths, workspace escapes; logs audit & detects native drift', () => {
-  const root = mkdtempSync(join(tmpdir(), 'sm-guard-'));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'sm-guard-')));
   const home = join(root, 'sm-home');
   const fakeHome = join(root, 'user-home');
   const project = join(root, 'workspace');
@@ -363,7 +363,7 @@ test('Security Guardrails: PreToolUse blocks destructive commands, raw secrets, 
 });
 
 test('Goals, Milestones, SHA-bound Verification Gate, Unified Stop Gate, Cross-Harness Checkpoints, Prompt Budget & Runtime MCP tools', async () => {
-  const root = mkdtempSync(join(tmpdir(), 'sm-goals-'));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'sm-goals-')));
   const home = join(root, 'sm-home');
   const fakeHome = join(root, 'user-home');
   const project = join(root, 'repo');
@@ -472,7 +472,7 @@ function runHook(home: string, hook: string, harness: string, payload: Record<st
 }
 
 test('Guard hooks install into Claude and Gemini idempotently, preserve user hooks, enforce through the real CLI, and uninstall cleanly', () => {
-  const root = mkdtempSync(join(tmpdir(), 'sm-guardhooks-'));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'sm-guardhooks-')));
   const home = join(root, 'sm-home');
   const user = join(root, 'user');
   const project = join(root, 'proj');
@@ -536,7 +536,7 @@ test('Guard hooks install into Claude and Gemini idempotently, preserve user hoo
 });
 
 test('goal run records real exit status against HEAD, handles failure and timeout, and CLI exits non-zero on failure', () => {
-  const root = mkdtempSync(join(tmpdir(), 'sm-run-'));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'sm-run-')));
   const home = join(root, 'sm-home');
   const project = join(root, 'proj');
   mkdirSync(project, { recursive: true });

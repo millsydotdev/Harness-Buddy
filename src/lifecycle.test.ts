@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, test } from 'node:test';
@@ -9,7 +9,7 @@ import { readRegistry, searchIndex, writeRegistry } from './store.js';
 import { applyPackageLifecycle, diffPackageVersions, packageLifecycleStatus, planPackageLifecycle, type LifecycleIntent } from './lifecycle.js';
 
 const roots: string[] = [];
-const temp = (): string => { const path = mkdtempSync(join(tmpdir(), 'harness-buddy-lifecycle-')); roots.push(path); return path; };
+const temp = (): string => { const path = realpathSync(mkdtempSync(join(tmpdir(), 'harness-buddy-lifecycle-'))); roots.push(path); return path; };
 afterEach(() => { for (const path of roots.splice(0)) rmSync(path, { recursive: true, force: true }); });
 
 function addSkill(root: string, folder: string, name: string, body: string, resources: Record<string, string> = {}): void {

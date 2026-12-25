@@ -14,7 +14,7 @@ import { addTrustedPublisherKey, generatePublisherKeyPair, listTrustedPublisherK
 import { importSkills, scanSkills, trustSkill } from './skills.js';
 import { readRegistry } from './store.js';
 
-const tempDir = (prefix: string): string => mkdtempSync(join(tmpdir(), `sm-p6-${prefix}-`));
+const tempDir = (prefix: string): string => realpathSync(mkdtempSync(join(tmpdir(), `sm-p6-${prefix}-`)));
 
 test('Phase 6: native renderers wire Cursor .mdc/skills, Codex AGENTS.md, Gemini GEMINI.md, Goose YAML recipes, and rollback cleanly', () => {
   const home = tempDir('render-home');
