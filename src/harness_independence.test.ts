@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -115,28 +115,56 @@ test('Codex hooks reject omitted harness instead of silently choosing Codex', ()
 });
 
 test('guided setup configures only explicitly selected native adapters', () => {
-  const root = temp();
+  // mkdtemp on macOS can return /var/folders although the physical path is /private/var/folders.
+  // Use the ordinary directory we actually created; production must still refuse linked native parents.
+  const root = realpathSync(temp());
   const home = join(root, 'user');
   const codexHome = join(root, 'codex');
   const dataHome = join(root, 'data');
   mkdirSync(join(home, '.claude'), { recursive: true });
   mkdirSync(join(home, '.agents'), { recursive: true });
   const cli = join(process.cwd(), 'dist/cli.js');
-  const env = { ...process.env, HOME: home, CODEX_HOME: codexHome, HARNESS_BUDDY_HOME: dataHome };
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, CODEX_HOME: codexHome, HARNESS_BUDDY_HOME: dataHome };
+  delete env.CLAUDE_CONFIG_DIR; // Do not use any inherited real host configuration.
+  delete env.HARNESS_BUDDY_DISABLED_ADAPTERS;
   const args = [cli, 'setup', '--guided', '--harness', 'claude', '--harness', 'freebuff'];
-  const preview = spawnSync(process.execPath, args, { encoding: 'utf8', env });
+  const preview = spawnSync(process.execPath, args, { cwd: root, encoding: 'utf8', env });
   assert.equal(preview.status, 0, preview.stderr);
   const plan = JSON.parse(preview.stdout) as { planId: string; harnesses: string[]; harnessChecks: Record<string, unknown> };
   assert.deepEqual(plan.harnesses, ['claude', 'freebuff']);
   assert.ok(plan.harnessChecks.claude);
   assert.ok(plan.harnessChecks.freebuff);
-  const applied = spawnSync(process.execPath, [...args, '--apply', '--plan-id', plan.planId], { encoding: 'utf8', env });
+  const applied = spawnSync(process.execPath, [...args, '--apply', '--plan-id', plan.planId], { cwd: root, encoding: 'utf8', env });
   assert.equal(applied.status, 0, applied.stderr);
   assert.equal(existsSync(join(codexHome, 'AGENTS.md')), false);
   assert.equal(existsSync(join(home, '.gemini/settings.json')), false);
   assert.equal(existsSync(join(home, '.claude.json')), true);
   assert.equal(existsSync(join(home, '.agents/mcp.json')), true);
   assert.equal(readFileSync(join(home, '.agents/mcp.json'), 'utf8').includes('harness-buddy'), true);
+});
+
+test('guided setup refuses a linked native configuration parent without changing its target', () => {
+  const root = realpathSync(temp());
+  const home = join(root, 'user');
+  const foreign = join(root, 'foreign');
+  mkdirSync(home);
+  mkdirSync(foreign);
+  mkdirSync(join(home, '.claude'));
+  symlinkSync(foreign, join(home, '.agents'), 'dir');
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, CODEX_HOME: join(root, 'codex'), HARNESS_BUDDY_HOME: join(root, 'data') };
+  delete env.CLAUDE_CONFIG_DIR;
+  delete env.HARNESS_BUDDY_DISABLED_ADAPTERS;
+  const args = [join(process.cwd(), 'dist/cli.js'), 'setup', '--guided', '--harness', 'claude', '--harness', 'freebuff'];
+  const preview = spawnSync(process.execPath, args, { cwd: root, encoding: 'utf8', env });
+  assert.equal(preview.status, 0, preview.stderr);
+  const plan = JSON.parse(preview.stdout) as { planId: string };
+  const applied = spawnSync(process.execPath, [...args, '--apply', '--plan-id', plan.planId], { cwd: root, encoding: 'utf8', env });
+  assert.notEqual(applied.status, 0);
+  assert.match(applied.stderr, /Selected integration preflight incomplete/);
+  assert.equal(existsSync(join(foreign, 'mcp.json')), false);
+  assert.equal(existsSync(join(foreign, 'skills')), false);
+  assert.equal(existsSync(join(home, '.claude.json')), false);
+  assert.equal(existsSync(join(home, '.claude/CLAUDE.md')), false);
 });
 
 test('guided setup describes MCP-only clients without fabricating native setup', () => {
