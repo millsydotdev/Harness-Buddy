@@ -49,7 +49,7 @@ jobs:
       fail-fast: false
       matrix:
         # Explicit rows prevent include expansion from replacing or dropping
-        # a Windows shard. Every qualified Node version gets all four.
+        # a Windows shard. Every qualified Node version gets all twelve.
         include:
           - platform: { id: linux-x64, os: ubuntu-24.04, node-platform: linux, arch: x64 }
             node: { id: '24', range: '>=24.15.0 <25', major: '24' }
@@ -82,53 +82,151 @@ jobs:
           - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
             node: { id: '24', range: '>=24.15.0 <25', major: '24' }
             shard: 1
-            shards: 4
+            shards: 12
           - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
             node: { id: '24', range: '>=24.15.0 <25', major: '24' }
             shard: 2
-            shards: 4
+            shards: 12
           - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
             node: { id: '24', range: '>=24.15.0 <25', major: '24' }
             shard: 3
-            shards: 4
+            shards: 12
           - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
             node: { id: '24', range: '>=24.15.0 <25', major: '24' }
             shard: 4
-            shards: 4
+            shards: 12
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '24', range: '>=24.15.0 <25', major: '24' }
+            shard: 5
+            shards: 12
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '24', range: '>=24.15.0 <25', major: '24' }
+            shard: 6
+            shards: 12
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '24', range: '>=24.15.0 <25', major: '24' }
+            shard: 7
+            shards: 12
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '24', range: '>=24.15.0 <25', major: '24' }
+            shard: 8
+            shards: 12
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '24', range: '>=24.15.0 <25', major: '24' }
+            shard: 9
+            shards: 12
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '24', range: '>=24.15.0 <25', major: '24' }
+            shard: 10
+            shards: 12
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '24', range: '>=24.15.0 <25', major: '24' }
+            shard: 11
+            shards: 12
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '24', range: '>=24.15.0 <25', major: '24' }
+            shard: 12
+            shards: 12
           - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
             node: { id: '26', range: '26.x', major: '26' }
             shard: 1
-            shards: 4
+            shards: 12
           - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
             node: { id: '26', range: '26.x', major: '26' }
             shard: 2
-            shards: 4
+            shards: 12
           - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
             node: { id: '26', range: '26.x', major: '26' }
             shard: 3
-            shards: 4
+            shards: 12
           - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
             node: { id: '26', range: '26.x', major: '26' }
             shard: 4
-            shards: 4
+            shards: 12
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '26', range: '26.x', major: '26' }
+            shard: 5
+            shards: 12
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '26', range: '26.x', major: '26' }
+            shard: 6
+            shards: 12
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '26', range: '26.x', major: '26' }
+            shard: 7
+            shards: 12
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '26', range: '26.x', major: '26' }
+            shard: 8
+            shards: 12
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '26', range: '26.x', major: '26' }
+            shard: 9
+            shards: 12
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '26', range: '26.x', major: '26' }
+            shard: 10
+            shards: 12
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '26', range: '26.x', major: '26' }
+            shard: 11
+            shards: 12
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '26', range: '26.x', major: '26' }
+            shard: 12
+            shards: 12
           - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
             node: { id: '24.15.0 minimum', range: '24.15.0', major: '24' }
             shard: 1
-            shards: 4
+            shards: 12
           - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
             node: { id: '24.15.0 minimum', range: '24.15.0', major: '24' }
             shard: 2
-            shards: 4
+            shards: 12
           - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
             node: { id: '24.15.0 minimum', range: '24.15.0', major: '24' }
             shard: 3
-            shards: 4
+            shards: 12
           - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
             node: { id: '24.15.0 minimum', range: '24.15.0', major: '24' }
             shard: 4
-            shards: 4
+            shards: 12
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '24.15.0 minimum', range: '24.15.0', major: '24' }
+            shard: 5
+            shards: 12
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '24.15.0 minimum', range: '24.15.0', major: '24' }
+            shard: 6
+            shards: 12
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '24.15.0 minimum', range: '24.15.0', major: '24' }
+            shard: 7
+            shards: 12
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '24.15.0 minimum', range: '24.15.0', major: '24' }
+            shard: 8
+            shards: 12
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '24.15.0 minimum', range: '24.15.0', major: '24' }
+            shard: 9
+            shards: 12
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '24.15.0 minimum', range: '24.15.0', major: '24' }
+            shard: 10
+            shards: 12
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '24.15.0 minimum', range: '24.15.0', major: '24' }
+            shard: 11
+            shards: 12
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '24.15.0 minimum', range: '24.15.0', major: '24' }
+            shard: 12
+            shards: 12
     runs-on: ${{ matrix.platform.os }}
-    timeout-minutes: 35
+    # Actual Windows c5a3080 jobs exhausted 35 minutes during mandatory suites.
+    # Keep the POSIX budget and every existing test/qualification threshold.
+    timeout-minutes: ${{ matrix.platform.id == 'windows-x64' && 75 || 35 }}
     env:
       npm_config_engine_strict: 'true'
       EXPECTED_PLATFORM: ${{ matrix.platform.node-platform }}
@@ -168,7 +266,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $log = Join-Path $env:RUNNER_TEMP 'windows-test-shard.log'
-          node scripts/run-windows-ci-shard.mjs ${{ matrix.shard }} ${{ matrix.shards }} | Tee-Object -FilePath $log
+          npm.cmd run test:windows-shard -- ${{ matrix.shard }} ${{ matrix.shards }} | Tee-Object -FilePath $log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $plans = @(Get-Content $log | Where-Object { $_ -like '{"kind":"windows-test-shard-plan",*' } | ConvertFrom-Json)
           $results = @(Get-Content $log | Where-Object { $_ -like '{"kind":"windows-test-file-result",*' } | ConvertFrom-Json)
@@ -190,7 +288,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       # These gates ran once per platform/Node combination before sharding.
-      # Keep that exact coverage in the designated fourth Windows shard.
+      # Keep that exact coverage in the designated final Windows shard.
       - name: Companion governance gate
         if: runner.os != 'Windows' || matrix.shard == matrix.shards
         run: node dist/cli.js companion ci-gate --json

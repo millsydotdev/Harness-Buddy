@@ -624,12 +624,14 @@ export async function handleCompanionCliCommand(ctx: CliCommandContext): Promise
         return true;
       }
       if (action === 'ui-check' && first) {
-        const checkName = flagValue('--check', 'ui-qa');
+        const checkName = flagValue('--check', '');
         const maxDiffRaw = flagValue('--max-diff-pct', '');
         const report = await runUiQaCheck({
           url: first,
           projectPath,
-          checkName,
+          ...(checkName ? { checkName } : {}),
+          requireBrowser: rest.includes('--require-browser'),
+          requireVisual: rest.includes('--require-visual'),
           updateBaselines: rest.includes('--update-baselines'),
           ...(maxDiffRaw ? { maxDiffPct: Number(maxDiffRaw) } : {}),
           home

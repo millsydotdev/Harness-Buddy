@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { affectedTests,exactCheckout,validateData,verifyPushRefs } from './local-preflight.mjs';
 import { installLocalHooks } from './install-local-git-hooks.mjs';
-import { sourceInventory } from './run-windows-ci-shard.mjs';
+import { sourceInventory, partition, WINDOWS_SHARD_COUNT } from './run-windows-ci-shard.mjs';
 
 const all=sourceInventory(process.cwd()).map(row=>row.path);
 test('Local preflight selects actual dependent tests and always verifies exact Windows aggregate planner and docs',()=>{
@@ -17,6 +17,20 @@ test('Local preflight selects actual dependent tests and always verifies exact W
   assert.doesNotThrow(()=>validateData('workflow.yml','name: CI\non: push\njobs: {}'));
   assert.throws(()=>validateData('workflow.yml','jobs: {}\njobs: {}'),/Invalid YAML/);
   assert.throws(()=>validateData('package.json','{broken'));
+});
+test('Local preflight uses the current exact Windows partition and covers every decomposed skills family',()=>{
+  assert.equal(WINDOWS_SHARD_COUNT,12);
+  const groups=partition(sourceInventory(process.cwd()),WINDOWS_SHARD_COUNT);
+  assert.equal(groups.length,WINDOWS_SHARD_COUNT);
+  assert.deepEqual(groups.flatMap(group=>group.files).sort(),[...all].sort());
+  const families=all.filter(path=>/^dist\/skills(?:-[^.]+)?\.test\.js$/.test(path));
+  assert.equal(families.length,12);
+  for(const changed of ['src/skills.ts','src/skills.test-helper.ts','src/skills-native-wiring.test.ts']){
+    const selected=affectedTests([changed],all);
+    for(const family of families)assert.ok(selected.includes(family),family);
+  }
+  assert.throws(()=>affectedTests(['src/skills.test-helper.ts'],all.filter(path=>path!=='dist/skills-native-wiring.test.js')),/Missing required/);
+  assert.ok(affectedTests(['scripts/verify-packed-install.mjs'],all).includes('dist/package.test.js'));
 });
 test('Pre-push exact ref admission rejects another commit, tag, and deletion',()=>{
   const head='a'.repeat(40),old='b'.repeat(40),zero='0'.repeat(40);

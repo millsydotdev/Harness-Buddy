@@ -96,7 +96,7 @@ try {
   assertCanonicalProductionTree(canonicalLock,JSON.parse(readFileSync(join(stage,'node_modules','.package-lock.json'),'utf8')));
   const canonicalBundle=verifyBundleReceipt(canonicalLock,canonicalShrinkwrap,stage);
   const pack = JSON.parse(run(['pack', '--ignore-scripts', '--pack-destination', temp, '--json'],{cwd:stage}))[0];
-  const testOnlyHelpers=['dist/test_hard_termination.test-helper.js','dist/test_native_host_fixture.test-helper.js'];
+  const testOnlyHelpers=['dist/test_hard_termination.test-helper.js','dist/test_native_host_fixture.test-helper.js','dist/skills.test-helper.js'];
   for(const helper of testOnlyHelpers)assert.ok(!pack.files.some(file=>file.path===helper),'packed archive included test-only helper: '+helper);
   assert.ok(pack.files.some(file => file.path === 'npm-shrinkwrap.json'), 'packed archive omitted canonical npm-shrinkwrap');
   assert.ok(pack.files.some(file => file.path === 'dist/native_writer.js'), 'packed archive omitted native writer authority implementation');

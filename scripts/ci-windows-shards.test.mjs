@@ -2,27 +2,31 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { inventory, partition, patterns, selected, runPartition, sourceInventory } from './run-windows-ci-shard.mjs';
+import { inventory, partition, patterns, selected, runPartition, sourceInventory, WINDOWS_SHARD_COUNT } from './run-windows-ci-shard.mjs';
 import { verifyWindowsReceipts } from './verify-windows-ci-shard-receipts.mjs';
 
 test('Windows CI partitions the actual compiled and script test globs exactly, independently of discovery order',()=>{
   const packageJson=JSON.parse(readFileSync('package.json','utf8'));
   assert.equal(packageJson.scripts.test,'npm run build && node --test '+patterns.join(' '));
+  assert.equal(packageJson.scripts['test:windows-shard'],'node scripts/run-windows-ci-shard.mjs');
+  assert.equal(WINDOWS_SHARD_COUNT,12);
   const rows=inventory(process.cwd());
   assert.deepEqual(rows,sourceInventory(process.cwd()));
-  const groups=partition(rows,4);
-  assert.deepEqual(groups,partition([...rows].reverse(),4));
-  const files=groups.flatMap(group=>selected(groups,group.index,4));
+  const groups=partition(rows,WINDOWS_SHARD_COUNT);
+  assert.deepEqual(groups,partition([...rows].reverse(),WINDOWS_SHARD_COUNT));
+  const files=groups.flatMap(group=>selected(groups,group.index,WINDOWS_SHARD_COUNT));
   assert.equal(files.length,rows.length);
   assert.equal(new Set(files).size,rows.length);
   assert.deepEqual([...files].sort(),rows.map(row=>row.path).sort());
   assert.ok(files.includes('dist/windows_acl.test.js'));
   assert.ok(files.includes('scripts/ci-windows-shards.test.mjs'));
-  assert.ok(partition(Array.from({length:4},(_,i)=>({path:'test-'+i,weight:1})),4).every(group=>group.files.length===1));
-  assert.throws(()=>partition(rows,3),/exactly four/);
-  assert.throws(()=>selected(groups,0,4),/Invalid Windows shard/);
-  assert.throws(()=>selected(groups,5,4),/Invalid Windows shard/);
-  assert.throws(()=>partition([...rows,rows[0]],4),/Duplicate input/);
+  for(const family of ['skills','skills-receipts','skills-journal','skills-mcp-retrieval','skills-trust-sources','skills-evaluation','skills-package-identity','skills-native-catalogue','skills-native-wiring','skills-gateways','skills-hooks','skills-portable']) assert.ok(files.includes('dist/'+family+'.test.js'), 'Missing maintained skill test family');
+  assert.ok(!files.includes('dist/skills.test-helper.js'));
+  assert.ok(partition(Array.from({length:WINDOWS_SHARD_COUNT},(_,i)=>({path:'test-'+i,weight:1})),WINDOWS_SHARD_COUNT).every(group=>group.files.length===1));
+  assert.throws(()=>partition(rows,8),/exactly twelve/);
+  assert.throws(()=>selected(groups,0,WINDOWS_SHARD_COUNT),/Invalid Windows shard/);
+  assert.throws(()=>selected(groups,WINDOWS_SHARD_COUNT+1,WINDOWS_SHARD_COUNT),/Invalid Windows shard/);
+  assert.throws(()=>partition([...rows,rows[0]],WINDOWS_SHARD_COUNT),/Duplicate input/);
 });
 
 test('Windows CI shard scheduling attempts each file exactly once, stays bounded and propagates all failures',async()=>{
@@ -49,9 +53,9 @@ test('Windows CI shard scheduling attempts each file exactly once, stays bounded
   await assert.rejects(runPartition(['one'],async()=>true,3),/Invalid test worker bound/);
 });
 
-test('Windows aggregate checks all twelve exact same-version source partitions and every actual-shaped passing receipt',()=>{
-  const rows=Array.from({length:11},(_,id)=>({path:'dist/authored'+id+'.test.js',weight:id+1}));
-  const groups=partition(rows,4),digest=createHash('sha256').update(JSON.stringify(groups)).digest('hex');
+test('Windows aggregate checks all thirty-six exact same-version source partitions and every actual-shaped passing receipt',()=>{
+  const rows=Array.from({length:17},(_,id)=>({path:'dist/authored'+id+'.test.js',weight:id+1}));
+  const groups=partition(rows,WINDOWS_SHARD_COUNT),digest=createHash('sha256').update(JSON.stringify(groups)).digest('hex');
   const provenance={commit:'a'.repeat(40),runId:'12',runAttempt:'2'};
   const entries=['24','26','24.15.0 minimum'].flatMap(label=>groups.map(group=>{
     const shard=group.index, nodeVersion=label==='24.15.0 minimum'?'v24.15.0':label==='24'?'v24.24.0':'v26.15.1';
@@ -61,7 +65,7 @@ test('Windows aggregate checks all twelve exact same-version source partitions a
       ...group.files.map(file=>({kind:'windows-test-file-result',file,passed:true,exitCode:0,signal:null})),
     ]};
   }));
-  assert.deepEqual(verifyWindowsReceipts(entries,rows,provenance),{status:'passed',digest,versions:3,shards:12,filesPerVersion:11,fileResults:33});
+  assert.deepEqual(verifyWindowsReceipts(entries,rows,provenance),{status:'passed',digest,versions:3,shards:36,filesPerVersion:17,fileResults:51});
   for(const [mutate,reason] of [
     [copy=>copy.pop(),/Missing, duplicate or unexpected/],
     [copy=>copy.push(copy[0]),/Missing, duplicate or unexpected/],
@@ -78,4 +82,6 @@ test('Windows aggregate checks all twelve exact same-version source partitions a
     assert.throws(()=>verifyWindowsReceipts(copy,rows,provenance),reason);
   }
   assert.throws(()=>verifyWindowsReceipts(entries,[...rows,{path:'dist/new.test.js',weight:1}],provenance),/record count|independently recomputed/);
+  const oldFour=entries.filter(entry=>entry.records[0].shard<=4);
+  assert.throws(()=>verifyWindowsReceipts(oldFour,rows,provenance),/Missing, duplicate or unexpected/);
 });

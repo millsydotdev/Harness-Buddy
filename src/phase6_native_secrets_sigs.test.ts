@@ -328,7 +328,11 @@ test('OpenCode managed AGENTS merge refuses links, invalid UTF-8 or BOM and pres
     assert.match(written.toString('utf8'), /Verify the authored fixture/);
     const later = Buffer.concat([written,Buffer.from('Owner later edit.')]);
     writeFileSync(target, later);
-    assert.throws(() => restoreWiring(receipt.transaction, home, project), /rollback stopped/);
+    // Windows refuses at the stronger pre-mutation physical owner/DACL/byte fence;
+    // POSIX reports its existing checked textual rollback conflict.
+    assert.throws(() => restoreWiring(receipt.transaction, home, project), process.platform === 'win32'
+      ? /Windows native file physical owner\/DACL or bytes changed after publication/
+      : /rollback stopped/);
     assert.deepEqual(readFileSync(target), later);
     writeFileSync(target, written);
     restoreWiring(receipt.transaction, home, project);

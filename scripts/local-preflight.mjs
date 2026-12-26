@@ -4,7 +4,7 @@ import { existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, realpathSy
 import { isAbsolute, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { parseDocument } from 'yaml';
-import { inventory, partition } from './run-windows-ci-shard.mjs';
+import { inventory, partition, WINDOWS_SHARD_COUNT } from './run-windows-ci-shard.mjs';
 import { assertPublicNpmLock,npmRegistryEgress,publicNpmRegistry } from './npm-registry-egress.mjs';
 
 const MAX_CAPTURE=16*1024*1024;
@@ -54,6 +54,7 @@ export function verifyPushRefs(input,head){
 
 const baseline=['scripts/ci-windows-shards.test.mjs','scripts/tool-capability-docs.test.mjs','scripts/consumer-lock.test.mjs','scripts/write-build-info.test.mjs','scripts/local-preflight.test.mjs','scripts/npm-registry-egress.test.mjs'];
 const native=['dist/native_writer.test.js','dist/native_host_process.test.js','dist/windows_acl.test.js','dist/host_config_paths.test.js','dist/cross_os_audit.test.js'];
+const skillFamilies=['dist/skills.test.js','dist/skills-evaluation.test.js','dist/skills-gateways.test.js','dist/skills-hooks.test.js','dist/skills-journal.test.js','dist/skills-mcp-retrieval.test.js','dist/skills-native-catalogue.test.js','dist/skills-native-wiring.test.js','dist/skills-package-identity.test.js','dist/skills-portable.test.js','dist/skills-receipts.test.js','dist/skills-trust-sources.test.js'];
 const registration=['dist/registrations.test.js','dist/project.test.js','dist/project_inventory.test.js'];
 const transport=['dist/mcp_project_binding.test.js','dist/mcp_project_reports.test.js','dist/mcp_global_reports.test.js','dist/mcp_proxy_security.test.js','dist/lsp_guard_goals.test.js','dist/phase1_proxy_pool.test.js','scripts/mcp-transport-parity.test.mjs','scripts/mcp-owned-pools.test.mjs','scripts/mcp-tool-matrix.test.mjs'];
 export function affectedTests(paths,all){
@@ -65,6 +66,9 @@ export function affectedTests(paths,all){
     if(/^(?:src\/(?:mcp|lsp|codex|skill_sessions|tool_catalog|retrieval|dependency|registrations|project|context|memory|tasks|goals|store|flight_recorder|telemetry|security_guard|harness|companion)|scripts\/mcp)/.test(path))add(transport);
     if(/^src\/(?:registrations|project|store|security_guard|mcp_project_binding|cli_main)/.test(path))add(registration);
     if(/^src\/(?:native|windows_acl|harness|host_config|capabilities|store|skills|shortcuts|archive|opencode)/.test(path))add(native);
+    // Shared skills fixture or product changes must exercise all twelve exact decomposed families.
+    if(/^src\/skills(?:[.-]|$)/.test(path))add(skillFamilies);
+    if(/^scripts\/verify-packed-install\.mjs$/.test(path))add(['dist/package.test.js']);
     if(/^(?:package\.json|npm-shrinkwrap\.json|tsconfig\.json|\.github\/|scripts\/local-preflight|\.githooks\/)/.test(path))add([...native,...registration,...transport,'dist/package.test.js']);
   }
   for(const file of selected)assert.ok(all.includes(file),'Missing required preflight test file: '+file);
@@ -113,12 +117,14 @@ function main(){
     }
     npmRun(['ls','--all','--json'],120_000);
     npmRun(['run','build']);
-    const rows=inventory(root),all=rows.map(row=>row.path);partition(rows,4);
+    const rows=inventory(root),all=rows.map(row=>row.path);partition(rows,WINDOWS_SHARD_COUNT);
     if(process.platform==='win32'){
       const output=capture(process.execPath,['--test','--test-reporter=tap','--test-name-pattern','^(Windows ACL operator actual private fixture and fixed nonsecret reason codes|Windows ACL inherited native replacement exact bytes and descriptor preflight)$','dist/windows_acl.test.js'],{cwd:root,env,timeout:300_000});
       assert.equal(output.split(/\r?\n/).filter(line=>line==='# pass 2').length,1,'Both native Windows preflight tests must pass');
     }
-    node(['--test','--test-reporter=tap','--test-concurrency=2',...(mode==='commit'?affectedTests(files,all):all)],mode==='commit'?900_000:3_600_000);
+    // Native npm-shim fixtures require the exact validated npm CLI path; do not
+    // inherit arbitrary npm configuration or the active user's registry.
+    run(process.execPath,['--test','--test-reporter=tap','--test-concurrency=2',...(mode==='commit'?affectedTests(files,all):all)],root,{...env,npm_execpath:realpathSync(npm)},mode==='commit'?900_000:3_600_000);
     if(mode==='push'){
       node(['dist/cli.js','companion','ci-gate','--json']);
       assert.ok(!existsSync(join(root,'.npmrc')),'Project npm configuration requires explicit registry review before this gate');

@@ -118,15 +118,18 @@ export async function watchSkillInventory(options: { intervalMs?: number; signal
   let initial = true;
   while (!options.signal.aborted) {
     const report = skillInventoryReport((options.scan ?? scanSkills)());
+    if (options.signal.aborted) break;
     const current = new Set(report.alerts.map(alert => `${alert.kind}:${alert.id}:${alert.sha256}`));
     const added = initial ? report.alerts : report.alerts.filter(alert => !previous.has(`${alert.kind}:${alert.id}:${alert.sha256}`));
     if (added.length) await options.onChange({ ...report, alerts: added }, initial);
     previous = current;
     initial = false;
+    if (options.signal.aborted) break;
     await new Promise<void>(resolve => {
       const finish = () => { clearTimeout(timer); options.signal.removeEventListener('abort', finish); resolve(); };
       const timer = setTimeout(finish, interval);
       options.signal.addEventListener('abort', finish, { once: true });
+      if (options.signal.aborted) finish();
     });
   }
 }

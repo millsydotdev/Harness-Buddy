@@ -23,6 +23,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/write-build-info.mjs",
     "test": "npm run build && node --test dist/*.test.js scripts/*.test.mjs",
+    "test:windows-shard": "node scripts/run-windows-ci-shard.mjs",
     "test:package": "npm run build && node scripts/verify-packed-install.mjs",
     "benchmark": "node scripts/benchmark-catalogue.mjs",
     "benchmark:discovery": "npm run build && node scripts/benchmark-discovery.mjs",

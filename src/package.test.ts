@@ -17,7 +17,7 @@ test('npm package includes every runtime module and excludes generated runtime r
   assert.deepEqual(files.bugs,{url:'https://github.com/millsydotdev/Harness-Buddy/issues'});
   assert.deepEqual(files.files.filter(path=>path==='skills'||path.startsWith('skills/')),['skills/harness-buddy/SKILL.md'],'Only the first-party worker guidance belongs in the distributable archive.');
   const sourceNames=readdirSync(join(root,'src'));
-  const testOnly=new Set(['test_hard_termination.test-helper.ts','test_native_host_fixture.test-helper.ts']);
+  const testOnly=new Set(['test_hard_termination.test-helper.ts','test_native_host_fixture.test-helper.ts','skills.test-helper.ts']);
   for(const name of testOnly)assert.ok(sourceNames.includes(name),`Missing maintained test-only helper: ${name}`);
   for (const source of sourceNames.filter(path => path.endsWith('.ts') && !path.endsWith('.test.ts'))) {
     const emitted=`dist/${source.replace(/\.ts$/, '.js')}`;

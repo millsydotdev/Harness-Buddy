@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -14,7 +14,7 @@ import { registerTool } from './tool_runner.js';
 import { comparePngBuffers, decodePngRgba, runUiQaCheck } from './ui_qa.js';
 import { startControlCenterServer } from './web_ui.js';
 
-const tempDir = (prefix: string): string => mkdtempSync(join(tmpdir(), `sm-p7-${prefix}-`));
+const tempDir = (prefix: string): string => realpathSync(mkdtempSync(join(tmpdir(), `sm-p7-${prefix}-`)));
 
 function crc32(buf: Buffer): number {
   let c = 0xffffffff;
@@ -52,6 +52,30 @@ function makeSolidPng(width: number, height: number, rgba: [number, number, numb
   }
   return Buffer.concat([sig, pngChunk('IHDR', ihdr), pngChunk('IDAT', deflateSync(raw)), pngChunk('IEND', Buffer.alloc(0))]);
 }
+
+test('PNG decoder bounds actual zlib output to the exact declared raster rows', () => {
+  const png = (width: number, height: number, raw: Buffer) => {
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(width, 0);
+    ihdr.writeUInt32BE(height, 4);
+    ihdr[8] = 8;
+    ihdr[9] = 6;
+    return Buffer.concat([
+      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+      pngChunk('IHDR', ihdr), pngChunk('IDAT', deflateSync(raw)), pngChunk('IEND', Buffer.alloc(0))
+    ]);
+  };
+  const exact = png(1, 1, Buffer.from([0, 1, 2, 3, 255]));
+  assert.deepEqual(Array.from(decodePngRgba(exact)!.rgba), [1, 2, 3, 255]);
+  // Valid CRC/deflate streams but their actual row lengths disagree with IHDR.
+  assert.equal(decodePngRgba(png(1, 1, Buffer.alloc(4))), null);
+  assert.equal(decodePngRgba(png(1, 1, Buffer.alloc(6))), null);
+  const expansion = png(1, 1, Buffer.alloc(512 * 1024));
+  assert.ok(expansion.length < 2048);
+  assert.equal(decodePngRgba(expansion), null);
+  assert.equal(decodePngRgba(png(32769, 1, Buffer.alloc(1))), null);
+  assert.equal(decodePngRgba(png(5001, 5000, Buffer.alloc(1))), null);
+});
 
 test('Phase 7: pure-Node PNG visual screenshot diffing creates baselines, detects regressions, and supports baseline updates', async () => {
   const home = tempDir('ui-diff-home');

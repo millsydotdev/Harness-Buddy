@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -25,7 +25,7 @@ import { indexSkillVectors } from './vector_search.js';
 import { startControlCenterServer } from './web_ui.js';
 import { createWorkspaceGroup } from './workspaces.js';
 
-const tempDir = (prefix: string): string => mkdtempSync(join(tmpdir(), `sm-p911-${prefix}-`));
+const tempDir = (prefix: string): string => realpathSync(mkdtempSync(join(tmpdir(), `sm-p911-${prefix}-`)));
 
 test('Phase 9: Windows Credential Manager keyring URI, ci-gate, pre-commit hook, completions, and Web UI Phase 8 panels work end-to-end', async () => {
   const home = tempDir('p9-home');

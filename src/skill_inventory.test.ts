@@ -86,23 +86,54 @@ test('watch reports a new finding once and exits cleanly when aborted', async ()
   process.env.HARNESS_BUDDY_HOME = home;
   writeRegistry(emptyRegistry(), home);
   rebuildIndex(home);
-  let current = scan([]);
   const controller = new AbortController();
-  let calls = 0;
-  const add = setTimeout(() => { current = scan([discovered('new-skill', 'c'.repeat(64))]); }, 20);
-  const stop = setTimeout(() => controller.abort(), 500);
+  let calls = 0, scans = 0;
+  const finding = discovered('new-skill', 'c'.repeat(64));
   try {
-    await watchSkillInventory({ intervalMs: 10, signal: controller.signal, scan: () => current, onChange: report => {
+    await watchSkillInventory({ intervalMs: 10, signal: controller.signal, scan: () => {
+      scans++;
+      if (scans === 4) controller.abort();
+      return scan(scans === 1 ? [] : [finding]);
+    }, onChange: (report, initial) => {
       calls++;
+      assert.equal(initial, false);
+      assert.equal(report.alerts.length, 1);
       assert.equal(report.alerts[0]?.kind, 'new');
     } });
   } finally {
-    clearTimeout(add);
-    clearTimeout(stop);
+    if (oldHome === undefined) delete process.env.HARNESS_BUDDY_HOME;
+    else process.env.HARNESS_BUDDY_HOME = oldHome;
+  }
+  assert.equal(scans, 4);
+  assert.equal(calls, 1);
+});
+
+test('watch abort during observed report does not install a late interval wait', async () => {
+  const oldHome = process.env.HARNESS_BUDDY_HOME;
+  const home = temp();
+  process.env.HARNESS_BUDDY_HOME = home;
+  writeRegistry(emptyRegistry(), home);
+  rebuildIndex(home);
+  const controller = new AbortController();
+  const add = EventTarget.prototype.addEventListener.bind(controller.signal);
+  let lateListeners = 0, calls = 0;
+  Object.defineProperty(controller.signal, 'addEventListener', { value: (...args: Parameters<EventTarget['addEventListener']>) => {
+    if (controller.signal.aborted && args[0] === 'abort') lateListeners++;
+    return add(...args);
+  } });
+  try {
+    await watchSkillInventory({ intervalMs: 10, signal: controller.signal,
+      scan: () => scan([discovered('new-skill', 'c'.repeat(64))]), onChange: async (_report, initial) => {
+        assert.equal(initial, true);
+        calls++;
+        controller.abort();
+      } });
+  } finally {
     if (oldHome === undefined) delete process.env.HARNESS_BUDDY_HOME;
     else process.env.HARNESS_BUDDY_HOME = oldHome;
   }
   assert.equal(calls, 1);
+  assert.equal(lateListeners, 0);
 });
 
 test('CLI candidate import rejects stale content and imports exact content without granting trust', () => {

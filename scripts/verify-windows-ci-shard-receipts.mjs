@@ -3,23 +3,24 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { partition, sourceInventory } from './run-windows-ci-shard.mjs';
+import { partition, sourceInventory, WINDOWS_SHARD_COUNT } from './run-windows-ci-shard.mjs';
 
 const labels=['24','26','24.15.0 minimum'];
 const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 const requireThat=(condition,message)=>assert.ok(condition,message);
-const expectedNames=(attempt)=>labels.flatMap(label=>[1,2,3,4].map(shard=>'hb-windows-shard-'+label+'-'+shard+'-'+attempt)).sort();
+const shardIndices=Array.from({length:WINDOWS_SHARD_COUNT},(_,i)=>i+1);
+const expectedNames=(attempt)=>labels.flatMap(label=>shardIndices.map(shard=>'hb-windows-shard-'+label+'-'+shard+'-'+attempt)).sort();
 
 export function verifyWindowsReceipts(entries,rows,provenance){
   const {commit,runId,runAttempt}=provenance;
   requireThat(/^[a-f0-9]{40}$/.test(commit??'')&&/^\d+$/.test(runId??'')&&/^\d+$/.test(runAttempt??''),'Invalid current hosted provenance');
-  const groups=partition(rows,4),digest=createHash('sha256').update(JSON.stringify(groups)).digest('hex');
+  const groups=partition(rows,WINDOWS_SHARD_COUNT),digest=createHash('sha256').update(JSON.stringify(groups)).digest('hex');
   requireThat(same(entries.map(entry=>entry.name).sort(),expectedNames(runAttempt)),'Missing, duplicate or unexpected Windows shard receipt');
   let fileResults=0;
   for(const label of labels){
     const observed=[];
     let versionSeen;
-    for(const shard of [1,2,3,4]){
+    for(const shard of shardIndices){
       const name='hb-windows-shard-'+label+'-'+shard+'-'+runAttempt;
       const records=entries.find(entry=>entry.name===name).records;
       const planned=groups[shard-1].files;

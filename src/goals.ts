@@ -9,6 +9,7 @@ import { getProjectSecurityPolicy, recordAuditEvent } from './security_guard.js'
 import { listCompletedSkillReceipts } from './skill_sessions.js';
 import { dataHome } from './store.js';
 import { checkTaskCompletionGate, listTasks } from './tasks.js';
+import { consumeUiQaVerificationReceipt } from './ui_qa.js';
 
 export type GoalStatus = 'active' | 'completed' | 'paused' | 'cancelled';
 export type MilestoneStatus = 'pending' | 'in_progress' | 'done' | 'skipped';
@@ -50,6 +51,7 @@ export type VerificationRecord = {
   harness: string;
   summary: string | null;
   recordedAt: string;
+  uiEvidence?: 'browser' | 'visual';
 };
 
 export type GoalVerificationGateResult = {
@@ -148,6 +150,13 @@ function dbFor(home: string): DatabaseSync {
       recorded_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_verifications_project ON verifications(project_key, recorded_at DESC);
+    CREATE TABLE IF NOT EXISTS ui_verification_authority (
+      verification_id TEXT PRIMARY KEY,
+      project_key TEXT NOT NULL,
+      check_name TEXT NOT NULL,
+      git_sha TEXT,
+      coverage TEXT NOT NULL CHECK (coverage IN ('browser', 'visual'))
+    );
     CREATE TABLE IF NOT EXISTS checkpoints (
       id TEXT PRIMARY KEY,
       project_key TEXT NOT NULL,
@@ -368,7 +377,7 @@ export function listGoals(options: { projectPath?: string; status?: GoalStatus; 
   }
 }
 
-export function recordVerificationResult(options: {
+type VerificationInput = {
   projectPath?: string;
   checkName: string;
   command: string;
@@ -377,7 +386,38 @@ export function recordVerificationResult(options: {
   harness?: string;
   summary?: string;
   home?: string;
-}): VerificationRecord {
+};
+
+function strictUiCoverage(checkName: string): 'browser' | 'visual' | null {
+  return checkName === 'ui-qa-visual' ? 'visual' : checkName === 'ui-qa-browser' ? 'browser' : null;
+}
+
+function ordinaryVerificationName(value: string): string {
+  const name = assertCleanText(value, 'Check name', 64).toLowerCase();
+  if (strictUiCoverage(name)) throw new Error('Reserved UI evidence check; use goal ui-check with the required browser or visual coverage.');
+  return name;
+}
+
+export function recordVerificationResult(options: VerificationInput): VerificationRecord {
+  return insertVerificationResult({ ...options, checkName: ordinaryVerificationName(options.checkName) });
+}
+
+/** Only the actual UI check service can mint the single-use in-process
+ * receipt. Generic CLI/manual/run callers cannot provide coverage metadata. */
+export function recordUiQaVerificationResult(options: VerificationInput, receipt: object): VerificationRecord {
+  const authority = consumeUiQaVerificationReceipt(receipt);
+  const checkName = assertCleanText(options.checkName, 'Check name', 64).toLowerCase();
+  const required = strictUiCoverage(checkName);
+  if (!authority || !required || authority.checkName !== checkName ||
+      authority.projectKey !== goalProjectKey(options.projectPath) || authority.passed !== options.passed ||
+      authority.gitSha !== options.gitSha ||
+      (options.passed && (authority.coverage === null || (required === 'visual' && authority.coverage !== 'visual')))) {
+    throw new Error('Reserved UI evidence receipt is missing or does not match this verification.');
+  }
+  return insertVerificationResult({ ...options, checkName }, options.passed ? authority.coverage ?? undefined : undefined);
+}
+
+function insertVerificationResult(options: VerificationInput, uiEvidence?: 'browser' | 'visual'): VerificationRecord {
   const home = options.home ?? dataHome();
   const projectKey = goalProjectKey(options.projectPath);
   const checkName = assertCleanText(options.checkName, 'Check name', 64).toLowerCase();
@@ -390,11 +430,21 @@ export function recordVerificationResult(options: {
 
   const db = dbFor(home);
   try {
-    db.prepare(`
-      INSERT INTO verifications (id, project_key, check_name, command, passed, git_sha, harness, summary, recorded_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, projectKey, checkName, command, options.passed ? 1 : 0, gitSha, harness, summary, recordedAt);
-    return { id, projectKey, checkName, command, passed: options.passed, gitSha, harness, summary, recordedAt };
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare(`
+        INSERT INTO verifications (id, project_key, check_name, command, passed, git_sha, harness, summary, recorded_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(id, projectKey, checkName, command, options.passed ? 1 : 0, gitSha, harness, summary, recordedAt);
+      if (uiEvidence) db.prepare(`INSERT INTO ui_verification_authority
+        (verification_id, project_key, check_name, git_sha, coverage) VALUES (?, ?, ?, ?, ?)`)
+        .run(id, projectKey, checkName, gitSha, uiEvidence);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+    return { id, projectKey, checkName, command, passed: options.passed, gitSha, harness, summary, recordedAt, ...(uiEvidence ? { uiEvidence } : {}) };
   } finally {
     db.close();
   }
@@ -490,6 +540,8 @@ export function runVerificationCheck(options: {
   harness?: string;
   home?: string;
 }): VerificationRecord & { exitCode: number | null; timedOut: boolean; durationMs: number } {
+  // Reject reserved names before starting any user-supplied process.
+  const checkName = ordinaryVerificationName(options.checkName);
   const [bin, ...args] = options.argv;
   if (!bin || /[\0\r\n]/.test(bin) || options.argv.some(a => /\0/.test(a))) throw new Error('Verification run requires a command, e.g. goal run npm-test -- npm test');
   const cwd = resolve(options.projectPath ?? process.cwd());
@@ -502,7 +554,7 @@ export function runVerificationCheck(options: {
   const detail = proc.error ? (timedOut ? `timed out after ${timeoutMs}ms` : `could not start: ${(proc.error as NodeJS.ErrnoException).code ?? 'error'}`) : `exit ${proc.status}`;
   const record = recordVerificationResult({
     ...(options.projectPath ? { projectPath: options.projectPath } : {}),
-    checkName: options.checkName,
+    checkName,
     command: 'user-supplied',
     passed,
     harness: options.harness ?? 'cli-run',
@@ -519,7 +571,10 @@ export function listVerifications(options: { projectPath?: string; limit?: numbe
   try {
     const pKey = goalProjectKey(options.projectPath);
     const limit = Math.max(1, Math.min(100, options.limit ?? 20));
-    const rows = db.prepare('SELECT * FROM verifications WHERE project_key = ? ORDER BY recorded_at DESC LIMIT ?').all(pKey, limit) as {
+    const rows = db.prepare(`SELECT v.*, a.coverage AS ui_evidence FROM verifications v
+      LEFT JOIN ui_verification_authority a ON a.verification_id = v.id AND a.project_key = v.project_key
+        AND a.check_name = v.check_name AND a.git_sha IS v.git_sha
+      WHERE v.project_key = ? ORDER BY v.recorded_at DESC, v.rowid DESC LIMIT ?`).all(pKey, limit) as {
       id: string;
       project_key: string;
       check_name: string;
@@ -529,6 +584,7 @@ export function listVerifications(options: { projectPath?: string; limit?: numbe
       harness: string;
       summary: string | null;
       recorded_at: string;
+      ui_evidence: string | null;
     }[];
     return rows.map(r => ({
       id: r.id,
@@ -539,7 +595,8 @@ export function listVerifications(options: { projectPath?: string; limit?: numbe
       gitSha: r.git_sha,
       harness: r.harness,
       summary: r.summary,
-      recordedAt: r.recorded_at
+      recordedAt: r.recorded_at,
+      ...(r.ui_evidence === 'browser' || r.ui_evidence === 'visual' ? { uiEvidence: r.ui_evidence } : {})
     }));
   } finally {
     db.close();
@@ -576,7 +633,11 @@ export function checkGoalAndVerificationGate(projectPath = process.cwd(), home =
 
   for (const checkName of requiredChecks) {
     const latest = latestByCheck.get(checkName);
-    if (!latest || !latest.passed || (headSha && latest.gitSha && latest.gitSha !== headSha)) {
+    const requiredUi = strictUiCoverage(checkName);
+    const qualifiedUi = !requiredUi || Boolean(latest &&
+      (requiredUi === 'visual' ? latest.uiEvidence === 'visual' : latest.uiEvidence === 'browser' || latest.uiEvidence === 'visual') &&
+      latest.gitSha === headSha);
+    if (!latest || !latest.passed || !qualifiedUi || (headSha && latest.gitSha && latest.gitSha !== headSha)) {
       missingOrStaleChecks.push(checkName);
     }
   }

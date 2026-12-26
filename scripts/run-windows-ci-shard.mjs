@@ -10,16 +10,57 @@ import { join } from 'node:path';
 // Source-size weights are only scheduling hints; no test is filtered out.
 // Large observed Windows files use conservative measured lower bounds.
 export const patterns = Object.freeze(['dist/*.test.js', 'scripts/*.test.mjs']);
+// Scheduling units approximate seconds; this is not an execution timeout or
+// a test assertion. Completed c5a3080 Windows run 51894594183 timings use
+// 25% headroom, censored lower bounds 50%, rounded up to a minute. The
+// split skills families remain estimates until whole native runs complete.
+// All actual test files remain mandatory, whatever their estimated weight.
+export const WINDOWS_SHARD_COUNT = 12;
+const PACKAGE_GATE_RESERVE = 1200;
 const heavy = {
-  // Source-size estimate, not an observed Windows completion.
-  'dist/skills.test.js': 1745,
-  'dist/companion_packs.test.js': 1515,
-  'dist/approved_sources.test.js': 690,
-  'dist/antigravity_gemini_integration.test.js': 300,
-  'dist/antigravity_rule.test.js': 185,
-  'dist/bundles_memory_companion.test.js': 540,
+  'dist/antigravity_gemini_integration.test.js': 1260,
+  'dist/antigravity_rule.test.js': 600,
+  'dist/approved_sources.test.js': 960,
+  'dist/bundles_memory_companion.test.js': 2760,
   'dist/cli-ux.test.js': 180,
-  'dist/gemini_skill_namespace.test.js': 275,
+  'dist/companion_packs.test.js': 2760,
+  'dist/cursor_project_rule.test.js': 960,
+  'dist/dependencies.test.js': 1,
+  'dist/gemini_skill_namespace.test.js': 1200,
+  'dist/github_catalogue.test.js': 1,
+  'dist/harness_independence.test.js': 180,
+  'dist/lifecycle.test.js': 360,
+  'dist/lsp_guard_goals.test.js': 720,
+  'dist/maintenance_isolated_recovery.test.js': 1020,
+  'dist/native_drift_privacy.test.js': 180,
+  'dist/opencode_native_definition.test.js': 1380,
+  'dist/phase1_proxy_pool.test.js': 420,
+  'dist/phase3_blueprints_lint_http.test.js': 120,
+  'dist/phase4_ui_telemetry_sync.test.js': 120,
+  'dist/phase5_guardrails_pool.test.js': 60,
+  'dist/phase6_native_secrets_sigs.test.js': 1080,
+  'dist/phase7_ui_sync_http.test.js': 120,
+  'dist/pi_prompt.test.js': 120,
+  'dist/pi_rule.test.js': 1260,
+  'dist/project.test.js': 720,
+  'dist/registrations.test.js': 240,
+  'dist/reviewed_candidate_intake.test.js': 240,
+  'dist/skill_inventory.test.js': 240,
+  'dist/skills-evaluation.test.js': 1200,
+  'dist/skills-gateways.test.js': 1500,
+  'dist/skills-hooks.test.js': 1000,
+  'dist/skills-journal.test.js': 1800,
+  'dist/skills-mcp-retrieval.test.js': 1800,
+  'dist/skills-native-catalogue.test.js': 1800,
+  'dist/skills-native-wiring.test.js': 1800,
+  'dist/skills-package-identity.test.js': 900,
+  'dist/skills-portable.test.js': 1800,
+  'dist/skills-receipts.test.js': 600,
+  'dist/skills-trust-sources.test.js': 900,
+  'dist/skills.test.js': 1000,
+  'dist/tasks_context_native.test.js': 540,
+  'dist/tui.test.js': 60,
+  'dist/windows_acl.test.js': 1500,
 };
 const compare = (a,b) => a < b ? -1 : a > b ? 1 : 0;
 const normalized = path => path.replaceAll('\\', '/');
@@ -37,7 +78,7 @@ export function sourceInventory(root) {
     const path = source.startsWith('src/') ? source.replace(/^src\//,'dist/').replace(/\.ts$/,'.js') : source;
     // Checkout CRLF conversion must not influence the partition.
     const normalizedBytes = Buffer.byteLength(readFileSync(join(root,source),'utf8').replaceAll('\r\n','\n'));
-    return {path, weight: Math.max(1, Math.ceil(normalizedBytes/200), heavy[path] ?? 0)};
+    return {path, weight: Math.max(1, Math.ceil(normalizedBytes/50), heavy[path] ?? 0)};
   }).sort((a,b)=>compare(a.path,b.path));
 }
 
@@ -49,13 +90,13 @@ export function inventory(root) {
 }
 
 export function partition(rows, total) {
-  assert.equal(total,4,'Windows CI requires exactly four test shards');
+  assert.equal(total,WINDOWS_SHARD_COUNT,'Windows CI requires exactly twelve test shards');
   assert.ok(rows.length >= total, 'Insufficient test inventory');
   assert.equal(new Set(rows.map(row=>row.path)).size,rows.length,'Duplicate input inventory');
   for(const row of rows) assert.ok(typeof row.path==='string' && Number.isSafeInteger(row.weight) && row.weight>0,'Invalid test weight');
-  const groups = Array.from({length:total},(_,index)=>({index:index+1,weight:index===total-1?120:0,files:[]}));
+  const groups = Array.from({length:total},(_,index)=>({index:index+1,weight:index===total-1?PACKAGE_GATE_RESERVE:0,files:[]}));
   // Reserve some weight for the unchanged package/audit/governance gates on
-  // shard four. Longest estimated jobs first, deterministic tie-breaking.
+  // the final shard. Longest estimated jobs first, deterministic tie-breaking.
   for(const row of [...rows].sort((a,b)=>b.weight-a.weight||compare(a.path,b.path))){
     const group=groups.find(candidate=>candidate.files.length===0)??[...groups].sort((a,b)=>a.weight-b.weight||a.index-b.index)[0];
     group.files.push(row.path);
@@ -69,7 +110,7 @@ export function partition(rows, total) {
 }
 
 export function selected(groups,index,total) {
-  assert.equal(total,4,'Windows CI requires exactly four test shards');
+  assert.equal(total,WINDOWS_SHARD_COUNT,'Windows CI requires exactly twelve test shards');
   assert.ok(Number.isSafeInteger(index)&&index>=1&&index<=total,'Invalid Windows shard index');
   assert.equal(groups.length,total,'Invalid Windows shard count');
   return groups[index-1].files;
@@ -117,7 +158,7 @@ function runNativeFile(file,root) {
 async function main() {
   const [shard, count, ...extra] = process.argv.slice(2);
   assert.equal(extra.length,0,'Unexpected shard arguments');
-  assert.ok(/^[1-4]$/.test(shard??'') && count==='4','Invalid Windows shard invocation');
+  assert.ok(/^(?:[1-9]|1[0-2])$/.test(shard??'') && count===String(WINDOWS_SHARD_COUNT),'Invalid Windows shard invocation');
   // Never claim a Windows qualification through a POSIX host or fake env.
   assert.equal(process.platform,'win32','Windows CI shard requires native Windows');
   const root=process.cwd();
@@ -126,7 +167,7 @@ async function main() {
   const plan=JSON.stringify(groups);
   const digest=createHash('sha256').update(plan).digest('hex');
   // Paths are repository-relative test filenames only. A matching digest
-  // across all four jobs gives an independently auditable partition receipt.
+  // across all twelve jobs gives an independently auditable partition receipt.
   const concurrency=Math.min(2,Math.max(1,availableParallelism()-1));
   console.log(JSON.stringify({kind:'windows-test-shard-plan',digest,totalFiles:rows.length,groups,shard:Number(shard),selected:files,concurrency}));
   // Each test file keeps Node's normal isolated child process. Continue
