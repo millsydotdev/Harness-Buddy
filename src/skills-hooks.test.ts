@@ -182,7 +182,7 @@ test('concurrent prompt-hook processes all deliver and record telemetry safely',
     child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
     child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
     child.once('error', reject);
-    child.once('close', code => code === 0 ? resolve({stdout,diagnostics:stderr.match(/HB_TEST_HOOK_TELEMETRY_REFUSED:[A-Z0-9_]+|HB_TEST_TELEMETRY_ADMISSION_STAGE:[a-z-]+/g)??[]}) : reject(new Error('Concurrent hook child failed.')));
+    child.once('close', code => code === 0 ? resolve({stdout,diagnostics:stderr.match(/HB_TEST_HOOK_TELEMETRY_REFUSED:[A-Z0-9_]+|HB_TEST_TELEMETRY_ADMISSION_STAGE:[a-z-]+|HB_TEST_TELEMETRY_ADMISSION_REASON:[A-Z0-9_]+/g)??[]}) : reject(new Error('Concurrent hook child failed.')));
     child.stdin.end(prompt);
   })));
   const activity = recentHookActivity(20, home);

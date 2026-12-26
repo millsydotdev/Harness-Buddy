@@ -1,4 +1,4 @@
-import { accessSync, chmodSync, closeSync, constants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, chmodSync, closeSync, constants, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { runNativeHostText, runNativeHostMutation } from './native_host_process.js';
 import { ensureWindowsPrivateDirectory,prepareWindowsAclReplacement,readWindowsPrivateBytes,moveWindowsAclNewFile,replaceWindowsAclFile,verifyWindowsPrivateFile,windowsPrivateAcl,windowsPrivateAcls,writePrivateNewFile } from './windows_acl.js';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -975,7 +975,7 @@ export function runPromptHook(prompt: string, sessionId?: string, home = dataHom
     if(process.env.HARNESS_BUDDY_TESTING==='1'){
       const e=reason as {code?:unknown;errcode?:unknown;message?:unknown};
       const category=typeof e?.message==='string'?/\((ACL_[A-Z_]+|PS_[A-Z_]+)\)\.$/.exec(e.message)?.[1]:undefined;
-      process.stderr.write('HB_TEST_HOOK_TELEMETRY_REFUSED:'+(category??(e?.code==='ERR_SQLITE_ERROR'&&Number.isSafeInteger(e.errcode)?'SQLITE_'+String(e.errcode):'UNCLASSIFIED'))+'\n');
+      writeSync(2,'HB_TEST_HOOK_TELEMETRY_REFUSED:'+(category??(e?.code==='ERR_SQLITE_ERROR'&&Number.isSafeInteger(e.errcode)?'SQLITE_'+String(e.errcode):'UNCLASSIFIED'))+'\n');
     }
   }
   const runId = randomUUID();

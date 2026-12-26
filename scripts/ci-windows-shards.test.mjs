@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { parse } from 'yaml';
-import { inventory, partition, patterns, selected, runPartition, sourceInventory, WINDOWS_SHARD_COUNT } from './run-windows-ci-shard.mjs';
+import { inventory, partition, patterns, selected, runPartition, executionWaves, sourceInventory, WINDOWS_SHARD_COUNT } from './run-windows-ci-shard.mjs';
 import { verifyWindowsReceipts } from './verify-windows-ci-shard-receipts.mjs';
 
 test('Hosted runtime matrix caps simultaneous jobs without dropping any required runtime or Windows shard',()=>{
@@ -76,6 +76,28 @@ test('Windows CI shard scheduling attempts each file exactly once, stays bounded
   await assert.rejects(runPartition(['one'],async()=>true,3),/Invalid test worker bound/);
 });
 
+test('Windows heavy process fixtures run alone, retaining exact ordered coverage and ordinary two-way concurrency',async()=>{
+  const fixtures=['dist/native_workflow.test.js','dist/skills-hooks.test.js',
+    'dist/mcp_harness_attribution.test.js','scripts/mcp-tool-matrix.test.mjs',
+    'dist/registrations.test.js','dist/windows_acl.test.js'];
+  const files=['ordinary1','ordinary2',...fixtures,'ordinary3','ordinary4'];
+  const expected=[['ordinary1','ordinary2'],...fixtures.map(file=>[file]),['ordinary3','ordinary4']];
+  assert.deepEqual(executionWaves(files,2),expected);
+  assert.deepEqual(executionWaves(files,1),files.map(file=>[file]));
+  const inventoryFiles=sourceInventory(process.cwd()).map(row=>row.path);
+  assert.ok(fixtures.every(file=>inventoryFiles.includes(file)),'Exclusive fixture is not in the actual test source inventory');
+  const active=new Set(),completed=[];
+  assert.equal(await runPartition(files,async file=>{
+    assert.ok(!active.size||!fixtures.includes(file));
+    assert.ok(![...active].some(other=>fixtures.includes(other)));
+    active.add(file);
+    await new Promise(resolve=>setImmediate(resolve));
+    active.delete(file);completed.push(file);
+    return file!==fixtures[1];
+  },2),false);
+  assert.equal(active.size,0);assert.deepEqual(completed,files);
+});
+
 test('Windows aggregate checks all thirty-six exact same-version source partitions and every actual-shaped passing receipt',()=>{
   const rows=Array.from({length:17},(_,id)=>({path:'dist/authored'+id+'.test.js',weight:id+1}));
   const groups=partition(rows,WINDOWS_SHARD_COUNT),digest=createHash('sha256').update(JSON.stringify(groups)).digest('hex');
@@ -84,7 +106,7 @@ test('Windows aggregate checks all thirty-six exact same-version source partitio
     const shard=group.index, nodeVersion=label==='24.15.0 minimum'?'v24.15.0':label==='24'?'v24.24.0':'v26.15.1';
     return {name:'hb-windows-shard-'+label+'-'+shard+'-'+provenance.runAttempt,records:[
       {kind:'windows-test-shard-provenance',...provenance,nodeLabel:label,shard,nodeVersion},
-      {kind:'windows-test-shard-plan',digest,totalFiles:rows.length,groups,shard,selected:group.files,concurrency:2},
+      {kind:'windows-test-shard-plan',digest,totalFiles:rows.length,groups,shard,selected:group.files,concurrency:2,executionWaves:executionWaves(group.files,2)},
       ...group.files.map(file=>({kind:'windows-test-file-result',file,passed:true,exitCode:0,signal:null})),
     ]};
   }));
@@ -97,9 +119,10 @@ test('Windows aggregate checks all thirty-six exact same-version source partitio
     [copy=>{copy[1].records[0].nodeVersion='v24.25.0';},/same actual Node version/],
     [copy=>{copy[0].records[1].digest='b'.repeat(64);},/independently recomputed/],
     [copy=>{copy[0].records[1].selected=['foreign.test.js'];},/independently recomputed/],
+    [copy=>{copy[0].records[1].executionWaves=[];},/independently recomputed process isolation/],
     [copy=>copy[0].records.pop(),/record count/],
     [copy=>{copy[0].records[2].passed=false;},/failed Windows test file/],
-    [copy=>{copy[0].records[2].file='foreign.test.js';},/differ from exact shard/],
+    [copy=>{copy[0].records[2].file='foreign.test.js';},/differ from exact shard|out of scheduled execution wave/],
   ]){
     const copy=structuredClone(entries);mutate(copy);
     assert.throws(()=>verifyWindowsReceipts(copy,rows,provenance),reason);

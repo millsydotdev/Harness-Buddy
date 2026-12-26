@@ -914,6 +914,19 @@ export function skillToolTraceDetails(tool: string, args: Record<string, unknown
   return { skillIds: [...skillIds].slice(0, 20), ...(resourcePath ? { resourcePath } : {}), ...(delivery ? { delivery } : {}), event: skillActivityEvent(tool, true, delivery) };
 }
 
+// An existing Windows home will receive a fresh combined ACL review before
+// the reservation is opened. Do not repeat a parent-only native query just
+// to execute mkdir on an already-existing directory. Missing homes still
+// need the exact established creation checks.
+function prepareHookActivityHome(home:string):void {
+  if(process.platform==='win32'){
+    try{lstatSync(home);return;}
+    catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+    ensureWindowsPrivateDirectory(home);
+  }
+  mkdirSync(home,{recursive:true,mode:0o700});
+}
+
 // The mutable telemetry DB must not change while another cooperating Windows
 // process performs its strict native ACL/identity review. Use a separate
 // never-mutated SQLite reservation DB *before* opening/reviewing telemetry.
@@ -949,7 +962,15 @@ function withHookActivityStore<T>(home:string, readOnly:boolean, action:(db:Data
     try{return action(db);}finally{db.close();}
   }catch(error){
     primary=true;
-    if(process.env.HARNESS_BUDDY_TESTING==='1')writeSync(2,'HB_TEST_TELEMETRY_ADMISSION_STAGE:'+stage+'\n');
+    if(process.env.HARNESS_BUDDY_TESTING==='1'){
+      const e=error as {message?:unknown;code?:unknown;errcode?:unknown};
+      // Fixed vocabulary only; never log paths, ACL descriptors, payloads or
+      // provider/registry contents. A stage alone cannot distinguish a native
+      // operator timeout from real changed identity or permission refusal.
+      const category=typeof e?.message==='string'?/\((ACL_[A-Z_]+|PS_[A-Z_]+|MACHINE_[A-Z_]+)\)\.$/.exec(e.message)?.[1]:undefined;
+      const reason=category??(e?.code==='ERR_SQLITE_ERROR'&&Number.isSafeInteger(e.errcode)?'SQLITE_'+String(e.errcode):'UNCLASSIFIED');
+      writeSync(2,'HB_TEST_TELEMETRY_ADMISSION_STAGE:'+stage+'\nHB_TEST_TELEMETRY_ADMISSION_REASON:'+reason+'\n');
+    }
     throw error;
   }finally{
     if(lock){
@@ -966,8 +987,7 @@ export function recordSkillToolTrace(trace: Omit<SkillToolTrace, 'id' | 'occurre
   const validDelivery = !delivery || (['instructions', 'package', 'resource'].includes(delivery.kind) && validSkillId(delivery.skillId) && (delivery.logicalId === undefined || /^pkg--[a-f0-9]{32}$/.test(delivery.logicalId)) && /^[a-f0-9]{64}$/.test(delivery.sha256) && Number.isSafeInteger(delivery.offset) && Number.isSafeInteger(delivery.totalCharacters) && Number.isSafeInteger(delivery.deliveredCharacters) && delivery.offset >= 0 && delivery.totalCharacters >= 0 && delivery.deliveredCharacters >= 0 && delivery.offset + delivery.deliveredCharacters <= delivery.totalCharacters && (delivery.kind !== 'resource' || typeof delivery.path === 'string' && !!delivery.path && delivery.path.length <= 240 && !delivery.path.includes('\\') && !delivery.path.startsWith('/') && !delivery.path.split('/').some(part => !part || part === '.' || part === '..')) && trace.skillIds.includes(delivery.skillId));
   if (!validDelivery || !uuid.test(trace.runId) || (trace.id !== undefined && !uuid.test(trace.id)) || (trace.caseId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(trace.caseId)) || (trace.occurredAt !== undefined && !Number.isFinite(Date.parse(trace.occurredAt))) || !/^[a-z][a-z0-9-]{0,31}$/.test(trace.harness) || !/^[a-z][a-z0-9_]{0,63}$/.test(trace.tool) || !Array.isArray(trace.skillIds) || trace.skillIds.length > 20 || trace.skillIds.some(id => !validSkillId(id)) || (trace.resourcePath !== undefined && (!trace.resourcePath || trace.resourcePath.length > 240 || /[\u0000-\u001f]/.test(trace.resourcePath) || trace.resourcePath.includes('\\') || trace.resourcePath.split('/').some(part => !part || part === '.' || part === '..') || trace.resourcePath.startsWith('/'))) || !Number.isSafeInteger(trace.budgetUsedTokens) || trace.budgetUsedTokens < 0 || !Number.isSafeInteger(trace.budgetLimitTokens) || trace.budgetLimitTokens < 1 || trace.budgetUsedTokens > trace.budgetLimitTokens || typeof trace.success !== 'boolean') throw new Error('Invalid skill tool trace.');
   const record: SkillToolTrace = { ...trace, id: trace.id ?? randomUUID(), occurredAt: trace.occurredAt ?? new Date().toISOString(), activityVersion: 2, event: skillActivityEvent(trace.tool, trace.success, trace.delivery) };
-  ensureWindowsPrivateDirectory(home);
-  mkdirSync(home, { recursive: true, mode: 0o700 });
+  prepareHookActivityHome(home);
   withHookActivityStore(home,false,db=>{
   try {
     db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS skill_tool_activity (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, case_id TEXT, occurred_at TEXT NOT NULL, harness TEXT NOT NULL, tool TEXT NOT NULL, skill_ids TEXT NOT NULL, resource_path TEXT, budget_used_tokens INTEGER NOT NULL, budget_limit_tokens INTEGER NOT NULL, success INTEGER NOT NULL CHECK(success IN (0,1)));');
@@ -1084,8 +1104,7 @@ export function isExecutableResource(path: string, packagePath?: string): boolea
 }
 
 export function recordHookActivity(activity: HookActivity, home = dataHome()): void {
-  ensureWindowsPrivateDirectory(home);
-  mkdirSync(home, { recursive: true, mode: 0o700 });
+  prepareHookActivityHome(home);
   withHookActivityStore(home,false,db=>{
   try {
     db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS hook_activity (id INTEGER PRIMARY KEY, invoked_at TEXT NOT NULL, session_hash TEXT, selected TEXT NOT NULL, delivered TEXT NOT NULL, skipped TEXT NOT NULL, estimated_tokens INTEGER NOT NULL, latency_ms REAL NOT NULL, error TEXT, fallback TEXT); CREATE INDEX IF NOT EXISTS hook_activity_session_id ON hook_activity(session_hash, id)');

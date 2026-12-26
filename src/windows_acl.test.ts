@@ -8,6 +8,7 @@ import test from 'node:test';
 import { ensureWindowsPrivateDirectory,moveWindowsAclNewFile,prepareWindowsAclReplacement,replaceWindowsAclFile,windowsPrivateAcl,windowsTelemetryReservation,writePrivateNewFile } from './windows_acl.js';
 import { readRegistry,writeRegistry,rebuildIndex,searchIndex } from './store.js';
 import { editNativeInstruction } from './native_writer.js';
+import { registerScope } from './registrations.js';
 import { approveCapabilityActivation,importCapability,nativeSkillLinked,restoreWiring,trustCapability,unpublishNativeSkill,wireCapability } from './capabilities.js';
 import { importSkills,scanSkills,setSkillPermission,trustSkill } from './skills.js';
 import fs from 'node:fs';
@@ -778,4 +779,71 @@ test('telemetry reservation admits only empty same-object timestamp drift with r
     assert.equal(readFileSync(path).length,0);
     assert.equal(readFileSync(path+'.old').length,0);
   }finally{restore();rmSync(root,{recursive:true,force:true});}
+});
+
+test('native Windows existing telemetry reservation coalesces adjacent admission without losing first-create or read-only guards',winOnly,()=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-win-telemetry-adjacent-')));
+  const path=join(root,'hook-activity-lock.sqlite');
+  const original=childProcess.spawnSync;
+  const inspections:{path:string;kind:string;children?:boolean}[][]=[];
+  try{
+    setFixtureAcl(root,'directory','private');
+    childProcess.spawnSync=((...args:unknown[])=>{
+      const raw=(args[2] as {env?:NodeJS.ProcessEnv}|undefined)?.env?.HB_WINDOWS_ACL_REQUEST;
+      if(raw){const request=JSON.parse(raw);if(request.op==='inspect')inspections.push(request.rows);}
+      return Reflect.apply(original,childProcess,args);
+    }) as typeof childProcess.spawnSync;
+    syncBuiltinESMExports();
+    assert.throws(()=>windowsTelemetryReservation(root,true));
+    assert.equal(existsSync(path),false);
+    inspections.length=0;
+    windowsTelemetryReservation(root,false);
+    assert.equal(inspections.length,2,'native parent admission before exclusive create, then combined review');
+    assert.deepEqual(inspections[0], [{path:root,kind:'directory',children:true}]);
+    assert.ok(inspections[1]?.some(row=>row.path===root&&row.children===true));
+    assert.ok(inspections[1]?.some(row=>row.path===path&&row.kind==='file'));
+    const admitted=statSync(path,{bigint:true});
+    for(const readOnly of [true,false]){
+      inspections.length=0;
+      windowsTelemetryReservation(root,readOnly);
+      assert.equal(inspections.length,1,'existing exact reservation gets one fresh combined native review');
+      assert.deepEqual(inspections[0], [{path:root,kind:'directory',children:true},{path,kind:'file',children:false}]);
+      const current=statSync(path,{bigint:true});
+      assert.deepEqual([current.dev,current.ino,current.birthtimeNs,current.size],[admitted.dev,admitted.ino,admitted.birthtimeNs,0n]);
+    }
+  }finally{childProcess.spawnSync=original;syncBuiltinESMExports();rmSync(root,{recursive:true,force:true});}
+});
+
+test('native Windows registration dry-run batches each fresh library/registry authority and still refuses changed ACL',winOnly,()=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-win-registration-adjacent-')));
+  const registry=join(root,'registry.json'),original=childProcess.spawnSync;
+  const inspections:{path:string;kind:string;children?:boolean}[][]=[];
+  let mutate=false;
+  try{
+    setFixtureAcl(root,'directory','private');
+    writeRegistry({version:4,skills:[],capabilities:[],packageVersions:[]},root);
+    const bytes=readFileSync(registry);
+    childProcess.spawnSync=((...args:unknown[])=>{
+      const raw=(args[2] as {env?:NodeJS.ProcessEnv}|undefined)?.env?.HB_WINDOWS_ACL_REQUEST;
+      const request=raw?JSON.parse(raw):null;
+      if(request?.op==='inspect')inspections.push(request.rows);
+      const result=Reflect.apply(original,childProcess,args);
+      if(mutate&&request?.op==='inspect'&&request.rows.some((row:{path:string})=>row.path===registry)){
+        mutate=false;setFixtureAcl(registry,'file','broad');
+      }
+      return result;
+    }) as typeof childProcess.spawnSync;
+    syncBuiltinESMExports();
+    assert.equal(registerScope('global',undefined,false,root).action,'would-register');
+    const libraryInspections=inspections.filter(rows=>rows.some(row=>row.path===root||row.path===registry));
+    assert.equal(libraryInspections.length,2,'initial and preflight review are separate fresh boundaries');
+    for(const rows of libraryInspections)assert.deepEqual(rows,[{path:root,kind:'directory',children:true},{path:registry,kind:'file',children:false}]);
+    assert.equal(existsSync(join(root,'registrations')),false);
+    assert.deepEqual(readFileSync(registry),bytes);
+    mutate=true;
+    assert.throws(()=>registerScope('global',undefined,false,root),/Initialize this private Harness Buddy library first/);
+    assert.equal(existsSync(join(root,'registrations')),false);
+    setFixtureAcl(registry,'file','private');
+    assert.deepEqual(readFileSync(registry),bytes);
+  }finally{childProcess.spawnSync=original;syncBuiltinESMExports();rmSync(root,{recursive:true,force:true});}
 });

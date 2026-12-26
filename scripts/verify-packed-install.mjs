@@ -5,16 +5,18 @@ import { dirname, join, delimiter } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { runRegistrationFixture, RegistrationFixtureRetirementError, stripHbFixtureControls } from './registration-cli-fixture-progress.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { readConsumerLock, assertInstalledProductionGraph, assertCanonicalProductionTree, verifyBundleReceipt, assertBundleManifest } from './consumer-lock.mjs';
 import { assertPublicNpmLock,npmRegistryEgress,publicNpmRegistry,withoutRegistryEgress } from './npm-registry-egress.mjs';
 
 const root = process.cwd();
 const temp = realpathSync(mkdtempSync(join(tmpdir(), 'harness-buddy-packed-')));
+let retainedRegistrationFixture=false;
 const npmCli = process.env.npm_execpath;
 assert.ok(npmCli, 'run this verifier with npm run');
 const egress=npmRegistryEgress(process.env);
-const inheritedEnv = withoutRegistryEgress(process.env);
+const inheritedEnv = stripHbFixtureControls(withoutRegistryEgress(process.env));
 for (const key of Object.keys(inheritedEnv)) if (/^npm_config_/i.test(key) || /(?:API_KEY|TOKEN|SECRET|CREDENTIAL)/i.test(key)) delete inheritedEnv[key];
 const env = { ...inheritedEnv, HOME: temp, USERPROFILE: temp, APPDATA: join(temp,'appdata'), LOCALAPPDATA: join(temp,'localappdata'), XDG_CONFIG_HOME: join(temp,'xdg-config'), XDG_DATA_HOME: join(temp,'xdg-data'), HARNESS_BUDDY_HOME: join(temp, 'data'), HARNESS_BUDDY_SKILL_ROOTS: join(temp, 'empty-skills'), OPENAI_API_KEY: '', CODEX_API_KEY: '', CODEX_HOME: join(temp, 'no-codex'), PATH: join(temp, 'empty-path'), npm_config_userconfig: join(temp, 'npmrc'), npm_config_globalconfig: join(temp, 'global-npmrc') };
 mkdirSync(env.PATH);
@@ -281,23 +283,20 @@ try {
   const enrollmentProject=join(temp,'registered-project');
   mkdirSync(enrollmentProject,{mode:0o700});
   const enrollmentBefore=readFileSync(join(coreOnlyHome,'registry.json'));
-  const enrollmentCall=(...args)=>{
-    const result=spawnSync(process.execPath,[cli,'registrations',...args,'--json'],{encoding:'utf8',env:coreOnlyEnv,timeout:10_000});
-    assert.equal(result.status,0,result.stderr);return JSON.parse(result.stdout);
-  };
-  assert.equal(enrollmentCall('register','global','--dry-run').action,'would-register');
+  const enrollmentCall=(...args)=>runRegistrationFixture(cli,[...args,'--json'],{env:coreOnlyEnv,stageMs:10_000});
+  assert.equal((await enrollmentCall('register','global','--dry-run')).action,'would-register');
   assert.equal(existsSync(join(coreOnlyHome,'registrations')),false);
-  assert.equal(enrollmentCall('register','global','--apply').action,'registered');
+  assert.equal((await enrollmentCall('register','global','--apply')).action,'registered');
   const enrolledProjectId=createHash('sha256').update(realpathSync(enrollmentProject)).digest('hex').slice(0,24);
   assert.deepEqual(packedProjectStatus(cli,enrollmentProject,coreOnlyEnv,['--project',enrollmentProject]),{projectId:enrolledProjectId,registered:false,action:'create',scope:'project',registration:'unverified'});
-  const enrollment=enrollmentCall('register','project','--path',enrollmentProject,'--apply');
+  const enrollment=await enrollmentCall('register','project','--path',enrollmentProject,'--apply');
   assert.equal(enrollment.action,'registered');
   assert.deepEqual(packedProjectStatus(cli,enrollmentProject,coreOnlyEnv,['--project',enrollmentProject]),{projectId:enrolledProjectId,registered:false,action:'create',scope:'project',registration:'registered'});
   assert.deepEqual(packedProjectStatus(cli,enrollmentProject,coreOnlyEnv,['--global']),{scope:'global',registered:false,projectId:null});
-  assert.equal(enrollmentCall('status','--path',enrollmentProject).selectedProject,enrollment.id);
-  assert.equal(enrollmentCall('status','--path',enrollmentProject).effective.globalRegistrationInherited,true);
-  assert.equal(enrollmentCall('remove',enrollment.id,'--apply').action,'removed');
-  assert.equal(enrollmentCall('status','--path',enrollmentProject).selectedProject,null);
+  assert.equal((await enrollmentCall('status','--path',enrollmentProject)).selectedProject,enrollment.id);
+  assert.equal((await enrollmentCall('status','--path',enrollmentProject)).effective.globalRegistrationInherited,true);
+  assert.equal((await enrollmentCall('remove',enrollment.id,'--apply')).action,'removed');
+  assert.equal((await enrollmentCall('status','--path',enrollmentProject)).selectedProject,null);
   assert.deepEqual(packedProjectStatus(cli,enrollmentProject,coreOnlyEnv,['--project',enrollmentProject]),{projectId:enrolledProjectId,registered:false,action:'create',scope:'project',registration:'unverified'});
   assert.deepEqual(readFileSync(join(coreOnlyHome,'registry.json')),enrollmentBefore);
   assert.equal(existsSync(join(enrollmentProject,'AGENTS.md')),false);
@@ -837,4 +836,5 @@ process.stdin.setEncoding('utf8').on('data', chunk => {
     assert.equal(createHash('sha256').update(readFileSync(retainedPath)).digest('hex'),packageReceipt.packSha256,'Retained verified archive differs from installed package.');
   }
   console.log(JSON.stringify({ packedInstall: pack.filename, buildId: JSON.parse(versionJson.stdout).buildId, ...packageReceipt, productionDependencyContainsCodexSdk: serialized.includes('@openai/codex-sdk'), packageCount: importedPackages.packages.length, dependencyClosure: resolved.packages.length, managedRetrievalWorkflow, workerGuidance, ...(windowsNativeLaunchers ? { windowsNativeLaunchers } : {}), updateVersions: versionsAfter.length, recoveryJournalPreserved: true, referenceRuntime: process.version, environment: `${process.platform}-${process.arch}`, timings, workflowElapsedMs: Date.now() - workflowStarted }));
-} finally { rmSync(temp, { recursive: true, force: true }); }
+} catch(error) { retainedRegistrationFixture=error instanceof RegistrationFixtureRetirementError;throw error; }
+finally { if(!retainedRegistrationFixture)rmSync(temp, { recursive: true, force: true }); }

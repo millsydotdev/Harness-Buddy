@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync, type BigIntStats, type Stats } from 'node:fs';
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync, writeSync, type BigIntStats, type Stats } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 
 type AclRequest={path:string;kind:'file'|'directory';children?:boolean;optional?:boolean};
@@ -426,6 +426,15 @@ function assertEmptyReservation(path:string,expected:BigIntStats):void{
 export function windowsPrivateAcls(requests:AclRequest[]):(string|undefined)[]{
   return reviewWindowsPrivateAcls(requests);
 }
+// Isolated actual registration fixture progress only. Each receipt follows
+// complete owner/descriptor/identity validation below, not process activity.
+// No pathname, input, account, descriptor or other user data is emitted.
+let completedRegistrationAclReviews=0;
+function observeCompletedRegistrationAclReview():void{
+  if(process.argv[2]!=='registrations'||process.env.HARNESS_BUDDY_TESTING!=='1'||
+     process.env.HARNESS_BUDDY_TEST_REGISTRATION_PROGRESS!=='1')return;
+  writeSync(2,'HB_TEST_REGISTRATION_ACL_COMPLETED '+(++completedRegistrationAclReviews)+'\n');
+}
 function reviewWindowsPrivateAcls(requests:AclRequest[],emptyReservation?:string):(string|undefined)[]{
   if(!WINDOWS)return requests.map(()=>undefined);
   if(requests.length>32)throw new Error('Windows ACL path review limit exceeded.');
@@ -482,6 +491,7 @@ function reviewWindowsPrivateAcls(requests:AclRequest[],emptyReservation?:string
     }
   }
   for(const checked of reviewed)result[checked.row.index]=checked.receipt;
+  observeCompletedRegistrationAclReview();
   return result;
 }
 export function windowsPrivateAcl(path:string,kind:'file'|'directory'='file',children=false,optional=false):string|undefined{
@@ -521,8 +531,14 @@ export function windowsTelemetryReservation(home:string,readOnly:boolean):void{
   if(!WINDOWS)return;
   const directory=resolve(home),path=join(directory,'hook-activity-lock.sqlite');
   const sidecars=['-wal','-shm','-journal'].map(suffix=>({path:path+suffix,kind:'file' as const,optional:true}));
-  windowsPrivateAcls([{path:directory,kind:'directory',children:true},...sidecars]);
-  if(!readOnly){
+  // Existing reservations need one fresh combined parent/file/sidecar
+  // review, not an immediately preceding duplicate parent-only review. The
+  // absence case is different: qualify the parent before *any* exclusive
+  // creation. A contender cannot adopt an unchecked file or create on read.
+  let exists=true;
+  try{lstatSync(path);}catch(error){if(!absent(error))throw error;exists=false;}
+  if(!exists&&!readOnly){
+    windowsPrivateAcls([{path:directory,kind:'directory',children:true},...sidecars]);
     let fd:number|undefined;
     try{fd=openSync(path,'wx',0o600);}catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;}
     if(fd!==undefined)closeSync(fd);

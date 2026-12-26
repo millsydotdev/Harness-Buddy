@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { partition, sourceInventory, WINDOWS_SHARD_COUNT } from './run-windows-ci-shard.mjs';
+import { partition, sourceInventory, executionWaves, WINDOWS_SHARD_COUNT } from './run-windows-ci-shard.mjs';
 
 const labels=['24','26','24.15.0 minimum'];
 const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
@@ -32,6 +32,13 @@ export function verifyWindowsReceipts(entries,rows,provenance){
       requireThat(versionSeen===undefined||versionSeen===version,'Windows shards did not use the same actual Node version');
       versionSeen=version;
       requireThat(plan?.kind==='windows-test-shard-plan'&&plan.digest===digest&&plan.totalFiles===rows.length&&plan.shard===shard&&same(plan.groups,groups)&&same(plan.selected,planned)&&(plan.concurrency===1||plan.concurrency===2),'Windows shard plan differs from independently recomputed source partition');
+      const waves=executionWaves(planned,plan.concurrency);
+      requireThat(same(plan.executionWaves,waves),'Windows shard execution waves differ from independently recomputed process isolation');
+      let offset=0;
+      for(const wave of waves){
+        requireThat(same(results.slice(offset,offset+wave.length).map(row=>row?.file).sort(),[...wave].sort()),'Windows shard completed out of scheduled execution wave');
+        offset+=wave.length;
+      }
       requireThat(results.every(row=>row?.kind==='windows-test-file-result'&&typeof row.file==='string'&&row.passed===true&&row.exitCode===0&&row.signal===null),'Missing or failed Windows test file result');
       const actual=results.map(row=>row.file);
       requireThat(same([...actual].sort(),[...planned].sort()),'Observed Windows test file results differ from exact shard');

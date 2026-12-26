@@ -3,7 +3,7 @@ import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openS
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { assertNativeWriter, markNativeWriterMutation, withNativeWriter } from './native_writer.js';
 import { assertNoIncompleteRestore, dataHome } from './store.js';
-import { verifyWindowsPrivateFile, windowsPrivateAcl } from './windows_acl.js';
+import { verifyWindowsPrivateFile, windowsPrivateAcl, windowsPrivateAcls } from './windows_acl.js';
 
 // Registration is inventory, not trust or a filesystem sandbox. A launcher
 // still controls the library, selected project and runtime/admin transport.
@@ -30,6 +30,31 @@ function ordinaryDirectory(path: string, privateDirectory = false): Identity {
 }
 function libraryIdentity(home: string): Identity {
   const unavailable = () => new Error('Initialize this private Harness Buddy library first, or review its unavailable or invalid registry storage.');
+  if (process.platform === 'win32') {
+    // Registration reads no registry contents. The parent and established
+    // ordinary registry slot are adjacent authority checks, so admit them
+    // together under one fresh native ACL invocation. Neither verdict is
+    // cached across an inventory scan, writer fence or publication.
+    const path=join(home,'registry.json');
+    const slot=()=>{
+      const row=lstatSync(path,{bigint:true});
+      if(!row.isFile()||row.isSymbolicLink()||row.nlink!==1n||row.size<2n||row.size>16n*1024n*1024n||realpathSync(path)!==path)throw unavailable();
+      return row;
+    };
+    let id:Identity;
+    try {
+      id=ordinaryDirectory(home);
+      const initial=slot();
+      windowsPrivateAcls([{path:home,kind:'directory',children:true},{path,kind:'file'}]);
+      const after=slot();
+      if(!same(id,ordinaryDirectory(home))||!same(identity(initial),identity(after))||initial.size!==after.size||
+        initial.mode!==after.mode||initial.mtimeNs!==after.mtimeNs||initial.ctimeNs!==after.ctimeNs)throw unavailable();
+    } catch { throw unavailable(); }
+    // Marker checks remain after actual private parent admission, never
+    // interpreted as permission to use an unqualified registry.
+    assertNoIncompleteRestore(home);
+    return id;
+  }
   let id: Identity;
   try { id = ordinaryDirectory(home, true); } catch { throw unavailable(); }
   assertNoIncompleteRestore(home);
@@ -38,7 +63,7 @@ function libraryIdentity(home: string): Identity {
   try {
     const path = join(home, 'registry.json'), stat = lstatSync(path);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size < 2 || stat.size > 16 * 1024 * 1024 ||
-        realpathSync(path) !== path || process.platform !== 'win32' && (stat.uid !== process.getuid!() || (stat.mode & 0o077) !== 0)) throw unavailable();
+        realpathSync(path) !== path || stat.uid !== process.getuid!() || (stat.mode & 0o077) !== 0) throw unavailable();
     verifyWindowsPrivateFile(path);
   } catch { throw unavailable(); }
   return id;

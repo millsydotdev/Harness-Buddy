@@ -116,20 +116,45 @@ export function selected(groups,index,total) {
   return groups[index-1].files;
 }
 
-export async function runPartition(files, runFile, concurrency) {
+// Actual Node24 hosted run 51966468426 shard 4 contained a 27-minute
+// native-workflow test alongside hook/registration/MCP process failures.
+// Reserve one physical runner slot for these process/ACL-heavy fixtures;
+// intentional child concurrency inside a test file is unchanged.
+const exclusiveProcessFiles = new Set([
+  'dist/native_workflow.test.js',
+  'dist/skills-hooks.test.js',
+  'dist/mcp_harness_attribution.test.js',
+  'scripts/mcp-tool-matrix.test.mjs',
+  'dist/registrations.test.js',
+  'dist/windows_acl.test.js',
+]);
+export function executionWaves(files, concurrency) {
   assert.ok(Number.isSafeInteger(concurrency)&&concurrency>=1&&concurrency<=2,'Invalid test worker bound');
   assert.equal(new Set(files).size,files.length,'Duplicate selected file');
-  const results=new Array(files.length);
-  let next=0;
-  async function worker(){
-    for(;;){
-      const index=next++;
-      if(index>=files.length)return;
-      try{results[index]=await runFile(files[index])===true;}
-      catch{results[index]=false;}
+  const waves=[];
+  for(const file of files){
+    if(exclusiveProcessFiles.has(file)){
+      waves.push([file]);
+      continue;
     }
+    const previous=waves.at(-1);
+    if(previous&&previous.length<concurrency&&!exclusiveProcessFiles.has(previous[0]))previous.push(file);
+    else waves.push([file]);
   }
-  await Promise.all(Array.from({length:Math.min(concurrency,files.length)},worker));
+  assert.deepEqual(waves.flat(),files,'Execution waves differ from exact selected files');
+  return waves;
+}
+
+export async function runPartition(files, runFile, concurrency) {
+  const waves=executionWaves(files,concurrency);
+  const results=[];
+  for(const wave of waves){
+    const completed=await Promise.all(wave.map(async file=>{
+      try{return await runFile(file)===true;}
+      catch{return false;}
+    }));
+    results.push(...completed);
+  }
   assert.equal(results.filter(result=>typeof result==='boolean').length,files.length,'Missing test file result');
   return results.every(Boolean);
 }
@@ -169,7 +194,7 @@ async function main() {
   // Paths are repository-relative test filenames only. A matching digest
   // across all twelve jobs gives an independently auditable partition receipt.
   const concurrency=Math.min(2,Math.max(1,availableParallelism()-1));
-  console.log(JSON.stringify({kind:'windows-test-shard-plan',digest,totalFiles:rows.length,groups,shard:Number(shard),selected:files,concurrency}));
+  console.log(JSON.stringify({kind:'windows-test-shard-plan',digest,totalFiles:rows.length,groups,shard:Number(shard),selected:files,concurrency,executionWaves:executionWaves(files,concurrency)}));
   // Each test file keeps Node's normal isolated child process. Continue
   // independent files after a failure, but never promote a red shard.
   if(!await runPartition(files,file=>runNativeFile(file,root),concurrency))process.exitCode=1;

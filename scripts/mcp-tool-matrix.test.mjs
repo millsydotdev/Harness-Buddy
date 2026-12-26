@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { runRegistrationFixture, RegistrationFixtureRetirementError } from './registration-cli-fixture-progress.mjs';
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -32,10 +32,8 @@ async function matrixStage(label,client,body){
   }
 }
 const adminOnly=adminToolNames.filter(name=>!runtimeToolNames.includes(name));
-function localCli(root,home,cwd,args){
-  const child=spawnSync(process.execPath,['--disable-warning=ExperimentalWarning',cli,...args],{cwd,env:fixtureEnv(root,home),encoding:'utf8',timeout:30_000,killSignal:'SIGKILL',shell:false});
-  assert.equal(child.status,0,'Authored fixture local approval/registration failed: '+args[0]);
-  assert.equal(child.signal,null);return JSON.parse(child.stdout);
+async function localCli(root,home,cwd,args){
+  return await runRegistrationFixture(cli,args.slice(1),{cwd,env:fixtureEnv(root,home),stageMs:30_000});
 }
 function nativeFixtures(root,home){
   const helper=join(root,'read-fixture.mjs');
@@ -75,7 +73,7 @@ process.stdin.on('data',chunk=>{buf=Buffer.concat([buf,chunk]);for(;;){
   const lspRecord=registerLspServer({name:'fixture-lsp',command:process.execPath,args:[lsp],extensions:['.ts'],home});
   assert.equal(lspRecord.approved,false);approveLspServer(lspRecord.name,lspRecord.sha256,home);
 }
-function fixture(root){
+async function fixture(root){
   const home=join(root,'registry'),a=join(root,'project-a'),b=join(root,'project-b');
   for(const path of [a,b])mkdirSync(path);
   const skill=createAuthoredSkill('matrix-fixture','Matrix fixture verification','Read the authored matrix fixture.',home,{'references/check.txt':'Exact matrix resource.'});
@@ -103,8 +101,8 @@ function fixture(root){
   writeFileSync(join(src,'SKILL.md'),'---\nname: matrix-source\ndescription: Matrix source fixture\n---\n\nRead this authored source only.\n');
   const source=approveSource(sources,home);
   nativeFixtures(root,home);
-  for(const project of [a,b])localCli(root,home,project,['registrations','register','project','--path',project,'--apply','--json']);
-  localCli(root,home,a,['registrations','register','global','--apply','--json']);
+  for(const project of [a,b])await localCli(root,home,project,['registrations','register','project','--path',project,'--apply','--json']);
+  await localCli(root,home,a,['registrations','register','global','--apply','--json']);
   return {home,a,b,skill,logicalId,rule,source};
 }
 function scoped(value,label,kind){
@@ -194,12 +192,13 @@ async function adminMatrix(client,f,label,project){
 
 test('All 44 runtime tools and 9 admin-only tools on actual isolated transport and explicit project registrations',async()=>{
   const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-mcp-toolmatrix-'))),previous=process.cwd(),oldEnv={...process.env};
+  let retained=false;
   try{
     mkdirSync(join(root,'tmp'));
     const env=fixtureEnv(root,join(root,'registry'));
     for(const key of Object.keys(process.env))delete process.env[key];
     Object.assign(process.env,env);
-    const f=fixture(root);
+    const f=await fixture(root);
     let aIdentity,bIdentity;
     process.chdir(f.a);
     let client=await stdioClient(root,f.home,f.a,'runtime',['--project',f.a]);
@@ -227,9 +226,10 @@ test('All 44 runtime tools and 9 admin-only tools on actual isolated transport a
         const denied=await call(client,name,args);assert.equal(denied.isError,true,'Global transport unexpectedly admitted '+name);
       }
     }finally{await client.close();}
-  }finally{
+  }catch(error){retained=error instanceof RegistrationFixtureRetirementError;throw error;}
+  finally{
     try{await closeOwnedMcpPools();}
     finally{process.chdir(previous);for(const key of Object.keys(process.env))delete process.env[key];Object.assign(process.env,oldEnv);}
-    rmSync(root,{recursive:true,force:true});
+    if(!retained)rmSync(root,{recursive:true,force:true});
   }
 });
