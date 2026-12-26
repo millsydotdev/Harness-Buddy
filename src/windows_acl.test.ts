@@ -67,6 +67,42 @@ test('Windows ACL operator actual private fixture and fixed nonsecret reason cod
   try{
     setFixtureAcl(root,'directory','private');
     const exact=windowsPrivateAcl(root,'directory',true);assert.ok(exact);
+    // Real machine PowerShell now receives the long fixed authored source
+    // through stdin rather than exceeding the Win32 command-line ceiling.
+    let launched=false;
+    try{
+      childProcess.spawnSync=((...args:unknown[])=>{
+        const options=args[2] as {env?:{HB_WINDOWS_ACL_REQUEST?:string};input?:Buffer;shell?:boolean};
+        if(options.env?.HB_WINDOWS_ACL_REQUEST){
+          const argv=args[1] as string[],encoded=argv[argv.indexOf('-EncodedCommand')+1]!;
+          assert.equal(options.shell,false);assert.ok(encoded.length<4096);
+          assert.ok(Buffer.isBuffer(options.input));
+          assert.ok(Buffer.from(options.input.toString('utf8'),'utf16le').toString('base64').length>32767);
+          assert.match(Buffer.from(encoded,'base64').toString('utf16le'),/OpenStandardInput/);
+          launched=true;
+        }
+        return Reflect.apply(originalSpawn,childProcess,args);
+      }) as typeof childProcess.spawnSync;
+      syncBuiltinESMExports();
+      assert.equal(windowsPrivateAcl(root,'directory',true),exact);
+      assert.ok(launched);
+      // Corrupt only the fixed private stdin transport of a real native
+      // invocation. No request is executed with mismatched script bytes.
+      for(const corrupt of ['digest','bound'] as const){
+        childProcess.spawnSync=((...args:unknown[])=>{
+          const options=args[2] as {env?:{HB_WINDOWS_ACL_REQUEST?:string};input?:Buffer};
+          if(options.env?.HB_WINDOWS_ACL_REQUEST){
+            assert.ok(Buffer.isBuffer(options.input));
+            const input=corrupt==='digest'?Buffer.concat([options.input,Buffer.from(sentinel)]):Buffer.alloc(65537,0x20);
+            return Reflect.apply(originalSpawn,childProcess,[args[0],args[1],{...options,input}]);
+          }
+          return Reflect.apply(originalSpawn,childProcess,args);
+        }) as typeof childProcess.spawnSync;
+        syncBuiltinESMExports();
+        assert.throws(()=>windowsPrivateAcl(root,'directory',true),refused(corrupt==='digest'?'PS_BOOTSTRAP_DIGEST':'PS_BOOTSTRAP_INPUT'));
+      }
+    }finally{childProcess.spawnSync=originalSpawn;syncBuiltinESMExports();}
+    assert.equal(windowsPrivateAcl(root,'directory',true),exact);
     assert.ok(previous);
     process.env.SystemRoot=previous.toUpperCase();
     assert.equal(windowsPrivateAcl(root,'directory',true),exact);

@@ -235,9 +235,49 @@ switch($req.op){
   exit 0
 }
 `;
+// Keep only a small fixed bootstrap on the Windows command line.
+// The complete authored operator is supplied on a private binary stdin
+// pipe, never interpolated from the request or environment. CreateProcessW
+// limits the entire command line to 32,767 UTF-16 code units.
+const operatorSource=Buffer.from(script,'utf8');
+const operatorSourceMaximum=64*1024;
+const operatorSourceDigest=createHash('sha256').update(operatorSource).digest('hex');
+const operatorBootstrap=String.raw`
+$ErrorActionPreference='Stop'
+$reason='PS_BOOTSTRAP_INPUT'
+try{
+  $inputStream=[Console]::OpenStandardInput()
+  $memory=[System.IO.MemoryStream]::new()
+  try{
+    $chunk=[byte[]]::new(4096)
+    while(($count=$inputStream.Read($chunk,0,$chunk.Length)) -gt 0){
+      if($memory.Length+$count -gt 65536){throw 'bounded fixed operator refused'}
+      $memory.Write($chunk,0,$count)
+    }
+    $fixedSource=$memory.ToArray()
+  }finally{$memory.Dispose();$inputStream.Dispose()}
+  $reason='PS_BOOTSTRAP_DIGEST'
+  $sha=[System.Security.Cryptography.SHA256]::Create()
+  try{$digest=([BitConverter]::ToString($sha.ComputeHash($fixedSource))).Replace('-','').ToLowerInvariant()}
+  finally{$sha.Dispose()}
+  if($digest -cne '${operatorSourceDigest}') {throw 'fixed operator digest refused'}
+  $reason='PS_BOOTSTRAP_EXECUTION'
+  $source=[System.Text.UTF8Encoding]::new($false,$true).GetString($fixedSource)
+  & ([ScriptBlock]::Create($source))
+}catch{
+  # Fixed finite stage only, no native error, script, request, or path.
+  $bytes=[System.Text.UTF8Encoding]::new($false).GetBytes(('{"ok":false,"reason":"'+$reason+'"}'))
+  $outputStream=[Console]::OpenStandardOutput()
+  $outputStream.Write($bytes,0,$bytes.Length)
+  $outputStream.Flush()
+  exit 0
+}
+`;
+const encodedOperatorBootstrap=Buffer.from(operatorBootstrap,'utf16le').toString('base64');
+
 // Public diagnostics are a fixed vocabulary, not subprocess details.
 const operatorReasons=new Set([
-  'PS_BOOT','PS_REQUEST_JSON','PS_CURRENT_IDENTITY','PS_OPERATION','PS_UNKNOWN_OPERATION','PS_RESPONSE_JSON',
+  'PS_BOOT','PS_BOOTSTRAP_INPUT','PS_BOOTSTRAP_DIGEST','PS_BOOTSTRAP_EXECUTION','PS_REQUEST_JSON','PS_CURRENT_IDENTITY','PS_OPERATION','PS_UNKNOWN_OPERATION','PS_RESPONSE_JSON',
   'ACL_VOLUME_QUERY','ACL_VOLUME_UNQUALIFIED','ACL_ATTRIBUTES_READ','ACL_TARGET_REPARSE','ACL_TARGET_KIND',
   'ACL_SECURITY_READ','ACL_NONCANONICAL','ACL_DESCRIPTOR_READ','ACL_OWNER_OR_DACL','ACL_RULE_COUNT','ACL_RULE_ITEM','ACL_RULE_TYPE','ACL_RULE_UNSUPPORTED',
   'ACL_RULE_QUALIFIER','ACL_RULE_SID','ACL_RULE_MASK','ACL_RULE_FLAGS','ACL_RULE_INHERITANCE',
@@ -278,8 +318,9 @@ function invoke(request:object):unknown {
   const shell=machineCanonical(join(version,'powershell.exe'),'file');
   const modules=machineCanonical(join(version,'Modules'),'directory');
   const env={SystemRoot:root,WINDIR:root,PATH:system,PSModulePath:modules,HB_WINDOWS_ACL_REQUEST:bytes};
+  if(operatorSource.length>operatorSourceMaximum||encodedOperatorBootstrap.length>4096)aclRefusal('PS_BOOTSTRAP_INPUT');
   let result:ReturnType<typeof spawnSync>;
-  try{result=spawnSync(shell,['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')],{env,encoding:'utf8',timeout:15_000,killSignal:'SIGKILL',maxBuffer:128*1024,windowsHide:true,shell:false});}
+  try{result=spawnSync(shell,['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',encodedOperatorBootstrap],{env,input:operatorSource,encoding:'utf8',timeout:15_000,killSignal:'SIGKILL',maxBuffer:128*1024,windowsHide:true,shell:false});}
   catch{aclRefusal('PS_LAUNCH_THROW');}
   if(result.error){
     const code=(result.error as NodeJS.ErrnoException).code;
