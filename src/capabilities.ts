@@ -594,7 +594,7 @@ function writeGooseHints(path: string, expected: Buffer | undefined, bytes: Buff
   if(priorWindowsAcl!==undefined)requireWindowsAclReceipt(path,priorWindowsAcl);else verifyWindowsPrivateFile(path);
   if(process.platform==='win32'){
     const owner=windowsPrivateRecord(path,MAX_CAPABILITY_FILE_BYTES).authority;
-    // ReplaceFileW retains the staged file ID while preserving original creation time.
+    // Qualified same-parent Windows rename retains the staged file ID; the checked replacement preserves original creation time.
     if(!windowsWrittenIdentity||!windowsWrittenAcl||owner.identity.dev!==windowsWrittenIdentity.dev||owner.identity.ino!==windowsWrittenIdentity.ino||(expected===undefined&&owner.identity.birthtimeNs!==windowsWrittenIdentity.birthtimeNs)||owner.aclSha256!==shaBytes(windowsWrittenAcl)||owner.sha256!==shaBytes(bytes))throw new Error('Windows native write physical owner changed before publication confirmation.');
     captureWindows?.(owner);
   }

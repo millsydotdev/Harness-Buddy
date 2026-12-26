@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, unlinkSync, writeFileSync, type BigIntStats, type Stats } from 'node:fs';
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync, type BigIntStats, type Stats } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 
 type AclRequest={path:string;kind:'file'|'directory';children?:boolean;optional?:boolean};
@@ -100,6 +100,33 @@ function FileDigest([string]$path){
     finally{$sha.Dispose()}
   }finally{$stream.Dispose()}
 }
+# Replacement uses a same-parent move, not ReplaceFile's ACL/stream merge.
+# Admit only ordinary NTFS files containing exactly the unnamed data stream.
+# Do not read named stream contents or put their names/attributes in diagnostics.
+function PlainReplacementFile([string]$path){
+  $script:failureReason='ACL_REPLACE_ATTRIBUTES'
+  $attributes=[int]([System.IO.File]::GetAttributes($path))
+  if($attributes -ne 32 -and $attributes -ne 128){RefuseAcl 'ACL_REPLACE_UNSUPPORTED_ATTRIBUTES'}
+  $script:failureReason='ACL_REPLACE_STREAM_QUERY'
+  $streams=@(Microsoft.PowerShell.Management\Get-Item -LiteralPath $path -Stream '*' -Force -ErrorAction Stop | Microsoft.PowerShell.Utility\Select-Object -First 2)
+  if($streams.Count -ne 1 -or [string]($streams[0].Stream) -cne ':$DATA'){RefuseAcl 'ACL_REPLACE_UNSUPPORTED_STREAMS'}
+  $script:failureReason='ACL_REPLACE_METADATA'
+  return [pscustomobject]@{creation=[string](([System.IO.File]::GetCreationTimeUtc($path)).Ticks);write=[string](([System.IO.File]::GetLastWriteTimeUtc($path)).Ticks);attributes=$attributes}
+}
+function SameReplacementMetadata($a,$b){
+  return $a.creation -ceq $b.creation -and $a.write -ceq $b.write -and [int]($a.attributes) -eq [int]($b.attributes)
+}
+function QualifiedReplacementFile([string]$path,[string]$expected,[string]$digest,[string]$aclFailure='ACL_REPLACE_STAGE_CHANGED',[string]$byteFailure='ACL_REPLACE_STAGE_CHANGED'){
+  if((PrivateAcl $path 'file' $false) -cne $expected){RefuseAcl $aclFailure}
+  $meta=PlainReplacementFile $path
+  if((FileDigest $path) -cne $digest){RefuseAcl $byteFailure}
+  if((PrivateAcl $path 'file' $false) -cne $expected){RefuseAcl $aclFailure}
+  if(-not (SameReplacementMetadata $meta (PlainReplacementFile $path))){RefuseAcl 'ACL_REPLACE_METADATA_CHANGED'}
+  return $meta
+}
+function AssertReplacementParent($req){
+  if((PrivateAcl $req.parent 'directory' $true) -cne $req.parentAcl){RefuseAcl 'ACL_REPLACE_PARENT_DESCRIPTOR_CHANGED'}
+}
 $script:failureReason='PS_OPERATION'
 switch($req.op){
   'inspect'{
@@ -129,34 +156,48 @@ switch($req.op){
     $script:failureReason='PS_RESPONSE_JSON'
     WriteAclJson '[true]'
   }
-  'replace'{
-    if((PrivateAcl $req.source 'file' $false) -cne $req.expected -or
-       (PrivateAcl $req.target 'file' $false) -cne $req.expected -or
-       (FileDigest $req.source) -cne $req.nextSha -or (FileDigest $req.target) -cne $req.priorSha){RefuseAcl 'ACL_REPLACE_STAGE_CHANGED'}
-    if([System.IO.File]::Exists($req.backup) -or [System.IO.Directory]::Exists($req.backup)){RefuseAcl 'ACL_REPLACE_OCCUPIED'}
-    $script:failureReason='ACL_REPLACE_CALL'
-    [System.IO.File]::Replace($req.source,$req.target,$req.backup,$false)
-    # Distinguish exact failing postconditions; never emit descriptors or bytes.
-    foreach($side in @('TARGET','BACKUP')){
-      $path=if($side -eq 'TARGET'){$req.target}else{$req.backup}
-      $actual=PrivateAcl $path 'file' $false
-      if($actual -cne $req.expected){
-        $script:failureReason='ACL_REPLACE_'+$side+'_DESCRIPTOR'
-        $expectedRaw=[System.Security.AccessControl.RawSecurityDescriptor]::new($req.expected)
-        $actualRaw=[System.Security.AccessControl.RawSecurityDescriptor]::new($actual)
-        if($actualRaw.Owner.Value -cne $expectedRaw.Owner.Value){RefuseAcl ('ACL_REPLACE_'+$side+'_OWNER')}
-        if($actualRaw.Group.Value -cne $expectedRaw.Group.Value){RefuseAcl ('ACL_REPLACE_'+$side+'_GROUP')}
-        $expectedDacl=[byte[]]::new([int]($expectedRaw.DiscretionaryAcl.BinaryLength))
-        $actualDacl=[byte[]]::new([int]($actualRaw.DiscretionaryAcl.BinaryLength))
-        $expectedRaw.DiscretionaryAcl.GetBinaryForm($expectedDacl,0)
-        $actualRaw.DiscretionaryAcl.GetBinaryForm($actualDacl,0)
-        if([Convert]::ToBase64String($actualDacl) -cne [Convert]::ToBase64String($expectedDacl)){RefuseAcl ('ACL_REPLACE_'+$side+'_DACL')}
-        if([int]($actualRaw.ControlFlags) -ne [int]($expectedRaw.ControlFlags)){RefuseAcl ('ACL_REPLACE_'+$side+'_CONTROL')}
-        RefuseAcl ('ACL_REPLACE_'+$side+'_DESCRIPTOR')
-      }
-    }
-    if((FileDigest $req.target) -cne $req.nextSha){RefuseAcl 'ACL_REPLACE_TARGET_BYTES'}
-    if((FileDigest $req.backup) -cne $req.priorSha){RefuseAcl 'ACL_REPLACE_BACKUP_BYTES'}
+  'replace-qualify'{
+    AssertReplacementParent $req
+    $null=QualifiedReplacementFile $req.source $req.expected $req.nextSha
+    $meta=QualifiedReplacementFile $req.target $req.expected $req.priorSha
+    $script:failureReason='PS_RESPONSE_JSON'
+    AssertReplacementParent $req
+    $script:failureReason='PS_RESPONSE_JSON'
+    WriteAclJson (Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject @($meta) -Compress)
+  }
+  'replace-prepare'{
+    AssertReplacementParent $req
+    $null=QualifiedReplacementFile $req.source $req.expected $req.nextSha
+    $targetMeta=QualifiedReplacementFile $req.target $req.expected $req.priorSha
+    $null=QualifiedReplacementFile $req.backup $req.expected $req.priorSha
+    if(-not (SameReplacementMetadata $targetMeta $req.metadata)){RefuseAcl 'ACL_REPLACE_METADATA_CHANGED'}
+    # Preserve the admitted target's creation time and ordinary attributes on
+    # the owned stage. The new data has its own write time. The private prior
+    # copy also retains the original write time. No target metadata is edited.
+    $script:failureReason='ACL_REPLACE_METADATA_PREPARE'
+    $created=[DateTime]::new([long]($req.metadata.creation),[DateTimeKind]::Utc)
+    $written=[DateTime]::new([long]($req.metadata.write),[DateTimeKind]::Utc)
+    [System.IO.File]::SetCreationTimeUtc($req.source,$created)
+    [System.IO.File]::SetCreationTimeUtc($req.backup,$created)
+    [System.IO.File]::SetLastWriteTimeUtc($req.backup,$written)
+    [System.IO.File]::SetAttributes($req.source,[System.IO.FileAttributes]([int]($req.metadata.attributes)))
+    [System.IO.File]::SetAttributes($req.backup,[System.IO.FileAttributes]([int]($req.metadata.attributes)))
+    $stageMeta=QualifiedReplacementFile $req.source $req.expected $req.nextSha
+    $backupMeta=QualifiedReplacementFile $req.backup $req.expected $req.priorSha
+    $targetMeta=QualifiedReplacementFile $req.target $req.expected $req.priorSha
+    if($stageMeta.creation -cne $req.metadata.creation -or $stageMeta.attributes -ne $req.metadata.attributes -or -not (SameReplacementMetadata $backupMeta $req.metadata) -or -not (SameReplacementMetadata $targetMeta $req.metadata)){RefuseAcl 'ACL_REPLACE_METADATA_CHANGED'}
+    $script:failureReason='PS_RESPONSE_JSON'
+    AssertReplacementParent $req
+    $script:failureReason='PS_RESPONSE_JSON'
+    WriteAclJson (Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject @($stageMeta) -Compress)
+  }
+  'replace-readback'{
+    AssertReplacementParent $req
+    $targetMeta=QualifiedReplacementFile $req.target $req.expected $req.nextSha 'ACL_REPLACE_TARGET_DESCRIPTOR' 'ACL_REPLACE_TARGET_BYTES'
+    $backupMeta=QualifiedReplacementFile $req.backup $req.expected $req.priorSha 'ACL_REPLACE_BACKUP_DESCRIPTOR' 'ACL_REPLACE_BACKUP_BYTES'
+    if(-not (SameReplacementMetadata $targetMeta $req.stageMetadata) -or -not (SameReplacementMetadata $backupMeta $req.metadata)){RefuseAcl 'ACL_REPLACE_METADATA_CHANGED'}
+    $script:failureReason='PS_RESPONSE_JSON'
+    AssertReplacementParent $req
     $script:failureReason='PS_RESPONSE_JSON'
     WriteAclJson '[true]'
   }
@@ -178,6 +219,7 @@ const operatorReasons=new Set([
   'ACL_BROAD_ALLOW','ACL_QUALIFIER_UNSUPPORTED','ACL_INHERIT_RIGHTS','ACL_FILE_DIGEST','ACL_FILE_SIZE',
   'ACL_STAGE_PREPARE','ACL_STAGE_READBACK','ACL_MOVE_STAGE_CHANGED','ACL_MOVE_OCCUPIED','ACL_MOVE_CALL','ACL_MOVE_READBACK',
   'ACL_REPLACE_STAGE_CHANGED','ACL_REPLACE_OCCUPIED','ACL_REPLACE_CALL',
+  'ACL_REPLACE_PARENT_DESCRIPTOR_CHANGED','ACL_REPLACE_ATTRIBUTES','ACL_REPLACE_UNSUPPORTED_ATTRIBUTES','ACL_REPLACE_STREAM_QUERY','ACL_REPLACE_UNSUPPORTED_STREAMS','ACL_REPLACE_METADATA','ACL_REPLACE_METADATA_CHANGED','ACL_REPLACE_METADATA_PREPARE',
   'ACL_REPLACE_TARGET_DESCRIPTOR','ACL_REPLACE_TARGET_OWNER','ACL_REPLACE_TARGET_GROUP','ACL_REPLACE_TARGET_DACL','ACL_REPLACE_TARGET_CONTROL',
   'ACL_REPLACE_BACKUP_DESCRIPTOR','ACL_REPLACE_BACKUP_OWNER','ACL_REPLACE_BACKUP_GROUP','ACL_REPLACE_BACKUP_DACL','ACL_REPLACE_BACKUP_CONTROL',
   'ACL_REPLACE_TARGET_BYTES','ACL_REPLACE_BACKUP_BYTES'
@@ -373,23 +415,100 @@ export function moveWindowsAclNewFile(source:string,target:string,next:Buffer):v
   const answer=invoke({op:'move-new',source:resolve(source),target:resolve(target),expected,nextSha:sha(next)});
   if(!Array.isArray(answer)||answer[0]!==true||!readWindowsPrivateBytes(target,maxConfigBytes,expected).equals(next))throw new Error('Windows native new atomic publication readback failed.');
 }
+type ReplacementMetadata={creation:string;write:string;attributes:32|128};
+function replacementMetadata(answer:unknown):ReplacementMetadata{
+  const row=Array.isArray(answer)&&answer.length===1?answer[0] as Partial<ReplacementMetadata>|undefined:undefined;
+  if(!row||Object.keys(row).length!==3||typeof row.creation!=='string'||typeof row.write!=='string'||!/^\d{1,19}$/.test(row.creation)||!/^\d{1,19}$/.test(row.write)||(row.attributes!==32&&row.attributes!==128))aclRefusal('ACL_REPLACE_METADATA');
+  return {creation:row.creation,write:row.write,attributes:row.attributes};
+}
+function samePhysicalFile(a:BigIntStats,b:BigIntStats):boolean{
+  return a.ino!==0n&&a.dev===b.dev&&a.ino===b.ino&&a.nlink===1n&&b.nlink===1n&&a.size===b.size&&a.mode===b.mode;
+}
+function sameFileReceipt(a:BigIntStats,b:BigIntStats):boolean{
+  return samePhysicalFile(a,b)&&sameObject(a,b)&&a.birthtimeNs===b.birthtimeNs;
+}
+function assertAbsentReplacement(path:string):void{
+  try{lstatSync(path);}catch(error){if(absent(error))return;aclRefusal('ACL_REPLACE_OCCUPIED');}
+  aclRefusal('ACL_REPLACE_OCCUPIED');
+}
+function flushReplacementFile(path:string,receipt:BigIntStats):void{
+  let fd:number|undefined;
+  try{
+    fd=openSync(path,constants.O_RDWR|(constants.O_NOFOLLOW??0)|(constants.O_NONBLOCK??0));
+    if(!sameFileReceipt(receipt,fstatSync(fd,{bigint:true})))aclRefusal('ACL_REPLACE_STAGE_CHANGED');
+    fsyncSync(fd);
+    if(!sameFileReceipt(receipt,fstatSync(fd,{bigint:true}))||!sameFileReceipt(receipt,identity(path,'file')))aclRefusal('ACL_REPLACE_STAGE_CHANGED');
+  }catch{aclRefusal('ACL_REPLACE_FLUSH');}
+  finally{if(fd!==undefined)closeSync(fd);}
+}
 export function replaceWindowsAclFile(source:string,target:string,expected:string|undefined,prior:Buffer,next:Buffer):void{
   if(!WINDOWS)throw new Error('Windows ACL replacement is not available on this platform.');
-  if(!expected||prior.length>maxConfigBytes||next.length>maxConfigBytes||dirname(resolve(source))!==dirname(resolve(target)))throw new Error('Unqualified Windows native replacement.');
-  const dir=dirname(resolve(target));
-  const [,sourceAcl,targetAcl]=windowsPrivateAcls([{path:dir,kind:'directory',children:true},{path:source,kind:'file'},{path:target,kind:'file'}]);
+  source=resolve(source);target=resolve(target);
+  if(!expected||prior.length>maxConfigBytes||next.length>maxConfigBytes||dirname(source)!==dirname(target)||source===target)throw new Error('Unqualified Windows native replacement.');
+  const dir=dirname(target);
+  const parent=identity(dir,'directory'),admittedSource=identity(source,'file'),admittedTarget=identity(target,'file');
+  if(admittedSource.dev!==parent.dev||admittedTarget.dev!==parent.dev||admittedSource.ino===0n||admittedTarget.ino===0n||admittedSource.ino===admittedTarget.ino||admittedSource.size!==BigInt(next.length)||admittedTarget.size!==BigInt(prior.length))aclRefusal('ACL_REPLACE_STAGE_CHANGED');
+  const [parentAcl,sourceAcl,targetAcl]=windowsPrivateAcls([{path:dir,kind:'directory',children:true},{path:source,kind:'file'},{path:target,kind:'file'}]);
   if(sourceAcl!==expected||targetAcl!==expected)throw new Error('Windows native owner/DACL changed before replacement.');
+  if(!parentAcl)aclRefusal('ACL_REPLACE_PARENT_DESCRIPTOR_CHANGED');
+  // Physical directory identity alone is insufficient: an in-place DACL
+  // edit can grant a third party deletion or creation of child paths.
+  const checkParent=()=>{
+    if(!sameDirectoryIdentity(parent,identity(dir,'directory'))||windowsPrivateAcl(dir,'directory',true)!==parentAcl||!sameDirectoryIdentity(parent,identity(dir,'directory')))aclRefusal('ACL_REPLACE_PARENT_DESCRIPTOR_CHANGED');
+  };
+  const request={source,target,parent:dir,parentAcl,expected,priorSha:sha(prior),nextSha:sha(next)};
+  // Refuse alternate data streams and unsupported attributes before even
+  // creating a private rollback file. No owner state is changed by this gate.
+  const metadata=replacementMetadata(invoke({op:'replace-qualify',...request}));
+  if(!sameFileReceipt(admittedSource,identity(source,'file'))||!sameFileReceipt(admittedTarget,identity(target,'file'))||!sameDirectoryIdentity(parent,identity(dir,'directory')))aclRefusal('ACL_REPLACE_STAGE_CHANGED');
   const backup=join(dir,'.hb-acl-backup-'+randomUUID()+'.bak');
-  try{lstatSync(backup);throw new Error('Windows native backup name already exists.');}catch(error){if(!absent(error))throw error;}
-  // ReplaceFileW via .NET, with merge errors NOT ignored. The backup is
-  // intentionally retained on uncertainty; never advertise successful
-  // replacement, overwrite unrelated state or silently discard owner bytes.
-  const answer=invoke({op:'replace',source:resolve(source),target:resolve(target),backup,expected,priorSha:sha(prior),nextSha:sha(next)});
-  if(!Array.isArray(answer)||answer[0]!==true)throw new Error('Windows native replacement owner/DACL readback failed; retain backup for review.');
-  // A new operator after the physical replacement, never a pre-mutation receipt.
-  const [publishedAcl,backupAcl]=windowsPrivateAcls([{path:target,kind:'file'},{path:backup,kind:'file'}]);
+  assertAbsentReplacement(backup);
+  // Create an independent exclusive, exact private prior-byte backup before
+  // the old target name is replaced. Never remove this copy on uncertainty.
+  let fd:number;
+  try{fd=openSync(backup,'wx',0o600);}catch{aclRefusal('ACL_REPLACE_BACKUP_IO');}
+  let backedUp:BigIntStats;
+  try{
+    const empty=fstatSync(fd,{bigint:true});
+    // Native prepare checks the exclusive empty file's private DACL before
+    // and after applying the exact expected Access descriptor. No owner bytes
+    // are written until it returns an exact successful receipt.
+    const preparedAcl=invoke({op:'prepare',path:backup,expected});
+    if(!Array.isArray(preparedAcl)||preparedAcl.length!==1||preparedAcl[0]!==true)aclRefusal('ACL_STAGE_READBACK');
+    const prepared=identity(backup,'file'),opened=fstatSync(fd,{bigint:true});
+    if(!samePhysicalFile(empty,prepared)||!samePhysicalFile(opened,prepared)||prepared.size!==0n)aclRefusal('ACL_REPLACE_STAGE_CHANGED');
+    checkParent();
+    // Check the exclusive fd again after the independent directory review.
+    if(!sameFileReceipt(prepared,identity(backup,'file'))||!sameFileReceipt(prepared,fstatSync(fd,{bigint:true})))aclRefusal('ACL_REPLACE_STAGE_CHANGED');
+    try{writeFileSync(fd,prior);fsyncSync(fd);}catch{aclRefusal('ACL_REPLACE_BACKUP_IO');}
+    backedUp=fstatSync(fd,{bigint:true});
+  }finally{closeSync(fd);}
+  if(!sameFileReceipt(backedUp,identity(backup,'file'))||backedUp.size!==BigInt(prior.length))aclRefusal('ACL_REPLACE_BACKUP_BYTES');
+  // The actual native phase independently checks the private backup DACL,
+  // exact prior-byte digest and stream inventory before allowing publication.
+  const stageMetadata=replacementMetadata(invoke({op:'replace-prepare',...request,backup,metadata}));
+  const stage=identity(source,'file'),priorCopy=identity(backup,'file');
+  if(!samePhysicalFile(admittedSource,stage)||!samePhysicalFile(backedUp,priorCopy)||!sameFileReceipt(admittedTarget,identity(target,'file'))||!sameDirectoryIdentity(parent,identity(dir,'directory')))aclRefusal('ACL_REPLACE_STAGE_CHANGED');
+  flushReplacementFile(source,stage);flushReplacementFile(backup,priorCopy);
+  checkParent();
+  if(!sameFileReceipt(stage,identity(source,'file'))||!sameFileReceipt(priorCopy,identity(backup,'file'))||!sameFileReceipt(admittedTarget,identity(target,'file'))||!sameDirectoryIdentity(parent,identity(dir,'directory')))aclRefusal('ACL_REPLACE_STAGE_CHANGED');
+  // Node's qualified Windows libuv rename is MoveFileExW with
+  // MOVEFILE_REPLACE_EXISTING only (no cross-volume copy). The source already
+  // has the exact target owner/group/DACL. Unlike ReplaceFileW it does not
+  // merge DACLs. This is path-based checked publication, not a CAS against
+  // noncooperating editors or a crash-durability guarantee.
+  try{renameSync(source,target);}catch{aclRefusal('ACL_REPLACE_CALL');}
+  assertAbsentReplacement(source);
+  const published=identity(target,'file');
+  if(!samePhysicalFile(stage,published)||published.birthtimeNs!==stage.birthtimeNs||!sameFileReceipt(priorCopy,identity(backup,'file')))aclRefusal('ACL_REPLACE_STAGE_CHANGED');
+  const answer=invoke({op:'replace-readback',...request,backup,metadata,stageMetadata});
+  if(!Array.isArray(answer)||answer.length!==1||answer[0]!==true)throw new Error('Windows native replacement owner/DACL readback failed; retain backup for review.');
+  const [publishedParentAcl,publishedAcl,backupAcl]=windowsPrivateAcls([{path:dir,kind:'directory',children:true},{path:target,kind:'file'},{path:backup,kind:'file'}]);
+  if(publishedParentAcl!==parentAcl)aclRefusal('ACL_REPLACE_PARENT_DESCRIPTOR_CHANGED');
   if(publishedAcl!==expected||backupAcl!==expected)throw new Error('Windows native replacement owner/DACL readback failed; retain backup for review.');
-  const backupIdentity=identity(backup,'file'),targetIdentity=identity(resolve(target),'file');
-  if(backupIdentity.size!==BigInt(prior.length)||targetIdentity.size!==BigInt(next.length)||!readWindowsPrivateBytes(backup,maxConfigBytes,expected).equals(prior)||!readWindowsPrivateBytes(target,maxConfigBytes,expected).equals(next)||!sameObject(backupIdentity,identity(backup,'file'))||!sameObject(targetIdentity,identity(resolve(target),'file')))throw new Error('Windows native replacement exact byte readback failed; retain backup for review.');
+  if(!readWindowsPrivateBytes(backup,maxConfigBytes,expected).equals(prior)||!readWindowsPrivateBytes(target,maxConfigBytes,expected).equals(next)||!sameFileReceipt(priorCopy,identity(backup,'file'))||!sameFileReceipt(published,identity(target,'file'))||!sameDirectoryIdentity(parent,identity(dir,'directory')))throw new Error('Windows native replacement exact byte readback failed; retain backup for review.');
+  checkParent();
+  if(!sameFileReceipt(priorCopy,identity(backup,'file'))||!sameFileReceipt(published,identity(target,'file')))aclRefusal('ACL_REPLACE_STAGE_CHANGED');
+  assertAbsentReplacement(source);
   unlinkSync(backup);
 }

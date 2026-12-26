@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import childProcess, { spawnSync } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -55,7 +55,7 @@ if($req.kind -eq 'directory'){[System.IO.Directory]::SetAccessControl($req.path,
   const result=spawnSync(shell,['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(script,'utf16le').toString('base64')],{env:{SystemRoot:root,WINDIR:root,PATH:system,PSModulePath:join(system,'WindowsPowerShell','v1.0','Modules'),HB_TEST_ACL:JSON.stringify({path,kind,mode})},encoding:'utf8',timeout:15_000,killSignal:'SIGKILL',windowsHide:true});
   assert.equal(result.status,0,result.stderr);
 }
-const winOnly={skip:process.platform!=='win32'?'Requires actual Windows NTFS owner/DACL and ReplaceFileW behavior':false} as const;
+const winOnly={skip:process.platform!=='win32'?'Requires actual Windows NTFS owner/DACL and same-volume replacement behavior':false} as const;
 test('Windows ACL operator actual private fixture and fixed nonsecret reason codes',winOnly,()=>{
   const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-win-acl-reason-')));
   const previous=process.env.SystemRoot;
@@ -221,15 +221,143 @@ test('Windows ACL inherited native replacement exact bytes and descriptor prefli
     // private inheritable parent. Never alter either existing target ACL.
     const explicit=join(root,'explicit');mkdirSync(explicit);setFixtureAcl(explicit,'directory','private');
     exerciseDirectoryReviewChurn(explicit);
-    for(const dir of [root,explicit]){
-      const file=join(dir,'owner.md'),before=Buffer.from('Original owner bytes.\r\n'),after=Buffer.from('Original owner bytes.\r\nAuthored edit.\r\n');
-      writePrivateNewFile(file,before);const acl=windowsPrivateAcl(file);assert.ok(acl);
+    for(const [dir,protectedFile] of [[root,false],[explicit,false],[explicit,true]] as const){
+      const file=join(dir,protectedFile?'protected-owner.md':'owner.md'),before=Buffer.from('Original owner bytes.\r\n'),after=Buffer.from('Original owner bytes.\r\nAuthored edit.\r\n');
+      writePrivateNewFile(file,before);if(protectedFile)setFixtureAcl(file,'file','different-private');
+      const acl=windowsPrivateAcl(file);assert.ok(acl);
+      const original=lstatSync(file,{bigint:true});
       assert.equal(editNativeInstruction(file,false,'fixture-inherited-replace',()=>after.toString('utf8')),'update');
+      const published=lstatSync(file,{bigint:true});
+      assert.notEqual(published.ino,original.ino);
+      assert.equal(published.birthtimeNs,original.birthtimeNs);
       assert.deepEqual(readFileSync(file),after);assert.equal(windowsPrivateAcl(file),acl);
       assert.equal(editNativeInstruction(file,false,'fixture-inherited-restore',()=>before.toString('utf8')),'update');
+      assert.equal(lstatSync(file,{bigint:true}).birthtimeNs,original.birthtimeNs);
       assert.deepEqual(readFileSync(file),before);assert.equal(windowsPrivateAcl(file),acl);
       assert.equal(readdirSync(dir).some(name=>name.startsWith('.hb-acl-backup-')),false);
     }
+    // Real alternate NTFS streams and read-only attributes are not silently
+    // dropped to make replacement pass. Use direct primitive so an enclosing
+    // writer's conservative uncertainty fence cannot obscure this negative.
+    for(const kind of ['target-stream','source-stream','target-readonly','source-readonly'] as const){
+      const source=join(root,kind+'-stage'),target=join(root,kind+'-owner');
+      const prior=Buffer.from('Original checked owner.'),next=Buffer.from('Prepared checked stage.');
+      writePrivateNewFile(target,prior);writePrivateNewFile(source,next);
+      const acl=windowsPrivateAcl(target);assert.ok(acl);assert.equal(windowsPrivateAcl(source),acl);
+      const affected=kind.startsWith('target')?target:source;
+      const stream=affected+':hb-authored-fixture';
+      if(kind.endsWith('stream'))writeFileSync(stream,'Authored alternate stream.');
+      else chmodSync(affected,0o444);
+      try{
+        const sourceId=lstatSync(source,{bigint:true}).ino,targetId=lstatSync(target,{bigint:true}).ino;
+        assert.throws(()=>replaceWindowsAclFile(source,target,acl,prior,next),kind.endsWith('stream')?/ACL_REPLACE_UNSUPPORTED_STREAMS/:/ACL_REPLACE_UNSUPPORTED_ATTRIBUTES/);
+        assert.equal(lstatSync(source,{bigint:true}).ino,sourceId);assert.equal(lstatSync(target,{bigint:true}).ino,targetId);
+        assert.deepEqual(readFileSync(target),prior);assert.deepEqual(readFileSync(source),next);
+        assert.equal(windowsPrivateAcl(target),acl);assert.equal(windowsPrivateAcl(source),acl);
+        if(kind.endsWith('stream'))assert.equal(readFileSync(stream,'utf8'),'Authored alternate stream.');
+        assert.equal(readdirSync(root).some(name=>name.startsWith('.hb-acl-backup-')),false);
+      }finally{if(kind.endsWith('readonly'))chmodSync(affected,0o600);}
+    }
+    // A competing edit to the independent private copy before admission
+    // must not replace the target or retire the now-unqualified copy.
+    const tamperSource=join(root,'tamper-stage'),tamperTarget=join(root,'tamper-owner');
+    const tamperPrior=Buffer.from('Original exact prior.'),tamperNext=Buffer.from('Prepared next owner.');
+    writePrivateNewFile(tamperTarget,tamperPrior);writePrivateNewFile(tamperSource,tamperNext);
+    const tamperAcl=windowsPrivateAcl(tamperTarget);assert.ok(tamperAcl);
+    const tamperSpawn=childProcess.spawnSync;let tamperedBackup='';
+    try{
+      childProcess.spawnSync=((...args:unknown[])=>{
+        const payload=(args[2] as {env?:{HB_WINDOWS_ACL_REQUEST?:string}})?.env?.HB_WINDOWS_ACL_REQUEST;
+        if(payload){const request=JSON.parse(payload) as {op:string;backup?:string};if(request.op==='replace-prepare'){
+          assert.ok(request.backup?.startsWith(join(root,'.hb-acl-backup-')));
+          tamperedBackup=request.backup!;
+          writeFileSync(tamperedBackup,'Authored competing backup edit.');
+        }}
+        return Reflect.apply(tamperSpawn,childProcess,args);
+      }) as typeof childProcess.spawnSync;
+      syncBuiltinESMExports();
+      assert.throws(()=>replaceWindowsAclFile(tamperSource,tamperTarget,tamperAcl,tamperPrior,tamperNext),/ACL_REPLACE_STAGE_CHANGED/);
+    }finally{childProcess.spawnSync=tamperSpawn;syncBuiltinESMExports();}
+    assert.ok(tamperedBackup);assert.deepEqual(readFileSync(tamperTarget),tamperPrior);assert.deepEqual(readFileSync(tamperSource),tamperNext);
+    assert.equal(windowsPrivateAcl(tamperTarget),tamperAcl);assert.equal(readFileSync(tamperedBackup,'utf8'),'Authored competing backup edit.');
+    // Retire only the deliberately altered authored fixture now observed by
+    // the test itself; the product must have retained it on refusal.
+    rmSync(tamperedBackup);
+    // Real in-place changes to a protected native directory must neither
+    // authorize publishing bytes nor allow a prior copy to be discarded.
+    for(const phase of ['prepare','replace-prepare','replace-readback'] as const){
+      const dir=join(root,'parent-drift-'+phase);mkdirSync(dir);setFixtureAcl(dir,'directory','private');
+      const source=join(dir,'stage'),target=join(dir,'owner');
+      const prior=Buffer.from('Original protected owner.'),next=Buffer.from('Prepared protected owner.');
+      writePrivateNewFile(target,prior);writePrivateNewFile(source,next);
+      setFixtureAcl(target,'file','different-private');setFixtureAcl(source,'file','different-private');
+      const expected=windowsPrivateAcl(target);assert.ok(expected);assert.equal(windowsPrivateAcl(source),expected);
+      const parentAcl=windowsPrivateAcl(dir,'directory',true),parentId=lstatSync(dir,{bigint:true}).ino;
+      const sourceId=lstatSync(source,{bigint:true}).ino,targetId=lstatSync(target,{bigint:true}).ino;
+      const original=childProcess.spawnSync;let changed=false;
+      try{
+        childProcess.spawnSync=((...args:unknown[])=>{
+          const result=Reflect.apply(original,childProcess,args) as ReturnType<typeof spawnSync>;
+          const payload=(args[2] as {env?:{HB_WINDOWS_ACL_REQUEST?:string}})?.env?.HB_WINDOWS_ACL_REQUEST;
+          if(payload&&!changed&&JSON.parse(payload).op===phase){
+            assert.equal(result.status,0);assert.ok(Array.isArray(JSON.parse(String(result.stdout))));
+            changed=true;setFixtureAcl(dir,'directory',phase==='replace-prepare'?'broad':'different-private');
+            assert.equal(lstatSync(dir,{bigint:true}).ino,parentId);
+          }
+          return result;
+        }) as typeof childProcess.spawnSync;
+        syncBuiltinESMExports();
+        assert.throws(()=>replaceWindowsAclFile(source,target,expected,prior,next),/ACL_REPLACE_PARENT_DESCRIPTOR_CHANGED|ACL_BROAD_ALLOW/);
+      }finally{childProcess.spawnSync=original;syncBuiltinESMExports();}
+      assert.equal(changed,true);
+      if(phase==='replace-prepare')assert.throws(()=>windowsPrivateAcl(dir,'directory',true),/ACL_BROAD_ALLOW/);
+      else assert.notEqual(windowsPrivateAcl(dir,'directory',true),parentAcl);
+      const copies=readdirSync(dir).filter(name=>name.startsWith('.hb-acl-backup-'));
+      assert.equal(copies.length,1);const copy=join(dir,copies[0]!);
+      // The copy's protected file ACL and actual original or zero-byte
+      // pre-admission contents remain intact, notwithstanding parent drift.
+      assert.equal(windowsPrivateAcl(copy),expected);
+      assert.deepEqual(readFileSync(copy),phase==='prepare'?Buffer.alloc(0):prior);
+      if(phase==='replace-readback'){
+        assert.equal(existsSync(source),false);assert.equal(lstatSync(target,{bigint:true}).ino,sourceId);
+        assert.deepEqual(readFileSync(target),next);
+      }else{
+        assert.equal(lstatSync(source,{bigint:true}).ino,sourceId);assert.equal(lstatSync(target,{bigint:true}).ino,targetId);
+        assert.deepEqual(readFileSync(source),next);assert.deepEqual(readFileSync(target),prior);
+        assert.equal(windowsPrivateAcl(source),expected);
+      }
+      assert.equal(windowsPrivateAcl(target),expected);
+      setFixtureAcl(dir,'directory','private');
+      assert.equal(windowsPrivateAcl(dir,'directory',true),parentAcl);
+    }
+    // Withhold only the final receipt after a real native move and actual
+    // operator readback; retain the independently verified private prior copy.
+    const faultSource=join(root,'fault-stage'),faultTarget=join(root,'fault-owner');
+    const faultPrior=Buffer.from('Original exact prior.'),faultNext=Buffer.from('Actual next owner.');
+    writePrivateNewFile(faultTarget,faultPrior);writePrivateNewFile(faultSource,faultNext);
+    const faultAcl=windowsPrivateAcl(faultTarget);assert.ok(faultAcl);
+    const stageIdentity=lstatSync(faultSource,{bigint:true});
+    const spawn=childProcess.spawnSync;let actualReadback=false;
+    try{
+      childProcess.spawnSync=((...args:unknown[])=>{
+        const payload=(args[2] as {env?:{HB_WINDOWS_ACL_REQUEST?:string}})?.env?.HB_WINDOWS_ACL_REQUEST;
+        const result=Reflect.apply(spawn,childProcess,args);
+        if(payload&&JSON.parse(payload).op==='replace-readback'){
+          assert.equal(result.status,0);assert.deepEqual(JSON.parse(String(result.stdout)),[true]);actualReadback=true;
+          return {...result,stdout:'{"ok":false,"reason":"ACL_REPLACE_METADATA_CHANGED"}'};
+        }
+        return result;
+      }) as typeof childProcess.spawnSync;
+      syncBuiltinESMExports();
+      assert.throws(()=>replaceWindowsAclFile(faultSource,faultTarget,faultAcl,faultPrior,faultNext),/ACL_REPLACE_METADATA_CHANGED/);
+    }finally{childProcess.spawnSync=spawn;syncBuiltinESMExports();}
+    assert.equal(actualReadback,true);assert.equal(existsSync(faultSource),false);
+    assert.deepEqual(readFileSync(faultTarget),faultNext);assert.equal(windowsPrivateAcl(faultTarget),faultAcl);
+    assert.equal(lstatSync(faultTarget,{bigint:true}).ino,stageIdentity.ino);
+    const backups=readdirSync(root).filter(name=>name.startsWith('.hb-acl-backup-'));
+    assert.equal(backups.length,1);const retained=join(root,backups[0]!);
+    assert.deepEqual(readFileSync(retained),faultPrior);assert.equal(windowsPrivateAcl(retained),faultAcl);
+    assert.notEqual(lstatSync(retained,{bigint:true}).ino,lstatSync(faultTarget,{bigint:true}).ino);
   }finally{rmSync(root,{recursive:true,force:true});}
 });
 test('native Windows checked text replacement and real Pi rollback preserve exact prior owner bytes and DACL',winOnly,()=>{
@@ -267,9 +395,12 @@ test('native Windows checked text replacement and real Pi rollback preserve exac
     const replacement=join(project,'replacement-stage'),replacementBytes=Buffer.from('Authored replacement configuration.');
     writePrivateNewFile(replacement,replacementBytes);
     assert.equal(windowsPrivateAcl(replacement),stageAcl);
+    const replacementIdentity=lstatSync(replacement,{bigint:true}),oldTargetIdentity=lstatSync(newTarget,{bigint:true});
     assert.deepEqual(realAclPhases(()=>replaceWindowsAclFile(replacement,newTarget,stageAcl,stagedBytes,replacementBytes)),
-      ['inspect:3','replace','inspect:2','inspect:1','inspect:1','inspect:1','inspect:1']);
+      ['inspect:3','replace-qualify','prepare','inspect:1','replace-prepare','inspect:1','replace-readback','inspect:3','inspect:1','inspect:1','inspect:1','inspect:1','inspect:1']);
     assert.equal(existsSync(replacement),false);
+    assert.equal(lstatSync(newTarget,{bigint:true}).ino,replacementIdentity.ino);
+    assert.equal(lstatSync(newTarget,{bigint:true}).birthtimeNs,oldTargetIdentity.birthtimeNs);
     assert.deepEqual(readFileSync(newTarget),replacementBytes);
     assert.equal(windowsPrivateAcl(newTarget),stageAcl);
     assert.equal(readdirSync(project).some(name=>name.startsWith('.hb-acl-backup-')),false);
