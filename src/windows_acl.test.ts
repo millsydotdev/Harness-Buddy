@@ -103,6 +103,10 @@ test('Windows ACL operator actual private fixture and fixed nonsecret reason cod
     assert.throws(()=>windowsPrivateAcl(root,'directory',true),refused('PS_EXIT_NONZERO'));
     response(JSON.stringify({ok:false,reason:'ACL_SECURITY_READ'}));
     assert.throws(()=>windowsPrivateAcl(root,'directory',true),refused('ACL_SECURITY_READ'));
+    for(const reason of ['ACL_STAGE_DESCRIPTOR_PARSE','ACL_STAGE_OWNER_BEFORE','ACL_STAGE_GROUP_BEFORE','ACL_STAGE_OWNER_AFTER','ACL_STAGE_GROUP_AFTER','ACL_STAGE_DACL_COUNT_AFTER','ACL_STAGE_DACL_AFTER','ACL_STAGE_CONTROL_AFTER']){
+      response(JSON.stringify({ok:false,reason}));
+      assert.throws(()=>windowsPrivateAcl(root,'directory',true),refused(reason));
+    }
   }finally{
     childProcess.spawnSync=originalSpawn;syncBuiltinESMExports();
     if(previous===undefined)delete process.env.SystemRoot;else process.env.SystemRoot=previous;
@@ -214,7 +218,7 @@ function exerciseDirectoryReviewChurn(root:string):void{
     reset();assert.equal(statSync(saved,{bigint:true}).ino,original.ino);
   }finally{reset();}
 }
-test('Windows ACL inherited native replacement exact bytes and descriptor preflight',winOnly,()=>{
+test('Windows ACL inherited native replacement exact bytes and descriptor preflight',winOnly,(t)=>{
   const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-win-acl-replace-preflight-')));
   try{
     // Real inherited ACL on the ordinary runner fixture, plus a controlled
@@ -222,6 +226,8 @@ test('Windows ACL inherited native replacement exact bytes and descriptor prefli
     const explicit=join(root,'explicit');mkdirSync(explicit);setFixtureAcl(explicit,'directory','private');
     exerciseDirectoryReviewChurn(explicit);
     for(const [dir,protectedFile] of [[root,false],[explicit,false],[explicit,true]] as const){
+      // Fixed fixture categories only, never paths or security descriptors.
+      t.diagnostic(protectedFile?'native replacement fixture: protected explicit private file':dir===root?'native replacement fixture: runner inherited parent':'native replacement fixture: explicit private inheritable parent');
       const file=join(dir,protectedFile?'protected-owner.md':'owner.md'),before=Buffer.from('Original owner bytes.\r\n'),after=Buffer.from('Original owner bytes.\r\nAuthored edit.\r\n');
       writePrivateNewFile(file,before);if(protectedFile)setFixtureAcl(file,'file','different-private');
       const acl=windowsPrivateAcl(file);assert.ok(acl);

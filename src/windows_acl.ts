@@ -138,12 +138,37 @@ switch($req.op){
   'prepare'{
     $before=PrivateAcl $req.path 'file' $false
     if($before -cne $req.expected){
+      # The existing operation updates Access only. Do not modify even the
+      # empty stage when its owner/group cannot match the admitted target.
+      $script:failureReason='ACL_STAGE_DESCRIPTOR_PARSE'
+      $expectedRaw=[System.Security.AccessControl.RawSecurityDescriptor]::new($req.expected)
+      $beforeRaw=[System.Security.AccessControl.RawSecurityDescriptor]::new($before)
+      if($expectedRaw.Owner.Value -cne $beforeRaw.Owner.Value){RefuseAcl 'ACL_STAGE_OWNER_BEFORE'}
+      if($expectedRaw.Group.Value -cne $beforeRaw.Group.Value){RefuseAcl 'ACL_STAGE_GROUP_BEFORE'}
       $script:failureReason='ACL_STAGE_PREPARE'
       $targetSecurity=[System.IO.File]::GetAccessControl($req.path,$sections)
       $targetSecurity.SetSecurityDescriptorSddlForm($req.expected,[System.Security.AccessControl.AccessControlSections]::Access)
       [System.IO.File]::SetAccessControl($req.path,$targetSecurity)
     }
-    if((PrivateAcl $req.path 'file' $false) -cne $req.expected){RefuseAcl 'ACL_STAGE_READBACK'}
+    $after=PrivateAcl $req.path 'file' $false
+    if($after -cne $req.expected){
+      # No descriptor or SID leaves the operator; exact equality is still
+      # mandatory. Classify the real native postcondition before refusal.
+      $script:failureReason='ACL_STAGE_DESCRIPTOR_PARSE'
+      $expectedRaw=[System.Security.AccessControl.RawSecurityDescriptor]::new($req.expected)
+      $afterRaw=[System.Security.AccessControl.RawSecurityDescriptor]::new($after)
+      if($expectedRaw.Owner.Value -cne $afterRaw.Owner.Value){RefuseAcl 'ACL_STAGE_OWNER_AFTER'}
+      if($expectedRaw.Group.Value -cne $afterRaw.Group.Value){RefuseAcl 'ACL_STAGE_GROUP_AFTER'}
+      if($null -eq $expectedRaw.DiscretionaryAcl -or $null -eq $afterRaw.DiscretionaryAcl){RefuseAcl 'ACL_STAGE_DACL_AFTER'}
+      if($expectedRaw.DiscretionaryAcl.Count -ne $afterRaw.DiscretionaryAcl.Count){RefuseAcl 'ACL_STAGE_DACL_COUNT_AFTER'}
+      $expectedBytes=[byte[]]::new([int]($expectedRaw.DiscretionaryAcl.BinaryLength))
+      $afterBytes=[byte[]]::new([int]($afterRaw.DiscretionaryAcl.BinaryLength))
+      $expectedRaw.DiscretionaryAcl.GetBinaryForm($expectedBytes,0)
+      $afterRaw.DiscretionaryAcl.GetBinaryForm($afterBytes,0)
+      if([Convert]::ToBase64String($expectedBytes) -cne [Convert]::ToBase64String($afterBytes)){RefuseAcl 'ACL_STAGE_DACL_AFTER'}
+      if([int]($expectedRaw.ControlFlags) -ne [int]($afterRaw.ControlFlags)){RefuseAcl 'ACL_STAGE_CONTROL_AFTER'}
+      RefuseAcl 'ACL_STAGE_READBACK'
+    }
     $script:failureReason='PS_RESPONSE_JSON'
     WriteAclJson '[true]'
   }
@@ -217,7 +242,7 @@ const operatorReasons=new Set([
   'ACL_SECURITY_READ','ACL_NONCANONICAL','ACL_DESCRIPTOR_READ','ACL_OWNER_OR_DACL','ACL_RULE_COUNT','ACL_RULE_ITEM','ACL_RULE_TYPE','ACL_RULE_UNSUPPORTED',
   'ACL_RULE_QUALIFIER','ACL_RULE_SID','ACL_RULE_MASK','ACL_RULE_FLAGS','ACL_RULE_INHERITANCE',
   'ACL_BROAD_ALLOW','ACL_QUALIFIER_UNSUPPORTED','ACL_INHERIT_RIGHTS','ACL_FILE_DIGEST','ACL_FILE_SIZE',
-  'ACL_STAGE_PREPARE','ACL_STAGE_READBACK','ACL_MOVE_STAGE_CHANGED','ACL_MOVE_OCCUPIED','ACL_MOVE_CALL','ACL_MOVE_READBACK',
+  'ACL_STAGE_PREPARE','ACL_STAGE_READBACK','ACL_STAGE_DESCRIPTOR_PARSE','ACL_STAGE_OWNER_BEFORE','ACL_STAGE_GROUP_BEFORE','ACL_STAGE_OWNER_AFTER','ACL_STAGE_GROUP_AFTER','ACL_STAGE_DACL_COUNT_AFTER','ACL_STAGE_DACL_AFTER','ACL_STAGE_CONTROL_AFTER','ACL_MOVE_STAGE_CHANGED','ACL_MOVE_OCCUPIED','ACL_MOVE_CALL','ACL_MOVE_READBACK',
   'ACL_REPLACE_STAGE_CHANGED','ACL_REPLACE_OCCUPIED','ACL_REPLACE_CALL',
   'ACL_REPLACE_PARENT_DESCRIPTOR_CHANGED','ACL_REPLACE_ATTRIBUTES','ACL_REPLACE_UNSUPPORTED_ATTRIBUTES','ACL_REPLACE_STREAM_QUERY','ACL_REPLACE_UNSUPPORTED_STREAMS','ACL_REPLACE_METADATA','ACL_REPLACE_METADATA_CHANGED','ACL_REPLACE_METADATA_PREPARE',
   'ACL_REPLACE_TARGET_DESCRIPTOR','ACL_REPLACE_TARGET_OWNER','ACL_REPLACE_TARGET_GROUP','ACL_REPLACE_TARGET_DACL','ACL_REPLACE_TARGET_CONTROL',
