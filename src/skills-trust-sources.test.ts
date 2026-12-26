@@ -108,6 +108,54 @@ test('simultaneous registry writers serialize and reject one stale snapshot', as
   assert.equal(readRegistry(home).trustPolicy?.preferredSkills?.length, 1);
 });
 
+test('real registry lock contention waits for release and keeps stale snapshots fenced', async () => {
+  const home = join(temp(), 'registry-held'); mkdirSync(home);
+  writeRegistry({version:4,skills:[],capabilities:[],packageVersions:[]},home);
+  const stale=readRegistry(home);
+  const lock=new DatabaseSync(join(home,'registry-lock.sqlite'));
+  let held=false;
+  const release=()=>{if(held){lock.exec('ROLLBACK;');held=false;}};
+  const writer=(id:string,onBusy:()=>void)=>new Promise<{code:number|null;output:string;busy:boolean}>((resolvePromise,reject)=>{
+    const script=`import {readRegistry,writeRegistry} from ${JSON.stringify(new URL('./store.js',import.meta.url).href)};const home=process.env.REGISTRY_HOME;const registry=readRegistry(home);registry.trustPolicy={version:1,skills:{},preferredSkills:[process.argv[1]]};writeRegistry(registry,home);`;
+    const child=spawn(process.execPath,['--input-type=module','-e',script,id],{env:{...process.env,REGISTRY_HOME:home,HARNESS_BUDDY_TESTING:'1',HARNESS_BUDDY_TEST_REGISTRY_LOCK_OBSERVE:'1'},stdio:['ignore','pipe','pipe']});
+    let output='',busy=false;
+    const timeout=setTimeout(()=>{child.kill();reject(new Error('Registry contention fixture did not terminate.'));},90_000);
+    const collect=(chunk:Buffer)=>{output+=chunk.toString();if(!busy&&output.includes('HB_TEST_REGISTRY_LOCK_BUSY')){busy=true;try{onBusy();}catch(error){child.kill();reject(error);}}};
+    child.stdout.on('data',collect);child.stderr.on('data',collect);
+    child.on('error',error=>{clearTimeout(timeout);reject(error);});
+    child.on('close',code=>{clearTimeout(timeout);resolvePromise({code,output,busy});});
+  });
+  try {
+    lock.exec('BEGIN IMMEDIATE;');held=true;
+    // Release only after the child actually observed SQLite BUSY. No sleep or
+    // simulated database error can make this a passing serialization test.
+    const released=await writer('held--1111111111111111',release);
+    assert.equal(released.busy,true,released.output);
+    assert.equal(released.code,0,released.output);
+    assert.equal(held,false);
+    assert.deepEqual(readRegistry(home).trustPolicy?.preferredSkills,['held--1111111111111111']);
+    assert.throws(()=>writeRegistry(stale,home),/Registry changed during this operation/);
+    assert.equal(existsSync(join(home,'registry-transaction.json')),false);
+
+    // Actual external lock never releases during the bounded acquisition.
+    // Refusal must not publish a registry/journal or silently retry the body.
+    const before=readFileSync(join(home,'registry.json'));
+    lock.exec('BEGIN IMMEDIATE;');held=true;
+    const busy=await writer('blocked--2222222222222222',()=>{});
+    assert.equal(busy.busy,true,busy.output);
+    assert.equal(busy.code,1,busy.output);
+    assert.match(busy.output,/Registry is busy with another operation; retry after it completes/);
+    assert.ok(!busy.output.includes('Registry changed during this operation'),busy.output);
+    assert.deepEqual(readFileSync(join(home,'registry.json')),before);
+    assert.equal(existsSync(join(home,'registry-transaction.json')),false);
+    release();
+    const next=readRegistry(home);
+    next.trustPolicy={version:1,skills:{},preferredSkills:['fresh--3333333333333333']};
+    writeRegistry(next,home);
+    assert.deepEqual(readRegistry(home).trustPolicy?.preferredSkills,['fresh--3333333333333333']);
+  } finally {release();lock.close();}
+});
+
 test('trusted search stays bounded against a 10,000-entry indexed catalogue', () => {
   const root = temp();
   createSkill(root, 'catalogue-seed', 'catalogue-seed', 'Searchable capability for a synthetic catalogue scale check.');

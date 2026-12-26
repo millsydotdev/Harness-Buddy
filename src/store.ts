@@ -228,6 +228,36 @@ function openPrivateStoreDb(path:string,options?:{readOnly?:boolean}):DatabaseSy
   }
   return options===undefined?new DatabaseSync(path):new DatabaseSync(path,options);
 }
+// SQLite serializes cooperating registry writers and recovers its lock on
+// process exit. Each Windows authority worker is itself bounded to 15s;
+// one ordinary publication invokes several of them while holding the lock.
+// A 5s busy slice is not evidence that the caller's snapshot is stale.
+// Keep a finite overall contention budget; never retry a transaction body.
+const REGISTRY_LOCK_SLICE_MS = 5_000;
+const REGISTRY_LOCK_BUDGET_MS = 30_000;
+function beginRegistryWriteLock(lock: DatabaseSync): void {
+  const deadline = performance.now() + REGISTRY_LOCK_BUDGET_MS;
+  let observed = false;
+  for (;;) {
+    const remaining = Math.ceil(deadline - performance.now());
+    if (remaining <= 0) throw new Error('Registry is busy with another operation; retry after it completes.');
+    lock.exec(`PRAGMA busy_timeout = ${Math.min(REGISTRY_LOCK_SLICE_MS, remaining)};`);
+    try { lock.exec('BEGIN IMMEDIATE;'); return; }
+    catch (error) {
+      const sqlite = error as {code?:string;errcode?:number};
+      // Do not retry an I/O, permission, schema, or unrelated SQLite failure.
+      if (sqlite?.code !== 'ERR_SQLITE_ERROR' || sqlite.errcode !== 5) throw error;
+      if (!observed) {
+        observed = true;
+        if (process.env.HARNESS_BUDDY_TESTING === '1' && process.env.HARNESS_BUDDY_TEST_REGISTRY_LOCK_OBSERVE === '1')
+          writeSync(2, 'HB_TEST_REGISTRY_LOCK_BUSY\n');
+      }
+      const pause = Math.min(25, Math.max(0, deadline - performance.now()));
+      if (pause > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, pause);
+    }
+  }
+}
+
 function recoverRegistryTransaction(home: string): void {
   if (publishingHomes.has(home)) return;
   const journal = transactionFile(home);
@@ -235,7 +265,9 @@ function recoverRegistryTransaction(home: string): void {
   const lock = openPrivateStoreDb(join(home, 'registry-lock.sqlite'));
   let committed = false;
   try {
-    lock.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE;');
+    beginRegistryWriteLock(lock);
+    assertWindowsRegistryAuthority(home);
+    assertNoIncompleteRestore(home);
     if (!existsSync(journal)) { lock.exec('COMMIT;'); committed = true; return; }
     if (statSync(journal).size > 34 * 1024 * 1024) throw new Error('Registry transaction journal exceeds its 34 MiB limit.');
     const entry = JSON.parse(readFileSync(journal, 'utf8')) as { id: string; expectedRevision?: string | null; before: string | null; after: string; state?: 'prepared' | 'committing' | 'reconciled'; operations?: PackageOperation[]; moves?: { staged: string; target: string }[] };
@@ -512,8 +544,10 @@ export function writeRegistry(registry: Registry, home = dataHome(), expectedRev
   const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
   const journal = transactionFile(home);
   try {
-    lock.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE;');
+    beginRegistryWriteLock(lock);
     transaction = true;
+    assertWindowsRegistryAuthority(home);
+    assertNoIncompleteRestore(home);
     if (existsSync(journal)) throw new Error('A registry transaction is pending recovery; no new transaction may overwrite its journal.');
     if (currentRegistryRevision(home) !== expected) throw new Error('Registry changed during this operation; retry against the latest revision.');
     const before = existsSync(target) ? readFileSync(target, 'utf8') : null;

@@ -2,8 +2,31 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { parse } from 'yaml';
 import { inventory, partition, patterns, selected, runPartition, sourceInventory, WINDOWS_SHARD_COUNT } from './run-windows-ci-shard.mjs';
 import { verifyWindowsReceipts } from './verify-windows-ci-shard-receipts.mjs';
+
+test('Hosted runtime matrix caps simultaneous jobs without dropping any required runtime or Windows shard',()=>{
+  const workflow=parse(readFileSync('.github/workflows/ci.yml','utf8'));
+  const strategy=workflow.jobs['supported-runtime'].strategy;
+  assert.equal(strategy['max-parallel'],10);
+  assert.equal(strategy['fail-fast'],false);
+  const rows=strategy.matrix.include;
+  assert.equal(rows.length,43);
+  const keys=rows.map(row=>[row.platform.id,row.node.id,row.shard,row.shards].join('|'));
+  const posix=[
+    ['linux-x64','24'],['linux-x64','26'],['linux-x64','24.15.0 minimum'],
+    ['macos-arm64','24'],['macos-arm64','26'],['macos-x64','24'],['macos-x64','26'],
+  ].map(([platform,node])=>[platform,node,1,1].join('|'));
+  const windows=['24','26','24.15.0 minimum'].flatMap(node=>Array.from({length:WINDOWS_SHARD_COUNT},(_,index)=>['windows-x64',node,index+1,WINDOWS_SHARD_COUNT].join('|')));
+  assert.equal(new Set(keys).size,43);
+  assert.deepEqual([...keys].sort(),[...posix,...windows].sort());
+  const aggregate=workflow.jobs['test-linux'];
+  assert.equal(aggregate.needs,'supported-runtime');
+  assert.equal(aggregate.if,'${{ always() }}');
+  assert.ok(aggregate.steps.some(step=>step.run==='test "$MATRIX_RESULT" = success'));
+  assert.ok(aggregate.steps.some(step=>typeof step.run==='string'&&step.run.includes('verify-windows-ci-shard-receipts.mjs')));
+});
 
 test('Windows CI partitions the actual compiled and script test globs exactly, independently of discovery order',()=>{
   const packageJson=JSON.parse(readFileSync('package.json','utf8'));
