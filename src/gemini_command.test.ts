@@ -79,7 +79,11 @@ test('Gemini prompt and workflow commands wire TOML on correct global/project pa
       writeFileSync(confirmation, marker, { mode: 0o600, flag: 'wx' });
       const legacyHash = JSON.parse(marker.toString('utf8')).snapshotSha256;
       writeFileSync(confirmation, legacyHash);
-      assert.throws(() => restoreWiring(receipt.transaction, library, targetRoot), /not confirmed with physical identity/);
+      // Windows v3 requires a JSON owner/DACL receipt; a raw legacy hash
+      // fails at JSON parsing before the POSIX physical-identity check.
+      assert.throws(() => restoreWiring(receipt.transaction, library, targetRoot), process.platform === 'win32'
+        ? { message: 'Windows native publication confirmation is malformed; explicit review required.' }
+        : /not confirmed with physical identity/);
       assert.deepEqual(readFileSync(target), installed);
       writeFileSync(confirmation, marker);
       const repeated = wireCapability(entry.id, 'gemini', targetRoot, library, scope);
