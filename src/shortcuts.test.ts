@@ -107,9 +107,18 @@ test('actual Windows PowerShell hb forwards exact argv and cwd without a batch w
   assert.match(command,/harness-buddy-owned-shortcut-v1-windows-powershell-v2/);
   assert.match(command,/UseShellExecute = \$false/);
   assert.doesNotMatch(command,/harness-buddy\.cmd|\bCALL\b|\bInvoke-Expression\b/);
-  const script=String.raw`
+  // The hosted native failure occurred in the unqualified JSON module probe,
+  // before the installed launcher ran. Resolve actual machine modules directly
+  // rather than letting PowerShell discover modules via per-user caches.
+  const utility=String.raw`
 $ErrorActionPreference='Stop'
-$req=ConvertFrom-Json -InputObject $env:HB_SHORTCUT_FIXTURE
+$manifest=[IO.Path]::Combine($env:HB_SHORTCUT_MACHINE_MODULES,'Microsoft.PowerShell.Utility','Microsoft.PowerShell.Utility.psd1')
+Import-Module -Name $manifest -ErrorAction Stop
+`;
+  const script=utility+String.raw`
+$management=[IO.Path]::Combine($env:HB_SHORTCUT_MACHINE_MODULES,'Microsoft.PowerShell.Management','Microsoft.PowerShell.Management.psd1')
+Import-Module -Name $management -ErrorAction Stop
+$req=Microsoft.PowerShell.Utility\ConvertFrom-Json -InputObject $env:HB_SHORTCUT_FIXTURE
 $argv=@($req.args)
 & $req.script @argv
 exit $LASTEXITCODE
@@ -125,7 +134,7 @@ exit $LASTEXITCODE
   const roaming=join(isolated,'roaming'),local=join(isolated,'local'),temp=join(isolated,'temp');
   for(const directory of [isolated,roaming,local,temp])mkdirSync(directory);
   const processEnvironment:NodeJS.ProcessEnv={SystemRoot:systemRoot,WINDIR:systemRoot,PATH:[system,dirname(process.execPath)].join(delimiter),
-    PSModulePath:join(powershell,'Modules'),HOME:isolated,USERPROFILE:isolated,APPDATA:roaming,LOCALAPPDATA:local,TEMP:temp,TMP:temp};
+    PSModulePath:join(powershell,'Modules'),HB_SHORTCUT_MACHINE_MODULES:join(powershell,'Modules'),HOME:isolated,USERPROFILE:isolated,APPDATA:roaming,LOCALAPPDATA:local,TEMP:temp,TMP:temp};
   const runPowerShell=(body:string,args:string[])=>spawnSync(shell,['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(body,'utf16le').toString('base64')],{
     cwd:project,env:{...processEnvironment,HB_SHORTCUT_FIXTURE:JSON.stringify({script:result.path,args})},encoding:'utf8',timeout:30000,maxBuffer:128*1024,windowsHide:true,killSignal:'SIGKILL',shell:false});
   // Diagnose native PowerShell bootstrap/module availability separately from
@@ -134,7 +143,7 @@ exit $LASTEXITCODE
   assert.equal(bootstrap.error,undefined,'Actual Windows PowerShell bootstrap failed: '+bootstrap.error?.message);
   assert.equal(bootstrap.status,0,bootstrap.stderr);
   assert.equal(bootstrap.stdout.trim(),'native-powershell-ready');
-  const json=runPowerShell("$ErrorActionPreference='Stop'; $req=ConvertFrom-Json -InputObject $env:HB_SHORTCUT_FIXTURE; [Console]::WriteLine($req.args[0])",['native-json-ready']);
+  const json=runPowerShell(utility+String.raw`$req=Microsoft.PowerShell.Utility\ConvertFrom-Json -InputObject $env:HB_SHORTCUT_FIXTURE; [Console]::WriteLine($req.args[0])`,['native-json-ready']);
   assert.equal(json.error,undefined,'Actual Windows PowerShell JSON module failed: '+json.error?.message);
   assert.equal(json.status,0,json.stderr);
   assert.equal(json.stdout.trim(),'native-json-ready');

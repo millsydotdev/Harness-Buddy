@@ -4,6 +4,7 @@ import { ensureWindowsPrivateDirectory,ensureWindowsPrivateFile,verifyWindowsPri
 import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { REVIEWED_RULE_REFERENCE_MARKER,hasReviewedRuleReferenceMarker,assertReviewedRuleReferenceRecord } from './types.js';
 import { assertReviewedStandaloneRuleAdmission } from './reviewed_candidate_intake.js';
 import type { CapabilityKind, Registry, SkillPermissions, SkillRecord, TrustPolicy } from './types.js';
@@ -235,12 +236,12 @@ function openPrivateStoreDb(path:string,options?:{readOnly?:boolean}):DatabaseSy
 // Keep a finite overall contention budget; never retry a transaction body.
 const REGISTRY_LOCK_SLICE_MS = 5_000;
 const REGISTRY_LOCK_BUDGET_MS = 30_000;
-function beginRegistryWriteLock(lock: DatabaseSync): void {
+function beginRegistryWriteLock(lock: DatabaseSync, purpose: 'Registry'|'Telemetry' = 'Registry'): void {
   const deadline = performance.now() + REGISTRY_LOCK_BUDGET_MS;
   let observed = false;
   for (;;) {
     const remaining = Math.ceil(deadline - performance.now());
-    if (remaining <= 0) throw new Error('Registry is busy with another operation; retry after it completes.');
+    if (remaining <= 0) throw new Error(`${purpose} is busy with another operation; retry after it completes.`);
     lock.exec(`PRAGMA busy_timeout = ${Math.min(REGISTRY_LOCK_SLICE_MS, remaining)};`);
     try { lock.exec('BEGIN IMMEDIATE;'); return; }
     catch (error) {
@@ -250,7 +251,7 @@ function beginRegistryWriteLock(lock: DatabaseSync): void {
       if (!observed) {
         observed = true;
         if (process.env.HARNESS_BUDDY_TESTING === '1' && process.env.HARNESS_BUDDY_TEST_REGISTRY_LOCK_OBSERVE === '1')
-          writeSync(2, 'HB_TEST_REGISTRY_LOCK_BUSY\n');
+          writeSync(2, purpose==='Registry'?'HB_TEST_REGISTRY_LOCK_BUSY\n':'HB_TEST_TELEMETRY_LOCK_BUSY\n');
       }
       const pause = Math.min(25, Math.max(0, deadline - performance.now()));
       if (pause > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, pause);
@@ -906,6 +907,46 @@ export function skillToolTraceDetails(tool: string, args: Record<string, unknown
   return { skillIds: [...skillIds].slice(0, 20), ...(resourcePath ? { resourcePath } : {}), ...(delivery ? { delivery } : {}), event: skillActivityEvent(tool, true, delivery) };
 }
 
+// The mutable telemetry DB must not change while another cooperating Windows
+// process performs its strict native ACL/identity review. Use a separate
+// never-mutated SQLite reservation DB *before* opening/reviewing telemetry.
+// SQLite owns crash release; no transaction body is retried. POSIX retains
+// the current direct SQLite behavior.
+function withHookActivityStore<T>(home:string, readOnly:boolean, action:(db:DatabaseSync)=>T):T {
+  const path=join(home,'hook-activity.sqlite');
+  const lockPath=join(home,'hook-activity-lock.sqlite');
+  let lock:DatabaseSync|undefined;
+  let acquired=false;
+  let primary=false;
+  try {
+    if(process.platform==='win32'){
+      let existingLock=true;
+      try{lstatSync(lockPath);}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;existingLock=false;}
+      // Do not let a legacy reader race the first current writer between
+      // absence detection and mutable DB ACL review. A read-only operation
+      // must not create a reservation; require a real qualified writer first.
+      if(readOnly&&!existingLock)throw new Error('Local telemetry reservation is missing; a trusted local telemetry write must initialize it before read. Retry after that write completes.');
+      if(readOnly){
+        // SQLite URI mode=rw opens only the existing reservation; unlike
+        // default open/create it cannot silently create a missing lock.
+        windowsPrivateAcls([{path:home,kind:'directory',children:true},{path:lockPath,kind:'file'},
+          ...['-wal','-shm','-journal'].map(suffix=>({path:lockPath+suffix,kind:'file' as const,optional:true}))]);
+        const uri=pathToFileURL(lockPath);uri.searchParams.set('mode','rw');
+        lock=new DatabaseSync(uri.href);
+      }else lock=openPrivateStoreDb(lockPath);
+      beginRegistryWriteLock(lock,'Telemetry');
+      acquired=true;
+    }
+    const db=openPrivateStoreDb(path,readOnly?{readOnly:true}:undefined);
+    try{return action(db);}finally{db.close();}
+  }catch(error){primary=true;throw error;}finally{
+    if(lock){
+      try{if(acquired)lock.exec('ROLLBACK;');}catch(error){if(!primary)throw error;}
+      finally{lock.close();}
+    }
+  }
+}
+
 export function recordSkillToolTrace(trace: Omit<SkillToolTrace, 'id' | 'occurredAt' | 'activityVersion' | 'event'> & { id?: string; occurredAt?: string; event?: SkillActivityEvent }, home = dataHome()): SkillToolTrace {
   const validSkillId = (id: string): boolean => /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(id);
   const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
@@ -915,7 +956,7 @@ export function recordSkillToolTrace(trace: Omit<SkillToolTrace, 'id' | 'occurre
   const record: SkillToolTrace = { ...trace, id: trace.id ?? randomUUID(), occurredAt: trace.occurredAt ?? new Date().toISOString(), activityVersion: 2, event: skillActivityEvent(trace.tool, trace.success, trace.delivery) };
   ensureWindowsPrivateDirectory(home);
   mkdirSync(home, { recursive: true, mode: 0o700 });
-  const db = openPrivateStoreDb(join(home, 'hook-activity.sqlite'));
+  withHookActivityStore(home,false,db=>{
   try {
     db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS skill_tool_activity (id TEXT PRIMARY KEY, run_id TEXT NOT NULL, case_id TEXT, occurred_at TEXT NOT NULL, harness TEXT NOT NULL, tool TEXT NOT NULL, skill_ids TEXT NOT NULL, resource_path TEXT, budget_used_tokens INTEGER NOT NULL, budget_limit_tokens INTEGER NOT NULL, success INTEGER NOT NULL CHECK(success IN (0,1)));');
     const columns = new Set((db.prepare('PRAGMA table_info(skill_tool_activity)').all() as { name: string }[]).map(column => column.name));
@@ -926,7 +967,7 @@ export function recordSkillToolTrace(trace: Omit<SkillToolTrace, 'id' | 'occurre
     db.prepare('INSERT INTO skill_tool_activity (id, run_id, case_id, occurred_at, harness, tool, skill_ids, resource_path, budget_used_tokens, budget_limit_tokens, success, activity_version, event, delivery) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(record.id, record.runId, record.caseId ?? null, record.occurredAt, record.harness, record.tool, JSON.stringify(record.skillIds), record.resourcePath ?? null, record.budgetUsedTokens, record.budgetLimitTokens, record.success ? 1 : 0, 2, record.event ?? 'legacy-ambiguous', record.delivery ? JSON.stringify(record.delivery) : null);
     db.exec('DELETE FROM skill_tool_activity WHERE id NOT IN (SELECT id FROM skill_tool_activity ORDER BY occurred_at DESC LIMIT 5000); COMMIT;');
   } catch (error) { try { db.exec('ROLLBACK;'); } catch {} throw error; }
-  finally { db.close(); }
+  });
   return record;
 }
 
@@ -935,8 +976,7 @@ export function recentSkillToolTraces(limit = 100, home = dataHome(), caseId?: s
   if (!existsSync(path)) return [];
   const boundedLimit = Number.isSafeInteger(limit) ? Math.max(1, Math.min(limit, 2000)) : 100;
   const boundedOffset = Number.isSafeInteger(offset) ? Math.max(0, offset) : 0;
-  const db = openPrivateStoreDb(path, { readOnly: true });
-  try {
+  return withHookActivityStore(home,true,db=>{
     if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'skill_tool_activity'").get()) return [];
     const rows = caseId
       ? db.prepare('SELECT * FROM skill_tool_activity WHERE case_id = ? ORDER BY occurred_at DESC LIMIT ? OFFSET ?').all(caseId, boundedLimit, boundedOffset)
@@ -951,7 +991,7 @@ export function recentSkillToolTraces(limit = 100, home = dataHome(), caseId?: s
         return [{ id: row.id, runId: row.run_id, ...(row.case_id ? { caseId: row.case_id } : {}), occurredAt: row.occurred_at, harness: row.harness, tool: row.tool, skillIds, ...(row.resource_path ? { resourcePath: row.resource_path } : {}), budgetUsedTokens: row.budget_used_tokens, budgetLimitTokens: row.budget_limit_tokens, success: row.success === 1, ...(row.activity_version === 2 ? { activityVersion: 2 as const } : {}), event, ...(delivery ? { delivery } : {}) }];
       } catch { return []; }
     });
-  } finally { db.close(); }
+  });
 }
 
 export function summarizeSkillActivity(traces: SkillToolTrace[]): { caseId?: string; harnesses: string[]; discoveredSkills: string[]; selectedSkills: string[]; completeInstructions: { skillId: string; logicalId?: string }[]; partialInstructions: { skillId: string; logicalId?: string }[]; completeResources: { skillId: string; logicalId?: string; path: string }[]; partialResources: { skillId: string; logicalId?: string; path: string }[]; failedCalls: number; nativeActivationObservations: number; applicationReports: number; verifiedOutcomes: number; unknownEvidence: number }[] {
@@ -1010,14 +1050,18 @@ function hookActivity(home: string, limit: number, sessionHash?: string): HookAc
   const rows: HookActivityRow[] = [];
   for (const path of [join(home, 'hook-activity.sqlite'), join(home, 'index.sqlite')]) {
     if (!existsSync(path)) continue;
-    const db = openPrivateStoreDb(path, { readOnly: true });
-    try {
-      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hook_activity'").get()) continue;
+    const read=(db:DatabaseSync)=>{
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hook_activity'").get()) return;
       const query = sessionHash
         ? 'SELECT invoked_at, session_hash, selected, delivered, skipped, estimated_tokens, latency_ms, error, fallback FROM hook_activity WHERE session_hash = ? ORDER BY id DESC LIMIT ?'
         : 'SELECT invoked_at, session_hash, selected, delivered, skipped, estimated_tokens, latency_ms, error, fallback FROM hook_activity ORDER BY id DESC LIMIT ?';
       rows.push(...(sessionHash ? db.prepare(query).all(sessionHash, limit) : db.prepare(query).all(limit)) as HookActivityRow[]);
-    } finally { db.close(); }
+    };
+    if(path===join(home,'hook-activity.sqlite'))withHookActivityStore(home,true,read);
+    else {
+      const db=openPrivateStoreDb(path,{readOnly:true});
+      try{read(db);}finally{db.close();}
+    }
   }
   return rows.flatMap(row => { const activity = parseHookActivity(row); return activity ? [activity] : []; }).sort((a, b) => b.invokedAt.localeCompare(a.invokedAt));
 }
@@ -1030,7 +1074,7 @@ export function isExecutableResource(path: string, packagePath?: string): boolea
 export function recordHookActivity(activity: HookActivity, home = dataHome()): void {
   ensureWindowsPrivateDirectory(home);
   mkdirSync(home, { recursive: true, mode: 0o700 });
-  const db = openPrivateStoreDb(join(home, 'hook-activity.sqlite'));
+  withHookActivityStore(home,false,db=>{
   try {
     db.exec('PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS hook_activity (id INTEGER PRIMARY KEY, invoked_at TEXT NOT NULL, session_hash TEXT, selected TEXT NOT NULL, delivered TEXT NOT NULL, skipped TEXT NOT NULL, estimated_tokens INTEGER NOT NULL, latency_ms REAL NOT NULL, error TEXT, fallback TEXT); CREATE INDEX IF NOT EXISTS hook_activity_session_id ON hook_activity(session_hash, id)');
     db.prepare('INSERT INTO hook_activity (invoked_at, session_hash, selected, delivered, skipped, estimated_tokens, latency_ms, error, fallback) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(activity.invokedAt, activity.sessionHash ?? null, JSON.stringify(activity.selected), JSON.stringify(activity.delivered), JSON.stringify(activity.skipped), activity.estimatedTokens, activity.latencyMs, activity.error ?? null, activity.fallback ?? null);
@@ -1038,7 +1082,8 @@ export function recordHookActivity(activity: HookActivity, home = dataHome()): v
   } catch (error) {
     try { db.exec('ROLLBACK'); } catch {}
     throw error;
-  } finally { db.close(); }
+  }
+  });
 }
 
 export function recentHookActivity(limit = 20, home = dataHome()): HookActivity[] {

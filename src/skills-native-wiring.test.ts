@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { windowsPrivateAcl, writePrivateNewFile } from './windows_acl.js';
 import { authoredNativeHostFixture, fixtureHostPath } from './test_native_host_fixture.test-helper.js';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -87,7 +87,7 @@ test('native publication refuses modified managed files and unmanaged legacy col
   assert.throws(() => wireCapability(skill.id, 'codex', legacyHome, library), /legacy or foreign native skill directory/);
 });
 
-test('legacy Gemini skill wiring backups still restore from the old Gemini-only root', () => {
+test('legacy Gemini skill wiring backups restore on POSIX but Windows refuses unconfirmed owner receipts', () => {
   const root = temp();
   createSkill(root, 'portable-skill', 'portable-skill', 'A portable skill.');
   const library = join(temp(), 'library');
@@ -111,7 +111,7 @@ test('legacy Gemini skill wiring backups still restore from the old Gemini-only 
     assert.equal(existsSync(backupPath + '.confirmed'), false);
     const before = readFileSync(destination);
     const savedSnapshot = readFileSync(backupPath);
-    assert.throws(() => restoreWiring(transaction, library, harnessHome), /ENOENT|Windows native publication lacks exact owner confirmation/);
+    assert.throws(() => restoreWiring(transaction, library, harnessHome), { message: 'Windows native publication was not confirmed; explicit review required.' });
     assert.deepEqual(readFileSync(destination), before);
     assert.deepEqual(readFileSync(backupPath), savedSnapshot);
     assert.equal(existsSync(backupPath + '.confirmed'), false);
@@ -278,22 +278,38 @@ test('OpenCode V1 local plugin configuration uses the exact module, rollback, an
   assert.throws(()=>setPluginEnabled(plugin.id,'opencode',true,data,harnessHome,{HOME:harnessHome}),/explicit V1/);
   assert.throws(()=>setPluginEnabled(plugin.id,'claude',true,data,harnessHome,env),/exact host/);
   assert.equal(readFileSync(configPath,'utf8'),original);
-  const enabled=setPluginEnabled(plugin.id,'opencode',true,data,harnessHome,env);
+  let enabled=setPluginEnabled(plugin.id,'opencode',true,data,harnessHome,env);
   assert.equal(enabled.configurationStatus,'configured');
   assert.equal(enabled.runtimeObserved,false);
   assert.deepEqual(JSON.parse(readFileSync(configPath,'utf8')).plugin,['unrelated-package@1.2.3',['other',{keep:true}],entry]);
   assert.equal(pluginStatus(data,harnessHome,env)[0]?.hostStates.opencode.registration,'configured');
   assert.throws(()=>restoreWiring(staged.transaction,data,harnessHome),/still configured/);
   assert.ok(existsSync(join(target,'review-tools','index.ts')));
+  if (process.platform === 'win32') {
+    // Genuine positive rollback of an enable operation while its exact named
+    // publication owner is still current. Later disable/undo recreates the
+    // enabled bytes, but it must not resurrect this physical owner receipt.
+    assert.equal(restoreWiring(enabled.transaction!,data,harnessHome).restored,1);
+    assert.equal(readFileSync(configPath,'utf8'),original);
+    assert.equal(pluginStatus(data,harnessHome,env)[0]?.hostStates.opencode.registration,'not-configured');
+    enabled=setPluginEnabled(plugin.id,'opencode',true,data,harnessHome,env);
+    assert.equal(enabled.configurationStatus,'configured');
+    assert.equal(enabled.runtimeObserved,false);
+  }
+  const physicalIdentity=()=>{const row=lstatSync(configPath,{bigint:true});return {dev:row.dev,ino:row.ino,birthtimeNs:row.birthtimeNs};};
+  const enabledIdentity=process.platform==='win32'?physicalIdentity():undefined;
+  const enabledBytes=readFileSync(configPath);
   const disabled=setPluginEnabled(plugin.id,'opencode',false,data,harnessHome,env);
   assert.equal(disabled.configurationStatus,'not-configured');
   assert.deepEqual(JSON.parse(readFileSync(configPath,'utf8')).plugin,['unrelated-package@1.2.3',['other',{keep:true}]]);
   const beforeDynamicRollback=readFileSync(configPath,'utf8');
   const dynamicRollback=JSON.stringify({plugin:[],unrelated:'{env:HB_PLUGIN_REF}'});
-  writeFileSync(configPath,dynamicRollback);
-  assert.throws(()=>restoreWiring(disabled.transaction!,data,harnessHome),/dynamic configuration/);
-  assert.equal(readFileSync(configPath,'utf8'),dynamicRollback);
-  writeFileSync(configPath,beforeDynamicRollback);
+  if (process.platform !== 'win32') {
+    writeFileSync(configPath,dynamicRollback);
+    assert.throws(()=>restoreWiring(disabled.transaction!,data,harnessHome),/dynamic configuration/);
+    assert.equal(readFileSync(configPath,'utf8'),dynamicRollback);
+    writeFileSync(configPath,beforeDynamicRollback);
+  }
   const revoked=readRegistry(data);revoked.capabilities.find(item=>item.id===plugin.id)!.runtimeTrust='untrusted';writeRegistry(revoked,data);
   const disabledBytes=readFileSync(configPath,'utf8');
   assert.throws(()=>restoreWiring(disabled.transaction!,data,harnessHome),/current exact trust/);
@@ -308,10 +324,40 @@ test('OpenCode V1 local plugin configuration uses the exact module, rollback, an
     if(oldHome===undefined) delete process.env.HOME; else process.env.HOME=oldHome;
     if(oldSchema===undefined) delete process.env.HARNESS_BUDDY_OPENCODE_SCHEMA; else process.env.HARNESS_BUDDY_OPENCODE_SCHEMA=oldSchema;
   }
-  restoreWiring(disabled.transaction!,data,harnessHome);
+  assert.equal(restoreWiring(disabled.transaction!,data,harnessHome).restored,1);
   assert.equal(pluginStatus(data,harnessHome,env)[0]?.hostStates.opencode.registration,'configured');
-  restoreWiring(enabled.transaction!,data,harnessHome);
-  assert.equal(readFileSync(configPath,'utf8'),original);
+  if (process.platform === 'win32') {
+    // The current bytes match the earlier enabled configuration, but actual
+    // checked File.Replace during rollback published a different named owner.
+    assert.deepEqual(readFileSync(configPath),enabledBytes);
+    assert.notDeepEqual(physicalIdentity(),enabledIdentity);
+    const staleBackup=join(data,'backups',`capability-wire-${enabled.transaction}.json`);
+    const staleBackupBytes=readFileSync(staleBackup);
+    const staleConfirmation=readFileSync(staleBackup+'.confirmed');
+    const currentIdentity=physicalIdentity();
+    assert.throws(()=>restoreWiring(enabled.transaction!,data,harnessHome), {
+      message:'Windows native file physical owner/DACL or bytes changed after publication; explicit review required.'
+    });
+    assert.deepEqual(physicalIdentity(),currentIdentity);
+    assert.deepEqual(readFileSync(configPath),enabledBytes);
+    assert.deepEqual(readFileSync(staleBackup),staleBackupBytes);
+    assert.deepEqual(readFileSync(staleBackup+'.confirmed'),staleConfirmation);
+    // A fresh explicitly authorized current-owner operation is the safe way
+    // to disable the plugin. Preserve the real original unrelated bytes.
+    const freshDisable=setPluginEnabled(plugin.id,'opencode',false,data,harnessHome,env);
+    assert.equal(freshDisable.configurationStatus,'not-configured');
+    assert.equal(freshDisable.runtimeObserved,false);
+    assert.equal(readFileSync(configPath,'utf8'),original);
+    // Retain the original primary-file dynamic-substitution rollback
+    // negative on this separate receipt, without reusing it after a raw edit.
+    writeFileSync(configPath,dynamicRollback);
+    assert.throws(()=>restoreWiring(freshDisable.transaction!,data,harnessHome),/dynamic configuration/);
+    assert.equal(readFileSync(configPath,'utf8'),dynamicRollback);
+    writeFileSync(configPath,original);
+  } else {
+    restoreWiring(enabled.transaction!,data,harnessHome);
+    assert.equal(readFileSync(configPath,'utf8'),original);
+  }
   const alias=join(harnessHome,'alias.ts');
   symlinkSync(join(target,'review-tools','index.ts'),alias);
   for(const other of [{'{env:HB_PLUGIN_KEY}':[entry]},{model:'{env:HB_UNRELATED}',plugin:[]},{unrelated:'{file:authored-private.txt}',plugin:[]},{plugin:['{env:HB_PLUGIN_REF}']},{plugin:['{file:authored-private.txt}']},{plugin:[pathToFileURL(alias).href]},{plugins:['old']},{plugin:[[entry,{owner:true}]]},{plugin:[entry,entry]},{mcp:{servers:{}},plugin:[]}]) {

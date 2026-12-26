@@ -4,7 +4,7 @@ import { discoverMcpConfigurations, MCP_DISCOVERY_HARNESSES } from './mcp_discov
 import { discoverMcpRegistryReferences, previewMcpRegistryReference, saveMcpRegistryReference } from './mcp_registry_reference.js';
 import { applyGithubRule, applyGithubRuleBatch, discoverGithubRules, previewGithubRule, previewGithubRuleBatch } from './github_rule_intake.js';
 import { githubCatalogueCommand } from './github_catalogue.js';
-import { accessSync, closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, readSync, statSync, writeFileSync } from 'node:fs';
+import { accessSync, closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, readSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { delimiter, dirname, join, relative, resolve, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
@@ -754,6 +754,14 @@ async function main(): Promise<void> {
     case 'init':
     case 'setup': {
       if (command === 'setup' && rest.includes('--guided')) {
+        // Test-only fixed phase/timing receipt; no paths, arguments, secrets or
+        // connector output. Synchronous stderr survives a killed test child.
+        const observeSetup = process.env.HARNESS_BUDDY_TESTING === '1' && process.env.HARNESS_BUDDY_TEST_SETUP_PROGRESS === '1';
+        const setupStarted = performance.now();
+        const observeSetupPhase = (state: 'begin' | 'done' | 'failed', phase: string): void => {
+          if (observeSetup) writeSync(2, 'HB_TEST_SETUP_PHASE ' + state + ' ' + phase + ' ' + Math.round(performance.now() - setupStarted) + 'ms\n');
+        };
+        observeSetupPhase('begin', 'checked-preview');
         const includeHooks = rest.includes('--enable-hooks');
         const requestedHarnesses = rest.filter((value, index) => rest[index - 1] === '--harness');
         const manualHarnesses = listHarnessAdapters().filter(adapter => adapter.integration !== 'native').map(adapter => adapter.id);
@@ -832,6 +840,7 @@ async function main(): Promise<void> {
         const registryPath = join(home, 'registry.json');
         const registryFingerprint = setupFileFingerprint(registryPath, 16 * 1024 * 1024);
         const planId = createHash('sha256').update(JSON.stringify({ ...planCore, codexPreflight, registryFingerprint, configurationFingerprints, discovery: scan?.skills.map(skill => [skill.name, skill.sha256]) ?? null })).digest('hex').slice(0, 24);
+        observeSetupPhase('done', 'checked-preview');
         if (!rest.includes('--apply')) { output({ ...planCore, planId, next: `Review this plan, then repeat with --apply --plan-id ${planId}.` }); return; }
         if (flagValue('--plan-id', '') !== planId) throw new Error('Setup plan is stale or does not match the selected options; preview again before applying.');
         if (!planCore.core.nodeCompatible) throw new Error(`Node ${process.versions.node} is unsupported; required ${NODE_ENGINE}.`);
@@ -850,8 +859,9 @@ async function main(): Promise<void> {
         const applyStep = (name: string, operation: () => void): void => {
           if (failure) { incomplete.push(name); return; }
           failedOperation = name;
-          try { operation(); const problems = connectorProblems(integration); if (problems.length) throw new Error(problems.join('; ')); completed.push(name); failedOperation = undefined; }
-          catch (reason) { failure = reason instanceof Error ? reason.message : 'Unknown setup failure.'; incomplete.push(name); }
+          observeSetupPhase('begin', name);
+          try { operation(); const problems = connectorProblems(integration); if (problems.length) throw new Error(problems.join('; ')); completed.push(name); failedOperation = undefined; observeSetupPhase('done', name); }
+          catch (reason) { failure = reason instanceof Error ? reason.message : 'Unknown setup failure.'; incomplete.push(name); observeSetupPhase('failed', name); }
         };
         applyStep('initialize data home', initializeLibrary);
         if (scan) applyStep('import selected library roots', () => { imported = importSkills(scan); if (imported.failed || !imported.complete) throw new Error(`Import incomplete: ${imported.failed} failed; scan complete=${imported.complete}.`); });

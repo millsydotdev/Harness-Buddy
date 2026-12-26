@@ -29,7 +29,7 @@ const rawTranscript = /<(?:USER_REQUEST|SYSTEM_MESSAGE|conversation_transcript)>
 
 function dbFor(home: string): DatabaseSync {
   mkdirSync(home, { recursive: true, mode: 0o700 });
-  const db = new DatabaseSync(join(home, 'context.sqlite'));
+  const db = new DatabaseSync(join(home, 'context.sqlite'), { timeout: 5000 });
   db.exec(`
     PRAGMA journal_mode=WAL;
     PRAGMA busy_timeout=5000;
@@ -53,7 +53,11 @@ function dbFor(home: string): DatabaseSync {
 
 function readDbFor(home: string): DatabaseSync | undefined {
   const path = join(home, 'context.sqlite');
-  return existsSync(path) ? new DatabaseSync(path, { readOnly: true }) : undefined;
+  // Concurrent MCP workers can open the same WAL while another connection
+  // establishes its read mark/recovery lock. Match the existing writer-side
+  // five-second SQLite busy policy; never retry non-busy errors or return a
+  // synthetic empty result on a lock refusal.
+  return existsSync(path) ? new DatabaseSync(path, { readOnly: true, timeout: 5000 }) : undefined;
 }
 
 function projectKeyFor(projectPath: string): string {

@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { mergeGooseHintsRule } from './goose_rule.js';
 import { importCapability, trustCapability, approveCapabilityActivation, capabilitySupport, previewCapabilityWiring, wireCapability, restoreWiring } from './capabilities.js';
+import { windowsPrivateAcl } from './windows_acl.js';
 
 test('Goose hints rule merge preserves exact owner bytes and other rules, rejects duplicate or malformed managed boundaries', ()=>{
   const owner='Owner notes.\r\n\r\n<!-- harness-buddy-rule:other:begin -->\r\nOther rule.\r\n<!-- harness-buddy-rule:other:end -->\r\n';
@@ -47,10 +48,23 @@ test('Goose rules use active global .goosehints and project root, preserve owner
         assert.equal(readFileSync(target,'utf8'),written);
         process.env.GOOSE_PATH_ROOT=outside;
       }
+      const backup=join(library,'backups','capability-wire-'+receipt.transaction+'.json');
+      const backupBytes=readFileSync(backup),confirmationBytes=readFileSync(backup+'.confirmed');
+      const physical=()=>{const row=lstatSync(target,{bigint:true});assert.ok(row.ino!==0n&&row.nlink===1n);return [row.dev,row.ino,row.birthtimeNs];};
+      const owner=physical(),acl=windowsPrivateAcl(target);
       writeFileSync(target,written+'Owner later edit.');
-      assert.throws(()=>restoreWiring(receipt.transaction,library,base),/rollback stopped/);
-      assert.ok(readFileSync(target,'utf8').endsWith('Owner later edit.'));
-      writeFileSync(target,written);restoreWiring(receipt.transaction,library,base);
+      assert.throws(()=>restoreWiring(receipt.transaction,library,base),process.platform==='win32'?/Windows native file physical owner\/DACL or bytes changed after publication; explicit review required\./:/rollback stopped/);
+      assert.equal(readFileSync(target,'utf8'),written+'Owner later edit.');
+      assert.deepEqual(physical(),owner);
+      assert.equal(windowsPrivateAcl(target),acl);
+      assert.deepEqual(readFileSync(backup),backupBytes);
+      assert.deepEqual(readFileSync(backup+'.confirmed'),confirmationBytes);
+      // A same-inode owner edit restored to the exact admitted bytes may
+      // still use the original receipt; a physical replacement may not.
+      writeFileSync(target,written);
+      assert.deepEqual(physical(),owner);
+      assert.equal(windowsPrivateAcl(target),acl);
+      restoreWiring(receipt.transaction,library,base);
       assert.equal(readFileSync(target,'utf8'),original);
     }
     assert.equal(existsSync(join(config,'config.yaml')),false);

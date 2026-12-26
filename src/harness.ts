@@ -972,6 +972,11 @@ export function runPromptHook(prompt: string, sessionId?: string, home = dataHom
   try { recordHookActivity(activity, home); } catch (reason) {
     activity.error = activity.error ?? (reason instanceof Error ? reason.message : 'Local telemetry write failed.');
     activity.fallback = 'Continue without telemetry.';
+    if(process.env.HARNESS_BUDDY_TESTING==='1'){
+      const e=reason as {code?:unknown;errcode?:unknown;message?:unknown};
+      const category=typeof e?.message==='string'?/\((ACL_[A-Z_]+|PS_[A-Z_]+)\)\.$/.exec(e.message)?.[1]:undefined;
+      process.stderr.write('HB_TEST_HOOK_TELEMETRY_REFUSED:'+(category??(e?.code==='ERR_SQLITE_ERROR'&&Number.isSafeInteger(e.errcode)?'SQLITE_'+String(e.errcode):'UNCLASSIFIED'))+'\n');
+    }
   }
   const runId = randomUUID();
   const configuredCaseId = process.env.HARNESS_BUDDY_TRACE_CASE_ID;

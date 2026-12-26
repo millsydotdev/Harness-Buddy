@@ -58,6 +58,11 @@ test('Local hooks preserve the actual existing owner hook and refuse dirty/stale
     git('add','.');for(const name of ['pre-commit','pre-push'])git('update-index','--chmod=+x','.githooks/'+name);
     git('commit','-m','Authored isolated fixture');
     const before=exactCheckout(repo,'push');assert.equal(before.staged.length,0);
+    // Hosted Windows TEMP can use an 8.3 parent spelling while Git reports the long name.
+    // Both caller spellings must qualify only the same physical repository root.
+    assert.deepEqual(exactCheckout(realpathSync.native(repo),'push'),before);
+    assert.throws(()=>exactCheckout(join(repo,'.githooks'),'push'),/Run from exact repository root/);
+    assert.throws(()=>installLocalHooks(join(repo,'.githooks'),false),/Run from exact repository root/);
     writeFileSync(join(repo,'sample.txt'),'changed\n');
     assert.throws(()=>exactCheckout(repo,'commit'),/Unstaged/);
     git('add','sample.txt');assert.ok(exactCheckout(repo,'commit').staged.includes('sample.txt'));

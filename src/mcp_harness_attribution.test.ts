@@ -31,7 +31,9 @@ function exerciseStdio(home:string,clientName?:string){
   const child=spawnSync(process.execPath,['--disable-warning=ExperimentalWarning','dist/cli.js','mcp','serve'],{
     encoding:'utf8',input:requests.map(x=>JSON.stringify(x)).join('\n')+'\n',
     env:{...process.env,HARNESS_BUDDY_HOME:home},timeout:15_000});
-  assert.equal(child.status,0,child.stderr);
+  assert.equal(child.error,undefined,`Actual stdio attribution child failed: ${(child.error as NodeJS.ErrnoException|undefined)?.code??'unknown'}`);
+  assert.equal(child.signal,null,'Actual stdio attribution child was terminated');
+  assert.equal(child.status,0,'Actual stdio attribution child returned nonzero status');
   const replies=child.stdout.trim().split('\n').map(line=>JSON.parse(line) as Reply);
   const ordinary=parsed(replies.find(x=>x.id===2)!);
   const required=parsed(replies.find(x=>x.id===3)!);

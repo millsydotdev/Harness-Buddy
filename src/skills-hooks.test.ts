@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { approveSkill, importSkills, quarantineSkill, scanSkills, setSkillPermission, trustSkill, trustedSkill } from './skills.js';
-import { readRegistry, recentHookActivity, recentSkillToolTraces, lastHookActivityForSession, skillPermissions } from './store.js';
+import { recordHookActivity, readRegistry, recentHookActivity, recentSkillToolTraces, lastHookActivityForSession, skillPermissions } from './store.js';
+import { ensureWindowsPrivateFile } from './windows_acl.js';
 import { applyRuntimeTrustPlan, restoreRuntimeTrustPlan } from './review.js';
 import { HOOK_CONTEXT_BUDGET, isSubstantialPrompt, resolvePromptContext, runPromptHook } from './harness.js';
 import { permittedResourcePaths } from './codex.js';
@@ -174,19 +175,97 @@ test('concurrent prompt-hook processes all deliver and record telemetry safely',
   const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
   trustSkill(skill.id, home);
   const prompt = JSON.stringify({ prompt: 'Design an API schema with pagination, response codes, and stable versioning.', session_id: 'parallel-session' });
-  const outputs = await Promise.all(Array.from({ length: 4 }, () => new Promise<string>((resolve, reject) => {
-    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'hook', 'prompt', '--harness', 'codex'], { env: { ...process.env, HARNESS_BUDDY_HOME: home } });
+  const outputs = await Promise.all(Array.from({ length: 4 }, () => new Promise<{stdout:string;diagnostics:string[]}>((resolve, reject) => {
+    const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'hook', 'prompt', '--harness', 'codex'], { env: { ...process.env, HARNESS_BUDDY_HOME: home, HARNESS_BUDDY_TESTING:'1' } });
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
     child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
     child.once('error', reject);
-    child.once('close', code => code === 0 ? resolve(stdout) : reject(new Error(stderr)));
+    child.once('close', code => code === 0 ? resolve({stdout,diagnostics:stderr.match(/HB_TEST_HOOK_TELEMETRY_REFUSED:[A-Z0-9_]+/g)??[]}) : reject(new Error('Concurrent hook child failed.')));
     child.stdin.end(prompt);
   })));
   const activity = recentHookActivity(20, home);
-  assert.equal(outputs.filter(value => value.includes('## api-design')).length, 4, JSON.stringify(activity));
+  assert.equal(outputs.filter(value => value.stdout.includes('## api-design')).length, 4, JSON.stringify(outputs.map(x=>x.diagnostics)));
+  assert.deepEqual(outputs.flatMap(x=>x.diagnostics),[],'No delivered hook may silently lose local telemetry');
   assert.equal(activity.length, 4, JSON.stringify(activity));
+});
+
+test('Windows telemetry reservation waits before mutable DB review and preserves exact event', {skip:process.platform!=='win32'}, async()=>{
+  const home=join(temp(),'telemetry-reservation');
+  const activity={invokedAt:new Date().toISOString(),selected:[],delivered:[],skipped:[],estimatedTokens:0,latencyMs:1};
+  recordHookActivity(activity,home);
+  const path=join(home,'hook-activity-lock.sqlite');
+  const lock=new DatabaseSync(path);
+  let released=false;
+  lock.exec('BEGIN IMMEDIATE;');
+  try{
+    const source=`import {recordHookActivity} from ${JSON.stringify(new URL('./store.js',import.meta.url).href)};recordHookActivity(${JSON.stringify({...{invokedAt:new Date(0).toISOString(),selected:[],delivered:[],skipped:[],estimatedTokens:0,latencyMs:2}})},process.env.TELEMETRY_HOME);`;
+    const result=await new Promise<{code:number|null;observed:boolean}>((resolve,reject)=>{
+      const child=spawn(process.execPath,['--input-type=module','-e',source],{env:{...process.env,TELEMETRY_HOME:home,HARNESS_BUDDY_TESTING:'1',HARNESS_BUDDY_TEST_REGISTRY_LOCK_OBSERVE:'1'}});
+      let stderr='',observed=false;
+      const timer=setTimeout(()=>{child.kill('SIGKILL');reject(new Error('Owned telemetry fixture did not terminate'));},90_000);
+      child.stdout.resume();
+      child.stderr.on('data',chunk=>{
+        stderr+=chunk.toString();
+        if(!observed&&stderr.includes('HB_TEST_TELEMETRY_LOCK_BUSY')){
+          observed=true;lock.exec('ROLLBACK;');released=true;
+        }
+      });
+      child.once('error',error=>{clearTimeout(timer);reject(error);});
+      child.once('close',code=>{clearTimeout(timer);resolve({code,observed});});
+    });
+    assert.deepEqual(result,{code:0,observed:true});
+    assert.deepEqual(recentHookActivity(10,home).map(row=>row.latencyMs).sort(),[1,2]);
+  }finally{if(!released)lock.exec('ROLLBACK;');lock.close();}
+});
+
+test('Windows legacy telemetry reader refuses without reservation and waits for first writer authority', {skip:process.platform!=='win32'}, async()=>{
+  const home=join(temp(),'legacy-telemetry-reservation');
+  const dbPath=join(home,'hook-activity.sqlite'),lockPath=join(home,'hook-activity-lock.sqlite');
+  ensureWindowsPrivateFile(dbPath);
+  const initial=new DatabaseSync(dbPath);
+  initial.exec('CREATE TABLE hook_activity (id INTEGER PRIMARY KEY, invoked_at TEXT NOT NULL, session_hash TEXT, selected TEXT NOT NULL, delivered TEXT NOT NULL, skipped TEXT NOT NULL, estimated_tokens INTEGER NOT NULL, latency_ms REAL NOT NULL, error TEXT, fallback TEXT)');
+  initial.prepare('INSERT INTO hook_activity VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(1,new Date(0).toISOString(),null,'[]','[]','[]',0,1,null,null);
+  initial.close();
+  const before=readFileSync(dbPath);
+  assert.equal(existsSync(lockPath),false);
+  assert.throws(()=>recentHookActivity(10,home),/Local telemetry reservation is missing/);
+  assert.equal(existsSync(lockPath),false);
+  assert.deepEqual(readFileSync(dbPath),before);
+
+  // The authorized legacy migration is a genuine current telemetry write.
+  recordHookActivity({invokedAt:new Date().toISOString(),selected:[],delivered:[],skipped:[],estimatedTokens:0,latencyMs:2},home);
+  assert.equal(existsSync(lockPath),true);
+  assert.deepEqual(recentHookActivity(10,home).map(row=>row.latencyMs).sort(),[1,2]);
+
+  // Hold the actual shared writer reservation while an independent reader starts.
+  const lock=new DatabaseSync(lockPath);
+  let released=false;
+  lock.exec('BEGIN IMMEDIATE;');
+  try{
+    const source=`import {recentHookActivity} from ${JSON.stringify(new URL('./store.js',import.meta.url).href)};console.log(JSON.stringify(recentHookActivity(10,process.env.TELEMETRY_HOME).map(row=>row.latencyMs).sort()));`;
+    const result=await new Promise<{code:number|null;observed:boolean;values:string}>((resolve,reject)=>{
+      const child=spawn(process.execPath,['--input-type=module','-e',source],{env:{...process.env,TELEMETRY_HOME:home,HARNESS_BUDDY_TESTING:'1',HARNESS_BUDDY_TEST_REGISTRY_LOCK_OBSERVE:'1'}});
+      let stderr='',stdout='',observed=false;
+      const timer=setTimeout(()=>{child.kill('SIGKILL');reject(new Error('Owned telemetry reader did not terminate'));},90_000);
+      child.stdout.on('data',chunk=>stdout+=chunk.toString());
+      child.stderr.on('data',chunk=>{
+        stderr+=chunk.toString();
+        if(!observed&&stderr.includes('HB_TEST_TELEMETRY_LOCK_BUSY')){
+          observed=true;
+          // Represent a cooperating first/current writer while its reservation is held.
+          const db=new DatabaseSync(dbPath);
+          try{db.prepare('INSERT INTO hook_activity VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(3,new Date().toISOString(),null,'[]','[]','[]',0,3,null,null);}
+          finally{db.close();}
+          lock.exec('ROLLBACK;');released=true;
+        }
+      });
+      child.once('error',error=>{clearTimeout(timer);reject(error);});
+      child.once('close',code=>{clearTimeout(timer);resolve({code,observed,values:stdout.trim()});});
+    });
+    assert.deepEqual(result,{code:0,observed:true,values:'[1,2,3]'});
+  }finally{if(!released)lock.exec('ROLLBACK;');lock.close();}
 });
 
 test('short follow-ups reload the most recently delivered trusted skill for that session', () => {

@@ -66,11 +66,17 @@ test('guided Pi selects the override first-party gateway and binds exact existin
     const library = join(root, 'library');
     for (const dir of [home, pi, project]) mkdirSync(dir);
     const target = join(pi, 'skills/harness-buddy/SKILL.md');
-    const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: home, USERPROFILE: home, HARNESS_BUDDY_HOME: library, PI_CODING_AGENT_DIR: pi };
+    const env = { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: home, USERPROFILE: home, HARNESS_BUDDY_HOME: library, PI_CODING_AGENT_DIR: pi, HARNESS_BUDDY_TESTING: '1', HARNESS_BUDDY_TEST_SETUP_PROGRESS: '1' };
     const cli = join(process.cwd(), 'dist/cli.js');
     const run = (...args: string[]) => spawnSync(process.execPath, [cli, 'setup', '--guided', '--harness', 'pi', '--json', ...args], { cwd: project, env, encoding: 'utf8', timeout: 30000 });
+    const diagnostic = (label: string, child: ReturnType<typeof run>) => {
+      // Only the authored fixed phase receipt and bounded spawn status, never
+      // stdout/config paths/arguments or native diagnostic text.
+      const phases = child.stderr?.split(/\r?\n/).filter(line => /^HB_TEST_SETUP_PHASE (begin|done|failed) [a-zA-Z -]+ [0-9]+ms$/.test(line)).slice(-16) ?? [];
+      return label + ': spawn=' + (child.error && 'code' in child.error ? String(child.error.code) : 'none') + ' signal=' + String(child.signal) + ' phases=' + phases.join('; ');
+    };
     const preview = run();
-    assert.equal(preview.status, 0, preview.stderr);
+    assert.equal(preview.status, 0, diagnostic('preview', preview));
     const plan = JSON.parse(preview.stdout);
     assert.equal(plan.readyToApply, true);
     assert.equal(plan.proposed.integrations.nativeLinks.links[0].path, target);
@@ -78,15 +84,20 @@ test('guided Pi selects the override first-party gateway and binds exact existin
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, 'Concurrent user file.');
     const stale = run('--apply', '--plan-id', plan.planId);
-    assert.notEqual(stale.status, 0);
+    assert.equal(stale.status, 1, diagnostic('stale preview refusal', stale));
+    assert.equal(JSON.parse(stale.stdout).error?.code, 'STALE_PLAN');
     assert.equal(readFileSync(target, 'utf8'), 'Concurrent user file.');
     assert.equal(existsSync(join(pi, 'mcp.json')), false);
     rmSync(target);
     const fresh = run();
-    assert.equal(fresh.status, 0, fresh.stderr);
+    assert.equal(fresh.status, 0, diagnostic('fresh preview', fresh));
     const apply = run('--apply', '--plan-id', JSON.parse(fresh.stdout).planId);
-    assert.equal(apply.status, 0, apply.stderr);
-    assert.equal(JSON.parse(apply.stdout).hostHandshakesVerified, 0);
+    assert.equal(apply.status, 0, diagnostic('fresh apply', apply));
+    const applied = JSON.parse(apply.stdout);
+    assert.equal(applied.applied, true);
+    assert.deepEqual(applied.completed, ['initialize data home', 'configure selected native gateways', 'configure selected native MCP clients', 'install native Harness Buddy skills']);
+    assert.deepEqual(applied.incomplete, []);
+    assert.equal(applied.hostHandshakesVerified, 0);
     assert.match(readFileSync(target, 'utf8'), /name: harness-buddy/);
     assert.equal(existsSync(join(pi, 'mcp.json')), true);
     assert.equal(existsSync(join(home, '.pi')), false);

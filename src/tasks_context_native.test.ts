@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { Worker } from 'node:worker_threads';
+import { DatabaseSync } from 'node:sqlite';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -192,10 +195,35 @@ test('Native todo/task tool hooks sync across harnesses, enforce Stop gate witho
     });
     assert.equal(mcp.status, 0, mcp.stderr);
     const replies = mcp.stdout.trim().split('\n').map(l => JSON.parse(l) as { id?: number; result?: { isError?: boolean; content?: { text: string }[] } });
-    assert.equal(JSON.parse(replies.find(r => r.id === 2)!.result!.content![0]!.text).tasks.length, 4);
-    assert.equal(JSON.parse(replies.find(r => r.id === 3)!.result!.content![0]!.text).allowed, false);
-    assert.equal(JSON.parse(replies.find(r => r.id === 4)!.result!.content![0]!.text).results.length, 1);
-    const handoff = JSON.parse(replies.find(r => r.id === 5)!.result!.content![0]!.text) as { pinnedContext: unknown[]; activeTasks: unknown[] };
+    const payload = (id: number, tool: string) => {
+      const matching = replies.filter(r => r.id === id);
+      assert.equal(matching.length, 1, tool + ': exact one reply required');
+      const value = matching[0]?.result;
+      assert.ok(value?.content?.[0], tool + ': missing structured tool result');
+      let parsed: Record<string, unknown>;
+      try {
+        const body: unknown = JSON.parse(value.content[0].text);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error();
+        parsed = body as Record<string, unknown>;
+      } catch { throw new Error(tool + ': malformed structured tool result'); }
+      const error = parsed.error && typeof parsed.error === 'object' ? parsed.error as { message?: unknown } : undefined;
+      const message = typeof error?.message === 'string' ? error.message : '';
+      const reason = /database (?:is )?locked|database table is locked|SQLITE_BUSY/i.test(message) ? 'SQLITE_BUSY'
+        : /unable to open database file|SQLITE_CANTOPEN/i.test(message) ? 'SQLITE_CANTOPEN'
+        : /disk I\/O error|SQLITE_IOERR/i.test(message) ? 'SQLITE_IOERR'
+        : /readonly database|SQLITE_READONLY/i.test(message) ? 'SQLITE_READONLY' : 'other';
+      assert.equal(value.isError, false, tool + ': tool returned error; classified cause=' + reason);
+      return parsed;
+    };
+    const taskRows = payload(2, 'task_list').tasks;
+    assert.ok(Array.isArray(taskRows), 'task_list: missing tasks array');
+    assert.equal(taskRows.length, 4);
+    assert.equal(payload(3, 'task_gate_status').allowed, false);
+    const contextRows = payload(4, 'context_search').results;
+    assert.ok(Array.isArray(contextRows), 'context_search: missing results array');
+    assert.equal(contextRows.length, 1);
+    const handoff = payload(5, 'context_handoff');
+    assert.ok(Array.isArray(handoff.pinnedContext) && Array.isArray(handoff.activeTasks), 'context_handoff: missing arrays');
     assert.equal(handoff.pinnedContext.length, 2);
     assert.equal(handoff.activeTasks.length, 1);
     assert.ok(!JSON.stringify(handoff).includes(projectDir), 'Handoff must never leak private host paths');
@@ -206,6 +234,60 @@ test('Native todo/task tool hooks sync across harnesses, enforce Stop gate witho
     assert.equal(deleteContext(globalCtx.id, home), true);
     assert.ok(buildCrossHarnessHandoff(projectDir, home));
   } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('context search survives a real held WAL exclusive lock and returns the exact saved context', async () => {
+  const base = temp('harness-buddy-context-wal-');
+  let worker: Worker | undefined;
+  try {
+    const saved = addContext({ scope: 'global', kind: 'architecture', title: 'WAL ownership', body: 'Authored context lock witness.', home: base });
+    // A separate SQLite connection in an actual worker holds the WAL in
+    // exclusive locking mode. No fake DatabaseSync, clock or context result.
+    const lockState = new Int32Array(new SharedArrayBuffer(4));
+    worker = new Worker(`
+      const { parentPort, workerData } = require('node:worker_threads');
+      const { DatabaseSync } = require('node:sqlite');
+      const db = new DatabaseSync(workerData.path);
+      const state = new Int32Array(workerData.state);
+      db.exec('PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;');
+      db.prepare('SELECT count(*) FROM context_items').get();
+      parentPort.once('message', (msg) => {
+        if (msg !== 'release') throw Error('Unexpected lock fixture message');
+        setTimeout(() => {
+          Atomics.store(state, 0, 1); // release has actually been admitted by the holder
+          db.exec('COMMIT'); db.close(); parentPort.postMessage('released');
+        }, 200);
+      });
+      parentPort.postMessage('locked');
+    `, { eval: true, workerData: { path: join(base, 'context.sqlite'), state: lockState.buffer } });
+    const [locked] = await once(worker, 'message', { signal: AbortSignal.timeout(10000) });
+    assert.equal(locked, 'locked');
+    // Independent zero-wait real connection proves the exact lock is held;
+    // merely sleeping or observing the holder's self-reported "locked" is insufficient.
+    let noWait: DatabaseSync | undefined;
+    try {
+      assert.throws(() => {
+        noWait = new DatabaseSync(join(base, 'context.sqlite'), { readOnly: true, timeout: 0 });
+        noWait.prepare('SELECT count(*) FROM context_items').get();
+      }, (error: unknown) => {
+        const sqlite = error as { code?: string; errcode?: number };
+        return sqlite?.code === 'ERR_SQLITE_ERROR' && typeof sqlite.errcode === 'number' && (sqlite.errcode & 0xff) === 5;
+      }, 'A real immediate SQLite reader must observe SQLITE_BUSY while the holder retains the lock');
+    } finally { noWait?.close(); }
+    assert.equal(Atomics.load(lockState, 0), 0, 'Holder has not yet admitted release');
+    const release = once(worker, 'message', { signal: AbortSignal.timeout(10000) });
+    // If the synchronous search itself throws, the bounded observation must
+    // not later become an unhandled rejection during fixture cleanup.
+    void release.catch(() => {});
+    worker.postMessage('release');
+    const found = searchContext('Authored context lock witness', { home: base });
+    assert.equal(Atomics.load(lockState, 0), 1, 'Successful context query requires admitted holder release');
+    assert.deepEqual(found.map(row => row.id), [saved.id]);
+    assert.deepEqual(await release, ['released']);
+  } finally {
+    if (worker) await worker.terminate();
     rmSync(base, { recursive: true, force: true });
   }
 });

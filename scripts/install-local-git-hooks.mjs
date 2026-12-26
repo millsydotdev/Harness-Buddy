@@ -9,8 +9,9 @@ function git(root,args,allowMissing=false){
   return result.stdout.trim();
 }
 export function installLocalHooks(root,apply){
-  root=realpathSync(root);
-  assert.equal(realpathSync(git(root,['rev-parse','--show-toplevel'])),root,'Run from exact repository root');
+  // Resolve both sides through the native Windows long-path canonicalizer.
+  root=realpathSync.native(root);
+  assert.equal(realpathSync.native(git(root,['rev-parse','--show-toplevel'])),root,'Run from exact repository root');
   const current=git(root,['config','--get-all','core.hooksPath'],true);
   if(current){
     assert.equal(current,'.githooks','Existing custom hook path retained; merge these checks manually');

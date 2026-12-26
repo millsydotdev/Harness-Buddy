@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { existsSync,linkSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,readdirSync,rmSync,symlinkSync,writeFileSync } from 'node:fs';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { existsSync,linkSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,readdirSync,rmSync,symlinkSync,writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -9,6 +11,10 @@ import { initializeProject } from './project.js';
 import { editNativeInstruction,withNativeWriter } from './native_writer.js';
 import { setHarnessAdapterEnabled } from './harness_adapters.js';
 import { verifyNativeConfigHealth } from './native_config.js';
+import { prepareWindowsAclReplacement,replaceWindowsAclFile,windowsPrivateAcl } from './windows_acl.js';
+
+function physical(path:string){const row=lstatSync(path,{bigint:true});assert.ok(row.ino!==0n&&row.nlink===1n);return [row.dev,row.ino,row.birthtimeNs];}
+const changedOwnerError=process.platform==='win32'?/Windows native file physical owner\/DACL or bytes changed after publication; explicit review required\./:/changed after activation/i;
 
 function setup(){
   const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-pi-context-rule-')));
@@ -37,10 +43,16 @@ test('Pi v1 contextual rule writes exact global agent and project AGENTS.md with
     const bytes=readFileSync(globalFile,'utf8');
     assert.ok(bytes.startsWith(owner.toString('utf8')));
     assert.match(bytes,/<!-- harness-buddy-rule:authored-context:begin -->\r\n# Authored context\r\n/);
+    const publishedIdentity=physical(globalFile),publishedAcl=windowsPrivateAcl(globalFile);
+    if(process.platform==='win32')assert.ok(publishedAcl);
     const same=wireCapability(f.item.id,'pi',f.home,f.data);
     assert.equal(readFileSync(globalFile,'utf8'),bytes);
+    assert.deepEqual(physical(globalFile),publishedIdentity,'Identical rule rewire must not replace its file');
+    assert.equal(windowsPrivateAcl(globalFile),publishedAcl);
     restoreWiring(same.transaction,f.data,f.home);
     assert.equal(readFileSync(globalFile,'utf8'),bytes);
+    assert.deepEqual(physical(globalFile),publishedIdentity,'Idempotent rollback must preserve the earlier physical owner');
+    assert.equal(windowsPrivateAcl(globalFile),publishedAcl);
     restoreWiring(wired.transaction,f.data,f.home);
     assert.deepEqual(readFileSync(globalFile),owner);
     const projectFile=join(f.project,'AGENTS.md');
@@ -86,7 +98,7 @@ test('Pi rule refuses native override, fallback shadow, linked targets, frontmat
     const applied=wireCapability(f.item.id,'pi',p,f.data,'project');
     const managed=readFileSync(file,'utf8');
     writeFileSync(file,managed+'Owner edit\n');
-    assert.throws(()=>restoreWiring(applied.transaction,f.data,p),/changed after activation/i);
+    assert.throws(()=>restoreWiring(applied.transaction,f.data,p),changedOwnerError);
     assert.equal(readFileSync(file,'utf8'),managed+'Owner edit\n');
     writeFileSync(file,managed);
     const alt=join(p,'AGENTS.override.md');writeFileSync(alt,'New owner override');
@@ -181,7 +193,7 @@ test('Pi, Codex, OpenCode and Freebuff share one physical project instructions w
       });
       const edit=Buffer.concat([managed,Buffer.from('Owner changed after apply.\n')]);
       writeFileSync(file,edit);
-      assert.throws(()=>restoreWiring(applied.transaction,f.data,f.project),/changed after activation/i);
+      assert.throws(()=>restoreWiring(applied.transaction,f.data,f.project),changedOwnerError);
       assert.deepEqual(readFileSync(file),edit);
       writeFileSync(file,managed);
       restoreWiring(applied.transaction,f.data,f.project);
@@ -206,13 +218,14 @@ test('Project init and global gateway writes share exact physical native rule le
         assert.deepEqual(readFileSync(file),owner);
       });
       const applied=wireCapability(f.item.id,harness,f.home,f.data);
-      const rule=readFileSync(file);
+      const rule=readFileSync(file),ruleIdentity=physical(file);
       assert.match(rule.toString('utf8'),/Use the exact fixture marker/);
       configure();
+      if(process.platform==='win32')assert.notDeepEqual(physical(file),ruleIdentity,'Actual gateway replacement has a different physical file ID');
       const mixed=readFileSync(file);
       assert.ok(mixed.toString('utf8').startsWith(rule.toString('utf8')));
       assert.match(mixed.toString('utf8'),/harness-buddy:begin/);
-      assert.throws(()=>restoreWiring(applied.transaction,f.data,f.home),/changed after activation/i);
+      assert.throws(()=>restoreWiring(applied.transaction,f.data,f.home),changedOwnerError);
       assert.deepEqual(readFileSync(file),mixed);
       if(harness==='codex'){
         disconnectCodex(file);
@@ -225,7 +238,25 @@ test('Project init and global gateway writes share exact physical native rule le
         assert.throws(()=>restoreWiring(applied.transaction,f.data,f.home),/busy|recovery/i);
         assert.deepEqual(readFileSync(file),rule);
       });
-      restoreWiring(applied.transaction,f.data,f.home);
+      if(process.platform==='win32'){
+        // The genuine gateway writer replaced the file. Writing its old
+        // bytes back on the NEW inode cannot revive the earlier authority.
+        const replacementIdentity=physical(file);
+        assert.notDeepEqual(replacementIdentity,ruleIdentity);
+        const backup=join(f.data,'backups','capability-wire-'+applied.transaction+'.json');
+        const backupBytes=readFileSync(backup),confirmation=readFileSync(backup+'.confirmed');
+        assert.throws(()=>restoreWiring(applied.transaction,f.data,f.home),changedOwnerError);
+        assert.deepEqual(readFileSync(file),rule);
+        assert.deepEqual(physical(file),replacementIdentity);
+        assert.deepEqual(readFileSync(backup),backupBytes);
+        assert.deepEqual(readFileSync(backup+'.confirmed'),confirmation);
+        // Independent authored fixture reset and a fresh exact activation:
+        // the normal current-owner rollback must still work, not be skipped.
+        writeFileSync(file,owner);
+        const fresh=wireCapability(f.item.id,harness,f.home,f.data);
+        assert.match(readFileSync(file,'utf8'),/Use the exact fixture marker/);
+        restoreWiring(fresh.transaction,f.data,f.home);
+      }else restoreWiring(applied.transaction,f.data,f.home);
       assert.deepEqual(readFileSync(file),owner);
     }
     const projectFile=join(f.project,'AGENTS.md');
@@ -411,4 +442,53 @@ test('Codex disconnect removes exactly the managed marker block, never any owner
       assert.ok(readFileSync(path,'utf8').startsWith(owner));
     }
   }finally{rmSync(f.root,{recursive:true,force:true})}
+});
+
+
+test('Windows managed rule refuses same-byte same-DACL replacement at actual no-op backup boundary',{skip:process.platform!=='win32'},()=>{
+  const f=setup(),originalOpen=fs.openSync;
+  try{
+    const folder=join(f.home,'.pi','agent');mkdirSync(folder,{recursive:true});
+    const file=join(folder,'AGENTS.md');
+    const first=wireCapability(f.item.id,'pi',f.home,f.data);
+    assert.equal(first.target,folder);
+    const bytes=readFileSync(file),acl=windowsPrivateAcl(file),identity=physical(file);
+    assert.ok(acl);
+    const stage=join(folder,'.authored-independent-owner');
+    fs.closeSync(originalOpen(stage,'wx',0o600));
+    prepareWindowsAclReplacement(stage,acl);
+    writeFileSync(stage,bytes);
+    assert.equal(windowsPrivateAcl(stage),acl);
+    const backups=join(f.data,'backups');
+    const firstBackup=join(backups,'capability-wire-'+first.transaction+'.json');
+    const firstBytes=readFileSync(firstBackup),firstConfirmation=readFileSync(firstBackup+'.confirmed');
+    let competed=false,replacementBackup='';
+    fs.openSync=(path:fs.PathLike,flags:fs.OpenMode,mode?:fs.Mode|null)=>{
+      if(!competed&&typeof path==='string'&&path.startsWith(join(backups,'capability-wire-'))&&path.endsWith('.json')&&flags==='wx'){
+        competed=true;replacementBackup=path;
+        fs.openSync=originalOpen;syncBuiltinESMExports();
+        // Real native same-parent replacement, exact unchanged bytes and DACL,
+        // at the backup open after snapshot owner capture and before publication.
+        replaceWindowsAclFile(stage,file,acl,bytes,bytes);
+      }
+      return originalOpen(path,flags,mode);
+    };
+    syncBuiltinESMExports();
+    assert.throws(()=>wireCapability(f.item.id,'pi',f.home,f.data),(error:unknown)=>{
+      assert.ok(error instanceof Error);assert.match(error.message,/Native checked publication did not complete/);
+      assert.ok(error.cause instanceof Error);assert.match(error.cause.message,changedOwnerError);return true;
+    });
+    assert.equal(competed,true);
+    assert.notDeepEqual(physical(file),identity);
+    assert.equal(windowsPrivateAcl(file),acl);
+    assert.deepEqual(readFileSync(file),bytes);
+    assert.ok(existsSync(replacementBackup));
+    assert.equal(existsSync(replacementBackup+'.confirmed'),false);
+    // Mutation-boundary uncertainty keeps the shared native recovery fence.
+    // Neither the failed new transaction nor the original confirmation is consumed.
+    assert.throws(()=>restoreWiring(first.transaction,f.data,f.home),/busy|recovery/i);
+    assert.deepEqual(readFileSync(file),bytes);
+    assert.deepEqual(readFileSync(firstBackup),firstBytes);
+    assert.deepEqual(readFileSync(firstBackup+'.confirmed'),firstConfirmation);
+  }finally{fs.openSync=originalOpen;syncBuiltinESMExports();rmSync(f.root,{recursive:true,force:true});}
 });

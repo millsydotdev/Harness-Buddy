@@ -20,7 +20,11 @@ const nul=value=>value.split('\0').filter(Boolean);
 export function exactCheckout(root,mode){
   assert.ok(['commit','push'].includes(mode),'Unsupported checkout gate');
   assert.equal(git(['rev-parse','--is-inside-work-tree'],root).trim(),'true');
-  assert.equal(realpathSync(git(['rev-parse','--show-toplevel'],root).trim()),root,'Run from exact repository root');
+  // Compare OS-canonical directory names, not the caller's Windows 8.3 spelling.
+  // Native realpath expands short paths; both sides must resolve to the same exact root.
+  const canonicalRoot=realpathSync.native(root);
+  assert.equal(realpathSync.native(git(['rev-parse','--show-toplevel'],root).trim()),canonicalRoot,'Run from exact repository root');
+  root=canonicalRoot;
   // Assume-unchanged or sparse/skip-worktree entries can hide edits from diff.
   assert.ok(nul(git(['ls-files','-v','-z'],root)).every(row=>row.startsWith('H ')),'Unsupported hidden, unmerged, or unqualified index state');
   assert.equal(git(['diff','--name-only','-z','--ignore-submodules=none','--'],root),'','Unstaged tracked edits: stage or isolate them before preflight');

@@ -77,7 +77,8 @@ export async function stdioClient(root,home,project,mode,launchArgs=[]){
   const request=async(method,params={})=>{
     const current=++id;
     child.stdin.write(JSON.stringify({jsonrpc:'2.0',id:current,method,params})+'\n');
-    const line=await bounded(replies.next(),'Stdio MCP response');
+    const step=method==='tools/call'&&typeof params.name==='string'&&/^[a-z][a-z0-9_]{0,63}$/.test(params.name)?method+' '+params.name:method;
+    const line=await bounded(replies.next(),'Stdio MCP response '+step);
     assert.equal(line.done,false);
     const reply=JSON.parse(line.value);assert.equal(reply.id,current);assert.equal(reply.error,undefined);
     return reply.result;
