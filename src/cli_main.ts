@@ -16,8 +16,9 @@ import { resolveSkills } from './resolver.js';
 import { approveReviewGroup, applyRuntimeTrustPlan, restoreRuntimeTrustPlan, reviewReport } from './review.js';
 import { connectGuardHooksAll, antigravityConsolidateApply, antigravityConsolidationDryRun, buildAntigravityPlugin, codexConsolidateApply, codexConsolidationDryRun, codexGatewayConnected, codexPromptHookConnected, codexHome, codexGatewayPath, connectAntigravity, connectAntigravityHooks, connectCodex, connectCodexMcp, connectFreebuff, connectFreebuffGatewaySkill, connectGemini, connectHarnessMcpAll, detectActiveHarness, connectPromptHooksAll, connectUserGateways, upsertGatewaySkill, disconnectAntigravity, disconnectCodex, disconnectCodexMcp, findExecutable, formatAntigravityPreInvocation, formatAntigravitySessionStart, harnessCapabilityMatrix, harnessStatus, preflightCodexMcp, recordHarnessVerification, restoreAntigravityConsolidation, runPromptHook, restoreCodex, writeReviewSummary } from './harness.js';
 import { syncDryRun, syncPull, syncPush } from './remote.js';
-import { runMcpServer } from './mcp.js';
+import { assertBoundMcpProject, bindMcpProject, requireMcpRegistration, runMcpServer } from './mcp.js';
 import { initializeProject } from './project.js';
+import { registerScope, registrationStatus, removeRegistration } from './registrations.js';
 import { capabilitySupport, nativeCapabilityTarget, restoreWiring, wireCapability, type NativeHarness } from './capabilities.js';
 import { syncNativeTodoToolEvent } from './tasks.js';
 import { startMcpHttpServer } from './mcp_http.js';
@@ -174,9 +175,10 @@ Harness integrations
   harness status | harness detect | harness adapters | harness matrix | harness inventory [--project PATH] | harness mcp-inventory [--project PATH] [--harness NAME]
   harness connect <name> | harness disconnect <name>
   aider-rule plan|verify <rule-id> [--project PATH] [--plan-id SHA256]  Native read-only Aider conventions (manual launch)
-  mcp serve [--admin]
+  mcp serve [--admin] [--project PATH | --global] [--http]
 
 Projects and dependencies
+  registrations list|status [--path PATH] | register global|project [--path PATH] --dry-run|--apply | remove ID --dry-run|--apply
   init [--project [PATH]] [--harness <name>] [--all] [--dry-run]  Initialize library, import skills, set harnesses
   dependencies resolve <package-id...>
   catalogue show|select|unselect|plan|publish|reconcile --project PATH [harness] [--save|--plan ID --apply]
@@ -200,6 +202,7 @@ function contextualHelp(group: string, action?: string): string {
     harness: `Harness — inspect or explicitly configure integrations\n\n  harness status | detect | list | adapters | matrix\n  harness inventory [--project PATH] | harness mcp-inventory [--project PATH] [--harness NAME]\n  harness connect <name> | disconnect <name>\n  harness consolidate codex --dry-run|--apply\n\nInventory is project-scoped and read-only. MCP inventory reads bounded known config files, returns only safe metadata and never starts or authenticates a server. Diagnostics do not start external model processes. Setup does not connect detected harnesses unless selected.`,
     import: `Import — import packages from known skill roots\n\n  import --all\n  import --candidate <name--hash> --dry-run\n  import --candidate <name--hash> --apply --plan-id <id>\n\nCandidate plans bind the exact package hash and registry revision. Imports remain untrusted.`,
     setup: `Setup — guided, preview-first onboarding\n\n  setup --guided [--core-only] [--library PATH ...] [--harness <name>] [--project PATH]\n  setup --guided --apply [same selections]\n  setup --guided --preview-only\n\nThe legacy 'init' command configures only a uniquely detected active harness; without one it initializes the shared library only.`,
+    registrations: `Registrations — explicit private library/project scope inventory\n\n  registrations list | status [--path ABS_CANONICAL]\n  registrations register global --dry-run|--apply\n  registrations register project --path ABS_CANONICAL --dry-run|--apply\n  registrations remove ID --dry-run|--apply\n\nRegistration grants no trust, permissions or host connection. Project paths must be exact canonical existing directories.`,
     init: `Init — initialize the shared library and optionally configure harnesses\n\n  init [--project [PATH]] [--harness <name>] [--all] [--dry-run]\n\nWithout a uniquely detected or explicitly selected harness, init configures no harness. Use --harness to select one, or --all to preview/configure all enabled native adapters. --project also updates project guidance.`,
   };
   return usage[group] ?? topHelp;
@@ -472,6 +475,24 @@ async function main(): Promise<void> {
       }
       throw new Error('Usage: harness-buddy catalogue show|select <logical-id> [content-id] [--required]|unselect <logical-id>|plan <harness> --project PATH [--save]|publish|reconcile <harness> --project PATH [--plan ID --apply]');
     }
+    case 'registrations': {
+      const [action, ...operands] = rest;
+      if (action === 'list' && operands.length === 0 || action === 'status' && operands.length === 0) {
+        output(registrationStatus(undefined,home)); return;
+      }
+      if (action === 'status' && operands.length === 2 && operands[0] === '--path' && operands[1] && !operands[1].startsWith('--')) {
+        output(registrationStatus(operands[1],home)); return;
+      }
+      const mode=operands.at(-1), explicit=mode==='--apply'||mode==='--dry-run';
+      if (explicit && action==='register') {
+        if (operands.length===2 && operands[0]==='global') { output(registerScope('global',undefined,mode==='--apply',home)); return; }
+        if (operands.length===4 && operands[0]==='project' && operands[1]==='--path' && operands[2] && !operands[2].startsWith('--')) {
+          output(registerScope('project',operands[2],mode==='--apply',home)); return;
+        }
+      }
+      if(explicit&&action==='remove'&&operands.length===2&&operands[0]) {output(removeRegistration(operands[0],mode==='--apply',home));return;}
+      throw new Error('Invalid registration scope or arguments. See harness-buddy registrations --help.');
+    }
     case 'status': {
       const compatibility = compatibilityReport(home);
       let registry: ReturnType<typeof readRegistry> | undefined;
@@ -704,8 +725,13 @@ async function main(): Promise<void> {
       throw new Error('Usage: harness-buddy sources list|add <source>|show <source-id>|versions <source-id> [--include-prerelease]|relocate <source-id> <new-location> [--apply --plan-id <id>]|refresh <source-id>|revoke <source-id>|search <query>|install <source-id> <candidate-id>');
     }
     case 'mcp': {
-      if (rest[0] !== 'serve') throw new Error('Usage: harness-buddy mcp serve [--admin] [--http [--port <port>] [--host 127.0.0.1]]');
+      if (rest[0] !== 'serve') throw new Error('Usage: harness-buddy mcp serve [--admin] [--project PATH | --global] [--http [--port <port>] [--host 127.0.0.1]]');
       const mode = rest.includes('--admin') ? 'admin' : 'runtime';
+      const projects = flagValues('--project');
+      const global = rest.includes('--global');
+      if (projects.length > 1 || global && projects.length || rest.filter(value => value === '--global').length > 1) throw new Error('Choose exactly one MCP scope: --project PATH or --global.');
+      const projectBinding = bindMcpProject(projects[0] ?? (global || rest.includes('--http') ? null : process.cwd()), projects.length === 1);
+      assertBoundMcpProject(projectBinding);
       if (rest.includes('--http')) {
         const portRaw = flagValue('--port', '3847');
         const host = flagValue('--host', '127.0.0.1');
@@ -714,7 +740,7 @@ async function main(): Promise<void> {
         let token:string;
         if(tokenEnv){if(!/^[A-Za-z_][A-Za-z0-9_]*$/.test(tokenEnv)||!process.env[tokenEnv])throw new Error('HTTP MCP bearer environment reference unavailable.');token=process.env[tokenEnv]!;}
         else{token=randomBytes(32).toString('hex');const fd=openSync(resolve(tokenFile),'wx',0o600);try{writeFileSync(fd,token+'\n');}finally{closeSync(fd);}}
-        const started = await startMcpHttpServer({ host, port: Number(portRaw), home, mode,token });
+        const started = await startMcpHttpServer({ host, port: Number(portRaw), home, mode,token,projectBinding });
         console.error(`Harness Buddy HTTP MCP listening on ${started.url} (mode=${mode}); use configured private bearer reference.`);
         await new Promise<void>(resolveShutdown => {
           process.once('SIGINT', () => { void started.close().then(resolveShutdown); });
@@ -722,7 +748,7 @@ async function main(): Promise<void> {
         });
         return;
       }
-      await runMcpServer(home, mode);
+      await runMcpServer(home, mode, projectBinding);
       return;
     }
     case 'init':
@@ -948,19 +974,33 @@ async function main(): Promise<void> {
       return;
     }
     case 'resolve': {
-      const task = taskText(rest, ['--harness', '--budget', '--max', '--pack', '--require']);
+      const task = taskText(rest, ['--harness', '--budget', '--max', '--pack', '--require', '--project'], ['--global']);
       const requiredSkills = flagValues('--require');
+      const projects = flagValues('--project');
+      const global = rest.includes('--global');
+      if (projects.length > 1 || global && projects.length || rest.filter(value => value === '--global').length > 1) throw new Error('Choose exactly one resolution scope: --project PATH or --global.');
+      const projectBinding = bindMcpProject(projects[0] ?? (global ? null : process.cwd()), projects.length === 1);
+      requireMcpRegistration(projectBinding, home);
+      const projectPath = assertBoundMcpProject(projectBinding);
+      const scope = projectPath ? { cwd: projectPath } : {};
       if (requiredSkills.length) {
-        output(resolveSkills(task, { ...(flagValue('--harness', '') ? { harness: flagValue('--harness', '') } : {}), budget: Number(flagValue('--budget', '6000')), maxCandidates: Number(flagValue('--max', '5')), ...(positional.includes('--pack') ? { pack: flagValue('--pack', '') } : {}), requiredSkills: requiredSkills as import('./resolver.js').RequiredSkillSelector[] }));
+        output(resolveSkills(task, { ...scope, ...(flagValue('--harness', '') ? { harness: flagValue('--harness', '') } : {}), budget: Number(flagValue('--budget', '6000')), maxCandidates: Number(flagValue('--max', '5')), ...(positional.includes('--pack') ? { pack: flagValue('--pack', '') } : {}), requiredSkills: requiredSkills as import('./resolver.js').RequiredSkillSelector[] }));
       } else {
-        output(retrieval.resolve(task, Number(flagValue('--budget', '6000')), { ...(flagValue('--harness', '') ? { harness: flagValue('--harness', '') } : {}), maxCandidates: Number(flagValue('--max', '5')), ...(positional.includes('--pack') ? { pack: flagValue('--pack', '') } : {}) }));
+        output(retrieval.resolve(task, Number(flagValue('--budget', '6000')), { ...scope, ...(flagValue('--harness', '') ? { harness: flagValue('--harness', '') } : {}), maxCandidates: Number(flagValue('--max', '5')), ...(positional.includes('--pack') ? { pack: flagValue('--pack', '') } : {}) }));
       }
       return;
     }
     case 'explain': {
-      const task = taskText(rest, ['--harness', '--budget', '--max', '--pack', '--require']);
+      const task = taskText(rest, ['--harness', '--budget', '--max', '--pack', '--require', '--project'], ['--global']);
       const requiredSkills = flagValues('--require');
-      const result = resolveSkills(task, { ...(flagValue('--harness', '') ? { harness: flagValue('--harness', '') } : {}), budget: Number(flagValue('--budget', '6000')), maxCandidates: Number(flagValue('--max', '5')), ...(positional.includes('--pack') ? { pack: flagValue('--pack', '') } : {}), ...(requiredSkills.length ? { requiredSkills: requiredSkills as import('./resolver.js').RequiredSkillSelector[] } : {}) });
+      const projects = flagValues('--project');
+      const global = rest.includes('--global');
+      if (projects.length > 1 || global && projects.length || rest.filter(value => value === '--global').length > 1) throw new Error('Choose exactly one resolution scope: --project PATH or --global.');
+      const projectBinding = bindMcpProject(projects[0] ?? (global ? null : process.cwd()), projects.length === 1);
+      requireMcpRegistration(projectBinding, home);
+      const projectPath = assertBoundMcpProject(projectBinding);
+      const scope = projectPath ? { cwd: projectPath } : {};
+      const result = resolveSkills(task, { ...scope, ...(flagValue('--harness', '') ? { harness: flagValue('--harness', '') } : {}), budget: Number(flagValue('--budget', '6000')), maxCandidates: Number(flagValue('--max', '5')), ...(positional.includes('--pack') ? { pack: flagValue('--pack', '') } : {}), ...(requiredSkills.length ? { requiredSkills: requiredSkills as import('./resolver.js').RequiredSkillSelector[] } : {}) });
       const registry = readRegistry(home);
       const policy = registry.trustPolicy ?? { version: 1 as const, skills: {} };
       const selectedIds = new Set(result.skills.map(skill => skill.id));

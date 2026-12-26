@@ -241,6 +241,23 @@ function identity(path:string,kind:'file'|'directory'):BigIntStats {
   return row;
 }
 function sameObject(a:BigIntStats,b:BigIntStats):boolean{return a.dev===b.dev&&a.ino===b.ino&&a.ctimeNs===b.ctimeNs&&a.mtimeNs===b.mtimeNs&&a.size===b.size&&a.nlink===b.nlink;}
+function sameDirectoryIdentity(a:BigIntStats,b:BigIntStats):boolean{
+  return a.dev===b.dev&&a.ino===b.ino&&a.birthtimeNs===b.birthtimeNs&&a.mode===b.mode&&a.nlink===b.nlink;
+}
+function reviewedDescriptor(value:unknown):string{
+  if(typeof value!=='string'||!value.startsWith('O:')||value.length>16*1024)aclRefusal('ACL_TARGET_DESCRIPTOR_FORMAT');
+  return value;
+}
+function directoryReview(a:BigIntStats,b:BigIntStats):boolean{
+  if(!sameDirectoryIdentity(a,b))aclRefusal('ACL_TARGET_DIRECTORY_IDENTITY_CHANGED');
+  if(sameObject(a,b))return false;
+  // A directory's write time represents mutable child namespace activity,
+  // not its physical identity. Windows does not update last-write time
+  // merely for an ACL/attribute change. A ctime-only (or size-only)
+  // change is not evidence of child activity and remains a refusal.
+  if(a.mtimeNs===b.mtimeNs)aclRefusal('ACL_TARGET_DIRECTORY_METADATA_CHANGED');
+  return true;
+}
 export function windowsPrivateAcls(requests:AclRequest[]):(string|undefined)[]{
   if(!WINDOWS)return requests.map(()=>undefined);
   if(requests.length>32)throw new Error('Windows ACL path review limit exceeded.');
@@ -252,13 +269,35 @@ export function windowsPrivateAcls(requests:AclRequest[]):(string|undefined)[]{
     catch(error){if(!row.optional||!absent(error))throw error;}
   }
   if(!existing.length)return result;
-  const receipts=invoke({op:'inspect',rows:existing.map(({path,kind,children})=>({path,kind,children}))});
-  if(!Array.isArray(receipts)||receipts.length!==existing.length)throw new Error('Windows private owner/DACL receipt is incomplete.');
-  for(const [i,row] of existing.entries()){
-    const receipt=receipts[i];
-    if(typeof receipt!=='string'||!receipt.startsWith('O:')||receipt.length>16*1024||!sameObject(row.before,identity(row.path,row.kind)))throw new Error('Windows private owner/DACL target changed during review.');
-    result[row.index]=receipt;
+  const inspect=(rows:typeof existing)=>{
+    const receipts=invoke({op:'inspect',rows:rows.map(({path,kind,children})=>({path,kind,children}))});
+    if(!Array.isArray(receipts)||receipts.length!==rows.length)aclRefusal('ACL_TARGET_DESCRIPTOR_INCOMPLETE');
+    return receipts.map(reviewedDescriptor);
+  };
+  const receipts=inspect(existing);
+  const reviewed=existing.map((row,i)=>{
+    const after=identity(row.path,row.kind);
+    const recheck=row.kind==='directory'?directoryReview(row.before,after):false;
+    if(row.kind==='file'&&!sameObject(row.before,after))aclRefusal('ACL_TARGET_FILE_CHANGED');
+    return {row,after,receipt:receipts[i]!,recheck};
+  });
+  const drift=reviewed.filter(row=>row.recheck);
+  if(drift.length){
+    // One bounded, fresh native ACL query for precisely the directories
+    // whose child namespace changed. Both exact descriptors must agree;
+    // a real owner/DACL change or replacement is never adopted.
+    const rechecked=inspect(drift.map(({row})=>row));
+    for(const [i,row] of drift.entries())if(rechecked[i]!==row.receipt)aclRefusal('ACL_TARGET_DIRECTORY_DESCRIPTOR_CHANGED');
+    // Do not let the additional native query weaken the original file
+    // fences, nor adopt new drift on a previously stable directory.
+    for(const checked of reviewed){
+      const after=identity(checked.row.path,checked.row.kind);
+      if(checked.row.kind==='file'){
+        if(!sameObject(checked.after,after))aclRefusal('ACL_TARGET_FILE_CHANGED');
+      }else if(directoryReview(checked.after,after)&&!checked.recheck)aclRefusal('ACL_TARGET_DIRECTORY_NEW_DRIFT');
+    }
   }
+  for(const checked of reviewed)result[checked.row.index]=checked.receipt;
   return result;
 }
 export function windowsPrivateAcl(path:string,kind:'file'|'directory'='file',children=false,optional=false):string|undefined{

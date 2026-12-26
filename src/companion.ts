@@ -413,12 +413,12 @@ export function rollbackCompanionSync(
   return { transactionId, scope: record.scope, restoredWirings: record.wirings.length, harnesses: record.harnesses };
 }
 
-export function companionStatus(options: { projectPath?: string; homeDir?: string; home?: string } = {}): Record<string, unknown> {
+export function companionStatus(options: { projectPath?: string | null; homeDir?: string; home?: string } = {}): Record<string, unknown> {
   const home = options.home ?? dataHome();
-  const projectPath = options.projectPath ?? process.cwd();
+  const projectPath = options.projectPath === undefined ? process.cwd() : options.projectPath;
   const registry = readRegistry(home);
   const globalProfile = getCompanionProfile({ scope: 'global', home });
-  const projectProfile = getCompanionProfile({ scope: 'project', projectPath, home });
+  const projectProfile = projectPath === null ? null : getCompanionProfile({ scope: 'project', projectPath, home });
   const byKind: Record<string, { total: number; trusted: number }> = {
     skill: {
       total: registry.skills.length,
@@ -430,31 +430,32 @@ export function companionStatus(options: { projectPath?: string; homeDir?: strin
     byKind[cap.kind]!.total++;
     if (!isReviewedRuleReference(cap)&&cap.runtimeTrust === 'trusted' && cap.trustHash === cap.sha256) byKind[cap.kind]!.trusted++;
   }
-  const memories = listMemories({ home });
+  const memories = [...listMemories({ scope: 'user', home }), ...(projectPath === null ? [] : listMemories({ scope: 'project', projectPath, home }))];
   const packs = listInstalledPacks(home).packs;
   const transactions = readTransactions(home).transactions;
   const detectedHarnesses = harnessStatus(options.homeDir, projectPath, home)
     .filter(h => h.detected || h.mcpConfigured === true)
     .map(h => ({ id: h.id, connected: h.connected, mcpConfigured: h.mcpConfigured, verified: h.verified }));
   const totalTrusted = Object.values(byKind).reduce((s, r) => s + r.trusted, 0);
-  const projectedTotal = new Set([...globalProfile.nativeProjections, ...projectProfile.nativeProjections]).size;
+  const projectedTotal = new Set([...globalProfile.nativeProjections, ...(projectProfile?.nativeProjections ?? [])]).size;
 
   return {
     schemaVersion: 1,
     architecture: 'central-companion-shared-across-harnesses',
+    observedScope: projectPath === null ? 'global' : 'project+global',
     library: byKind,
     approvedMemories: memories.length,
     installedPacks: packs.length,
     profiles: {
       global: { harnesses: globalProfile.harnesses, nativeProjections: globalProfile.nativeProjections.length },
-      project: { projectKey: projectProfile.projectKey, harnesses: projectProfile.harnesses, nativeProjections: projectProfile.nativeProjections.length }
+      project: projectProfile ? { projectKey: projectProfile.projectKey, harnesses: projectProfile.harnesses, nativeProjections: projectProfile.nativeProjections.length } : null
     },
     antiOverload: {
       totalTrustedAssets: totalTrusted,
       projectedNativeAssets: projectedTotal,
       servedOnDemandViaCompanion: Math.max(0, totalTrusted - projectedTotal)
     },
-    activeSyncTransactions: transactions.filter(t => t.state === 'applied').length,
+    activeSyncTransactions: transactions.filter(t => t.state === 'applied' && (t.scope === 'global' || projectProfile !== null && t.scope === 'project' && t.projectKey === projectProfile.projectKey)).length,
     sharedHarnesses: detectedHarnesses
   };
 }

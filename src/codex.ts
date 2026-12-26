@@ -14,6 +14,7 @@ import { dynamicToolDefinitions, dynamicToolNames, validateToolArguments } from 
 import { SkillSessions, type ReceiptDelivery } from './skill_sessions.js';
 import { RetrievalError, SkillRetrievalService } from './retrieval_service.js';
 import { projectStatus } from './project.js';
+import { assertBoundMcpProject, bindMcpProject, boundMcpProjectId } from './mcp_project_binding.js';
 import { PRODUCT_VERSION } from './product.js';
 
 type RpcMessage = { id?: string | number; method?: string; params?: Record<string, unknown>; result?: unknown; error?: { message?: string } };
@@ -91,13 +92,15 @@ async function loadCodexSdk(): Promise<typeof import('@openai/codex-sdk')> {
 async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: ChildProcessWithoutNullStreams, waitNotification: WaitNotification) => Promise<T>, signal?: AbortSignal, toolLimits?: ToolLimits): Promise<T> {
   const env={ ...process.env, HARNESS_BUDDY_SKIP_PROMPT_HOOK:'1' };
   const launch=nativeHostProcess(process.env.CODEX_CLI_PATH??'codex',['app-server','--stdio'],env);
+  const projectBinding = bindMcpProject(cwd, false);
+  cwd = assertBoundMcpProject(projectBinding)!;
   const child = spawn(launch.command, launch.args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], env, windowsHide:true });
   let buffer = '';
   let nextId = 1;
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; timer: NodeJS.Timeout }>();
   const waiters = new Set<{ method: string; threadId: string; resolve(params: Record<string, unknown>): void; reject(error: Error): void; timer: NodeJS.Timeout }>();
   const toolBudget = toolLimits ? new DynamicToolBudget(toolLimits.budget, toolLimits.maxCalls, toolLimits.initialTokens) : undefined;
-  const skillSessions = new SkillSessions();
+  const skillSessions = new SkillSessions(Date.now, dataHome());
   const retrieval = new SkillRetrievalService(dataHome(), skillSessions);
   const send = (message: unknown): void => { child.stdin.write(`${JSON.stringify(message)}\n`); };
   const failAll = (error: Error): void => {
@@ -183,6 +186,7 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
       const argumentError = validateToolArguments(params.arguments === undefined ? {} : params.arguments, definition.inputSchema as Record<string, unknown>);
       if (argumentError) throw new Error(`Invalid tool arguments: ${argumentError}.`);
       toolBudget?.beginCall();
+      const projectPath = assertBoundMcpProject(projectBinding)!;
       if (tool === 'capability_resolve') {
         const kind = typeof args.kind === 'string' ? args.kind as CapabilityKind : undefined;
         return respond(JSON.stringify({ results: resolveTrustedCapabilities(query, { ...(kind ? { kind } : {}), ...(typeof args.limit === 'number' ? { limit: args.limit } : {}) }) }));
@@ -201,8 +205,8 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
         let response: string;
         while (true) {
           const resolved = Array.isArray(args.requiredSkills)
-            ? resolveSkills(query, { budget: resolveBudget, requiredSkills: args.requiredSkills as import('./resolver.js').RequiredSkillSelector[] })
-            : retrieval.resolve(query, resolveBudget);
+            ? resolveSkills(query, { cwd: projectPath, budget: resolveBudget, requiredSkills: args.requiredSkills as import('./resolver.js').RequiredSkillSelector[] })
+            : retrieval.resolve(query, resolveBudget, { cwd: projectPath });
           const resolvedRoots = new Set(resolved.skills.filter(item => item.role === 'root').map(item => `${item.logicalId ?? ''}\0${item.id}`));
           response = JSON.stringify({
             candidates: uniqueResolveCandidates(resolved.candidates, resolvedRoots),
@@ -224,11 +228,9 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
         }
         return respond(response);
       }
-      if (tool === 'project_status') return respond(JSON.stringify(projectStatus(cwd)));
+      if (tool === 'project_status') return respond(JSON.stringify(projectStatus(projectPath)));
       if (tool === 'skill_session_start') {
-        let projectId: string | undefined;
-        try { projectId = projectStatus(cwd).projectId; } catch { /* Project guidance is optional retrieval context. */ }
-        return respond(JSON.stringify(skillSessions.start(projectId, args.sessionId as string | undefined)));
+        return respond(JSON.stringify(skillSessions.start(boundMcpProjectId(projectBinding), args.sessionId as string | undefined)));
       }
       if (tool === 'skill_session_status') {
         return respond(JSON.stringify(retrieval.status(args.sessionId, typeof args.offset === 'number' ? args.offset : 0, typeof args.limit === 'number' ? args.limit : 20, args.section === 'summary' || args.section === 'requirements' || args.section === 'edges' ? args.section : 'reads')));
@@ -305,7 +307,8 @@ export class CodexAdapter {
 
   async runTask(prompt: string, cwd = process.cwd(), signal?: AbortSignal, budget = 6000, sandbox = 'read-only'): Promise<{ response: string; threadId: string | null; usage: unknown; resolved: ReturnType<typeof resolveSkills> }> {
     const { Codex } = await loadCodexSdk();
-    const resolved = resolveSkills(prompt, { budget });
+    cwd = assertBoundMcpProject(bindMcpProject(cwd, false))!;
+    const resolved = resolveSkills(prompt, { cwd, budget });
     const context = renderedSkillContext(resolved);
     resolved.estimatedTokens = estimateTokens(context);
     if (resolved.estimatedTokens > budget) throw new Error('Rendered trusted skill context exceeds the configured context budget.');
@@ -318,7 +321,8 @@ export class CodexAdapter {
 
   async resumeTask(threadId: string, prompt: string, cwd = process.cwd(), signal?: AbortSignal, budget = 6000, sandbox = 'read-only'): Promise<{ response: string; threadId: string; usage: unknown; resolved: ReturnType<typeof resolveSkills> }> {
     const { Codex } = await loadCodexSdk();
-    const resolved = resolveSkills(prompt, { budget });
+    cwd = assertBoundMcpProject(bindMcpProject(cwd, false))!;
+    const resolved = resolveSkills(prompt, { cwd, budget });
     const context = renderedSkillContext(resolved);
     resolved.estimatedTokens = estimateTokens(context);
     if (resolved.estimatedTokens > budget) throw new Error('Rendered trusted skill context exceeds the configured context budget.');
@@ -329,7 +333,8 @@ export class CodexAdapter {
   }
 
   async runWithDynamicTools(prompt: string, cwd = process.cwd(), signal?: AbortSignal, budget = 6000, caseId?: string): Promise<{ response: unknown; threadId: string; traceId: string; resolved: ReturnType<typeof resolveSkills>; toolCalls: string[]; toolTrace: SkillToolTrace[] }> {
-    const resolved = resolveSkills(prompt, { budget: 1 });
+    cwd = assertBoundMcpProject(bindMcpProject(cwd, false))!;
+    const resolved = resolveSkills(prompt, { cwd, budget: 1 });
     const traceId = randomUUID();
     const toolTrace: SkillToolTrace[] = [];
     const validCaseId = caseId && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(caseId) ? caseId : undefined;

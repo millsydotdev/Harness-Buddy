@@ -97,6 +97,8 @@ test('Windows ACL operator actual private fixture and fixed nonsecret reason cod
     assert.throws(()=>windowsPrivateAcl(root,'directory',true),refused('PS_RESULT_PROTOCOL'));
     response(sentinel);
     assert.throws(()=>windowsPrivateAcl(root,'directory',true),refused('PS_RESULT_JSON'));
+    response(JSON.stringify(['invalid-descriptor']));
+    assert.throws(()=>windowsPrivateAcl(root,'directory',true),refused('ACL_TARGET_DESCRIPTOR_FORMAT'));
     response(sentinel,1);
     assert.throws(()=>windowsPrivateAcl(root,'directory',true),refused('PS_EXIT_NONZERO'));
     response(JSON.stringify({ok:false,reason:'ACL_SECURITY_READ'}));
@@ -148,12 +150,77 @@ test('native Windows private store refuses broad and unknown DACL grants before 
   }finally{rmSync(root,{recursive:true,force:true});}
 });
 
+// Trigger real fixture changes immediately after the native ACL operator
+// has returned its first actual descriptor, before Node's identity readback.
+function exerciseDirectoryReviewChurn(root:string):void{
+  const originalSpawn=childProcess.spawnSync;
+  const dir=join(root,'review-churn');mkdirSync(dir);setFixtureAcl(dir,'directory','private');
+  const expected=windowsPrivateAcl(dir,'directory',true);assert.ok(expected);
+  let hits=0,serial=0;
+  const hook=(target:string,mutate:()=>void)=>{
+    hits=0;
+    childProcess.spawnSync=((...args:unknown[])=>{
+      const result=Reflect.apply(originalSpawn,childProcess,args) as ReturnType<typeof spawnSync>;
+      const options=args[2] as {env?:NodeJS.ProcessEnv}|undefined;
+      const raw=options?.env?.HB_WINDOWS_ACL_REQUEST;
+      if(raw){
+        const request=JSON.parse(raw) as {op:string;rows?:{path:string}[]};
+        if(request.op==='inspect'&&request.rows?.some(row=>row.path===target)){
+          hits++;
+          if(hits===1){assert.equal(result.status,0);mutate();}
+        }
+      }
+      return result;
+    }) as unknown as typeof childProcess.spawnSync;
+    syncBuiltinESMExports();
+  };
+  const churn=()=>{
+    const before=statSync(dir,{bigint:true});
+    writeFileSync(join(dir,'authored-sibling-'+(++serial)),'Fixture child.');
+    // Force a distinct observed native write time even on NTFS timestamp
+    // coalescing; this is actual fixture metadata, not a mocked stat.
+    fs.utimesSync(dir,new Date(Number(before.atimeMs)),new Date(Number(before.mtimeMs)+2000));
+    assert.notEqual(statSync(dir,{bigint:true}).mtimeNs,before.mtimeNs);
+  };
+  const reset=()=>{childProcess.spawnSync=originalSpawn;syncBuiltinESMExports();};
+  try{
+    hook(dir,churn);
+    assert.equal(windowsPrivateAcl(dir,'directory',true),expected);
+    assert.equal(hits,2);
+    reset();
+
+    hook(dir,()=>{churn();setFixtureAcl(dir,'directory','different-private');});
+    assert.throws(()=>windowsPrivateAcl(dir,'directory',true),/ACL_TARGET_DIRECTORY_DESCRIPTOR_CHANGED/);
+    assert.equal(hits,2);
+    reset();setFixtureAcl(dir,'directory','private');assert.equal(windowsPrivateAcl(dir,'directory',true),expected);
+
+    hook(dir,()=>{churn();setFixtureAcl(dir,'directory','broad');});
+    assert.throws(()=>windowsPrivateAcl(dir,'directory',true),/ACL_BROAD_ALLOW/);
+    assert.equal(hits,2);
+    reset();setFixtureAcl(dir,'directory','private');
+
+    const file=join(dir,'owner.txt');writePrivateNewFile(file,'Original fixture.');
+    hook(file,()=>writeFileSync(file,'Different and longer fixture bytes.'));
+    assert.throws(()=>windowsPrivateAcl(file,'file'),/ACL_TARGET_FILE_CHANGED/);
+    assert.equal(hits,1);
+    reset();assert.equal(readFileSync(file,'utf8'),'Different and longer fixture bytes.');
+
+    const target=join(root,'identity-target'),saved=join(root,'identity-original');
+    mkdirSync(target);setFixtureAcl(target,'directory','private');
+    const original=statSync(target,{bigint:true});
+    hook(target,()=>{fs.renameSync(target,saved);mkdirSync(target);setFixtureAcl(target,'directory','private');assert.notEqual(statSync(target,{bigint:true}).ino,original.ino);});
+    assert.throws(()=>windowsPrivateAcl(target,'directory',true),/ACL_TARGET_DIRECTORY_IDENTITY_CHANGED/);
+    assert.equal(hits,1);
+    reset();assert.equal(statSync(saved,{bigint:true}).ino,original.ino);
+  }finally{reset();}
+}
 test('Windows ACL inherited native replacement exact bytes and descriptor preflight',winOnly,()=>{
   const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-win-acl-replace-preflight-')));
   try{
     // Real inherited ACL on the ordinary runner fixture, plus a controlled
     // private inheritable parent. Never alter either existing target ACL.
     const explicit=join(root,'explicit');mkdirSync(explicit);setFixtureAcl(explicit,'directory','private');
+    exerciseDirectoryReviewChurn(explicit);
     for(const dir of [root,explicit]){
       const file=join(dir,'owner.md'),before=Buffer.from('Original owner bytes.\r\n'),after=Buffer.from('Original owner bytes.\r\nAuthored edit.\r\n');
       writePrivateNewFile(file,before);const acl=windowsPrivateAcl(file);assert.ok(acl);

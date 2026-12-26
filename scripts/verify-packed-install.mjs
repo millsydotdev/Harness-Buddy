@@ -58,13 +58,13 @@ const assertWorkerGuidance = (text) => {
   assert.match(text, /without duplicating native skill activation/);
   assert.doesNotMatch(text, /delegation and agent dispatch are disabled|resolve "<task>"/);
 };
-const packedProjectStatus = (cli, project, projectEnv) => {
+const packedProjectStatus = (cli, project, projectEnv, launchArgs = []) => {
   const input = [
     {jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-06-18',clientInfo:{name:'packed-project-registration-proof',version:'1'},capabilities:{}}},
     {jsonrpc:'2.0',method:'notifications/initialized'},
     {jsonrpc:'2.0',id:2,method:'tools/call',params:{name:'project_status',arguments:{}}},
   ].map(value=>JSON.stringify(value)).join('\n')+'\n';
-  const r = spawnSync(process.execPath,[cli,'mcp','serve'],{encoding:'utf8',env:projectEnv,cwd:project,input,timeout:10_000});
+  const r = spawnSync(process.execPath,[cli,'mcp','serve',...launchArgs],{encoding:'utf8',env:projectEnv,cwd:project,input,timeout:10_000});
   assert.equal(r.status,0,r.stderr);
   const replies = r.stdout.trim().split(/\r?\n/).map(line=>JSON.parse(line));
   const result = replies.find(row=>row.id===2)?.result;
@@ -124,6 +124,8 @@ try {
   assert.deepEqual(readFileSync(join(bundledRoot,'dist','native_host_process.js')),readFileSync(join(root,'dist','native_host_process.js')),'installed native host process bytes differ from the qualified build');
   assert.deepEqual(readFileSync(join(bundledRoot,'dist','windows_acl.js')),readFileSync(join(root,'dist','windows_acl.js')),'installed Windows ACL authority bytes differ');
   assert.deepEqual(readFileSync(join(bundledRoot,'dist','gemini_skill_namespace.js')),readFileSync(join(root,'dist','gemini_skill_namespace.js')),'installed Gemini skill namespace bytes differ from the qualified build');
+  assert.deepEqual(readFileSync(join(bundledRoot,'dist','registrations.js')),readFileSync(join(root,'dist','registrations.js')),'installed registration authority bytes differ');
+  assert.deepEqual(readFileSync(join(bundledRoot,'dist','mcp_project_binding.js')),readFileSync(join(root,'dist','mcp_project_binding.js')),'installed MCP project binding authority bytes differ');
   const nativeOperator=join(bundledRoot,'scripts','verify-native-host-discovery.mjs');
   assert.deepEqual(readFileSync(nativeOperator),readFileSync(join(root,'scripts','verify-native-host-discovery.mjs')),'installed native host operator bytes differ');
   const noHost=spawnSync(process.execPath,[nativeOperator],{cwd:temp,env,encoding:'utf8',timeout:10_000});
@@ -272,6 +274,29 @@ try {
   const coreOnlyApply = spawnSync(process.execPath, [cli, 'setup', '--guided', '--core-only', '--apply', '--plan-id', coreOnlyPlan.planId], { encoding: 'utf8', env: coreOnlyEnv });
   assert.equal(coreOnlyApply.status, 0, coreOnlyApply.stderr);
   assert.equal(JSON.parse(coreOnlyApply.stdout).applied, true);
+  const enrollmentProject=join(temp,'registered-project');
+  mkdirSync(enrollmentProject,{mode:0o700});
+  const enrollmentBefore=readFileSync(join(coreOnlyHome,'registry.json'));
+  const enrollmentCall=(...args)=>{
+    const result=spawnSync(process.execPath,[cli,'registrations',...args,'--json'],{encoding:'utf8',env:coreOnlyEnv,timeout:10_000});
+    assert.equal(result.status,0,result.stderr);return JSON.parse(result.stdout);
+  };
+  assert.equal(enrollmentCall('register','global','--dry-run').action,'would-register');
+  assert.equal(existsSync(join(coreOnlyHome,'registrations')),false);
+  assert.equal(enrollmentCall('register','global','--apply').action,'registered');
+  const enrolledProjectId=createHash('sha256').update(realpathSync(enrollmentProject)).digest('hex').slice(0,24);
+  assert.deepEqual(packedProjectStatus(cli,enrollmentProject,coreOnlyEnv,['--project',enrollmentProject]),{projectId:enrolledProjectId,registered:false,action:'create',scope:'project',registration:'unverified'});
+  const enrollment=enrollmentCall('register','project','--path',enrollmentProject,'--apply');
+  assert.equal(enrollment.action,'registered');
+  assert.deepEqual(packedProjectStatus(cli,enrollmentProject,coreOnlyEnv,['--project',enrollmentProject]),{projectId:enrolledProjectId,registered:false,action:'create',scope:'project',registration:'registered'});
+  assert.deepEqual(packedProjectStatus(cli,enrollmentProject,coreOnlyEnv,['--global']),{scope:'global',registered:false,projectId:null});
+  assert.equal(enrollmentCall('status','--path',enrollmentProject).selectedProject,enrollment.id);
+  assert.equal(enrollmentCall('status','--path',enrollmentProject).effective.globalRegistrationInherited,true);
+  assert.equal(enrollmentCall('remove',enrollment.id,'--apply').action,'removed');
+  assert.equal(enrollmentCall('status','--path',enrollmentProject).selectedProject,null);
+  assert.deepEqual(packedProjectStatus(cli,enrollmentProject,coreOnlyEnv,['--project',enrollmentProject]),{projectId:enrolledProjectId,registered:false,action:'create',scope:'project',registration:'unverified'});
+  assert.deepEqual(readFileSync(join(coreOnlyHome,'registry.json')),enrollmentBefore);
+  assert.equal(existsSync(join(enrollmentProject,'AGENTS.md')),false);
   const guidedHome = join(temp, 'guided-data');
   const guidedEnv = { ...env, HARNESS_BUDDY_HOME: guidedHome };
   const library = join(temp, 'library-root');
@@ -744,7 +769,7 @@ process.stdin.setEncoding('utf8').on('data', chunk => {
   const projectGuidanceFile = join(selectedProject,'AGENTS.md');
   writeFileSync(projectGuidanceFile, originalProject);
   const expectedProjectId = createHash('sha256').update(realpathSync(selectedProject)).digest('hex').slice(0,24);
-  assert.deepEqual(packedProjectStatus(cli,selectedProject,guidedEnv),{projectId:expectedProjectId,registered:false,action:'update'});
+  assert.deepEqual(packedProjectStatus(cli,selectedProject,guidedEnv),{projectId:expectedProjectId,registered:false,action:'update',scope:'project',registration:'legacy-cwd'});
   timingStart = Date.now();
   const projectPreview = spawnSync(process.execPath, [cli, 'setup', '--guided', '--project', selectedProject], { encoding: 'utf8', env: guidedEnv });
   assert.equal(projectPreview.status, 0, projectPreview.stderr);
@@ -756,7 +781,7 @@ process.stdin.setEncoding('utf8').on('data', chunk => {
   const configuredProject = readFileSync(projectGuidanceFile,'utf8');
   assert.ok(configuredProject.startsWith(originalProject));
   assertWorkerGuidance(configuredProject);
-  assert.deepEqual(packedProjectStatus(cli,selectedProject,guidedEnv),{projectId:expectedProjectId,registered:true,action:'unchanged'});
+  assert.deepEqual(packedProjectStatus(cli,selectedProject,guidedEnv),{projectId:expectedProjectId,registered:true,action:'unchanged',scope:'project',registration:'legacy-cwd'});
   const repeatProjectPreview=spawnSync(process.execPath,[cli,'setup','--guided','--project',selectedProject],{encoding:'utf8',env:guidedEnv,timeout:10_000});
   assert.equal(repeatProjectPreview.status,0,repeatProjectPreview.stderr);
   assert.equal(JSON.parse(repeatProjectPreview.stdout).project.action,'unchanged');

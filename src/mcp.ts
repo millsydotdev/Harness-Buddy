@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { assertBoundMcpProject, bindMcpProject, boundMcpProjectId, McpProjectScopeError, mcpRegistrationState, requireMcpRegistration, type McpProjectBinding } from './mcp_project_binding.js';
+export { assertBoundMcpProject, bindMcpProject, mcpRegistrationState, requireMcpRegistration, type McpProjectBinding } from './mcp_project_binding.js';
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import { createAuthoredSkill } from './skills.js';
 import { dataHome, estimateTokens, readRegistry, recentSkillToolTraces, recordSkillToolTrace, skillActivityEvent, skillToolTraceDetails, summarizeSkillActivity } from './store.js';
@@ -24,7 +26,7 @@ import { callProxyTool, closeMcpProxyPool, discoverProxyTools, mcpProxyPoolStats
 import { listTools, runApprovedTool } from './tool_runner.js';
 import { previewProjectBlueprint } from './blueprints.js';
 import { listCollections, searchSkillsWithCollections } from './collections_lint.js';
-import { buildTelemetrySummary } from './telemetry.js';
+import { buildProjectTelemetrySummary } from './telemetry.js';
 import { buildSessionReplay } from './flight_recorder.js';
 import { hybridSearchSkills } from './vector_search.js';
 import { buildWorkspaceHandoff } from './workspaces.js';
@@ -60,6 +62,10 @@ const maxConcurrentToolCalls = 8;
 const runtimeTools = new Set<string>(runtimeToolNames);
 type Request = { jsonrpc?: string; id?: string | number | null; method?: string; params?: Record<string, unknown> };
 type SkillResolution = ReturnType<SkillRetrievalService['resolve']>;
+
+const registrationScopedTools = new Set(['skill_resolve', 'collection_search', 'memory_search', 'context_search', 'skill_session_start', 'harness_status', 'harness_matrix', 'companion_status', 'mcp_proxy_discover', 'mcp_proxy_call']);
+const projectRequiredTools = new Set(['companion_doctor', 'lsp_status', 'lsp_query', 'tool_run', 'blueprint_status', 'goal_status', 'checkpoint_latest', 'audit_recent', 'prompt_budget', 'companion_telemetry', 'task_list', 'task_gate_status', 'context_handoff', 'session_replay', 'workspace_handoff', 'project_register']);
+
 
 function compactSkillResolution(value: SkillResolution): string {
   const candidateLimit = 5;
@@ -116,68 +122,149 @@ function compactSkillResolution(value: SkillResolution): string {
 
 
 if (!isMainThread && workerData?.harnessBuddyMcpPoolWorker) {
-  parentPort?.on('message', (data: { jobId: number; params: Record<string, unknown>; home: string; runId: string; harness: string; mode: 'runtime' | 'admin' }) => {
-    void callTool(data.params, data.home, data.runId, data.harness, data.mode).then(
-      value => parentPort?.postMessage({ jobId: data.jobId, value }),
-      error => parentPort?.postMessage({ jobId: data.jobId, value: { content: [{ type: 'text', text: error instanceof Error ? error.message : 'Tool call failed.' }], isError: true } })
+  let busy = false;
+  let retiring = false;
+  const owner = randomUUID();
+  parentPort?.on('message', (data: { retire: true } | { jobId: number; params: Record<string, unknown>; home: string; runId: string; harness: string; mode: 'runtime' | 'admin'; projectBinding: McpProjectBinding }) => {
+    if ('retire' in data) {
+      if (busy || retiring) { parentPort?.postMessage({ retired: false }); return; }
+      retiring = true;
+      void closeMcpTransportPools(owner).then(
+        () => parentPort?.postMessage({ retired: true }),
+        () => parentPort?.postMessage({ retired: false })
+      );
+      return;
+    }
+    if (busy || retiring) { parentPort?.postMessage({ jobId: data.jobId, value: { ...result('Tool worker is unavailable.'), isError: true } }); return; }
+    busy = true;
+    void callTool(data.params, data.home, data.runId, data.harness, data.mode, data.projectBinding, owner).then(
+      value => { busy = false; parentPort?.postMessage({ jobId: data.jobId, value }); },
+      () => { busy = false; parentPort?.postMessage({ jobId: data.jobId, value: { ...result('Tool call failed.'), isError: true } }); }
     );
   });
 }
 
-export async function dispatchMcpRequest(
-  request: Record<string, unknown>,
-  options: { home?: string; mode?: 'runtime' | 'admin'; skillSessions: SkillSessions; harness?: string }
-): Promise<Record<string, unknown> | null> {
-  const home = options.home ?? dataHome();
-  const mode = options.mode ?? 'runtime';
-  const harness = options.harness ?? 'mcp-http';
-  if (request.jsonrpc !== '2.0' || typeof request.method !== 'string') {
-    return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid JSON-RPC request.' } };
+type McpToolResult = { content: { type: 'text'; text: string }[]; isError?: boolean; structuredContent?: Record<string, unknown>; delivery?: ReceiptDelivery };
+type ValidatedTool = { name: string; args: Record<string, unknown> };
+function validateMcpTool(params: Record<string, unknown>, mode: 'runtime'|'admin'): ValidatedTool|McpToolResult {
+  const name=typeof params.name==='string'?params.name:'';
+  const rawArgs=params.arguments===undefined?{}:params.arguments;
+  if(mode==='runtime'&&!runtimeTools.has(name))return {...result('Tool is unavailable in runtime mode.'),isError:true};
+  const definition=tools.find(tool=>tool.name===name);
+  if(!definition)return {...result('Unknown tool.'),isError:true};
+  const invalid=validateToolArguments(rawArgs,definition.inputSchema as Record<string,unknown>);
+  if(invalid){
+    const detail={schemaVersion:1,error:{code:'INVALID_ARGUMENTS',message:'Invalid tool arguments: '+invalid+'.'}};
+    return {...result(JSON.stringify(detail)),structuredContent:detail,isError:true};
   }
-  if (!Object.hasOwn(request, 'id')) return null;
-  const id = request.id as string | number | null;
-  const params = (request.params && typeof request.params === 'object' && !Array.isArray(request.params))
-    ? request.params as Record<string, unknown>
-    : {};
-  if (request.method === 'initialize') {
-    const requested = params.protocolVersion;
-    const protocolVersion = typeof requested === 'string' && legacyVersions.includes(requested) ? requested : legacyVersions[0];
-    return { jsonrpc: '2.0', id, result: { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'harness-buddy', version: PRODUCT_VERSION }, instructions: mode === 'admin' ? instructions : runtimeInstructions } };
+  return {name,args:rawArgs as Record<string,unknown>};
+}
+function receiptToolResult(name:string,args:Record<string,unknown>,sessions:SkillSessions,retrieval:SkillRetrievalService,projectBinding:McpProjectBinding,home:string):McpToolResult|undefined{
+  if(name==='skill_session_start'){
+    const projectPath=assertBoundMcpProject(projectBinding);
+    // The enrollment fence is mandatory. Only optional AGENTS guidance is caught.
+    requireMcpRegistration(projectBinding,home);
+    let project:ReturnType<typeof projectStatus>|undefined;
+    if(projectPath){try{project=projectStatus(projectPath);}catch{/* Optional guidance is not project identity. */}}
+    const session=sessions.start(boundMcpProjectId(projectBinding),args.sessionId as string|undefined);
+    return {...result(JSON.stringify({...session,projectRegistered:project?.registered??false,registration:projectBinding.path===null?'global':projectBinding.requireRegistration?'registered':'legacy-cwd',projectContext:projectPath?(project?'project':'unavailable'):'global'})),isError:false};
   }
-  if (request.method === 'tools/list') {
-    return { jsonrpc: '2.0', id, result: { tools: mode === 'admin' ? tools : tools.filter(t => runtimeTools.has(t.name)) } };
+  if(name==='skill_session_status'){
+    assertBoundMcpProject(projectBinding);requireMcpRegistration(projectBinding,home);
+    return {...result(JSON.stringify(retrieval.status(args.sessionId,typeof args.offset==='number'?args.offset:0,typeof args.limit==='number'?args.limit:20,args.section==='summary'||args.section==='requirements'||args.section==='edges'?args.section:'reads'))),isError:false};
   }
-  if (request.method === 'tools/call') {
-    const toolName = typeof params.name === 'string' ? params.name : '';
-    const toolArgs = (params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)) ? params.arguments as Record<string, unknown> : {};
-    if (mode === 'runtime' && !runtimeTools.has(toolName)) {
-      return { jsonrpc: '2.0', id, result: { ...result('Tool is unavailable in runtime mode.'), isError: true } };
-    }
-    if (toolName === 'skill_session_start') {
-      const project = projectStatus(process.cwd());
-      const session = options.skillSessions.start(project.projectId, toolArgs.sessionId as string | undefined);
-      return { jsonrpc: '2.0', id, result: { ...result(JSON.stringify({ ...session, projectRegistered: project.registered })), isError: false } };
-    }
-    if (toolName === 'skill_session_close') {
-      return { jsonrpc: '2.0', id, result: { ...result(JSON.stringify(options.skillSessions.close(toolArgs.sessionId))), isError: false } };
-    }
-    if (toolName === 'skill_session_status') {
-      return { jsonrpc: '2.0', id, result: { ...result(JSON.stringify(options.skillSessions.status(toolArgs.sessionId))), isError: false } };
-    }
-    if (['skill_load', 'skill_load_v1', 'skill_read_resource'].includes(toolName)) {
-      options.skillSessions.require(toolArgs.sessionId);
-    }
-    const res = await callTool(params, home, randomUUID(), harness, mode);
-    if (!res.isError && ['skill_load', 'skill_load_v1', 'skill_read_resource'].includes(toolName)) {
-      const out = res.content.map(c => c.text).join('\n');
-      options.skillSessions.record(toolArgs.sessionId as string, toolName, toolArgs, out);
-    }
-    return { jsonrpc: '2.0', id, result: res };
+  if(name==='dependency_resolve'){
+    const output=JSON.stringify(retrieval.resolveDependencies(Array.isArray(args.roots)?args.roots as DependencyRoot[]:[],typeof args.continuationId==='string'?args.continuationId:undefined,typeof args.packageOffset==='number'?args.packageOffset:0,typeof args.edgeOffset==='number'?args.edgeOffset:0));
+    if(estimateTokens(output)>toolBudget)throw new RetrievalError('RESPONSE_BUDGET_EXCEEDED','Dependency plan page exceeds the per-call response budget.');
+    return {...result(output),isError:false};
   }
-  return { jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${request.method}` } };
+  if(name==='skill_session_require'){
+    assertBoundMcpProject(projectBinding);requireMcpRegistration(projectBinding,home);
+    const value=retrieval.require(args.sessionId,Array.isArray(args.roots)?args.roots as DependencyRoot[]:undefined,toolBudget,typeof args.continuationId==='string'?args.continuationId:undefined,typeof args.packageOffset==='number'?args.packageOffset:0,typeof args.edgeOffset==='number'?args.edgeOffset:0);
+    const output=JSON.stringify(value);
+    if(estimateTokens(output)>toolBudget)throw new RetrievalError('RESPONSE_BUDGET_EXCEEDED','Requirement plan page exceeds the per-call response budget.');
+    return {...result(output),isError:value.plan.status!=='resolved'};
+  }
+  if(name==='skill_session_close')return {...result(JSON.stringify(retrieval.close(args.sessionId))),isError:false};
+  return undefined;
+}
+function receiptReadGuard(name:string,args:Record<string,unknown>,sessions:SkillSessions,projectBinding:McpProjectBinding,home:string):McpToolResult|undefined{
+  if(['skill_load','skill_load_v1','skill_read_resource'].includes(name)&&args.sessionId!==undefined){
+    assertBoundMcpProject(projectBinding);requireMcpRegistration(projectBinding,home);
+    try{sessions.require(args.sessionId);}
+    catch(error){return {...result(error instanceof Error?error.message:'Start a skill receipt session before reading.'),isError:true};}
+  }
+  return undefined;
+}
+function traceMcpTool(params:Record<string,unknown>,home:string,runId:string,harness:string,output='',success=false,delivery?:ReceiptDelivery,caseId?:string):void{
+  const name=typeof params.name==='string'?params.name:'';
+  const args=typeof params.arguments==='object'&&params.arguments!==null?params.arguments as Record<string,unknown>:{};
+  if(!/^[a-z][a-z0-9_]{0,63}$/.test(name))return;
+  try{recordSkillToolTrace({runId,...(caseId?{caseId}:{}),harness,tool:name,...skillToolTraceDetails(name,args,delivery,output),event:skillActivityEvent(name,success,delivery),budgetUsedTokens:Math.min(estimateTokens(output),toolBudget),budgetLimitTokens:toolBudget,success},home);}
+  catch{/* Tracing never blocks a harness tool call. */}
 }
 
-export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' = 'runtime'): Promise<void> {
+export async function closeMcpTransportPools(owner: string): Promise<void> {
+  await closeOwnedMcpPools(() => closeLspPool(owner), () => closeMcpProxyPool(owner));
+}
+
+export async function dispatchMcpRequest(
+  request: Record<string, unknown>,
+  options: { home?: string; mode?: 'runtime' | 'admin'; skillSessions: SkillSessions; harness?: string; projectBinding?: McpProjectBinding; poolOwner?: string }
+): Promise<Record<string, unknown> | null> {
+  const home=options.home??dataHome(),mode=options.mode??'runtime',harness=options.harness??'mcp-http';
+  const projectBinding=options.projectBinding??bindMcpProject();
+  if(request.jsonrpc!=='2.0'||typeof request.method!=='string'||(Object.hasOwn(request,'id')&&!['string','number'].includes(typeof request.id)&&request.id!==null)){
+    return {jsonrpc:'2.0',id:null,error:{code:-32600,message:'Invalid JSON-RPC request.'}};
+  }
+  if(!Object.hasOwn(request,'id'))return null;
+  const id=request.id as string|number|null;
+  const params=request.params&&typeof request.params==='object'&&!Array.isArray(request.params)?request.params as Record<string,unknown>:{};
+  if(request.method==='initialize'){
+    const requested=params.protocolVersion;
+    const protocolVersion=typeof requested==='string'&&legacyVersions.includes(requested)?requested:legacyVersions[0];
+    return {jsonrpc:'2.0',id,result:{protocolVersion,capabilities:{tools:{}},serverInfo:{name:'harness-buddy',version:PRODUCT_VERSION},instructions:mode==='admin'?instructions:runtimeInstructions}};
+  }
+  if(request.method==='ping')return {jsonrpc:'2.0',id,result:{}};
+  if(request.method==='tools/list'){
+    const available=new Set(availableToolNames(mode));
+    return {jsonrpc:'2.0',id,result:{tools:tools.filter(tool=>available.has(tool.name))}};
+  }
+  if(request.method==='tools/call'){
+    const runId=randomUUID(),retrieval=new SkillRetrievalService(home,options.skillSessions);
+    const respond=(value:McpToolResult)=>({jsonrpc:'2.0',id,result:{...value,isError:value.isError??false}});
+    const observe=(value:McpToolResult)=>traceMcpTool(params,home,runId,harness,value.content.map(row=>row.text).join('\n'),value.isError!==true,value.delivery);
+    const validated=validateMcpTool(params,mode);
+    if('content' in validated){if(validated.structuredContent)traceMcpTool(params,home,runId,harness,String((validated.structuredContent.error as {message?:unknown}|undefined)?.message??'Invalid tool arguments.'),false);return respond(validated);}
+    const {name,args}=validated;
+    try{
+      const local=receiptToolResult(name,args,options.skillSessions,retrieval,projectBinding,home);
+      if(local){observe(local);return respond(local);}
+      const blocked=receiptReadGuard(name,args,options.skillSessions,projectBinding,home);
+      if(blocked){observe(blocked);return respond(blocked);}
+      const value=await callTool(params,home,runId,harness,mode,projectBinding,options.poolOwner);
+      const output=value.content.map(row=>row.text).join('\n');
+      if(estimateTokens(output)>toolBudget){
+        traceMcpTool(params,home,runId,harness,output,false);
+        return respond({...result('Tool output exceeds the '+toolBudget+'-token per-call context budget.'),isError:true});
+      }
+      if(value.isError!==true&&value.delivery&&typeof args.sessionId==='string')retrieval.recordDelivery(args.sessionId,args,value.delivery);
+      observe(value);
+      return respond(value);
+    }catch(error){
+      const code=error instanceof RetrievalError?error.code:error instanceof McpProjectScopeError?'PROJECT_SCOPE_UNAVAILABLE':'CAPABILITY_UNAVAILABLE';
+      const rawMessage=error instanceof RetrievalError||error instanceof McpProjectScopeError?error.message:'Skill retrieval failed; recheck the exact package, session, and local registry state.';
+      const message=rawMessage.replaceAll(home,'<private-data-home>');
+      const detail={schemaVersion:1,error:{code,message}};
+      traceMcpTool(params,home,runId,harness,message,false);
+      return respond({...result(JSON.stringify(detail)),structuredContent:detail,isError:true});
+    }
+  }
+  return {jsonrpc:'2.0',id,error:{code:-32601,message:'Method not found: '+request.method}};
+}
+
+export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' = 'runtime', projectBinding = bindMcpProject()): Promise<void> {
+  assertBoundMcpProject(projectBinding);
   let initialized = false;
   let harness = 'mcp';
   const traceRunId = randomUUID();
@@ -186,7 +273,29 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
   const active = new Map<string, Worker>();
   const idleWorkers: Worker[] = [];
   const maxIdleWorkers = 4;
+  const retiringWorkers = new Set<Promise<void>>();
+  let retirementFailed = false;
   let nextWorkerJobId = 1;
+  const retireWorker = (worker: Worker): Promise<void> => {
+    worker.ref();
+    const retirement = new Promise<void>((resolve, reject) => {
+      const finish = (ok: boolean): void => {
+        clearTimeout(timer);
+        worker.off('message', onMessage);worker.off('error', onFailure);worker.off('exit', onFailure);
+        if (ok) resolve(); else reject(new Error('Owned MCP worker cleanup is incomplete.'));
+      };
+      const onMessage = (message: { retired?: boolean }): void => {
+        if (typeof message?.retired === 'boolean') finish(message.retired);
+      };
+      const onFailure = (): void => finish(false);
+      const timer=setTimeout(onFailure,20_000);
+      worker.on('message',onMessage);worker.once('error',onFailure);worker.once('exit',onFailure);
+      try { worker.postMessage({ retire: true }); } catch { onFailure(); }
+    }).finally(async()=>{ await worker.terminate(); });
+    retiringWorkers.add(retirement);
+    void retirement.then(()=>retiringWorkers.delete(retirement),()=>{retirementFailed=true;retiringWorkers.delete(retirement);});
+    return retirement;
+  };
   const spawnPoolWorker = (): Worker => {
     const w = new Worker(new URL(import.meta.url), { workerData: { harnessBuddyMcpPoolWorker: true } });
     w.unref();
@@ -201,7 +310,7 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
       w.unref();
       idleWorkers.push(w);
     } else {
-      void w.terminate();
+      void retireWorker(w).catch(()=>{});
     }
   };
   const cancelled = new Set<string>();
@@ -245,9 +354,11 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
   await Promise.allSettled(tasks);
   while (idleWorkers.length) {
     const w = idleWorkers.pop();
-    if (w) await w.terminate().catch(() => undefined);
+    if (w) void retireWorker(w).catch(()=>{});
   }
-  await closeOwnedMcpPools();
+  await Promise.allSettled([...retiringWorkers]);
+  // Pools live in worker isolates, not in this listener's module globals.
+  if(retirementFailed)throw new Error('Owned MCP worker cleanup is incomplete.');
 
   function enqueue(line: string): void {
     if (!line.trim()) return;
@@ -261,12 +372,7 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
   }
 
   function recordToolCall(params: Record<string, unknown>, output = '', success = false, delivery?: ReceiptDelivery): void {
-    const name = typeof params.name === 'string' ? params.name : '';
-    const args = typeof params.arguments === 'object' && params.arguments !== null ? params.arguments as Record<string, unknown> : {};
-    if (!/^[a-z][a-z0-9_]{0,63}$/.test(name)) return;
-    try {
-      recordSkillToolTrace({ runId: traceRunId, ...(traceCaseId ? { caseId: traceCaseId } : {}), harness, tool: name, ...skillToolTraceDetails(name, args, delivery, output), event: skillActivityEvent(name, success, delivery), budgetUsedTokens: Math.min(estimateTokens(output), toolBudget), budgetLimitTokens: toolBudget, success }, home);
-    } catch { /* Tracing never blocks a harness tool call. */ }
+    traceMcpTool(params,home,traceRunId,harness,output,success,delivery,traceCaseId);
   }
 
   async function processLine(line: string): Promise<void> {
@@ -288,7 +394,7 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
       if (typeof requestId === 'string' || typeof requestId === 'number') {
         const key = JSON.stringify(requestId);
         const worker = active.get(key);
-        if (worker) { cancelled.add(key); active.delete(key); void worker.terminate(); }
+        if (worker) { cancelled.add(key); } // Keep the admitted job owned until bounded completion and retirement.
       }
       return;
     }
@@ -328,66 +434,26 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
       }
       else if (request.method === 'tools/call') {
         if (active.has(requestKey)) { process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: request.id, error: { code: -32600, message: 'Duplicate in-flight request ID.' } })}\n`); return; }
-        if (active.size >= maxConcurrentToolCalls) { process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: request.id, error: { code: -32000, message: 'Too many concurrent tool calls.' } })}\n`); return; }
+        if (retirementFailed || active.size + retiringWorkers.size >= maxConcurrentToolCalls) { process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: request.id, error: { code: -32000, message: 'Too many concurrent tool calls.' } })}\n`); return; }
         const toolParams = request.params ?? {};
-        const toolName = typeof toolParams.name === 'string' ? toolParams.name : '';
-        const rawToolArgs = toolParams.arguments === undefined ? {} : toolParams.arguments;
-        const toolArgs = rawToolArgs && typeof rawToolArgs === 'object' && !Array.isArray(rawToolArgs) ? rawToolArgs as Record<string, unknown> : {};
-        if (mode === 'runtime' && !runtimeTools.has(toolName)) { respond({ ...(modern ? { resultType: 'complete' } : {}), ...result('Tool is unavailable in runtime mode.'), isError: true }); return; }
-        const definition = tools.find(tool => tool.name === toolName);
-        if (!definition) { respond({ ...(modern ? { resultType: 'complete' } : {}), ...result('Unknown tool.'), isError: true }); return; }
-        const argumentError = validateToolArguments(rawToolArgs, definition.inputSchema as Record<string, unknown>);
-        if (argumentError) {
-          const message = `Invalid tool arguments: ${argumentError}.`;
-          const detail = { schemaVersion: 1, error: { code: 'INVALID_ARGUMENTS', message } };
-          recordToolCall(toolParams, message, false);
-          respond({ ...(modern ? { resultType: 'complete' } : {}), ...result(JSON.stringify(detail)), structuredContent: detail, isError: true });
+        const validated=validateMcpTool(toolParams,mode);
+        if('content' in validated){
+          if(validated.structuredContent)recordToolCall(toolParams,String((validated.structuredContent.error as {message?:unknown}|undefined)?.message??'Invalid tool arguments.'),false);
+          respond({...(modern?{resultType:'complete'}:{}),...validated});
           return;
         }
-        if (toolName === 'skill_session_start') {
-          let project: ReturnType<typeof projectStatus> | undefined;
-          try { project = projectStatus(process.cwd()); } catch { /* Project guidance is optional context; it must not block retrieval. */ }
-          const session = skillSessions.start(project?.projectId, toolArgs.sessionId as string | undefined);
-          const output = JSON.stringify({ ...session, projectRegistered: project?.registered ?? false, ...(project ? {} : { projectContext: 'unavailable' }) });
-          recordToolCall(toolParams, output, true);
-          respond({ ...(modern ? { resultType: 'complete' } : {}), ...result(output), isError: false });
+        const {name:toolName,args:toolArgs}=validated;
+        const local=receiptToolResult(toolName,toolArgs,skillSessions,retrieval,projectBinding,home);
+        if(local){
+          recordToolCall(toolParams,local.content.map(row=>row.text).join('\n'),local.isError!==true);
+          respond({...(modern?{resultType:'complete'}:{}),...local});
           return;
         }
-        if (toolName === 'skill_session_status') {
-          const output = JSON.stringify(retrieval.status(toolArgs.sessionId, typeof toolArgs.offset === 'number' ? toolArgs.offset : 0, typeof toolArgs.limit === 'number' ? toolArgs.limit : 20, toolArgs.section === 'summary' || toolArgs.section === 'requirements' || toolArgs.section === 'edges' ? toolArgs.section : 'reads'));
-          recordToolCall(toolParams, output, true);
-          respond({ ...(modern ? { resultType: 'complete' } : {}), ...result(output), isError: false });
+        const blocked=receiptReadGuard(toolName,toolArgs,skillSessions,projectBinding,home);
+        if(blocked){
+          recordToolCall(toolParams,blocked.content.map(row=>row.text).join('\n'),false);
+          respond({...(modern?{resultType:'complete'}:{}),...blocked});
           return;
-        }
-        if (toolName === 'dependency_resolve') {
-          const output = JSON.stringify(retrieval.resolveDependencies(Array.isArray(toolArgs.roots) ? toolArgs.roots as DependencyRoot[] : [], typeof toolArgs.continuationId === 'string' ? toolArgs.continuationId : undefined, typeof toolArgs.packageOffset === 'number' ? toolArgs.packageOffset : 0, typeof toolArgs.edgeOffset === 'number' ? toolArgs.edgeOffset : 0));
-          if (estimateTokens(output) > toolBudget) throw new RetrievalError('RESPONSE_BUDGET_EXCEEDED', 'Dependency plan page exceeds the per-call response budget.');
-          recordToolCall(toolParams, output, true);
-          respond({ ...(modern ? { resultType: 'complete' } : {}), ...result(output), isError: false });
-          return;
-        }
-        if (toolName === 'skill_session_require') {
-          const value = retrieval.require(toolArgs.sessionId, Array.isArray(toolArgs.roots) ? toolArgs.roots as DependencyRoot[] : undefined, toolBudget, typeof toolArgs.continuationId === 'string' ? toolArgs.continuationId : undefined, typeof toolArgs.packageOffset === 'number' ? toolArgs.packageOffset : 0, typeof toolArgs.edgeOffset === 'number' ? toolArgs.edgeOffset : 0);
-          const output = JSON.stringify(value);
-          if (estimateTokens(output) > toolBudget) throw new RetrievalError('RESPONSE_BUDGET_EXCEEDED', 'Requirement plan page exceeds the per-call response budget.');
-          recordToolCall(toolParams, output, value.plan.status === 'resolved');
-          respond({ ...(modern ? { resultType: 'complete' } : {}), ...result(output), isError: value.plan.status !== 'resolved' });
-          return;
-        }
-        if (toolName === 'skill_session_close') {
-          const output = JSON.stringify(retrieval.close(toolArgs.sessionId));
-          recordToolCall(toolParams, output, true);
-          respond({ ...(modern ? { resultType: 'complete' } : {}), ...result(output), isError: false });
-          return;
-        }
-        if (['skill_load', 'skill_load_v1', 'skill_read_resource'].includes(toolName)) {
-          try { if (toolArgs.sessionId !== undefined) skillSessions.require(toolArgs.sessionId); }
-          catch (error) {
-            const message = error instanceof Error ? error.message : 'Start a skill receipt session before reading.';
-            recordToolCall(toolParams, message, false);
-            respond({ ...(modern ? { resultType: 'complete' } : {}), ...result(message), isError: true });
-            return;
-          }
         }
         const worker = acquireWorker();
         worker.ref();
@@ -410,20 +476,22 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
           worker.on('message', onMessage);
           worker.once('error', onError);
           worker.once('exit', onExit);
-          worker.postMessage({ jobId, params: request.params ?? {}, home, runId: traceRunId, harness, mode });
+          worker.postMessage({ jobId, params: request.params ?? {}, home, runId: traceRunId, harness, mode, projectBinding });
         }).catch(error => {
           if (active.get(requestKey) === worker) active.delete(requestKey);
+          // Unexpected worker exit has no confirmed native child retirement receipt.
+          retirementFailed = true;
           if (cancelled.delete(requestKey)) return undefined;
           throw error;
         });
         if (!toolResult) return;
         if (active.get(requestKey) === worker) active.delete(requestKey);
         if (cancelled.delete(requestKey)) {
-          void worker.terminate();
+          await retireWorker(worker).catch(()=>{});
           return;
         }
         if (workerHealthy) releaseWorker(worker);
-        else void worker.terminate();
+        else { retirementFailed=true; await worker.terminate(); }
         const output = toolResult.content.map(item => item.text).join('\n');
         const outputTokens = estimateTokens(output);
         if (outputTokens > toolBudget) {
@@ -439,8 +507,8 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
     } catch (error) {
       if (cancelled.delete(requestKey)) return;
       if (request.method === 'tools/call') {
-        const code = error instanceof RetrievalError ? error.code : 'CAPABILITY_UNAVAILABLE';
-        const rawMessage = error instanceof RetrievalError ? error.message : 'Skill retrieval failed; recheck the exact package, session, and local registry state.';
+        const code = error instanceof RetrievalError ? error.code : error instanceof McpProjectScopeError ? 'PROJECT_SCOPE_UNAVAILABLE' : 'CAPABILITY_UNAVAILABLE';
+        const rawMessage = error instanceof RetrievalError || error instanceof McpProjectScopeError ? error.message : 'Skill retrieval failed; recheck the exact package, session, and local registry state.';
         const message = rawMessage.replaceAll(home, '<private-data-home>');
         const detail = { schemaVersion: 1, error: { code, message } };
         recordToolCall(request.params ?? {}, message, false);
@@ -456,11 +524,14 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
   }
 }
 
-async function callTool(params: Record<string, unknown>, home: string, runId: string, harness: string, mode: 'runtime' | 'admin'): Promise<{ content: { type: 'text'; text: string }[]; isError?: boolean; structuredContent?: Record<string, unknown>; delivery?: ReceiptDelivery }> {
+async function callTool(params: Record<string, unknown>, home: string, runId: string, harness: string, mode: 'runtime' | 'admin', projectBinding: McpProjectBinding, poolOwner?: string): Promise<{ content: { type: 'text'; text: string }[]; isError?: boolean; structuredContent?: Record<string, unknown>; delivery?: ReceiptDelivery }> {
   const args = typeof params.arguments === 'object' && params.arguments !== null ? params.arguments as Record<string, unknown> : {};
   const retrieval = new SkillRetrievalService(home);
   try {
     if (mode === 'runtime' && (typeof params.name !== 'string' || !runtimeTools.has(params.name))) return { ...result('Tool is unavailable in runtime mode.'), isError: true };
+    const projectPath = assertBoundMcpProject(projectBinding);
+    if (projectPath && (projectRequiredTools.has(String(params.name)) && params.name !== 'project_register' || registrationScopedTools.has(String(params.name)) || params.name === 'memory_propose' && args.scope === 'project')) requireMcpRegistration(projectBinding, home);
+    if (!projectPath && (projectRequiredTools.has(String(params.name)) || (params.name === 'memory_search' || params.name === 'memory_propose' || params.name === 'context_search') && args.scope === 'project')) throw new Error('This tool requires a launcher-bound project. Start MCP with --project <directory>.');
     if (params.name === 'skill_search') {
       if (typeof args.query === 'string' && args.queries === undefined) return result(JSON.stringify(retrieval.search(args.query, 20)));
       if (args.query === undefined && Array.isArray(args.queries)) return result(JSON.stringify(retrieval.searchBatch(args.queries)));
@@ -471,9 +542,9 @@ async function callTool(params: Record<string, unknown>, home: string, runId: st
       // policy to required and ordinary lookups without inventing Codex.
       const host = harness && harness !== 'mcp' && harness !== 'mcp-http' ? { harness } : {};
       if (args.requiredSkills !== undefined) {
-        return result(JSON.stringify(resolveSkills(args.query, { ...host, budget: 6000, maxCandidates: 5, home, requiredSkills: args.requiredSkills as import('./resolver.js').RequiredSkillSelector[] })));
+        return result(JSON.stringify(resolveSkills(args.query, { ...host, budget: 6000, maxCandidates: 5, home, ...(projectPath ? { cwd: projectPath } : {}), requiredSkills: args.requiredSkills as import('./resolver.js').RequiredSkillSelector[] })));
       }
-      return result(compactSkillResolution(retrieval.resolve(args.query, 6000, { maxCandidates: 5, cwd: process.cwd(), ...host })));
+      return result(compactSkillResolution(retrieval.resolve(args.query, 6000, { maxCandidates: 5, ...(projectPath ? { cwd: projectPath } : {}), ...host })));
     }
     if (params.name === 'skill_discover' && typeof args.requiredSkill === 'string') return result(JSON.stringify(await discoverRequiredSkill(args.requiredSkill, { home, ...(typeof args.query === 'string' ? { query: args.query } : {}), ...(typeof args.limit === 'number' ? { limit: args.limit } : {}) })));
     if (params.name === 'skill_load' && typeof args.id === 'string') {
@@ -504,16 +575,16 @@ async function callTool(params: Record<string, unknown>, home: string, runId: st
     if (params.name === 'memory_search' && typeof args.query === 'string') {
       const scope = args.scope === 'user' || args.scope === 'project' || args.scope === 'profile' ? args.scope : undefined;
       const profileName = typeof args.profileName === 'string' ? args.profileName : undefined;
-      return bounded(JSON.stringify(searchMemories(args.query, { ...(scope ? { scope } : {}), ...(profileName ? { profileName } : {}), harness, projectPath: process.cwd(), home })));
+      return bounded(JSON.stringify(searchMemories(args.query, { ...(scope ? { scope } : {}), ...(profileName ? { profileName } : {}), harness, ...(projectPath ? { projectPath } : {}), home })));
     }
     if (params.name === 'memory_propose' && (args.scope === 'user' || args.scope === 'project' || args.scope === 'profile') && typeof args.title === 'string' && typeof args.body === 'string') {
-      const id = proposeMemory({ scope: args.scope, title: args.title, body: args.body, ...(args.scope === 'project' ? { projectPath: process.cwd() } : {}), ...(args.scope === 'profile' && typeof args.profileName === 'string' ? { profileName: args.profileName } : {}), ...(typeof args.expiresAt === 'string' ? { expiresAt: args.expiresAt } : {}), provenance: harness, home });
+      const id = proposeMemory({ scope: args.scope, title: args.title, body: args.body, ...(args.scope === 'project' ? { projectPath: projectPath! } : {}), ...(args.scope === 'profile' && typeof args.profileName === 'string' ? { profileName: args.profileName } : {}), ...(typeof args.expiresAt === 'string' ? { expiresAt: args.expiresAt } : {}), provenance: harness, home });
       return result(JSON.stringify({ id, status: 'pending', approval: 'harness-buddy memory approve <id>' }));
     }
-    if (params.name === 'harness_status') return bounded(JSON.stringify(harnessStatus()));
-    if (params.name === 'harness_matrix') return bounded(JSON.stringify(harnessCapabilityMatrix(undefined, process.cwd(), home)));
+    if (params.name === 'harness_status') return bounded(JSON.stringify(harnessStatus(undefined, projectPath ?? null, home)));
+    if (params.name === 'harness_matrix') return bounded(JSON.stringify(harnessCapabilityMatrix(undefined, projectPath ?? null, home)));
     if (params.name === 'bundle_status') return bounded(JSON.stringify(listBundleStatus(home)));
-    if (params.name === 'companion_status') return bounded(JSON.stringify(companionStatus({ projectPath: process.cwd(), home })));
+    if (params.name === 'companion_status') return bounded(JSON.stringify(companionStatus({ projectPath: projectPath ?? null, home })));
     if (params.name === 'pack_list') return bounded(JSON.stringify(listInstalledPacks(home)));
     if (params.name === 'capability_resolve' && typeof args.query === 'string') {
       const kind = typeof args.kind === 'string' ? args.kind as CapabilityKind : undefined;
@@ -524,13 +595,14 @@ async function callTool(params: Record<string, unknown>, home: string, runId: st
       return bounded(JSON.stringify(loadTrustedCapability(args.id, home, args.allowDeclarativeAgents === true)));
     }
     if (params.name === 'lsp_status') {
-      return bounded(JSON.stringify({ ...detectProjectLsp(process.cwd(), home), warmPool: lspPoolStats() }));
+      return bounded(JSON.stringify({ ...detectProjectLsp(projectPath!, home), warmPool: lspPoolStats(poolOwner) }));
     }
     if (params.name === 'lsp_query' && typeof args.operation === 'string') {
       const op = args.operation as LspOperation;
       if (!['symbols', 'workspace_symbols', 'hover', 'definition', 'references', 'diagnostics', 'code_actions', 'prepare_rename'].includes(op)) throw new Error('Invalid LSP operation.');
       const res = await queryLspServer({
-        projectPath: process.cwd(),
+        projectPath: projectPath!,
+        ...(poolOwner===undefined?{}:{poolOwner}),
         ...(typeof args.filePath === 'string' && args.filePath ? { filePath: args.filePath } : {}),
         ...(typeof args.query === 'string' ? { query: args.query } : {}),
         operation: op,
@@ -544,19 +616,23 @@ async function callTool(params: Record<string, unknown>, home: string, runId: st
     }
     if (params.name === 'mcp_proxy_discover') {
       const res = await discoverProxyTools({
+        ...(poolOwner===undefined?{}:{poolOwner}),
+        projectPath: projectPath ?? null,
         ...(typeof args.query === 'string' && args.query ? { query: args.query } : {}),
         ...(typeof args.serverName === 'string' && args.serverName ? { serverName: args.serverName } : {}),
         ...(args.refresh === true ? { refresh: true } : {}),
         persistent: true,
         home
       });
-      return bounded(JSON.stringify({ ...res, warmPool: mcpProxyPoolStats() }));
+      return bounded(JSON.stringify({ ...res, warmPool: mcpProxyPoolStats(poolOwner) }));
     }
     if (params.name === 'mcp_proxy_call' && typeof args.serverName === 'string' && typeof args.toolName === 'string') {
       const toolArgs = args.arguments && typeof args.arguments === 'object' && !Array.isArray(args.arguments)
         ? args.arguments as Record<string, unknown>
         : {};
       const res = await callProxyTool({
+        ...(poolOwner===undefined?{}:{poolOwner}),
+        projectPath: projectPath ?? null,
         serverName: args.serverName,
         toolName: args.toolName,
         arguments: toolArgs,
@@ -571,14 +647,14 @@ async function callTool(params: Record<string, unknown>, home: string, runId: st
     }
     if (params.name === 'tool_run' && typeof args.name === 'string') {
       const extraArgs = Array.isArray(args.args) && args.args.every(a => typeof a === 'string') ? args.args as string[] : [];
-      return bounded(JSON.stringify(runApprovedTool({ name: args.name, args: extraArgs, projectPath: process.cwd(), harness, home })));
+      return bounded(JSON.stringify(runApprovedTool({ name: args.name, args: extraArgs, projectPath: projectPath!, harness, home })));
     }
     if (params.name === 'blueprint_status') {
-      return bounded(JSON.stringify(previewProjectBlueprint(process.cwd(), home)));
+      return bounded(JSON.stringify(previewProjectBlueprint(projectPath!, home)));
     }
     if (params.name === 'collection_search' && typeof args.query === 'string') {
       const results = searchSkillsWithCollections(args.query, {
-        projectPath: process.cwd(),
+        ...(projectPath ? { projectPath } : {}),
         ...(typeof args.collection === 'string' && args.collection ? { collection: args.collection } : {}),
         ...(typeof args.tag === 'string' && args.tag ? { tag: args.tag } : {}),
         ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
@@ -589,62 +665,63 @@ async function callTool(params: Record<string, unknown>, home: string, runId: st
     if (params.name === 'goal_status') {
       const status = typeof args.status === 'string' ? args.status as GoalStatus : undefined;
       return bounded(JSON.stringify({
-        policy: getProjectSecurityPolicy(process.cwd(), home),
-        gate: checkGoalAndVerificationGate(process.cwd(), home),
-        goals: listGoals({ projectPath: process.cwd(), ...(status ? { status } : {}), home }),
-        recentVerifications: listVerifications({ projectPath: process.cwd(), limit: 10, home })
+        policy: getProjectSecurityPolicy(projectPath!, home),
+        gate: checkGoalAndVerificationGate(projectPath!, home),
+        goals: listGoals({ projectPath: projectPath!, ...(status ? { status } : {}), home }),
+        recentVerifications: listVerifications({ projectPath: projectPath!, limit: 10, home })
       }));
     }
     if (params.name === 'checkpoint_latest') {
-      return bounded(JSON.stringify({ checkpoint: getLatestCheckpoint(process.cwd(), home) }));
+      return bounded(JSON.stringify({ checkpoint: getLatestCheckpoint(projectPath!, home) }));
     }
     if (params.name === 'audit_recent') {
       const category = typeof args.category === 'string' ? args.category as AuditCategory : undefined;
       const limit = typeof args.limit === 'number' ? args.limit : 20;
-      return bounded(JSON.stringify({ events: listAuditEvents({ projectPath: process.cwd(), ...(category ? { category } : {}), limit, home }) }));
+      return bounded(JSON.stringify({ events: listAuditEvents({ projectPath: projectPath!, ...(category ? { category } : {}), limit, home }) }));
     }
     if (params.name === 'companion_doctor') {
-      return bounded(JSON.stringify(checkNativeDrift(home)));
+      return bounded(JSON.stringify(checkNativeDrift(home, { projectRoot: projectPath! })));
     }
     if (params.name === 'prompt_budget') {
       const budgetTokens = typeof args.budgetTokens === 'number' ? args.budgetTokens : undefined;
-      return bounded(JSON.stringify(promptBudgetReport({ projectPath: process.cwd(), ...(budgetTokens ? { budgetTokens } : {}), home })));
+      return bounded(JSON.stringify(promptBudgetReport({ projectPath: projectPath!, ...(budgetTokens ? { budgetTokens } : {}), home })));
     }
     if (params.name === 'companion_telemetry') {
-      return bounded(JSON.stringify(buildTelemetrySummary({ projectPath: process.cwd(), home })));
+      return bounded(JSON.stringify(buildProjectTelemetrySummary({ projectPath: projectPath!, home })));
     }
     if (params.name === 'task_list') {
       const status = typeof args.status === 'string' ? args.status as TaskStatus : undefined;
       const limit = typeof args.limit === 'number' ? args.limit : 50;
-      return bounded(JSON.stringify({ tasks: listTasks({ projectPath: process.cwd(), ...(status ? { status } : {}), limit, home }) }));
+      return bounded(JSON.stringify({ tasks: listTasks({ projectPath: projectPath!, ...(status ? { status } : {}), limit, home }) }));
     }
     if (params.name === 'task_gate_status') {
-      return bounded(JSON.stringify(checkTaskCompletionGate(process.cwd(), home)));
+      return bounded(JSON.stringify(checkTaskCompletionGate(projectPath!, home)));
     }
     if (params.name === 'context_search' && typeof args.query === 'string') {
-      const scope = args.scope === 'global' || args.scope === 'project' ? args.scope as ContextScope : undefined;
+      const scope = !projectPath ? 'global' : args.scope === 'global' || args.scope === 'project' ? args.scope as ContextScope : undefined;
       const kind = typeof args.kind === 'string' ? args.kind as ContextKind : undefined;
       const results = args.query.trim() === '*'
-        ? listContext({ ...(scope ? { scope } : {}), ...(kind ? { kind } : {}), projectPath: process.cwd(), home })
-        : searchContext(args.query, { ...(scope ? { scope } : {}), ...(kind ? { kind } : {}), projectPath: process.cwd(), home });
+        ? listContext({ ...(scope ? { scope } : {}), ...(kind ? { kind } : {}), ...(projectPath ? { projectPath } : {}), home })
+        : searchContext(args.query, { ...(scope ? { scope } : {}), ...(kind ? { kind } : {}), ...(projectPath ? { projectPath } : {}), home });
       return bounded(JSON.stringify({ results }));
     }
     if (params.name === 'context_handoff') {
-      return bounded(JSON.stringify(buildCrossHarnessHandoff(process.cwd(), home)));
+      return bounded(JSON.stringify(buildCrossHarnessHandoff(projectPath!, home)));
     }
     if (params.name === 'session_replay') {
       const sessionId = typeof args.sessionId === 'string' && args.sessionId ? args.sessionId : undefined;
       const limit = typeof args.limit === 'number' ? args.limit : 50;
-      return bounded(JSON.stringify(buildSessionReplay({ projectPath: process.cwd(), ...(sessionId ? { sessionId } : {}), limit, home })));
+      return bounded(JSON.stringify(buildSessionReplay({ projectPath: projectPath!, projectOnly: true, ...(sessionId ? { sessionId } : {}), limit, home })));
     }
     if (params.name === 'workspace_handoff') {
-      const target = typeof args.workspace === 'string' && args.workspace.trim() ? args.workspace.trim() : process.cwd();
       try {
-        return bounded(JSON.stringify(buildWorkspaceHandoff(target, home)));
+        const handoff = buildWorkspaceHandoff(projectPath!, home);
+        if (args.workspace !== undefined && String(args.workspace).trim().toLowerCase() !== handoff.workspace) throw new Error('Workspace must be the group containing the launcher-bound project.');
+        return bounded(JSON.stringify(handoff));
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'No workspace group configured.';
         if (/No workspace group found/i.test(msg)) {
-          return bounded(JSON.stringify({ schemaVersion: 1, workspace: null, repos: [], note: msg }));
+          return bounded(JSON.stringify({ schemaVersion: 1, workspace: null, repos: [], note: 'No workspace group configured for the launcher-bound project.' }));
         }
         throw err;
       }
@@ -653,19 +730,20 @@ async function callTool(params: Record<string, unknown>, home: string, runId: st
       const limit = typeof args.limit === 'number' ? args.limit : 10;
       return bounded(JSON.stringify({ results: await hybridSearchSkills(args.query, { limit, home }) }));
     }
-    if (params.name === 'project_status') return bounded(JSON.stringify(projectStatus(process.cwd())));
+    if (params.name === 'project_status') return bounded(JSON.stringify(projectPath ? { ...projectStatus(projectPath), scope: 'project', registration: mcpRegistrationState(projectBinding, home) } : { scope: 'global', registered: false, projectId: null }));
     if (params.name === 'product_status') {
       const report = compatibilityReport(home);
       const clientVersion = typeof args.clientVersion === 'string' ? args.clientVersion : undefined;
       const clientBuildId = typeof args.clientBuildId === 'string' ? args.clientBuildId : undefined;
       const available = new Set(availableToolNames(mode));
-      return bounded(JSON.stringify({ schemaVersion: 1, productVersion: PRODUCT_VERSION, buildId: BUILD_ID, mcpServerVersion: PRODUCT_VERSION, mcpBuildId: BUILD_ID, ...(clientVersion === undefined ? {} : { clientVersion, cliServerMismatch: clientVersion !== PRODUCT_VERSION }), ...(clientBuildId === undefined ? {} : { clientBuildId, cliServerBuildMismatch: clientBuildId !== BUILD_ID }), nodeVersion: report.nodeVersion, nodeCompatible: report.nodeCompatible, protocolVersions: [modernVersion, ...legacyVersions], resultSchemas: { skillLoadV1: 'stable', dependencyPlanV1: 'stable', machineErrorV1: 'stable', legacyPayloads: 'legacy' }, registrySchemaVersions: REGISTRY_SCHEMA_VERSIONS, detectedRegistrySchema: report.detectedRegistrySchema, registryCompatible: report.registryCompatible, sourceRegistrySchemaVersions: SOURCE_REGISTRY_SCHEMA_VERSIONS, detectedSourceRegistrySchema: report.detectedSourceRegistrySchema, sourceRegistryCompatible: report.sourceRegistryCompatible, sourceMigrationRequired: report.sourceMigrationRequired, recoveryRequired: report.recoveryRequired, mode, sessionReceipts: true, toolsAvailable: mode === 'admin' ? 'runtime+admin' : 'runtime', toolAvailability: tools.map(tool => ({ name: tool.name, available: available.has(tool.name), requiredMode: runtimeTools.has(tool.name) ? 'runtime' : 'admin' })) }));
+      const registration = mcpRegistrationState(projectBinding, home);
+      return bounded(JSON.stringify({ schemaVersion: 1, productVersion: PRODUCT_VERSION, buildId: BUILD_ID, mcpServerVersion: PRODUCT_VERSION, mcpBuildId: BUILD_ID, ...(clientVersion === undefined ? {} : { clientVersion, cliServerMismatch: clientVersion !== PRODUCT_VERSION }), ...(clientBuildId === undefined ? {} : { clientBuildId, cliServerBuildMismatch: clientBuildId !== BUILD_ID }), nodeVersion: report.nodeVersion, nodeCompatible: report.nodeCompatible, protocolVersions: [modernVersion, ...legacyVersions], resultSchemas: { skillLoadV1: 'stable', dependencyPlanV1: 'stable', machineErrorV1: 'stable', legacyPayloads: 'legacy' }, registrySchemaVersions: REGISTRY_SCHEMA_VERSIONS, detectedRegistrySchema: report.detectedRegistrySchema, registryCompatible: report.registryCompatible, sourceRegistrySchemaVersions: SOURCE_REGISTRY_SCHEMA_VERSIONS, detectedSourceRegistrySchema: report.detectedSourceRegistrySchema, sourceRegistryCompatible: report.sourceRegistryCompatible, sourceMigrationRequired: report.sourceMigrationRequired, recoveryRequired: report.recoveryRequired, mode, projectScope: projectPath ? 'project' : 'global', projectRegistration: registration, sessionReceipts: true, toolsAvailable: mode === 'admin' ? 'runtime+admin' : 'runtime', toolAvailability: tools.map(tool => ({ name: tool.name, available: available.has(tool.name) && (Boolean(projectPath) || !projectRequiredTools.has(tool.name)) && (registration !== 'unverified' || tool.name === 'project_register' || !projectRequiredTools.has(tool.name) && !registrationScopedTools.has(tool.name)), ...(projectRequiredTools.has(tool.name) ? { requiresProject: true } : {}), requiredMode: runtimeTools.has(tool.name) ? 'runtime' : 'admin' })) }));
     }
     if (params.name === 'project_register' && (args.apply === undefined || typeof args.apply === 'boolean')) {
       const apply = args.apply === true;
-      const status = initializeProject(process.cwd(), !apply);
-      const project = projectStatus(process.cwd());
-      return bounded(JSON.stringify({ projectId: project.projectId, registered: project.registered, action: status.action, applied: apply }));
+      const status = initializeProject(projectPath!, !apply);
+      const project = projectStatus(projectPath!);
+      return bounded(JSON.stringify({ projectId: project.projectId, registered: project.registered, action: status.action, applied: apply, registration: mcpRegistrationState(projectBinding, home) }));
     }
     if (params.name === 'capability_status') {
       const offset = args.offset === undefined ? 0 : args.offset;
@@ -691,7 +769,7 @@ async function callTool(params: Record<string, unknown>, home: string, runId: st
   } catch (error) {
     const rawMessage = error instanceof Error ? error.message : 'Tool call failed.';
     const message = rawMessage.replaceAll(home, '<private-data-home>');
-    const code = error instanceof RetrievalError ? error.code : 'CAPABILITY_UNAVAILABLE';
+    const code = error instanceof RetrievalError ? error.code : error instanceof McpProjectScopeError ? 'PROJECT_SCOPE_UNAVAILABLE' : 'CAPABILITY_UNAVAILABLE';
     const detail = { schemaVersion: 1, error: { code, message } };
     return { ...result(JSON.stringify(detail)), structuredContent: detail, isError: true };
   }

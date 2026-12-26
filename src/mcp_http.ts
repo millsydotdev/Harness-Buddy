@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { dispatchMcpRequest } from './mcp.js';
+import { assertBoundMcpProject, bindMcpProject, closeMcpTransportPools, dispatchMcpRequest, type McpProjectBinding } from './mcp.js';
 import { SkillSessions } from './skill_sessions.js';
 import { dataHome } from './store.js';
 
@@ -56,6 +56,7 @@ export async function startMcpHttpServer(options: {
   token?: string;
   home?: string;
   mode?: 'runtime' | 'admin';
+  projectBinding?: McpProjectBinding;
 } = {}): Promise<{
   server: Server;
   host: string;
@@ -71,12 +72,19 @@ export async function startMcpHttpServer(options: {
   }
   const home = options.home ?? dataHome();
   const mode = options.mode ?? 'runtime';
+  // Shared listeners default to global, never the daemon launch directory.
+  const projectBinding = options.projectBinding ?? bindMcpProject(null);
+  assertBoundMcpProject(projectBinding);
   const token = options.token?.trim() || randomBytes(24).toString('hex');
   if(!/^[A-Za-z0-9._~+/=-]{32,256}$/.test(token))throw new Error('HTTP MCP requires a strong bearer token.');
   const urlHost=host==='::1'?'[::1]':host;
   let expectedAuthority='';
   let expectedOrigin='';
   const httpSessions = new Map<string, StreamableSession>();
+  const activeRequests = new Set<Promise<void>>();
+  const retirements = new Map<string, Promise<void>>();
+  let closing = false;
+  let closePromise: Promise<void> | undefined;
 
   const sendJson = (res: ServerResponse, status: number, body: unknown, extraHeaders: Record<string, string> = {}): void => {
     const payload = `${JSON.stringify(body)}\n`;
@@ -98,11 +106,22 @@ export async function startMcpHttpServer(options: {
     return sent;
   };
 
-  const retire=(session:StreamableSession):void=>{for(const stream of session.streams)try{stream.end();}catch{/* ignore */}session.streams.clear();httpSessions.delete(session.id);};
-  const expire=()=>{const now=Date.now();for(const session of httpSessions.values())if(!session.busy&&(now-session.lastSeenAt>SESSION_IDLE_MS||now-session.createdAt>MAX_SESSION_AGE_MS))retire(session);};
+  const retire=(session:StreamableSession):Promise<void>=>{
+    const existing = retirements.get(session.id);
+    if (existing) return existing;
+    for(const stream of session.streams)try{stream.end();}catch{/* ignore */}
+    session.streams.clear();httpSessions.delete(session.id);
+    const retirement=closeMcpTransportPools(session.id);
+    retirements.set(session.id,retirement);
+    // Retain failed retirement receipts for server shutdown; never silently report success.
+    void retirement.then(()=>retirements.delete(session.id),()=>{});
+    return retirement;
+  };
+  const expire=()=>{const now=Date.now();for(const session of httpSessions.values())if(!session.busy&&(now-session.lastSeenAt>SESSION_IDLE_MS||now-session.createdAt>MAX_SESSION_AGE_MS))void retire(session).catch(()=>{});};
   const expiry=setInterval(expire,30_000);expiry.unref();
   const server = createServer((req, res) => {
-    void (async () => {
+    const request = (async () => {
+      if(closing){sendJson(res,503,{error:'HTTP MCP server is closing.'});return;}
       expire();
       if(req.headers.host!==expectedAuthority||req.headers.origin!==undefined&&req.headers.origin!==expectedOrigin){sendJson(res,403,{error:'HTTP MCP origin refused.'});return;}
       const urlPath = req.url ?? '/';
@@ -111,7 +130,10 @@ export async function startMcpHttpServer(options: {
         return;
       }
       if (!bearerMatches(req.headers.authorization, token)) {
-        sendJson(res, 401, { error: 'Unauthorized: valid Bearer token required.' });
+        // Reject before consuming an unauthenticated body. The connection is
+        // deliberately non-reusable; a later authenticated request must use
+        // a fresh connection rather than racing the unread rejected request.
+        sendJson(res, 401, { error: 'Unauthorized: valid Bearer token required.' }, {'connection':'close'});
         return;
       }
       if (urlPath !== '/mcp') {
@@ -156,11 +178,8 @@ export async function startMcpHttpServer(options: {
           return;
         }
         const session = httpSessions.get(incomingSessionId)!;
-        for (const stream of session.streams) {
-          try { stream.end(); } catch { /* ignore */ }
-        }
-        session.streams.clear();
-        httpSessions.delete(incomingSessionId);
+        if(session.busy){sendJson(res,409,{error:'MCP session request already pending.'});return;}
+        try{await retire(session);}catch{sendJson(res,500,{error:'MCP session cleanup is incomplete.'});return;}
         sendJson(res, 200, { closed: true, sessionId: incomingSessionId });
         return;
       }
@@ -176,13 +195,15 @@ export async function startMcpHttpServer(options: {
         if(!String(req.headers['content-type']??'').startsWith('application/json')){sendJson(res,415,{error:'JSON-RPC content type required.'});return;}
         const parsed=JSON.parse(await readBody(req)) as Record<string,unknown>;
         if(!parsed||Array.isArray(parsed)||parsed.jsonrpc!=='2.0'||typeof parsed.method!=='string'){sendJson(res,400,{error:'Invalid JSON-RPC request.'});return;}
+        if(closing){sendJson(res,503,{error:'HTTP MCP server is closing.'});return;}
         const method=parsed.method;
         if(method==='initialize'){
-          if(incomingSessionId||!Object.hasOwn(parsed,'id')||httpSessions.size>=MAX_HTTP_SESSIONS){sendJson(res,400,{error:'MCP initialization refused.'});return;}
+          if(incomingSessionId||!Object.hasOwn(parsed,'id')||httpSessions.size+retirements.size>=MAX_HTTP_SESSIONS){sendJson(res,400,{error:'MCP initialization refused.'});return;}
           const skillSessions=new SkillSessions(Date.now,home);
-          const response=await dispatchMcpRequest(parsed,{home,mode,skillSessions,harness:'mcp-http'});
+          const response=await dispatchMcpRequest(parsed,{home,mode,skillSessions,harness:'mcp-http',projectBinding});
           const protocol=(response?.result as {protocolVersion?:unknown}|undefined)?.protocolVersion;
           if(typeof protocol!=='string'||response?.error){sendJson(res,400,{error:'MCP initialization refused.'});return;}
+          if(closing||httpSessions.size+retirements.size>=MAX_HTTP_SESSIONS){sendJson(res,503,{error:'MCP initialization refused.'});return;}
           const id=randomUUID();const now=Date.now();httpSessions.set(id,{id,protocol,initialized:false,busy:false,createdAt:now,lastSeenAt:now,streams:new Set(),skillSessions});
           sendJson(res,200,response,{'mcp-session-id':id});return;
         }
@@ -193,7 +214,7 @@ export async function startMcpHttpServer(options: {
         if(!session.initialized){sendJson(res,409,{error:'MCP initialization must finish before requests.'});return;}
         if(session.busy){sendJson(res,429,{error:'MCP session request already pending.'});return;}
         active=session;session.busy=true;session.lastSeenAt=Date.now();
-        const response=await dispatchMcpRequest(parsed,{home,mode,skillSessions:session.skillSessions,harness:'mcp-http'});
+        const response=await dispatchMcpRequest(parsed,{home,mode,skillSessions:session.skillSessions,harness:'mcp-http',projectBinding,poolOwner:session.id});
         const extraHeaders={'mcp-session-id':session.id};
         if(response===null){res.writeHead(202,extraHeaders);res.end();return;}
         if(method==='tools/call')broadcastNotification(session.id,'tool_result',{completed:true});
@@ -203,6 +224,8 @@ export async function startMcpHttpServer(options: {
       } finally {if(active){active.busy=false;active.lastSeenAt=Date.now();}}
 
     })();
+    activeRequests.add(request);
+    void request.then(()=>activeRequests.delete(request),()=>activeRequests.delete(request));
   });
 
   server.requestTimeout=15_000;server.headersTimeout=10_000;server.maxConnections=128;
@@ -219,13 +242,18 @@ export async function startMcpHttpServer(options: {
     url: `${expectedOrigin}/mcp`,
     token,
     broadcastNotification,
-    close: async () => {
-      for (const session of httpSessions.values()) {
-        for (const stream of session.streams) { try { stream.end(); } catch { /* ignore */ } }
+    close: () => closePromise ??= (async () => {
+      closing=true;clearInterval(expiry);
+      // Stop admissions and owned SSE streams before waiting for actual admitted work.
+      for(const session of httpSessions.values()){
+        for(const stream of session.streams)try{stream.end();}catch{/* ignore */}
         session.streams.clear();
       }
-      httpSessions.clear();clearInterval(expiry);
-      await new Promise<void>(res => server.close(() => res()));
-    }
+      const stopped=new Promise<void>((resolve,reject)=>server.close(error=>error?reject(new Error('HTTP MCP listener did not close.')):resolve()));
+      const listener=await Promise.allSettled([stopped]);
+      await Promise.allSettled([...activeRequests]);
+      const cleanup=await Promise.allSettled([...retirements.values(),...[...httpSessions.values()].map(retire)]);
+      if([...listener,...cleanup].some(result=>result.status==='rejected'))throw new Error('HTTP MCP shutdown is incomplete.');
+    })()
   };
 }

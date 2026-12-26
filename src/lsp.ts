@@ -741,6 +741,7 @@ function summarizeLspResult(operation: LspOperation, raw: unknown, projectRoot: 
 
 type WarmLspSession = {
   key: string;
+  poolOwner?: string;
   serverName: string;
   sha256: string;
   projectRoot: string;
@@ -759,6 +760,7 @@ type WarmLspSession = {
 };
 
 const warmLspPool = new Map<string, WarmLspSession>();
+const startingLspSessions=new Map<string,{poolOwner?:string;promise:Promise<WarmLspSession>}>();
 // Closing sessions must remain observable until the owned child and its
 // stdio have actually closed; removing a pool entry is not a process receipt.
 const retiringLspSessions = new Set<WarmLspSession>();
@@ -766,11 +768,13 @@ function removeExactLspSession(session: WarmLspSession): void {
   if (warmLspPool.get(session.key) === session) warmLspPool.delete(session.key);
 }
 
-export function lspPoolStats(): { activeSessions: number; retiringSessions: number; sessions: { server: string; reusedCount: number; lastUsedAt: string }[] } {
+export function lspPoolStats(poolOwner?:string): { activeSessions: number; retiringSessions: number; sessions: { server: string; reusedCount: number; lastUsedAt: string }[] } {
+  const owned=(session:WarmLspSession)=>poolOwner===undefined||session.poolOwner===poolOwner;
+  const active=[...warmLspPool.values()].filter(owned);
   return {
-    activeSessions: warmLspPool.size,
-    retiringSessions: retiringLspSessions.size,
-    sessions: [...warmLspPool.values()].map(s => ({
+    activeSessions: active.length,
+    retiringSessions: [...retiringLspSessions].filter(owned).length,
+    sessions: active.map(s => ({
       server: s.serverName,
       reusedCount: s.reusedCount,
       lastUsedAt: new Date(s.lastUsedAt).toISOString()
@@ -778,19 +782,38 @@ export function lspPoolStats(): { activeSessions: number; retiringSessions: numb
   };
 }
 
-export async function closeLspPool(): Promise<number> {
-  const sessions = [...new Set([...warmLspPool.values(), ...retiringLspSessions])];
-  const completed = await Promise.allSettled(sessions.map(s => s.close()));
+export async function closeLspPool(poolOwner?:string): Promise<number> {
+  // Transport shutdown stops new admissions before waiting here. Retained
+  // starting sessions must reach their initialization/retirement outcome.
+  const starting=[...startingLspSessions.values()].filter(row=>poolOwner===undefined||row.poolOwner===poolOwner);
+  const sessions = new Map<WarmLspSession,Promise<void>>();
+  const retirePublished=():void=>{
+    for(const session of new Set([...warmLspPool.values(),...retiringLspSessions])){
+      if((poolOwner===undefined||session.poolOwner===poolOwner)&&!sessions.has(session)){
+        const retirement=session.close();
+        // Keep the rejection observed while admitted starts reach their outcome.
+        void retirement.catch(()=>{});
+        sessions.set(session,retirement);
+      }
+    }
+  };
+  // Remove already-published entries from admission synchronously, before
+  // yielding to any other request. Then account for admitted starts as well.
+  retirePublished();
+  if(starting.length){await Promise.allSettled(starting.map(row=>row.promise));retirePublished();}
+  const completed = await Promise.allSettled(sessions.values());
   if (completed.some(result => result.status === 'rejected')) {
     throw new Error('One or more owned LSP sessions did not retire; cleanup is not complete.');
   }
-  return sessions.length;
+  return sessions.size;
 }
 
 async function createLspSession(
   server: LspServerRecord,
   physicalProject: string,
-  timeoutMs: number
+  timeoutMs: number,
+  poolKey:string,
+  poolOwner?:string
 ): Promise<WarmLspSession> {
   const rootUri = pathToFileURL(physicalProject).href;
   const child = spawn(server.command, server.args, {
@@ -823,7 +846,8 @@ async function createLspSession(
   const ownedChildRunning = () => child.pid !== undefined && child.exitCode === null && child.signalCode === null && !childClosed;
 
   const session: WarmLspSession = {
-    key: `${server.name}:${server.sha256}:${physicalProject}`,
+    key: poolKey,
+    ...(poolOwner===undefined?{}:{poolOwner}),
     serverName: server.name,
     sha256: server.sha256,
     projectRoot: physicalProject,
@@ -978,6 +1002,7 @@ export async function queryLspServer(options: {
   timeoutMs?: number;
   persistent?: boolean;
   idleTimeoutMs?: number;
+  poolOwner?:string;
   home?: string;
 }): Promise<{
   ok: boolean;
@@ -1034,7 +1059,8 @@ export async function queryLspServer(options: {
   const timeoutMs = Math.max(500, Math.min(20_000, options.timeoutMs ?? 8000));
   const deadline = Date.now() + timeoutMs;
   const remaining = (): number => Math.max(200, deadline - Date.now());
-  const poolKey = `${server.name}:${server.sha256}:${physicalProject}`;
+  // Same approved server bytes do not confer shared process ownership.
+  const poolKey=JSON.stringify([options.poolOwner??null,resolve(home),server.name,server.sha256,physicalProject]);
   let session: WarmLspSession | undefined;
   let warmReused = false;
 
@@ -1045,11 +1071,20 @@ export async function queryLspServer(options: {
       session.reusedCount++;
       warmReused = true;
     } else {
-      session = await createLspSession(server, physicalProject, remaining());
-      warmLspPool.set(poolKey, session);
+      const starting=startingLspSessions.get(poolKey);
+      if(starting){session=await starting.promise;session.reusedCount++;warmReused=true;}
+      else{
+        const promise=createLspSession(server,physicalProject,remaining(),poolKey,options.poolOwner).then(created=>{
+          if(created.closed)throw new Error('LSP session closed during initialization.');
+          warmLspPool.set(poolKey,created);return created;
+        });
+        const entry={...(options.poolOwner===undefined?{}:{poolOwner:options.poolOwner}),promise};
+        startingLspSessions.set(poolKey,entry);
+        try{session=await promise;}finally{if(startingLspSessions.get(poolKey)===entry)startingLspSessions.delete(poolKey);}
+      }
     }
   } else {
-    session = await createLspSession(server, physicalProject, remaining());
+    session = await createLspSession(server,physicalProject,remaining(),poolKey,options.poolOwner);
   }
 
   try {

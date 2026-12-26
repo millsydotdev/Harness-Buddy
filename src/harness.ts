@@ -1173,8 +1173,11 @@ export function recordHarnessVerification(input: { harness: string; route: strin
   return record;
 }
 
-export function harnessStatus(home = process.env.HOME ?? homedir(), project = process.cwd(), library = dataHome()): { id: string; installed: boolean; detected: boolean; connected: boolean | null; mcpConfigured: boolean | null; verified: boolean; hostHandshake: 'not-observed'; nativeResourcesPresent: boolean | null; verification?: HarnessVerificationStatus; mechanism: string }[] {
+export function harnessStatus(home = process.env.HOME ?? homedir(), project: string | null = process.cwd(), library = dataHome()): { observedScope: 'global' | 'project+global'; id: string; installed: boolean; detected: boolean; connected: boolean | null; mcpConfigured: boolean | null; verified: boolean; hostHandshake: 'not-observed'; nativeResourcesPresent: boolean | null; verification?: HarnessVerificationStatus; mechanism: string }[] {
   const harnessBuddyMcpConfigured = (files: McpConfigFile[]) => exactHarnessBuddyMcpConfigured(files, library);
+  const projectPaths = (...relative: string[]): string[] => project === null ? [] : relative.map(path => join(project, path));
+  const projectConfig = (relative: string, format: McpConfigFile['format'], servers: McpConfigFile['servers']): McpConfigFile[] => projectPaths(relative).map(path => ({ path, format, servers }));
+  const observedScope = project === null ? 'global' as const : 'project+global' as const;
   const codexInstalled = Boolean(executable('codex'));
   const codexDetected = codexInstalled && existsSync(codexHome()) && [join(home, '.agents/skills'), join(codexHome(), 'skills')].some(hasSkillPackage);
   const claudeConfig = process.env.CLAUDE_CONFIG_DIR ?? home;
@@ -1188,20 +1191,20 @@ export function harnessStatus(home = process.env.HOME ?? homedir(), project = pr
     const configured = openCodeEnv.OPENCODE_CONFIG
       ? [resolve(openCodeEnv.OPENCODE_CONFIG)] : [join(openCodeRoot, 'opencode.json'), join(openCodeRoot, 'opencode.jsonc')];
     if (openCodeEnv.OPENCODE_CONFIG && (configured[0] !== openCodeEnv.OPENCODE_CONFIG || !/\.jsonc?$/.test(configured[0]!))) throw new Error('Unresolved OpenCode config path.');
-    openCodeFiles = [...configured, join(project, 'opencode.json'), join(project, 'opencode.jsonc'), join(project, '.opencode/opencode.json'), join(project, '.opencode/opencode.jsonc')].map(path => ({ path, format: path.endsWith('.jsonc') ? 'jsonc' : 'json', servers: 'opencode' }));
+    openCodeFiles = [...configured, ...projectPaths('opencode.json', 'opencode.jsonc', '.opencode/opencode.json', '.opencode/opencode.jsonc')].map(path => ({ path, format: path.endsWith('.jsonc') ? 'jsonc' : 'json', servers: 'opencode' }));
   } catch { /* Do not claim config under unresolved override. */ }
   const freebuffDetected = Boolean(executable('freebuff')) || existsSync(join(home, '.config/Freebuff')) || existsSync(join(home, '.freebuff'));
-  const piSkills = [join(piAgent, 'skills'), join(home, '.agents/skills'), join(project, '.pi/skills'), join(project, '.agents/skills')].some(hasSkillPackage);
+  const piSkills = [join(piAgent, 'skills'), join(home, '.agents/skills'), ...projectPaths('.pi/skills', '.agents/skills')].some(hasSkillPackage);
   const rows = [
     { id: 'codex', installed: codexInstalled, detected: codexDetected, connected: codexGatewayConnected() && codexPromptHookConnected(), mcpConfigured: codexMcpConfiguredFromConfig(codexHome(), library), verified: false, mechanism: 'user-level UserPromptSubmit hook and Codex App Server' },
-    { id: 'claude', installed: Boolean(executable('claude')), detected: Boolean(executable('claude')) && existsSync(process.env.CLAUDE_CONFIG_DIR ?? join(home, '.claude')), connected: hasSkillPackage(join(process.env.CLAUDE_CONFIG_DIR ?? join(home, '.claude'), 'skills')) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(claudeConfig, '.claude.json'), format: 'json', servers: 'mcpServers', claudeProject: project }, { path: join(project, '.mcp.json'), format: 'json', servers: 'mcpServers' }]), verified: false, mechanism: 'native skills or MCP; configuration presence is checked separately' },
-    { id: 'gemini', installed: Boolean(executable('gemini')), detected: Boolean(executable('gemini')) && existsSync(join(home, '.gemini')), connected: hasSkillPackage(join(home, '.agents/skills')) || hasSkillPackage(join(home, '.gemini/skills')) || hasSkillPackage(join(home, '.gemini/extensions')) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(home, '.gemini/settings.json'), format: 'json', servers: 'mcpServers' }, { path: join(project, '.gemini/settings.json'), format: 'json', servers: 'mcpServers' }]), verified: false, mechanism: 'native skills or MCP; configuration presence is checked separately' },
+    { id: 'claude', installed: Boolean(executable('claude')), detected: Boolean(executable('claude')) && existsSync(process.env.CLAUDE_CONFIG_DIR ?? join(home, '.claude')), connected: hasSkillPackage(join(process.env.CLAUDE_CONFIG_DIR ?? join(home, '.claude'), 'skills')) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(claudeConfig, '.claude.json'), format: 'json', servers: 'mcpServers', ...(project === null ? {} : { claudeProject: project }) }, ...projectConfig('.mcp.json', 'json', 'mcpServers')]), verified: false, mechanism: 'native skills or MCP; configuration presence is checked separately' },
+    { id: 'gemini', installed: Boolean(executable('gemini')), detected: Boolean(executable('gemini')) && existsSync(join(home, '.gemini')), connected: hasSkillPackage(join(home, '.agents/skills')) || hasSkillPackage(join(home, '.gemini/skills')) || hasSkillPackage(join(home, '.gemini/extensions')) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(home, '.gemini/settings.json'), format: 'json', servers: 'mcpServers' }, ...projectConfig('.gemini/settings.json', 'json', 'mcpServers')]), verified: false, mechanism: 'native skills or MCP; configuration presence is checked separately' },
     { id: 'opencode', installed: Boolean(executable('opencode')), detected: Boolean(executable('opencode')) && existsSync(openCodeRoot), connected: hasSkillPackage(join(openCodeRoot, 'skills')) ? true : null, mcpConfigured: openCodeFiles ? harnessBuddyMcpConfigured(openCodeFiles) : null, verified: false, mechanism: 'native skills or MCP; configuration presence is checked separately' },
-    { id: 'pi', installed: Boolean(executable('pi')), detected: Boolean(executable('pi')) && (piSkills || existsSync(piAgent)), connected: piSkills ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(piAgent, 'mcp.json'), format: 'json', servers: 'mcpServers' }, { path: join(project, '.pi/mcp.json'), format: 'json', servers: 'mcpServers' }]), verified: false, mechanism: 'native skill directory or MCP; configuration presence is checked separately' },
-    { id: 'cursor', installed: Boolean(executable('cursor') ?? findCursorAgentExecutable()), detected: Boolean(executable('cursor') ?? findCursorAgentExecutable()) && (hasSkillPackage(join(home, '.cursor/skills')) || existsSync(join(home, '.cursor'))), connected: hasSkillPackage(join(home, '.cursor/skills')) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(home, '.cursor/mcp.json'), format: 'json', servers: 'mcpServers' }, { path: join(project, '.cursor/mcp.json'), format: 'json', servers: 'mcpServers' }]), verified: false, mechanism: 'native skill directory or MCP; configuration presence is checked separately' },
-    { id: 'antigravity', installed: Boolean(executable('antigravity') ?? executable('agy')), detected: Boolean(executable('antigravity') ?? executable('agy')) && existsSync(join(home, '.gemini')), connected: ([join(home, '.gemini/config/skills'), join(home, '.gemini/antigravity-cli/skills'), join(home, '.gemini/antigravity/skills')].some(hasSkillPackage) || antigravityPromptHookConnected(home)) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(home, '.gemini/config/mcp_config.json'), format: 'json', servers: 'mcpServers' }, { path: join(project, '.agents/mcp_config.json'), format: 'json', servers: 'mcpServers' }]), verified: false, mechanism: 'Antigravity Desktop or agy CLI candidate; native configuration presence is not host connection or loading' },
+    { id: 'pi', installed: Boolean(executable('pi')), detected: Boolean(executable('pi')) && (piSkills || existsSync(piAgent)), connected: piSkills ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(piAgent, 'mcp.json'), format: 'json', servers: 'mcpServers' }, ...projectConfig('.pi/mcp.json', 'json', 'mcpServers')]), verified: false, mechanism: 'native skill directory or MCP; configuration presence is checked separately' },
+    { id: 'cursor', installed: Boolean(executable('cursor') ?? findCursorAgentExecutable()), detected: Boolean(executable('cursor') ?? findCursorAgentExecutable()) && (hasSkillPackage(join(home, '.cursor/skills')) || existsSync(join(home, '.cursor'))), connected: hasSkillPackage(join(home, '.cursor/skills')) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(home, '.cursor/mcp.json'), format: 'json', servers: 'mcpServers' }, ...projectConfig('.cursor/mcp.json', 'json', 'mcpServers')]), verified: false, mechanism: 'native skill directory or MCP; configuration presence is checked separately' },
+    { id: 'antigravity', installed: Boolean(executable('antigravity') ?? executable('agy')), detected: Boolean(executable('antigravity') ?? executable('agy')) && existsSync(join(home, '.gemini')), connected: ([join(home, '.gemini/config/skills'), join(home, '.gemini/antigravity-cli/skills'), join(home, '.gemini/antigravity/skills')].some(hasSkillPackage) || antigravityPromptHookConnected(home)) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(home, '.gemini/config/mcp_config.json'), format: 'json', servers: 'mcpServers' }, ...projectConfig('.agents/mcp_config.json', 'json', 'mcpServers')]), verified: false, mechanism: 'Antigravity Desktop or agy CLI candidate; native configuration presence is not host connection or loading' },
     { id: 'goose', installed: Boolean(executable('goose')), detected: Boolean(executable('goose')), connected: hasSkillPackage(join(home, '.agents/skills')) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(activeGooseConfigDirectory(home), 'config.yaml'), format: 'yaml', servers: 'extensions' }]), verified: false, mechanism: 'shared Agent Skills root or configured MCP; live session is checked separately' },
-    { id: 'freebuff', installed: freebuffDetected, detected: freebuffDetected, connected: (hasSkillPackage(join(project, '.agents/skills')) || hasSkillPackage(join(home, '.agents/skills'))) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(home, '.agents/mcp.json'), format: 'json', servers: 'mcpServers' }, { path: join(project, '.agents/mcp.json'), format: 'json', servers: 'mcpServers' }]), verified: false, mechanism: 'native .agents/skills, project AGENTS.md, or stdio MCP from .agents/mcp.json; Desktop approval of the server is separate' },
+    { id: 'freebuff', installed: freebuffDetected, detected: freebuffDetected, connected: (projectPaths('.agents/skills').some(hasSkillPackage) || hasSkillPackage(join(home, '.agents/skills'))) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(home, '.agents/mcp.json'), format: 'json', servers: 'mcpServers' }, ...projectConfig('.agents/mcp.json', 'json', 'mcpServers')]), verified: false, mechanism: 'native .agents/skills, project AGENTS.md, or stdio MCP from .agents/mcp.json; Desktop approval of the server is separate' },
     { id: 'aider', installed: Boolean(executable('aider')), detected: Boolean(executable('aider')), connected: null, mcpConfigured: null, verified: false, mechanism: 'Native manual read-only conventions via aider-rule plan; no native MCP adapter' },
     { id: 'custom', installed: Boolean(process.env.HARNESS_BUDDY_CUSTOM_HARNESS), detected: Boolean(process.env.HARNESS_BUDDY_CUSTOM_HARNESS), connected: false, mcpConfigured: null, verified: false, mechanism: 'unsupported adapter' }
   ];
@@ -1210,7 +1213,7 @@ export function harnessStatus(home = process.env.HOME ?? homedir(), project = pr
     const verification = verifications[row.id as VerifiedHarness];
     // A caller-supplied --observed flag is not an authenticated host session or
     // an observed MCP protocol receipt. Preserve history without promoting it.
-    if (!verification) return { ...row, verified: false, hostHandshake: 'not-observed' as const, nativeResourcesPresent: row.connected };
+    if (!verification) return { ...row, observedScope, verified: false, hostHandshake: 'not-observed' as const, nativeResourcesPresent: row.connected };
     const adapterEnabled = harnessAdapterEnabled(row.id);
     let currentPackage = false;
     let routeConfigurationPresent = false;
@@ -1218,14 +1221,14 @@ export function harnessStatus(home = process.env.HOME ?? homedir(), project = pr
       const current = getSkill(verification.skillId, library).skill;
       currentPackage = current.sha256 === verification.sha256 && runtimeEligibility(readRegistry(library), current, { integrityVerified: true }).eligible;
       if (currentPackage && adapterEnabled && verification.route === 'native-skills' && nativeHarnessIds.has(row.id as NativeHarness)) {
-        routeConfigurationPresent = nativeSkillLinked(current.id, row.id as NativeHarness, home, library) || nativeSkillLinked(current.id, row.id as NativeHarness, project, library, 'project');
+        routeConfigurationPresent = nativeSkillLinked(current.id, row.id as NativeHarness, home, library) || (project !== null && nativeSkillLinked(current.id, row.id as NativeHarness, project, library, 'project'));
       } else if (currentPackage && adapterEnabled && verification.route === 'mcp') {
         // This is configuration evidence only; it is not tool discovery or loading.
         routeConfigurationPresent = row.mcpConfigured === true;
       }
     } catch { /* Missing, changed or revoked package/publication is not evidence. */ }
     const observation: HarnessVerificationStatus = { ...verification, active: false, evidence: 'self-reported', currentBuild: verification.recordedBuildId === BUILD_ID, currentPackage, routeConfigurationPresent, adapterEnabled, hostInstalled: row.installed };
-    return { ...row, verified: false, hostHandshake: 'not-observed' as const, nativeResourcesPresent: row.connected, verification: observation };
+    return { ...row, observedScope, verified: false, hostHandshake: 'not-observed' as const, nativeResourcesPresent: row.connected, verification: observation };
   });
 }
 
@@ -1820,14 +1823,15 @@ const harnessContractMeta: Record<string, { declaredSupport: 'supported' | 'mcp-
 
 export function harnessCapabilityMatrix(
   home = process.env.HOME ?? homedir(),
-  project = process.cwd(),
+  project: string | null = process.cwd(),
   library = dataHome(),
   includeScopes = false
-): { schemaVersion: 1; generatedAt: string; harnesses: Record<string, unknown>[] } {
+): { schemaVersion: 1; generatedAt: string; observedScope: 'global' | 'project+global'; harnesses: Record<string, unknown>[] } {
   const statusRows = harnessStatus(home, project, library);
   return {
     schemaVersion: 1,
     generatedAt: new Date().toISOString(),
+    observedScope: project === null ? 'global' : 'project+global',
     harnesses: statusRows.map(row => {
       const meta = harnessContractMeta[row.id] ?? { declaredSupport: 'unsupported', minimumVersion: null, hookEvent: null, nativeConfigPaths: [] };
       const describeScope = (scope: 'global' | 'project') => {

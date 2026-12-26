@@ -30,6 +30,9 @@
     "benchmark:live-ab": "npm run build && node scripts/benchmark-real-llm-ab.mjs",
     "verify:native-hosts": "npm run build && node scripts/verify-native-host-discovery.mjs",
     "ci:local": "npm run build && node dist/cli.js companion ci-gate --json && npm test && npm run test:package && node dist/cli.js harness verify-live --json",
+    "preflight:commit": "node scripts/local-preflight.mjs commit",
+    "preflight:push": "node scripts/local-preflight.mjs push",
+    "hooks:install": "node scripts/install-local-git-hooks.mjs",
     "prepack": "npm run build && node scripts/verify-bundle-source.mjs"
   },
   "files": [
@@ -87,6 +90,7 @@
     "dist/mcp_discovery.js",
     "dist/mcp_config_parse.js",
     "dist/mcp_http.js",
+    "dist/mcp_project_binding.js",
     "dist/mcp_proxy.js",
     "dist/memory.js",
     "dist/memory_digest.js",
@@ -104,6 +108,7 @@
     "dist/product.js",
     "dist/project_inventory.js",
     "dist/project.js",
+    "dist/registrations.js",
     "dist/remote.js",
     "dist/retrieval_errors.js",
     "dist/retrieval_service.js",

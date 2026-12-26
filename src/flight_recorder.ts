@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { listCheckpoints, listVerifications } from './goals.js';
 import { redactSecretsInText } from './native_config.js';
 import { listAuditEvents, securityProjectKey } from './security_guard.js';
@@ -23,6 +25,7 @@ export type SessionReplayReport = {
   totalEvents: number;
   countsBySource: Record<FlightEventSource, number>;
   events: FlightRecorderEvent[];
+  coverage?: { scope: 'project'; unattributedHooks: 'omitted'; unattributedSkillTools: 'omitted' };
 };
 
 /**
@@ -37,16 +40,19 @@ export function buildSessionReplay(options: {
   sinceIso?: string;
   limit?: number;
   home?: string;
+  projectOnly?: boolean;
 } = {}): SessionReplayReport {
   const home = options.home ?? dataHome();
   const limit = Math.max(1, Math.min(200, options.limit ?? 80));
   const projectKey = options.projectPath ? securityProjectKey(options.projectPath) : null;
+  if (options.projectOnly && !options.projectPath) throw new Error('Project-only replay requires a bound project.');
+  const receiptProjectId = options.projectOnly ? createHash('sha256').update(realpathSync(options.projectPath!)).digest('hex').slice(0, 24) : undefined;
   const sessionFilter = options.sessionId?.trim() || null;
   const sinceIso = options.sinceIso?.trim() || null;
 
   const events: FlightRecorderEvent[] = [];
 
-  for (const h of recentHookActivity(limit, home)) {
+  for (const h of options.projectOnly ? [] : recentHookActivity(limit, home)) {
     if (sessionFilter && h.sessionHash !== sessionFilter) continue;
     events.push({
       timestamp: h.invokedAt,
@@ -59,7 +65,7 @@ export function buildSessionReplay(options: {
     });
   }
 
-  for (const t of recentSkillToolTraces(limit, home)) {
+  for (const t of options.projectOnly ? [] : recentSkillToolTraces(limit, home)) {
     if (sessionFilter && t.runId !== sessionFilter) continue;
     events.push({
       timestamp: t.occurredAt,
@@ -72,7 +78,7 @@ export function buildSessionReplay(options: {
     });
   }
 
-  for (const r of listCompletedSkillReceipts({ home, ...(sinceIso ? { sinceIso } : {}), limit })) {
+  for (const r of listCompletedSkillReceipts({ home, ...(sinceIso ? { sinceIso } : {}), ...(receiptProjectId ? { projectId: receiptProjectId } : {}), limit })) {
     if (sessionFilter && r.sessionId !== sessionFilter) continue;
     events.push({
       timestamp: r.completedAt,
@@ -141,6 +147,7 @@ export function buildSessionReplay(options: {
     sessionId: sessionFilter,
     totalEvents: bounded.length,
     countsBySource,
-    events: bounded
+    events: bounded,
+    ...(options.projectOnly ? { coverage: { scope: 'project', unattributedHooks: 'omitted', unattributedSkillTools: 'omitted' } as const } : {})
   };
 }

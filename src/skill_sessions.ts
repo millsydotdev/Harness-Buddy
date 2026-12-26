@@ -38,15 +38,18 @@ function openReceiptsDb(home: string): DatabaseSync {
   return db;
 }
 
-export function listCompletedSkillReceipts(options: { home?: string; sinceIso?: string; limit?: number } = {}): PersistedReceiptRecord[] {
+export function listCompletedSkillReceipts(options: { home?: string; sinceIso?: string; limit?: number; projectId?: string } = {}): PersistedReceiptRecord[] {
   const home = options.home ?? dataHome();
   if (!existsSync(receiptsDbPath(home))) return [];
   const db = openReceiptsDb(home);
   try {
     const limit = Math.max(1, Math.min(200, options.limit ?? 100));
-    const rows = options.sinceIso
-      ? db.prepare('SELECT session_id, project_id, skill_id, skill_name, kind, sha256, completed_at FROM completed_receipts WHERE completed_at >= ? ORDER BY completed_at DESC LIMIT ?').all(options.sinceIso, limit)
-      : db.prepare('SELECT session_id, project_id, skill_id, skill_name, kind, sha256, completed_at FROM completed_receipts ORDER BY completed_at DESC LIMIT ?').all(limit);
+    if (options.projectId !== undefined && !/^[a-f0-9]{24}$/.test(options.projectId)) throw new Error('Invalid project identity filter.');
+    const where: string[] = [], params: (string | number)[] = [];
+    if (options.projectId !== undefined) { where.push('project_id = ?'); params.push(options.projectId); }
+    if (options.sinceIso) { where.push('completed_at >= ?'); params.push(options.sinceIso); }
+    params.push(limit);
+    const rows = db.prepare('SELECT session_id, project_id, skill_id, skill_name, kind, sha256, completed_at FROM completed_receipts' + (where.length ? ' WHERE ' + where.join(' AND ') : '') + ' ORDER BY completed_at DESC LIMIT ?').all(...params);
     return (rows as { session_id: string; project_id: string | null; skill_id: string; skill_name: string; kind: string; sha256: string; completed_at: string }[]).map(r => ({
       sessionId: r.session_id,
       projectId: r.project_id,

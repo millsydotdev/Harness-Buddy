@@ -1,4 +1,6 @@
-import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { listCompletedSkillReceipts } from './skill_sessions.js';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { promptBudgetReport } from './companion.js';
@@ -229,5 +231,31 @@ export function buildTelemetrySummary(options: {
       anyHarnessOverBudget: budget.anyOverBudget
     },
     harnessUsage
+  };
+}
+
+// A project MCP call is not permission to inspect unrelated host session logs
+// or report shared-library events as observed project activity. The old owner
+// local aggregate remains available through its explicit CLI/Control Center.
+export function buildProjectTelemetrySummary(options: { projectPath: string; home?: string }): Record<string, unknown> {
+  const home = options.home ?? dataHome();
+  const projectPath = realpathSync(options.projectPath);
+  const projectId = createHash('sha256').update(projectPath).digest('hex').slice(0, 24);
+  const receipts = listCompletedSkillReceipts({ home, projectId, limit: 200 });
+  const audit = listAuditEvents({ projectPath, home, limit: 200 });
+  const budget = promptBudgetReport({ projectPath, home });
+  return {
+    schemaVersion: 1, scope: 'project', projectId, generatedAt: new Date().toISOString(),
+    coverage: { completedReceipts: 'last-up-to-200', audit: 'last-up-to-200', providerUsage: 'unavailable-not-project-attributed', hookDeliveries: 'unavailable-not-project-attributed', toolCalls: 'unavailable-not-project-attributed' },
+    completedReceipts: { observed: receipts.length, limitReached: receipts.length === 200 },
+    toolCalls: null, hookDeliveries: null, harnessUsage: null,
+    guardrails: { totalAuditEvents: audit.length, limitReached: audit.length === 200,
+      preToolDenied: audit.filter(ev => ev.category === 'pre-tool' && ev.decision === 'deny').length,
+      preToolAsked: audit.filter(ev => ev.category === 'pre-tool' && ev.decision === 'ask').length,
+      stopGateBlocked: audit.filter(ev => ev.category === 'stop-gate' && ev.decision === 'block').length,
+      driftDetected: audit.filter(ev => ev.category === 'drift' && ev.decision === 'drift').length,
+      policyChanges: audit.filter(ev => ev.category === 'policy').length },
+    tokenSavings: { onDemandSkillTokensSavedPerTurn: budget.centralLibrary.onDemandSavedTokens, estimatedCumulativeTokensSaved: null,
+      provenance: 'local-context-size-estimate-not-provider-savings', anyHarnessOverBudget: budget.anyOverBudget }
   };
 }

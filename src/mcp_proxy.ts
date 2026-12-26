@@ -4,8 +4,9 @@ import { lookup } from 'node:dns';
 import { isIP } from 'node:net';
 import { request as requestHttp } from 'node:http';
 import { request as requestHttps } from 'node:https';
-import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync, renameSync, unlinkSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync, renameSync, unlinkSync,realpathSync } from 'node:fs';
+import { join,resolve } from 'node:path';
+import { windowsPrivateAcl } from './windows_acl.js';
 import { createInterface } from 'node:readline';
 import { assertNoRawSecrets, redactSecretsInText } from './native_config.js';
 import { parseSecretReference, resolveSecretMap } from './secrets.js';
@@ -302,6 +303,8 @@ export function listProxyServers(home = dataHome()): ProxyMcpServerRecord[] {
 
 type PooledProxyEntry = {
   key: string;
+  homeKey:string;
+  poolOwner?:string;
   serverName: string;
   sha256: string;
   child: ChildProcessWithoutNullStreams;
@@ -365,20 +368,22 @@ function shutdownPooledEntry(entry:PooledProxyEntry):Promise<void>{
   return retirement;
 }
 function evictPooledProxyServer(home:string,serverName:string):void{
-  const prefix=`${home}::${serverName}::`;
-  for(const [key,entry] of proxyPool)if(key.startsWith(prefix))void shutdownPooledEntry(entry);
+  const key=resolve(home);
+  for(const entry of proxyPool.values())if(entry.homeKey===key&&entry.serverName===serverName)void shutdownPooledEntry(entry);
 }
 
-export function mcpProxyPoolStats(): {
+export function mcpProxyPoolStats(poolOwner?:string): {
   activeSessions: number;
   retiringSessions: number;
   sessions: { serverName: string; sha256: string; calls: number; idleMs: number }[];
 } {
   const now = Date.now();
+  const owned=(entry:PooledProxyEntry)=>poolOwner===undefined||entry.poolOwner===poolOwner;
+  const active=[...proxyPool.values()].filter(owned);
   return {
-    activeSessions: proxyPool.size,
-    retiringSessions: retiringProxyEntries.size,
-    sessions: [...proxyPool.values()].map(e => ({
+    activeSessions: active.length,
+    retiringSessions: [...retiringProxyEntries].filter(owned).length,
+    sessions: active.map(e => ({
       serverName: e.serverName,
       sha256: e.sha256.slice(0, 12),
       calls: e.calls,
@@ -387,8 +392,8 @@ export function mcpProxyPoolStats(): {
   };
 }
 
-export async function closeMcpProxyPool(): Promise<void> {
-  const entries=[...new Set([...proxyPool.values(),...retiringProxyEntries])];
+export async function closeMcpProxyPool(poolOwner?:string): Promise<void> {
+  const entries=[...new Set([...proxyPool.values(),...retiringProxyEntries])].filter(entry=>poolOwner===undefined||entry.poolOwner===poolOwner);
   const completed=await Promise.allSettled(entries.map(shutdownPooledEntry));
   if(completed.some(result=>result.status==='rejected'))throw new Error('One or more owned downstream MCP sessions did not retire; cleanup is incomplete.');
 }
@@ -431,9 +436,12 @@ async function getOrSpawnPooledEntry(
   home: string,
   server: ProxyMcpServerRecord,
   timeoutMs: number,
-  idleTimeoutMs = DEFAULT_PROXY_IDLE_MS
+  idleTimeoutMs = DEFAULT_PROXY_IDLE_MS,
+  poolOwner?:string,
+  cwd=process.cwd()
 ): Promise<PooledProxyEntry> {
-  const key = `${home}::${server.name}::${server.sha256}`;
+  const homeKey=resolve(home);
+  const key=JSON.stringify([poolOwner??null,homeKey,server.name,server.sha256,cwd]);
   const existing = proxyPool.get(key);
   if (existing && !existing.closed && !existing.child.killed && existing.child.exitCode === null) {
     touchPoolIdleTimer(existing, idleTimeoutMs);
@@ -446,7 +454,9 @@ async function getOrSpawnPooledEntry(
   // bounded retirement because another request may have acquired the slot.
   for(let attempts=0;proxyPool.size+retiringProxyEntries.size>=MAX_POOLED_PROXY_SERVERS;attempts++){
     if(attempts>=MAX_POOLED_PROXY_SERVERS)throw new Error('Downstream MCP process pool has no available capacity.');
-    const oldest=retiringProxyEntries.values().next().value??[...proxyPool.values()].sort((a,b)=>a.lastUsedMs-b.lastUsedMs)[0];
+    // Do not retire a different transport or registry merely to make room.
+    const sameOwner=(entry:PooledProxyEntry)=>entry.poolOwner===poolOwner&&entry.homeKey===homeKey;
+    const oldest=[...retiringProxyEntries].find(sameOwner)??[...proxyPool.values()].filter(sameOwner).sort((a,b)=>a.lastUsedMs-b.lastUsedMs)[0];
     if(!oldest)throw new Error('Downstream MCP process pool has no available capacity.');
     await shutdownPooledEntry(oldest);
     const current=proxyPool.get(key);
@@ -458,7 +468,7 @@ async function getOrSpawnPooledEntry(
 
   const env=safeChildEnv(server.env);const secretValues=Object.keys(server.env??{}).map(key=>env[key]).filter((value):value is string=>typeof value==='string');
   const child = spawn(server.command, server.args ?? [], {
-    env,
+    cwd,env,
     stdio: ['pipe', 'pipe', 'pipe'],
     shell: false
   });
@@ -468,7 +478,7 @@ async function getOrSpawnPooledEntry(
   const pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
 
   const entry: PooledProxyEntry = {
-    key,
+    key,homeKey,...(poolOwner===undefined?{}:{poolOwner}),
     serverName: server.name,
     sha256: server.sha256,
     child,
@@ -540,15 +550,30 @@ async function getOrSpawnPooledEntry(
   return entry;
 }
 
+// An explicit project transport supplies its already-bound canonical path.
+// A global transport must use its own ordinary private data directory, not
+// an ambient project cwd. Direct local callers keep their legacy cwd.
+function proxyWorkingDirectory(home:string,projectPath?:string|null):string{
+  const requested=resolve(projectPath===null?home:projectPath??process.cwd());
+  const physical=realpathSync(requested),row=lstatSync(physical);
+  if(!row.isDirectory()||row.isSymbolicLink()||(projectPath!==undefined&&physical!==requested))throw new Error('Unqualified downstream MCP working directory.');
+  if(projectPath===null){
+    if(process.platform==='win32')windowsPrivateAcl(physical,'directory',true);
+    else if(typeof process.getuid!=='function'||row.uid!==process.getuid()||(row.mode&0o077)!==0)throw new Error('Global downstream MCP requires a private owner directory.');
+  }
+  return physical;
+}
+
 async function rpcOverStdio(
   server: ProxyMcpServerRecord,
   method: string,
   params: Record<string, unknown>,
   timeoutMs: number,
-  options?: { persistent?: boolean; home?: string; idleTimeoutMs?: number }
+  options?: { persistent?: boolean; home?: string; idleTimeoutMs?: number;poolOwner?:string;projectPath?:string|null }
 ): Promise<unknown> {
+  const cwd=proxyWorkingDirectory(options?.home??dataHome(),options?.projectPath);
   if (options?.persistent && options.home) {
-    const entry = await getOrSpawnPooledEntry(options.home, server, timeoutMs, options.idleTimeoutMs ?? DEFAULT_PROXY_IDLE_MS);
+    const entry = await getOrSpawnPooledEntry(options.home,server,timeoutMs,options.idleTimeoutMs??DEFAULT_PROXY_IDLE_MS,options.poolOwner,cwd);
     if(requireApprovedProxyServer(server.name,options.home).sha256!==server.sha256||entry.closed)throw new Error('Downstream MCP approval changed before the request.');
     entry.calls++;
     touchPoolIdleTimer(entry, options.idleTimeoutMs ?? DEFAULT_PROXY_IDLE_MS);
@@ -557,7 +582,7 @@ async function rpcOverStdio(
   if (!server.command) throw new Error(`Stdio proxy server "${server.name}" has no command.`);
   const env=safeChildEnv(server.env);const secretValues=Object.keys(server.env??{}).map(key=>env[key]).filter((value):value is string=>typeof value==='string');
   const child = spawn(server.command, server.args ?? [], {
-    env,
+    cwd,env,
     stdio: ['pipe', 'pipe', 'pipe'],
     shell: false
   });
@@ -823,6 +848,8 @@ export async function discoverProxyTools(options: {
   timeoutMs?: number;
   persistent?: boolean;
   idleTimeoutMs?: number;
+  poolOwner?:string;
+  projectPath?:string|null;
   home?: string;
 } = {}): Promise<{
   schemaVersion: 1;
@@ -854,7 +881,7 @@ export async function discoverProxyTools(options: {
     } else {
       try {
         const res = server.transport === 'stdio'
-          ? await rpcOverStdio(server, 'tools/list', {}, timeoutMs, { persistent: options.persistent === true, home, ...(options.idleTimeoutMs !== undefined ? { idleTimeoutMs: options.idleTimeoutMs } : {}) })
+          ? await rpcOverStdio(server, 'tools/list', {}, timeoutMs, { persistent: options.persistent === true, home, ...(options.poolOwner===undefined?{}:{poolOwner:options.poolOwner}),...(options.projectPath===undefined?{}:{projectPath:options.projectPath}), ...(options.idleTimeoutMs !== undefined ? { idleTimeoutMs: options.idleTimeoutMs } : {}) })
           : await rpcOverHttp(server, 'tools/list', {}, timeoutMs, home);
         if(!record(res)||!Array.isArray(res.tools)||res.nextCursor!==undefined)throw new Error('Incomplete downstream MCP tool list.');
         rawTools=projectTools(res.tools,new Set(server.allowedTools??[]));
@@ -922,6 +949,8 @@ export async function callProxyTool(options: {
   timeoutMs?: number;
   persistent?: boolean;
   idleTimeoutMs?: number;
+  poolOwner?:string;
+  projectPath?:string|null;
   harness?: string;
   mutationDigest?: string;
   home?: string;
@@ -988,7 +1017,7 @@ export async function callProxyTool(options: {
   }
   const timeoutMs = Math.max(1000, Math.min(30_000, Number.isFinite(options.timeoutMs)?options.timeoutMs!:15000));
   let raw:unknown;
-  try{raw=server.transport==='stdio'?await rpcOverStdio(server,'tools/call',{name:toolName,arguments:options.arguments??{}},timeoutMs,{persistent:options.persistent===true,home,...(options.idleTimeoutMs!==undefined?{idleTimeoutMs:options.idleTimeoutMs}:{})}):await rpcOverHttp(server,'tools/call',{name:toolName,arguments:options.arguments??{}},timeoutMs,home);}catch{throw new Error('Approved downstream MCP call failed or was refused.');}
+  try{raw=server.transport==='stdio'?await rpcOverStdio(server,'tools/call',{name:toolName,arguments:options.arguments??{}},timeoutMs,{persistent:options.persistent===true,home,...(options.poolOwner===undefined?{}:{poolOwner:options.poolOwner}),...(options.projectPath===undefined?{}:{projectPath:options.projectPath}),...(options.idleTimeoutMs!==undefined?{idleTimeoutMs:options.idleTimeoutMs}:{})}):await rpcOverHttp(server,'tools/call',{name:toolName,arguments:options.arguments??{}},timeoutMs,home);}catch{throw new Error('Approved downstream MCP call failed or was refused.');}
   const scrubbedText=JSON.stringify(scrubValue(raw??null)).slice(0,16000);
   recordAuditEvent({
     harness: options.harness ?? 'mcp-proxy',
