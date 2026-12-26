@@ -15,7 +15,7 @@ import fs from 'node:fs';
 // Explicit authored ACL fixture, never operates on a real profile or harness.
 // Actual Windows PowerShell / .NET applies synthetic local owner grants.
 // Unknown SID is intentionally fictional and never resolved to an account.
-function setFixtureAcl(path:string,kind:'file'|'directory',mode:'private'|'different-private'|'broad'|'unknown'):void{
+function setFixtureAcl(path:string,kind:'file'|'directory',mode:'private'|'different-private'|'broad'|'unknown'|'no-inherit'|'no-propagate'):void{
   const script=String.raw`
 $ErrorActionPreference='Stop'
 $req=Microsoft.PowerShell.Utility\ConvertFrom-Json -InputObject $env:HB_TEST_ACL
@@ -31,7 +31,13 @@ $acl.SetOwner($user)
 $ids=@($user,$system)
 if($req.mode -ne 'different-private'){$ids+=,$admin}
 foreach($id in $ids){
-  $rule=[System.Security.AccessControl.FileSystemAccessRule]::new($id,[System.Security.AccessControl.FileSystemRights]::FullControl,$flags,[System.Security.AccessControl.PropagationFlags]::None,[System.Security.AccessControl.AccessControlType]::Allow)
+  $ownFlags=$flags
+  $propagation=[System.Security.AccessControl.PropagationFlags]::None
+  if($id.Value -eq $user.Value -and $req.kind -eq 'directory'){
+    if($req.mode -eq 'no-inherit'){$ownFlags=[System.Security.AccessControl.InheritanceFlags]::None}
+    if($req.mode -eq 'no-propagate'){$propagation=[System.Security.AccessControl.PropagationFlags]::NoPropagateInherit}
+  }
+  $rule=[System.Security.AccessControl.FileSystemAccessRule]::new($id,[System.Security.AccessControl.FileSystemRights]::FullControl,$ownFlags,$propagation,[System.Security.AccessControl.AccessControlType]::Allow)
   $acl.AddAccessRule($rule)
 }
 if($req.mode -eq 'broad' -or $req.mode -eq 'unknown'){
@@ -65,6 +71,15 @@ test('Windows ACL operator actual private fixture and fixed nonsecret reason cod
     process.env.SystemRoot=previous.toUpperCase();
     assert.equal(windowsPrivateAcl(root,'directory',true),exact);
     process.env.SystemRoot=previous;
+    for(const mode of ['no-inherit','no-propagate'] as const){
+      setFixtureAcl(root,'directory',mode);
+      // The exact directory is still private, but does not confer the
+      // required inheritable current-owner rights to all descendants.
+      assert.ok(windowsPrivateAcl(root,'directory',false));
+      assert.throws(()=>windowsPrivateAcl(root,'directory',true),refused('ACL_INHERIT_RIGHTS'));
+    }
+    setFixtureAcl(root,'directory','private');
+    assert.equal(windowsPrivateAcl(root,'directory',true),exact);
     setFixtureAcl(root,'directory','broad');
     assert.throws(()=>windowsPrivateAcl(root,'directory',true),refused('ACL_BROAD_ALLOW'));
     setFixtureAcl(root,'directory','unknown');

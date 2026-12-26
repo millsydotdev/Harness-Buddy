@@ -54,19 +54,38 @@ function PrivateAcl([string]$path,[string]$kind,[bool]$children) {
   if($null -eq $raw.Owner -or $allowed -notcontains $raw.Owner.Value -or
      ($raw.ControlFlags -band [System.Security.AccessControl.ControlFlags]::DiscretionaryAclPresent) -eq 0 -or
      $null -eq $raw.DiscretionaryAcl){RefuseAcl 'ACL_OWNER_OR_DACL'}
-  $script:failureReason='ACL_RULE_SCAN'
+  $script:failureReason='ACL_RULE_COUNT'
+  # RawAcl.Item(Int32) is the native indexed collection. Avoid PowerShell
+  # enumeration/adaptation and mixed byte-enum bitwise comparisons.
+  $dacl=$raw.DiscretionaryAcl
+  $count=[int]($dacl.Count)
   $inheritedCurrentFull=$false
-  foreach($ace in $raw.DiscretionaryAcl){
+  # FileSystemRights.FullControl = 2032127 (0x1f01ff).
+  # AceFlags: ObjectInherit 1, ContainerInherit 2,
+  # NoPropagateInherit 4, InheritOnly 8. Use explicit integer operands.
+  $fullMask=2032127
+  for($i=0;$i -lt $count;$i++){
+    $script:failureReason='ACL_RULE_ITEM'
+    $ace=$dacl.get_Item($i)
+    $script:failureReason='ACL_RULE_TYPE'
     if($ace -isnot [System.Security.AccessControl.CommonAce] -or $ace.IsCallback){RefuseAcl 'ACL_RULE_UNSUPPORTED'}
-    if($ace.AceQualifier -eq [System.Security.AccessControl.AceQualifier]::AccessAllowed){
-      if($allowed -notcontains $ace.SecurityIdentifier.Value){RefuseAcl 'ACL_BROAD_ALLOW'}
-      if($ace.SecurityIdentifier.Value -eq $current -and
-         ($ace.AccessMask -band [int][System.Security.AccessControl.FileSystemRights]::FullControl) -eq [int][System.Security.AccessControl.FileSystemRights]::FullControl -and
-         ($ace.AceFlags -band [System.Security.AccessControl.AceFlags]::ObjectInherit) -ne 0 -and
-         ($ace.AceFlags -band [System.Security.AccessControl.AceFlags]::ContainerInherit) -ne 0 -and
-         ($ace.AceFlags -band [System.Security.AccessControl.AceFlags]::NoPropagateInherit) -eq 0 -and
-         ($ace.AceFlags -band [System.Security.AccessControl.AceFlags]::InheritOnly) -eq 0){$inheritedCurrentFull=$true}
-    }elseif($ace.AceQualifier -ne [System.Security.AccessControl.AceQualifier]::AccessDenied){RefuseAcl 'ACL_QUALIFIER_UNSUPPORTED'}
+    $script:failureReason='ACL_RULE_QUALIFIER'
+    $qualifier=[int]($ace.AceQualifier)
+    # AceQualifier.AccessAllowed = 0, AccessDenied = 1.
+    if($qualifier -eq 0){
+      $script:failureReason='ACL_RULE_SID'
+      $sid=[string]($ace.SecurityIdentifier.Value)
+      if($allowed -notcontains $sid){RefuseAcl 'ACL_BROAD_ALLOW'}
+      if($sid -eq $current){
+        $script:failureReason='ACL_RULE_MASK'
+        $mask=[int]($ace.AccessMask)
+        $script:failureReason='ACL_RULE_FLAGS'
+        $flags=[int]($ace.AceFlags)
+        $script:failureReason='ACL_RULE_INHERITANCE'
+        if(($mask -band $fullMask) -eq $fullMask -and
+           ($flags -band 3) -eq 3 -and ($flags -band 12) -eq 0){$inheritedCurrentFull=$true}
+      }
+    }elseif($qualifier -ne 1){RefuseAcl 'ACL_QUALIFIER_UNSUPPORTED'}
   }
   if($children -and -not $inheritedCurrentFull){RefuseAcl 'ACL_INHERIT_RIGHTS'}
   return $sddl
@@ -136,7 +155,8 @@ switch($req.op){
 const operatorReasons=new Set([
   'PS_BOOT','PS_REQUEST_JSON','PS_CURRENT_IDENTITY','PS_OPERATION','PS_UNKNOWN_OPERATION','PS_RESPONSE_JSON',
   'ACL_VOLUME_QUERY','ACL_VOLUME_UNQUALIFIED','ACL_ATTRIBUTES_READ','ACL_TARGET_REPARSE','ACL_TARGET_KIND',
-  'ACL_SECURITY_READ','ACL_NONCANONICAL','ACL_DESCRIPTOR_READ','ACL_OWNER_OR_DACL','ACL_RULE_SCAN','ACL_RULE_UNSUPPORTED',
+  'ACL_SECURITY_READ','ACL_NONCANONICAL','ACL_DESCRIPTOR_READ','ACL_OWNER_OR_DACL','ACL_RULE_COUNT','ACL_RULE_ITEM','ACL_RULE_TYPE','ACL_RULE_UNSUPPORTED',
+  'ACL_RULE_QUALIFIER','ACL_RULE_SID','ACL_RULE_MASK','ACL_RULE_FLAGS','ACL_RULE_INHERITANCE',
   'ACL_BROAD_ALLOW','ACL_QUALIFIER_UNSUPPORTED','ACL_INHERIT_RIGHTS','ACL_FILE_DIGEST','ACL_FILE_SIZE',
   'ACL_STAGE_PREPARE','ACL_STAGE_READBACK','ACL_MOVE_STAGE_CHANGED','ACL_MOVE_OCCUPIED','ACL_MOVE_CALL','ACL_MOVE_READBACK',
   'ACL_REPLACE_STAGE_CHANGED','ACL_REPLACE_OCCUPIED','ACL_REPLACE_CALL','ACL_REPLACE_READBACK'
