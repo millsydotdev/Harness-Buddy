@@ -136,9 +136,27 @@ switch($req.op){
     if([System.IO.File]::Exists($req.backup) -or [System.IO.Directory]::Exists($req.backup)){RefuseAcl 'ACL_REPLACE_OCCUPIED'}
     $script:failureReason='ACL_REPLACE_CALL'
     [System.IO.File]::Replace($req.source,$req.target,$req.backup,$false)
-    if((PrivateAcl $req.target 'file' $false) -cne $req.expected -or
-       (PrivateAcl $req.backup 'file' $false) -cne $req.expected -or
-       (FileDigest $req.target) -cne $req.nextSha -or (FileDigest $req.backup) -cne $req.priorSha){RefuseAcl 'ACL_REPLACE_READBACK'}
+    # Distinguish exact failing postconditions; never emit descriptors or bytes.
+    foreach($side in @('TARGET','BACKUP')){
+      $path=if($side -eq 'TARGET'){$req.target}else{$req.backup}
+      $actual=PrivateAcl $path 'file' $false
+      if($actual -cne $req.expected){
+        $script:failureReason='ACL_REPLACE_'+$side+'_DESCRIPTOR'
+        $expectedRaw=[System.Security.AccessControl.RawSecurityDescriptor]::new($req.expected)
+        $actualRaw=[System.Security.AccessControl.RawSecurityDescriptor]::new($actual)
+        if($actualRaw.Owner.Value -cne $expectedRaw.Owner.Value){RefuseAcl ('ACL_REPLACE_'+$side+'_OWNER')}
+        if($actualRaw.Group.Value -cne $expectedRaw.Group.Value){RefuseAcl ('ACL_REPLACE_'+$side+'_GROUP')}
+        $expectedDacl=[byte[]]::new([int]($expectedRaw.DiscretionaryAcl.BinaryLength))
+        $actualDacl=[byte[]]::new([int]($actualRaw.DiscretionaryAcl.BinaryLength))
+        $expectedRaw.DiscretionaryAcl.GetBinaryForm($expectedDacl,0)
+        $actualRaw.DiscretionaryAcl.GetBinaryForm($actualDacl,0)
+        if([Convert]::ToBase64String($actualDacl) -cne [Convert]::ToBase64String($expectedDacl)){RefuseAcl ('ACL_REPLACE_'+$side+'_DACL')}
+        if([int]($actualRaw.ControlFlags) -ne [int]($expectedRaw.ControlFlags)){RefuseAcl ('ACL_REPLACE_'+$side+'_CONTROL')}
+        RefuseAcl ('ACL_REPLACE_'+$side+'_DESCRIPTOR')
+      }
+    }
+    if((FileDigest $req.target) -cne $req.nextSha){RefuseAcl 'ACL_REPLACE_TARGET_BYTES'}
+    if((FileDigest $req.backup) -cne $req.priorSha){RefuseAcl 'ACL_REPLACE_BACKUP_BYTES'}
     $script:failureReason='PS_RESPONSE_JSON'
     WriteAclJson '[true]'
   }
@@ -159,7 +177,10 @@ const operatorReasons=new Set([
   'ACL_RULE_QUALIFIER','ACL_RULE_SID','ACL_RULE_MASK','ACL_RULE_FLAGS','ACL_RULE_INHERITANCE',
   'ACL_BROAD_ALLOW','ACL_QUALIFIER_UNSUPPORTED','ACL_INHERIT_RIGHTS','ACL_FILE_DIGEST','ACL_FILE_SIZE',
   'ACL_STAGE_PREPARE','ACL_STAGE_READBACK','ACL_MOVE_STAGE_CHANGED','ACL_MOVE_OCCUPIED','ACL_MOVE_CALL','ACL_MOVE_READBACK',
-  'ACL_REPLACE_STAGE_CHANGED','ACL_REPLACE_OCCUPIED','ACL_REPLACE_CALL','ACL_REPLACE_READBACK'
+  'ACL_REPLACE_STAGE_CHANGED','ACL_REPLACE_OCCUPIED','ACL_REPLACE_CALL',
+  'ACL_REPLACE_TARGET_DESCRIPTOR','ACL_REPLACE_TARGET_OWNER','ACL_REPLACE_TARGET_GROUP','ACL_REPLACE_TARGET_DACL','ACL_REPLACE_TARGET_CONTROL',
+  'ACL_REPLACE_BACKUP_DESCRIPTOR','ACL_REPLACE_BACKUP_OWNER','ACL_REPLACE_BACKUP_GROUP','ACL_REPLACE_BACKUP_DACL','ACL_REPLACE_BACKUP_CONTROL',
+  'ACL_REPLACE_TARGET_BYTES','ACL_REPLACE_BACKUP_BYTES'
 ]);
 function aclRefusal(reason:string):never{
   throw new Error('Windows private owner/DACL authority could not be verified; no unqualified access is allowed ('+reason+').');
@@ -304,8 +325,10 @@ export function readWindowsPrivateBytes(path:string,maximum=maxConfigBytes,expec
 const sha=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
 export function moveWindowsAclNewFile(source:string,target:string,next:Buffer):void{
   if(!WINDOWS||next.length>maxConfigBytes||dirname(resolve(source))!==dirname(resolve(target)))throw new Error('Unqualified Windows native new publication.');
-  const dir=dirname(resolve(target));windowsPrivateAcl(dir,'directory',true);
-  const expected=windowsPrivateAcl(source);
+  const dir=dirname(resolve(target));
+  // One fresh operator for all checks in this pre-publication phase.
+  // The byte read and native mutation each retain their own fresh fences.
+  const [,expected]=windowsPrivateAcls([{path:dir,kind:'directory',children:true},{path:source,kind:'file'}]);
   if(!expected||!readWindowsPrivateBytes(source,maxConfigBytes,expected).equals(next))throw new Error('Windows native stage changed before publication.');
   try{lstatSync(target);throw new Error('Windows native new target already exists.');}catch(error){if(!absent(error))throw error;}
   const answer=invoke({op:'move-new',source:resolve(source),target:resolve(target),expected,nextSha:sha(next)});
@@ -315,15 +338,18 @@ export function replaceWindowsAclFile(source:string,target:string,expected:strin
   if(!WINDOWS)throw new Error('Windows ACL replacement is not available on this platform.');
   if(!expected||prior.length>maxConfigBytes||next.length>maxConfigBytes||dirname(resolve(source))!==dirname(resolve(target)))throw new Error('Unqualified Windows native replacement.');
   const dir=dirname(resolve(target));
-  windowsPrivateAcl(dir,'directory',true);
-  if(windowsPrivateAcl(source)!==expected||windowsPrivateAcl(target)!==expected)throw new Error('Windows native owner/DACL changed before replacement.');
+  const [,sourceAcl,targetAcl]=windowsPrivateAcls([{path:dir,kind:'directory',children:true},{path:source,kind:'file'},{path:target,kind:'file'}]);
+  if(sourceAcl!==expected||targetAcl!==expected)throw new Error('Windows native owner/DACL changed before replacement.');
   const backup=join(dir,'.hb-acl-backup-'+randomUUID()+'.bak');
   try{lstatSync(backup);throw new Error('Windows native backup name already exists.');}catch(error){if(!absent(error))throw error;}
   // ReplaceFileW via .NET, with merge errors NOT ignored. The backup is
   // intentionally retained on uncertainty; never advertise successful
   // replacement, overwrite unrelated state or silently discard owner bytes.
   const answer=invoke({op:'replace',source:resolve(source),target:resolve(target),backup,expected,priorSha:sha(prior),nextSha:sha(next)});
-  if(!Array.isArray(answer)||answer[0]!==true||windowsPrivateAcl(target)!==expected||windowsPrivateAcl(backup)!==expected)throw new Error('Windows native replacement owner/DACL readback failed; retain backup for review.');
+  if(!Array.isArray(answer)||answer[0]!==true)throw new Error('Windows native replacement owner/DACL readback failed; retain backup for review.');
+  // A new operator after the physical replacement, never a pre-mutation receipt.
+  const [publishedAcl,backupAcl]=windowsPrivateAcls([{path:target,kind:'file'},{path:backup,kind:'file'}]);
+  if(publishedAcl!==expected||backupAcl!==expected)throw new Error('Windows native replacement owner/DACL readback failed; retain backup for review.');
   const backupIdentity=identity(backup,'file'),targetIdentity=identity(resolve(target),'file');
   if(backupIdentity.size!==BigInt(prior.length)||targetIdentity.size!==BigInt(next.length)||!readWindowsPrivateBytes(backup,maxConfigBytes,expected).equals(prior)||!readWindowsPrivateBytes(target,maxConfigBytes,expected).equals(next)||!sameObject(backupIdentity,identity(backup,'file'))||!sameObject(targetIdentity,identity(resolve(target),'file')))throw new Error('Windows native replacement exact byte readback failed; retain backup for review.');
   unlinkSync(backup);

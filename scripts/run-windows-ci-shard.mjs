@@ -1,0 +1,137 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { availableParallelism } from 'node:os';
+import { createInterface } from 'node:readline';
+import { globSync, lstatSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+// The ordinary npm test command builds and runs these exact two globs.
+// Source-size weights are only scheduling hints; no test is filtered out.
+// Large observed Windows files use conservative measured lower bounds.
+export const patterns = Object.freeze(['dist/*.test.js', 'scripts/*.test.mjs']);
+const heavy = {
+  // Source-size estimate, not an observed Windows completion.
+  'dist/skills.test.js': 1745,
+  'dist/companion_packs.test.js': 1515,
+  'dist/approved_sources.test.js': 690,
+  'dist/antigravity_gemini_integration.test.js': 300,
+  'dist/antigravity_rule.test.js': 185,
+  'dist/bundles_memory_companion.test.js': 540,
+  'dist/cli-ux.test.js': 180,
+  'dist/gemini_skill_namespace.test.js': 275,
+};
+const compare = (a,b) => a < b ? -1 : a > b ? 1 : 0;
+const normalized = path => path.replaceAll('\\', '/');
+function exactFiles(root, globs) {
+  const files = globSync(globs, { cwd: root }).map(normalized).sort(compare);
+  assert.equal(new Set(files.map(path => path.toLowerCase())).size, files.length, 'Ambiguous test inventory');
+  for (const path of files) assert.ok(lstatSync(join(root,path)).isFile(), 'Nonregular test inventory entry');
+  return files;
+}
+
+export function sourceInventory(root) {
+  const sources=exactFiles(root, ['src/*.test.ts', patterns[1]]);
+  assert.ok(sources.some(path=>path.startsWith('src/')) && sources.some(path=>path.startsWith('scripts/')), 'Empty compiled or script test source inventory');
+  return sources.map(source => {
+    const path = source.startsWith('src/') ? source.replace(/^src\//,'dist/').replace(/\.ts$/,'.js') : source;
+    // Checkout CRLF conversion must not influence the partition.
+    const normalizedBytes = Buffer.byteLength(readFileSync(join(root,source),'utf8').replaceAll('\r\n','\n'));
+    return {path, weight: Math.max(1, Math.ceil(normalizedBytes/200), heavy[path] ?? 0)};
+  }).sort((a,b)=>compare(a.path,b.path));
+}
+
+export function inventory(root) {
+  const files = exactFiles(root, patterns);
+  const rows=sourceInventory(root);
+  assert.deepEqual(files,rows.map(row=>row.path),'Build did not produce the exact test source inventory');
+  return rows;
+}
+
+export function partition(rows, total) {
+  assert.equal(total,4,'Windows CI requires exactly four test shards');
+  assert.ok(rows.length >= total, 'Insufficient test inventory');
+  assert.equal(new Set(rows.map(row=>row.path)).size,rows.length,'Duplicate input inventory');
+  for(const row of rows) assert.ok(typeof row.path==='string' && Number.isSafeInteger(row.weight) && row.weight>0,'Invalid test weight');
+  const groups = Array.from({length:total},(_,index)=>({index:index+1,weight:index===total-1?120:0,files:[]}));
+  // Reserve some weight for the unchanged package/audit/governance gates on
+  // shard four. Longest estimated jobs first, deterministic tie-breaking.
+  for(const row of [...rows].sort((a,b)=>b.weight-a.weight||compare(a.path,b.path))){
+    const group=groups.find(candidate=>candidate.files.length===0)??[...groups].sort((a,b)=>a.weight-b.weight||a.index-b.index)[0];
+    group.files.push(row.path);
+    group.weight+=row.weight;
+  }
+  for(const group of groups) assert.ok(group.files.length,'Empty test shard');
+  const all=groups.flatMap(group=>group.files).sort(compare);
+  assert.deepEqual(all,rows.map(row=>row.path).sort(compare),'Shard union differs from exact full test inventory');
+  assert.equal(new Set(all).size,all.length,'Overlapping test shards');
+  return groups;
+}
+
+export function selected(groups,index,total) {
+  assert.equal(total,4,'Windows CI requires exactly four test shards');
+  assert.ok(Number.isSafeInteger(index)&&index>=1&&index<=total,'Invalid Windows shard index');
+  assert.equal(groups.length,total,'Invalid Windows shard count');
+  return groups[index-1].files;
+}
+
+export async function runPartition(files, runFile, concurrency) {
+  assert.ok(Number.isSafeInteger(concurrency)&&concurrency>=1&&concurrency<=2,'Invalid test worker bound');
+  assert.equal(new Set(files).size,files.length,'Duplicate selected file');
+  const results=new Array(files.length);
+  let next=0;
+  async function worker(){
+    for(;;){
+      const index=next++;
+      if(index>=files.length)return;
+      try{results[index]=await runFile(files[index])===true;}
+      catch{results[index]=false;}
+    }
+  }
+  await Promise.all(Array.from({length:Math.min(concurrency,files.length)},worker));
+  assert.equal(results.filter(result=>typeof result==='boolean').length,files.length,'Missing test file result');
+  return results.every(Boolean);
+}
+
+function runNativeFile(file,root) {
+  return new Promise(resolveResult=>{
+    console.log('Windows test file: '+file);
+    const child=spawn(process.execPath,['--test','--test-reporter=tap',file],{cwd:root,stdio:['ignore','pipe','pipe'],shell:false});
+    // Per-file TAP, streamed as the child emits it. Prefix identifies each
+    // file if independent children run concurrently; no buffered reporter
+    // at the overall shard can withhold an already completed failure.
+    for(const stream of [child.stdout,child.stderr]){
+      const lines=createInterface({input:stream,crlfDelay:Infinity});
+      lines.on('line',line=>console.log('['+file+'] '+line));
+    }
+    let spawnFailed=false;
+    child.on('error',()=>{spawnFailed=true;console.error('Windows test process failed to start: '+file);});
+    child.on('close',(code,signal)=>{
+      const passed=!spawnFailed&&signal===null&&code===0;
+      console.log(JSON.stringify({kind:'windows-test-file-result',file,passed,exitCode:code,signal}));
+      resolveResult(passed);
+    });
+  });
+}
+
+async function main() {
+  const [shard, count, ...extra] = process.argv.slice(2);
+  assert.equal(extra.length,0,'Unexpected shard arguments');
+  assert.ok(/^[1-4]$/.test(shard??'') && count==='4','Invalid Windows shard invocation');
+  // Never claim a Windows qualification through a POSIX host or fake env.
+  assert.equal(process.platform,'win32','Windows CI shard requires native Windows');
+  const root=process.cwd();
+  const rows=inventory(root), groups=partition(rows,Number(count));
+  const files=selected(groups,Number(shard),Number(count));
+  const plan=JSON.stringify(groups);
+  const digest=createHash('sha256').update(plan).digest('hex');
+  // Paths are repository-relative test filenames only. A matching digest
+  // across all four jobs gives an independently auditable partition receipt.
+  const concurrency=Math.min(2,Math.max(1,availableParallelism()-1));
+  console.log(JSON.stringify({kind:'windows-test-shard-plan',digest,totalFiles:rows.length,groups,shard:Number(shard),selected:files,concurrency}));
+  // Each test file keeps Node's normal isolated child process. Continue
+  // independent files after a failure, but never promote a red shard.
+  if(!await runPartition(files,file=>runNativeFile(file,root),concurrency))process.exitCode=1;
+}
+
+if(import.meta.main) await main();

@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, readdir
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { ensureWindowsPrivateDirectory,moveWindowsAclNewFile,windowsPrivateAcl,writePrivateNewFile } from './windows_acl.js';
+import { ensureWindowsPrivateDirectory,moveWindowsAclNewFile,replaceWindowsAclFile,windowsPrivateAcl,writePrivateNewFile } from './windows_acl.js';
 import { readRegistry,writeRegistry,rebuildIndex,searchIndex } from './store.js';
 import { editNativeInstruction } from './native_writer.js';
 import { approveCapabilityActivation,importCapability,nativeSkillLinked,restoreWiring,trustCapability,unpublishNativeSkill,wireCapability } from './capabilities.js';
@@ -148,6 +148,23 @@ test('native Windows private store refuses broad and unknown DACL grants before 
   }finally{rmSync(root,{recursive:true,force:true});}
 });
 
+test('Windows ACL inherited native replacement exact bytes and descriptor preflight',winOnly,()=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-win-acl-replace-preflight-')));
+  try{
+    // Real inherited ACL on the ordinary runner fixture, plus a controlled
+    // private inheritable parent. Never alter either existing target ACL.
+    const explicit=join(root,'explicit');mkdirSync(explicit);setFixtureAcl(explicit,'directory','private');
+    for(const dir of [root,explicit]){
+      const file=join(dir,'owner.md'),before=Buffer.from('Original owner bytes.\r\n'),after=Buffer.from('Original owner bytes.\r\nAuthored edit.\r\n');
+      writePrivateNewFile(file,before);const acl=windowsPrivateAcl(file);assert.ok(acl);
+      assert.equal(editNativeInstruction(file,false,'fixture-inherited-replace',()=>after.toString('utf8')),'update');
+      assert.deepEqual(readFileSync(file),after);assert.equal(windowsPrivateAcl(file),acl);
+      assert.equal(editNativeInstruction(file,false,'fixture-inherited-restore',()=>before.toString('utf8')),'update');
+      assert.deepEqual(readFileSync(file),before);assert.equal(windowsPrivateAcl(file),acl);
+      assert.equal(readdirSync(dir).some(name=>name.startsWith('.hb-acl-backup-')),false);
+    }
+  }finally{rmSync(root,{recursive:true,force:true});}
+});
 test('native Windows checked text replacement and real Pi rollback preserve exact prior owner bytes and DACL',winOnly,()=>{
   const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-win-acl-native-')));
   try{
@@ -160,8 +177,35 @@ test('native Windows checked text replacement and real Pi rollback preserve exac
     writePrivateNewFile(occupied,'Existing owner bytes');
     assert.throws(()=>moveWindowsAclNewFile(stage,occupied,stagedBytes),/already exists/);
     assert.deepEqual(readFileSync(stage),stagedBytes);assert.equal(readFileSync(occupied,'utf8'),'Existing owner bytes');
-    moveWindowsAclNewFile(stage,newTarget,stagedBytes);
+    // Count real subprocess launches, forwarding every call to the original
+    // operator. No fabricated ACL receipt and no timing-sensitive stopwatch.
+    const realAclPhases=(action:()=>void):string[]=>{
+      const phases:string[]=[];
+      const original=childProcess.spawnSync;
+      childProcess.spawnSync=((...args:unknown[])=>{
+        const payload=(args[2] as {env?:{HB_WINDOWS_ACL_REQUEST?:string}})?.env?.HB_WINDOWS_ACL_REQUEST;
+        if(payload){
+          const request=JSON.parse(payload) as {op:string;rows?:unknown[]};
+          phases.push(request.op==='inspect'?'inspect:'+request.rows?.length:request.op);
+        }
+        return Reflect.apply(original,childProcess,args);
+      }) as typeof childProcess.spawnSync;
+      syncBuiltinESMExports();
+      try{action();}finally{childProcess.spawnSync=original;syncBuiltinESMExports();}
+      return phases;
+    };
+    assert.deepEqual(realAclPhases(()=>moveWindowsAclNewFile(stage,newTarget,stagedBytes)),
+      ['inspect:2','inspect:1','inspect:1','move-new','inspect:1','inspect:1']);
     assert.equal(existsSync(stage),false);assert.deepEqual(readFileSync(newTarget),stagedBytes);assert.equal(windowsPrivateAcl(newTarget),stageAcl);
+    const replacement=join(project,'replacement-stage'),replacementBytes=Buffer.from('Authored replacement configuration.');
+    writePrivateNewFile(replacement,replacementBytes);
+    assert.equal(windowsPrivateAcl(replacement),stageAcl);
+    assert.deepEqual(realAclPhases(()=>replaceWindowsAclFile(replacement,newTarget,stageAcl,stagedBytes,replacementBytes)),
+      ['inspect:3','replace','inspect:2','inspect:1','inspect:1','inspect:1','inspect:1']);
+    assert.equal(existsSync(replacement),false);
+    assert.deepEqual(readFileSync(newTarget),replacementBytes);
+    assert.equal(windowsPrivateAcl(newTarget),stageAcl);
+    assert.equal(readdirSync(project).some(name=>name.startsWith('.hb-acl-backup-')),false);
     const file=join(project,'AGENTS.md'),owner=Buffer.from('# Existing context\r\nOwner retained.\r\n');
     writePrivateNewFile(file,owner);
     setFixtureAcl(file,'file','different-private');

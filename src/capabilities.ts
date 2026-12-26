@@ -757,8 +757,15 @@ function checkedWindowsPost(value:unknown,expected:string):value is WindowsPostA
 }
 function windowsConfirmation(backup:string,snapshot:WiringSnapshot,bytes:Buffer):{value:WindowsWireConfirmation;authority:WindowsPostAuthority}{
   if(!Array.isArray(snapshot.files)||snapshot.files.length>256)throw new Error('Unqualified Windows native snapshot inventory.');
-  const record=windowsPrivateRecord(backup+'.confirmed',WINDOWS_WIRE_CONFIRM_MAX);
-  const value=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(record.bytes)) as WindowsWireConfirmation;
+  let record:ReturnType<typeof windowsPrivateRecord>;
+  try{record=windowsPrivateRecord(backup+'.confirmed',WINDOWS_WIRE_CONFIRM_MAX);}
+  catch(error){
+    if((error as NodeJS.ErrnoException).code==='ENOENT')throw new Error('Windows native publication was not confirmed; explicit review required.');
+    throw error;
+  }
+  let value:WindowsWireConfirmation;
+  try{value=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(record.bytes)) as WindowsWireConfirmation;}
+  catch{throw new Error('Windows native publication confirmation is malformed; explicit review required.');}
   if(value?.version!==3||value.snapshotSha256!==shaBytes(bytes)||!Array.isArray(value.files)||value.files.length!==snapshot.files.length||new Set(value.files.map(row=>row?.path)).size!==value.files.length)throw new Error('Windows native publication lacks exact owner confirmation; explicit review required.');
   for(const file of snapshot.files){
     const row=value.files.find(item=>item.path===file.path);

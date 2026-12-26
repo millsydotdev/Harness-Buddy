@@ -44,23 +44,89 @@ concurrency:
 
 jobs:
   supported-runtime:
-    name: Verify ${{ matrix.platform.id }} / Node ${{ matrix.node.id }}
+    name: Verify ${{ matrix.platform.id }} / Node ${{ matrix.node.id }}${{ matrix.shards > 1 && format(' / shard {0} of {1}', matrix.shard, matrix.shards) || '' }}
     strategy:
       fail-fast: false
       matrix:
-        platform:
-          - { id: linux-x64, os: ubuntu-24.04, node-platform: linux, arch: x64 }
-          - { id: macos-arm64, os: macos-15, node-platform: darwin, arch: arm64 }
-          - { id: macos-x64, os: macos-15-intel, node-platform: darwin, arch: x64 }
-          - { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
-        node:
-          - { id: '24', range: '>=24.15.0 <25', major: '24' }
-          - { id: '26', range: '26.x', major: '26' }
+        # Explicit rows prevent include expansion from replacing or dropping
+        # a Windows shard. Every qualified Node version gets all four.
         include:
           - platform: { id: linux-x64, os: ubuntu-24.04, node-platform: linux, arch: x64 }
+            node: { id: '24', range: '>=24.15.0 <25', major: '24' }
+            shard: 1
+            shards: 1
+          - platform: { id: linux-x64, os: ubuntu-24.04, node-platform: linux, arch: x64 }
+            node: { id: '26', range: '26.x', major: '26' }
+            shard: 1
+            shards: 1
+          - platform: { id: linux-x64, os: ubuntu-24.04, node-platform: linux, arch: x64 }
             node: { id: '24.15.0 minimum', range: '24.15.0', major: '24' }
+            shard: 1
+            shards: 1
+          - platform: { id: macos-arm64, os: macos-15, node-platform: darwin, arch: arm64 }
+            node: { id: '24', range: '>=24.15.0 <25', major: '24' }
+            shard: 1
+            shards: 1
+          - platform: { id: macos-arm64, os: macos-15, node-platform: darwin, arch: arm64 }
+            node: { id: '26', range: '26.x', major: '26' }
+            shard: 1
+            shards: 1
+          - platform: { id: macos-x64, os: macos-15-intel, node-platform: darwin, arch: x64 }
+            node: { id: '24', range: '>=24.15.0 <25', major: '24' }
+            shard: 1
+            shards: 1
+          - platform: { id: macos-x64, os: macos-15-intel, node-platform: darwin, arch: x64 }
+            node: { id: '26', range: '26.x', major: '26' }
+            shard: 1
+            shards: 1
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '24', range: '>=24.15.0 <25', major: '24' }
+            shard: 1
+            shards: 4
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '24', range: '>=24.15.0 <25', major: '24' }
+            shard: 2
+            shards: 4
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '24', range: '>=24.15.0 <25', major: '24' }
+            shard: 3
+            shards: 4
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '24', range: '>=24.15.0 <25', major: '24' }
+            shard: 4
+            shards: 4
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '26', range: '26.x', major: '26' }
+            shard: 1
+            shards: 4
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '26', range: '26.x', major: '26' }
+            shard: 2
+            shards: 4
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '26', range: '26.x', major: '26' }
+            shard: 3
+            shards: 4
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '26', range: '26.x', major: '26' }
+            shard: 4
+            shards: 4
           - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
             node: { id: '24.15.0 minimum', range: '24.15.0', major: '24' }
+            shard: 1
+            shards: 4
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '24.15.0 minimum', range: '24.15.0', major: '24' }
+            shard: 2
+            shards: 4
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '24.15.0 minimum', range: '24.15.0', major: '24' }
+            shard: 3
+            shards: 4
+          - platform: { id: windows-x64, os: windows-2025, node-platform: win32, arch: x64 }
+            node: { id: '24.15.0 minimum', range: '24.15.0', major: '24' }
+            shard: 4
+            shards: 4
     runs-on: ${{ matrix.platform.os }}
     timeout-minutes: 35
     env:
@@ -88,15 +154,53 @@ jobs:
         run: |
           npm run build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --test --test-name-pattern "Windows ACL operator actual private fixture and fixed nonsecret reason codes" dist/windows_acl.test.js
+          $preflight = node --test --test-reporter=tap --test-name-pattern "^(Windows ACL operator actual private fixture and fixed nonsecret reason codes|Windows ACL inherited native replacement exact bytes and descriptor preflight)$" dist/windows_acl.test.js
+          $preflightCode = $LASTEXITCODE
+          $preflight | Write-Output
+          if ($preflightCode -ne 0) { exit $preflightCode }
+          if (@($preflight -match '^# pass 2$').Count -ne 1) { throw 'Both exact Windows ACL preflight tests must pass' }
+      - name: Full existing POSIX test suite
+        if: runner.os != 'Windows'
+        run: npm test
+      - name: Exact Windows suite partition (TAP)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $log = Join-Path $env:RUNNER_TEMP 'windows-test-shard.log'
+          node scripts/run-windows-ci-shard.mjs ${{ matrix.shard }} ${{ matrix.shards }} | Tee-Object -FilePath $log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - run: npm test
+          $plans = @(Get-Content $log | Where-Object { $_ -like '{"kind":"windows-test-shard-plan",*' } | ConvertFrom-Json)
+          $results = @(Get-Content $log | Where-Object { $_ -like '{"kind":"windows-test-file-result",*' } | ConvertFrom-Json)
+          if ($plans.Count -ne 1 -or $plans[0].shard -ne ${{ matrix.shard }} -or $plans[0].groups.Count -ne ${{ matrix.shards }}) { throw 'Exact Windows shard plan was not observed' }
+          $selected = @($plans[0].selected)
+          if ($selected.Count -eq 0 -or $results.Count -ne $selected.Count -or @($results | Where-Object { -not $_.passed -or $_.exitCode -ne 0 -or $null -ne $_.signal }).Count -ne 0) { throw 'Missing or failed Windows test file result' }
+          if (@(Compare-Object -CaseSensitive -ReferenceObject ($selected | Sort-Object -CaseSensitive) -DifferenceObject ($results.file | Sort-Object -CaseSensitive)).Count -ne 0) { throw 'Observed Windows test files differ from plan' }
+          # Only the operator's sanitized repository-relative receipts, not
+          # test logs or fixture contents, leave this disposable runner.
+          $receipt = Join-Path $env:RUNNER_TEMP 'windows-test-shard-receipt.jsonl'
+          [ordered]@{kind='windows-test-shard-provenance';commit=$env:GITHUB_SHA;runId=$env:GITHUB_RUN_ID;runAttempt=$env:GITHUB_RUN_ATTEMPT;nodeLabel='${{ matrix.node.id }}';shard=${{ matrix.shard }};nodeVersion=(node --version)} | ConvertTo-Json -Compress | Set-Content -Encoding utf8 -Path $receipt
+          Get-Content $log | Where-Object { $_ -like '{"kind":"windows-test-shard-plan",*' -or $_ -like '{"kind":"windows-test-file-result",*' } | Add-Content -Encoding utf8 -Path $receipt
+      - name: Retain sanitized Windows test partition receipt
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hb-windows-shard-${{ matrix.node.id }}-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/windows-test-shard-receipt.jsonl
+          if-no-files-found: error
+          retention-days: 7
+      # These gates ran once per platform/Node combination before sharding.
+      # Keep that exact coverage in the designated fourth Windows shard.
       - name: Companion governance gate
+        if: runner.os != 'Windows' || matrix.shard == matrix.shards
         run: node dist/cli.js companion ci-gate --json
-      - run: npm audit --audit-level=high
+      - if: runner.os != 'Windows' || matrix.shard == matrix.shards
+        run: npm audit --audit-level=high
       - name: Verify locked bundle source before ignoring pack lifecycle scripts
+        if: runner.os != 'Windows' || matrix.shard == matrix.shards
         run: node scripts/verify-bundle-source.mjs
-      - run: npm pack --ignore-scripts --dry-run --json
+      - if: runner.os != 'Windows' || matrix.shard == matrix.shards
+        run: npm pack --ignore-scripts --dry-run --json
       - name: Isolated package CLI, core API and MCP smoke (POSIX)
         if: runner.os != 'Windows'
         shell: bash
@@ -108,7 +212,7 @@ jobs:
           npm run test:package | tee "$RUNNER_TEMP/packed-install.log"
           node scripts/verify-hosted-package-receipt.mjs "$RUNNER_TEMP/packed-install.log" "$verified/receipt.json"
       - name: Isolated package CLI, core API and MCP smoke (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.shard == matrix.shards
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -121,6 +225,7 @@ jobs:
           node scripts/verify-hosted-package-receipt.mjs $log (Join-Path $verified 'receipt.json')
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Retain verified exact archive and receipt
+        if: runner.os != 'Windows' || matrix.shard == matrix.shards
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: hb-verified-${{ matrix.platform.id }}-node-${{ matrix.node.id }}-${{ github.run_attempt }}
@@ -140,6 +245,20 @@ jobs:
         env:
           MATRIX_RESULT: ${{ needs.supported-runtime.result }}
         run: test "$MATRIX_RESULT" = success
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.15.0'
+          architecture: x64
+      - name: Retrieve all exact Windows test partition receipts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: hb-windows-shard-*-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/windows-ci-shard-receipts
+      - name: Verify identical disjoint Windows partitions and every actual passing test file
+        run: node scripts/verify-windows-ci-shard-receipts.mjs "${{ runner.temp }}/windows-ci-shard-receipts"
 
 
   # Opt-in and separate from the ordinary required check. No vendor execution

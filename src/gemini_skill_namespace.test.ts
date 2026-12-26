@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import fs,{chmodSync,existsSync,linkSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,renameSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
+import { createHash } from 'node:crypto';
+import fs,{chmodSync,existsSync,linkSync,lstatSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,renameSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,6 +8,7 @@ import { test } from 'node:test';
 import { assertGeminiSkillManifestName,assertGeminiSkillNamespace } from './gemini_skill_namespace.js';
 import { nativeSkillLinked,previewCapabilityWiring,restoreWiring,unpublishNativeSkill,wireCapability } from './capabilities.js';
 import { importSkills,scanSkills,setSkillPermission,trustSkill } from './skills.js';
+import { readWindowsPrivateBytes,windowsPrivateAcl } from './windows_acl.js';
 const manifest=(name:string)=>`---\nname: ${name}\ndescription: Authored static fixture\n---\nReview the local fixture only.\n`;
 test('Gemini project/user skill namespace checks declared name across both native aliases and preserves exact owner rollback',()=>{
   const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-gemini-skill-alias-')));
@@ -65,27 +67,35 @@ test('Gemini local skill namespace fails closed on ambiguous, bounded or linked 
 });
 
 test('Gemini same-hash supporting-resource permission narrowing before native mutation refuses stale payload',()=>{
-  const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-gemini-skill-permissions-'))),originalWrite=fs.writeFileSync;
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-gemini-skill-permissions-'))),originalWrite=fs.writeFileSync,originalOpen=fs.openSync;
   let changed=false;
   try{
     const home=join(root,'home'),project=join(root,'project'),source=join(root,'marker');mkdirSync(project);mkdirSync(source);
     writeFileSync(join(source,'SKILL.md'),manifest('marker'));writeFileSync(join(source,'notes.txt'),'Authored supporting fixture.');
     const skill=importSkills(scanSkills(source,[{path:source,harness:'fixture'}]),home).skills[0]!;
     trustSkill(skill.id,home);setSkillPermission(skill.id,'supportingResources',true,home);
-    Object.assign(fs,{writeFileSync:(...args:Parameters<typeof fs.writeFileSync>)=>{
-      if(!changed&&typeof args[0]==='string'&&args[0].startsWith(join(home,'backups','capability-wire-'))&&args[0].endsWith('.json')){
+    // POSIX writes the backup by pathname; Windows uses an exclusive fd.
+    // Trigger immediately before actual backup creation on either platform.
+    const narrow=(path:unknown)=>{
+      if(!changed&&typeof path==='string'&&path.startsWith(join(home,'backups','capability-wire-'))&&path.endsWith('.json')){
         changed=true;setSkillPermission(skill.id,'supportingResources',false,home);
       }
+    };
+    Object.assign(fs,{writeFileSync:(...args:Parameters<typeof fs.writeFileSync>)=>{
+      if(process.platform!=='win32')narrow(args[0]);
       return Reflect.apply(originalWrite,fs,args);
+    },openSync:(...args:Parameters<typeof fs.openSync>)=>{
+      if(process.platform==='win32'&&args[1]==='wx')narrow(args[0]);
+      return Reflect.apply(originalOpen,fs,args);
     }});syncBuiltinESMExports();
     assert.throws(()=>wireCapability(skill.id,'gemini',project,home,'project'),/approval changed before publication/);
     assert.equal(changed,true);assert.equal(existsSync(join(project,'.agents/skills/marker/SKILL.md')),false);assert.equal(existsSync(join(project,'.agents/skills/marker/notes.txt')),false);
-    Object.assign(fs,{writeFileSync:originalWrite});syncBuiltinESMExports();
+    Object.assign(fs,{writeFileSync:originalWrite,openSync:originalOpen});syncBuiltinESMExports();
     const tx=wireCapability(skill.id,'gemini',project,home,'project');
     assert.equal(readFileSync(join(project,'.agents/skills/marker/SKILL.md'),'utf8'),manifest('marker'));
     assert.equal(existsSync(join(project,'.agents/skills/marker/notes.txt')),false);
     restoreWiring(tx.transaction,home,project);
-  }finally{Object.assign(fs,{writeFileSync:originalWrite});syncBuiltinESMExports();rmSync(root,{recursive:true,force:true});}
+  }finally{Object.assign(fs,{writeFileSync:originalWrite,openSync:originalOpen});syncBuiltinESMExports();rmSync(root,{recursive:true,force:true});}
 });
 
 test('Gemini linkage refuses historical shared receipt with ambiguous native own metadata, but original rollback remains exact',()=>{
@@ -132,6 +142,23 @@ test('Gemini managed republish, rollback and unpublish refuse a linked former ow
     const skill=importSkills(scanSkills(source,[{path:source,harness:'fixture'}]),home).skills[0]!;trustSkill(skill.id,home);
     const tx=wireCapability(skill.id,'gemini',project,home,'project');
     const target=join(project,'.agents/skills/marker/SKILL.md'),saved=join(root,'saved'),owner=join(root,'owner.md');
+    // Capture the actual Windows confirmed owner before the deliberate
+    // external rename. Moving a file away and back need not preserve its
+    // physical birth identity or inherited DACL, even with identical bytes.
+    const windows=process.platform==='win32';
+    const backup=join(home,'backups','capability-wire-'+tx.transaction+'.json');
+    const confirmation=backup+'.confirmed';
+    const hash=(value:Buffer|string)=>createHash('sha256').update(value).digest('hex');
+    const ownerReceipt=windows?JSON.parse(readWindowsPrivateBytes(confirmation,128*1024).toString('utf8')):undefined;
+    const original=windows?ownerReceipt.files.find((row:{path:string})=>row.path==='marker/SKILL.md')?.authority:undefined;
+    const nativeOwner=()=>{
+      const stat=lstatSync(target,{bigint:true});
+      const acl=windowsPrivateAcl(target);assert.ok(acl);
+      const bytes=readWindowsPrivateBytes(target,128*1024,acl);
+      return {dev:String(stat.dev),ino:String(stat.ino),birthtimeNs:String(stat.birthtimeNs),aclSha256:hash(acl),sha256:hash(bytes)};
+    };
+    const exactOwner=(actual:ReturnType<typeof nativeOwner>)=>actual.dev===original.identity.dev&&actual.ino===original.identity.ino&&actual.birthtimeNs===original.identity.birthtimeNs&&actual.aclSha256===original.aclSha256&&actual.sha256===original.sha256;
+    if(windows){assert.ok(original&&ownerReceipt.publication);assert.equal(exactOwner(nativeOwner()),true);}
     writeFileSync(owner,manifest('marker'));renameSync(target,saved);linkSync(owner,target);
     let opens=0;Object.assign(fs,{openSync:(...args:Parameters<typeof fs.openSync>)=>{if(args[0]===target){opens++;throw new Error('Unexpected linked owner open');}return Reflect.apply(originalOpen,fs,args);}});syncBuiltinESMExports();
     assert.equal(nativeSkillLinked(skill.id,'gemini',project,home,'project'),false);
@@ -142,7 +169,30 @@ test('Gemini managed republish, rollback and unpublish refuse a linked former ow
     assert.equal(opens,0);assert.equal(readFileSync(owner,'utf8'),manifest('marker'));
     Object.assign(fs,{openSync:originalOpen});syncBuiltinESMExports();
     rmSync(target);renameSync(saved,target);
-    if(process.platform!=='win32'){chmodSync(target,0o644);assert.throws(()=>restoreWiring(tx.transaction,home,project),/mode changed/);chmodSync(target,0o600);}
+    if(!windows){chmodSync(target,0o644);assert.throws(()=>restoreWiring(tx.transaction,home,project),/mode changed/);chmodSync(target,0o600);}
+    if(windows){
+      const returned=nativeOwner();
+      assert.equal(returned.sha256,original.sha256,'The returned authored file must retain identical bytes');
+      const sameOwner=exactOwner(returned);
+      const identityMatches={volume:returned.dev===original.identity.dev,file:returned.ino===original.identity.ino,birth:returned.birthtimeNs===original.identity.birthtimeNs,dacl:returned.aclSha256===original.aclSha256};
+      // Report only comparison booleans, not actual SDDL or file identities.
+      console.log('Gemini Windows rename-return owner equality',JSON.stringify(identityMatches));
+      assert.equal(nativeSkillLinked(skill.id,'gemini',project,home,'project'),sameOwner);
+      if(!sameOwner){
+        // A changed physical receipt must refuse even if the original
+        // pathname and bytes were restored. Do not repair/rebind authority
+        // to make the fixture pass. The separate unmodified publication
+        // test above proves normal successful rollback on every platform.
+        const files=[backup,confirmation,ownerReceipt.publication.path,join(home,'registry.json')];
+        const retained=files.map(file=>readWindowsPrivateBytes(file,128*1024));
+        assert.throws(()=>restoreWiring(tx.transaction,home,project),/physical owner\/DACL or bytes changed after publication/);
+        assert.deepEqual(nativeOwner(),returned);
+        assert.equal(readFileSync(target,'utf8'),manifest('marker'));
+        for(let i=0;i<files.length;i++)assert.deepEqual(readWindowsPrivateBytes(files[i]!,128*1024),retained[i]);
+        assert.equal(readFileSync(owner,'utf8'),manifest('marker'));
+        return;
+      }
+    }
     restoreWiring(tx.transaction,home,project);assert.equal(existsSync(target),false);assert.equal(readFileSync(owner,'utf8'),manifest('marker'));
   }finally{Object.assign(fs,{openSync:originalOpen});syncBuiltinESMExports();rmSync(root,{recursive:true,force:true});}
 });
