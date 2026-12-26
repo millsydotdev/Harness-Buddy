@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import childProcess, { spawnSync } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { ensureWindowsPrivateDirectory,moveWindowsAclNewFile,replaceWindowsAclFile,windowsPrivateAcl,writePrivateNewFile } from './windows_acl.js';
+import { ensureWindowsPrivateDirectory,moveWindowsAclNewFile,prepareWindowsAclReplacement,replaceWindowsAclFile,windowsPrivateAcl,writePrivateNewFile } from './windows_acl.js';
 import { readRegistry,writeRegistry,rebuildIndex,searchIndex } from './store.js';
 import { editNativeInstruction } from './native_writer.js';
 import { approveCapabilityActivation,importCapability,nativeSkillLinked,restoreWiring,trustCapability,unpublishNativeSkill,wireCapability } from './capabilities.js';
@@ -261,6 +261,46 @@ test('Windows ACL inherited native replacement exact bytes and descriptor prefli
     // private inheritable parent. Never alter either existing target ACL.
     const explicit=join(root,'explicit');mkdirSync(explicit);setFixtureAcl(explicit,'directory','private');
     exerciseDirectoryReviewChurn(explicit);
+    // Real protected current-user ownership against the runner's token
+    // default stage ownership. No new owner bytes are written until native
+    // exact owner/group/DACL preparation succeeds.
+    const protectedTarget=join(explicit,'protected-stage-target'),stage=join(explicit,'protected-empty-stage');
+    writePrivateNewFile(protectedTarget,'Authored prior owner.');setFixtureAcl(protectedTarget,'file','different-private');
+    writePrivateNewFile(stage,Buffer.alloc(0));
+    const expected=windowsPrivateAcl(protectedTarget),stageBefore=windowsPrivateAcl(stage);
+    assert.ok(expected&&stageBefore);
+    const protectedStageIdentity=lstatSync(stage,{bigint:true}).ino;
+    t.diagnostic(/^O:.*?(?=G:)/.exec(stageBefore)?.[0]!==/^O:.*?(?=G:)/.exec(expected)?.[0]?'native stage default owner differs from protected target':'native stage and target default owner agree');
+    assert.throws(()=>prepareWindowsAclReplacement(protectedTarget,expected),/staging file must be empty/);
+    // Authored synthetic foreign owner and broad DACL: refuse BEFORE
+    // mutating even an empty stage, with exact original private authority.
+    const foreign=expected.replace(/^O:.*?(?=G:)/,'O:S-1-5-21-111111111-222222222-333333333-4444');
+    assert.ok(foreign!==expected);
+    assert.throws(()=>prepareWindowsAclReplacement(stage,foreign),/ACL_OWNER_OR_DACL/);
+    const broad=expected+'(A;;FA;;;WD)';
+    assert.throws(()=>prepareWindowsAclReplacement(stage,broad),/ACL_BROAD_ALLOW/);
+    assert.ok(windowsPrivateAcl(stage)===stageBefore,'Rejected descriptor must not change stage authority.');
+    assert.equal(lstatSync(stage,{bigint:true}).ino,protectedStageIdentity);assert.equal(readFileSync(stage).length,0);
+    prepareWindowsAclReplacement(stage,expected);
+    assert.ok(windowsPrivateAcl(stage)===expected,'Native prepared stage must match the exact reviewed descriptor.');
+    assert.equal(lstatSync(stage,{bigint:true}).ino,protectedStageIdentity);assert.equal(readFileSync(stage).length,0);
+    assert.equal(readFileSync(protectedTarget,'utf8'),'Authored prior owner.');
+    assert.ok(windowsPrivateAcl(protectedTarget)===expected,'Original target authority must remain untouched.');
+    // Real retained writable fd, matching the independent empty backup
+    // creation route. Native empty check must coexist with this open handle.
+    const openStage=join(explicit,'protected-open-backup-stage');
+    const openFd=openSync(openStage,'wx',0o600);
+    try{
+      const openBefore=fstatSync(openFd,{bigint:true});
+      assert.equal(openBefore.size,0n);
+      prepareWindowsAclReplacement(openStage,expected);
+      const openAfter=fstatSync(openFd,{bigint:true});
+      assert.equal(openAfter.dev,openBefore.dev);assert.equal(openAfter.ino,openBefore.ino);
+      assert.equal(openAfter.size,0n);assert.equal(lstatSync(openStage,{bigint:true}).ino,openBefore.ino);
+      assert.ok(windowsPrivateAcl(openStage)===expected,'Open backup stage must retain exact reviewed owner/group/DACL.');
+    }finally{closeSync(openFd);}
+    assert.equal(readFileSync(openStage).length,0);
+    assert.ok(windowsPrivateAcl(openStage)===expected,'Closed backup stage must retain the same exact descriptor.');
     for(const [dir,protectedFile] of [[root,false],[explicit,false],[explicit,true]] as const){
       // Fixed fixture categories only, never paths or security descriptors.
       t.diagnostic(protectedFile?'native replacement fixture: protected explicit private file':dir===root?'native replacement fixture: runner inherited parent':'native replacement fixture: explicit private inheritable parent');

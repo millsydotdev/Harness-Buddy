@@ -50,8 +50,13 @@ function PrivateAcl([string]$path,[string]$kind,[bool]$children) {
   if(-not $security.AreAccessRulesCanonical){RefuseAcl 'ACL_NONCANONICAL'}
   $script:failureReason='ACL_DESCRIPTOR_READ'
   $sddl=$security.GetSecurityDescriptorSddlForm($sections)
+  $null=AssertPrivateDescriptor $sddl $children
+  return $sddl
+}
+function AssertPrivateDescriptor([string]$sddl,[bool]$children){
+  $script:failureReason='ACL_DESCRIPTOR_READ'
   $raw=[System.Security.AccessControl.RawSecurityDescriptor]::new($sddl)
-  if($null -eq $raw.Owner -or $allowed -notcontains $raw.Owner.Value -or
+  if($null -eq $raw.Owner -or $null -eq $raw.Group -or $allowed -notcontains $raw.Owner.Value -or
      ($raw.ControlFlags -band [System.Security.AccessControl.ControlFlags]::DiscretionaryAclPresent) -eq 0 -or
      $null -eq $raw.DiscretionaryAcl){RefuseAcl 'ACL_OWNER_OR_DACL'}
   $script:failureReason='ACL_RULE_COUNT'
@@ -88,7 +93,7 @@ function PrivateAcl([string]$path,[string]$kind,[bool]$children) {
     }elseif($qualifier -ne 1){RefuseAcl 'ACL_QUALIFIER_UNSUPPORTED'}
   }
   if($children -and -not $inheritedCurrentFull){RefuseAcl 'ACL_INHERIT_RIGHTS'}
-  return $sddl
+  return $raw
 }
 function FileDigest([string]$path){
   $script:failureReason='ACL_FILE_DIGEST'
@@ -112,6 +117,20 @@ function PlainReplacementFile([string]$path){
   if($streams.Count -ne 1 -or [string]($streams[0].Stream) -cne ':$DATA'){RefuseAcl 'ACL_REPLACE_UNSUPPORTED_STREAMS'}
   $script:failureReason='ACL_REPLACE_METADATA'
   return [pscustomobject]@{creation=[string](([System.IO.File]::GetCreationTimeUtc($path)).Ticks);write=[string](([System.IO.File]::GetLastWriteTimeUtc($path)).Ticks);attributes=$attributes}
+}
+function AssertEmptyReplacementStage([string]$path){
+  # The JS caller retains its exclusively created writable stage/backup fd.
+  # A FileShare.Read OpenRead would deny the already admitted writer. This
+  # read-only native handle is compatible with that existing fd; it neither
+  # grants new access nor changes the caller's physical identity fences.
+  $null=PlainReplacementFile $path
+  $script:failureReason='ACL_STAGE_EMPTY_READ'
+  $sharing=[System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+  $stream=[System.IO.FileStream]::new($path,[System.IO.FileMode]::Open,[System.IO.FileAccess]::Read,$sharing)
+  try{
+    if($stream.Length -ne 0 -or $stream.ReadByte() -ne -1){RefuseAcl 'ACL_STAGE_NOT_EMPTY'}
+  }finally{$stream.Dispose()}
+  $null=PlainReplacementFile $path
 }
 function SameReplacementMetadata($a,$b){
   return $a.creation -ceq $b.creation -and $a.write -ceq $b.write -and [int]($a.attributes) -eq [int]($b.attributes)
@@ -137,17 +156,38 @@ switch($req.op){
   }
   'prepare'{
     $before=PrivateAcl $req.path 'file' $false
+    # Validate the entire expected descriptor BEFORE any native ACL change.
+    # Never persist a null/broad ACL, unapproved owner, or stage containing
+    # any owner bytes. The path is the caller's exclusive empty stage.
+    $expectedRaw=AssertPrivateDescriptor $req.expected $false
+    AssertEmptyReplacementStage $req.path
     if($before -cne $req.expected){
-      # The existing operation updates Access only. Do not modify even the
-      # empty stage when its owner/group cannot match the admitted target.
       $script:failureReason='ACL_STAGE_DESCRIPTOR_PARSE'
-      $expectedRaw=[System.Security.AccessControl.RawSecurityDescriptor]::new($req.expected)
       $beforeRaw=[System.Security.AccessControl.RawSecurityDescriptor]::new($before)
-      if($expectedRaw.Owner.Value -cne $beforeRaw.Owner.Value){RefuseAcl 'ACL_STAGE_OWNER_BEFORE'}
-      if($expectedRaw.Group.Value -cne $beforeRaw.Group.Value){RefuseAcl 'ACL_STAGE_GROUP_BEFORE'}
+      $access=[System.Security.AccessControl.AccessControlSections]::Access
+      $writeSections=[System.Security.AccessControl.AccessControlSections]::None
+      if($expectedRaw.GetSddlForm($access) -cne $beforeRaw.GetSddlForm($access)){$writeSections=$writeSections -bor $access}
+      # The token default owner may be Administrators while a reviewed
+      # target is explicitly owned by the current user. Request only the
+      # differing owner/group sections and let Windows authorize WRITE_OWNER
+      # under the existing token. Never enable privileges or take ownership.
+      $ownerChanged=$expectedRaw.Owner.Value -cne $beforeRaw.Owner.Value
+      $groupChanged=$expectedRaw.Group.Value -cne $beforeRaw.Group.Value
+      if($ownerChanged){$writeSections=$writeSections -bor [System.Security.AccessControl.AccessControlSections]::Owner}
+      if($groupChanged){$writeSections=$writeSections -bor [System.Security.AccessControl.AccessControlSections]::Group}
+      if($writeSections -eq [System.Security.AccessControl.AccessControlSections]::None){RefuseAcl 'ACL_STAGE_PREPARE_DESCRIPTOR'}
       $script:failureReason='ACL_STAGE_PREPARE'
       $targetSecurity=[System.IO.File]::GetAccessControl($req.path,$sections)
-      $targetSecurity.SetSecurityDescriptorSddlForm($req.expected,[System.Security.AccessControl.AccessControlSections]::Access)
+      $targetSecurity.SetSecurityDescriptorSddlForm($req.expected,$writeSections)
+      if(-not $targetSecurity.AreAccessRulesCanonical){RefuseAcl 'ACL_NONCANONICAL'}
+      $prospective=$targetSecurity.GetSecurityDescriptorSddlForm($sections)
+      $null=AssertPrivateDescriptor $prospective $false
+      if($prospective -cne $req.expected){RefuseAcl 'ACL_STAGE_PREPARE_DESCRIPTOR'}
+      # Distinguish native refusal to set owner/group without exposing the SID.
+      if($ownerChanged -and $groupChanged){$script:failureReason='ACL_STAGE_OWNER_GROUP_PREPARE'}
+      elseif($ownerChanged){$script:failureReason='ACL_STAGE_OWNER_PREPARE'}
+      elseif($groupChanged){$script:failureReason='ACL_STAGE_GROUP_PREPARE'}
+      else{$script:failureReason='ACL_STAGE_PREPARE'}
       [System.IO.File]::SetAccessControl($req.path,$targetSecurity)
     }
     $after=PrivateAcl $req.path 'file' $false
@@ -169,6 +209,8 @@ switch($req.op){
       if([int]($expectedRaw.ControlFlags) -ne [int]($afterRaw.ControlFlags)){RefuseAcl 'ACL_STAGE_CONTROL_AFTER'}
       RefuseAcl 'ACL_STAGE_READBACK'
     }
+    AssertEmptyReplacementStage $req.path
+    if((PrivateAcl $req.path 'file' $false) -cne $req.expected){RefuseAcl 'ACL_STAGE_READBACK'}
     $script:failureReason='PS_RESPONSE_JSON'
     WriteAclJson '[true]'
   }
@@ -282,7 +324,7 @@ const operatorReasons=new Set([
   'ACL_SECURITY_READ','ACL_NONCANONICAL','ACL_DESCRIPTOR_READ','ACL_OWNER_OR_DACL','ACL_RULE_COUNT','ACL_RULE_ITEM','ACL_RULE_TYPE','ACL_RULE_UNSUPPORTED',
   'ACL_RULE_QUALIFIER','ACL_RULE_SID','ACL_RULE_MASK','ACL_RULE_FLAGS','ACL_RULE_INHERITANCE',
   'ACL_BROAD_ALLOW','ACL_QUALIFIER_UNSUPPORTED','ACL_INHERIT_RIGHTS','ACL_FILE_DIGEST','ACL_FILE_SIZE',
-  'ACL_STAGE_PREPARE','ACL_STAGE_READBACK','ACL_STAGE_DESCRIPTOR_PARSE','ACL_STAGE_OWNER_BEFORE','ACL_STAGE_GROUP_BEFORE','ACL_STAGE_OWNER_AFTER','ACL_STAGE_GROUP_AFTER','ACL_STAGE_DACL_COUNT_AFTER','ACL_STAGE_DACL_AFTER','ACL_STAGE_CONTROL_AFTER','ACL_MOVE_STAGE_CHANGED','ACL_MOVE_OCCUPIED','ACL_MOVE_CALL','ACL_MOVE_READBACK',
+  'ACL_STAGE_PREPARE','ACL_STAGE_PREPARE_DESCRIPTOR','ACL_STAGE_EMPTY_READ','ACL_STAGE_NOT_EMPTY','ACL_STAGE_OWNER_PREPARE','ACL_STAGE_GROUP_PREPARE','ACL_STAGE_OWNER_GROUP_PREPARE','ACL_STAGE_READBACK','ACL_STAGE_DESCRIPTOR_PARSE','ACL_STAGE_OWNER_BEFORE','ACL_STAGE_GROUP_BEFORE','ACL_STAGE_OWNER_AFTER','ACL_STAGE_GROUP_AFTER','ACL_STAGE_DACL_COUNT_AFTER','ACL_STAGE_DACL_AFTER','ACL_STAGE_CONTROL_AFTER','ACL_MOVE_STAGE_CHANGED','ACL_MOVE_OCCUPIED','ACL_MOVE_CALL','ACL_MOVE_READBACK',
   'ACL_REPLACE_STAGE_CHANGED','ACL_REPLACE_OCCUPIED','ACL_REPLACE_CALL',
   'ACL_REPLACE_PARENT_DESCRIPTOR_CHANGED','ACL_REPLACE_ATTRIBUTES','ACL_REPLACE_UNSUPPORTED_ATTRIBUTES','ACL_REPLACE_STREAM_QUERY','ACL_REPLACE_UNSUPPORTED_STREAMS','ACL_REPLACE_METADATA','ACL_REPLACE_METADATA_CHANGED','ACL_REPLACE_METADATA_PREPARE',
   'ACL_REPLACE_TARGET_DESCRIPTOR','ACL_REPLACE_TARGET_OWNER','ACL_REPLACE_TARGET_GROUP','ACL_REPLACE_TARGET_DACL','ACL_REPLACE_TARGET_CONTROL',
@@ -537,7 +579,7 @@ export function replaceWindowsAclFile(source:string,target:string,expected:strin
   try{
     const empty=fstatSync(fd,{bigint:true});
     // Native prepare checks the exclusive empty file's private DACL before
-    // and after applying the exact expected Access descriptor. No owner bytes
+    // and after applying the exact expected owner/group/Access descriptor. No owner bytes
     // are written until it returns an exact successful receipt.
     const preparedAcl=invoke({op:'prepare',path:backup,expected});
     if(!Array.isArray(preparedAcl)||preparedAcl.length!==1||preparedAcl[0]!==true)aclRefusal('ACL_STAGE_READBACK');
