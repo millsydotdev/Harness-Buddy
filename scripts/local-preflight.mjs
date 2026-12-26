@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { lstatSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { parseDocument } from 'yaml';
 import { inventory, partition } from './run-windows-ci-shard.mjs';
+import { assertPublicNpmLock,npmRegistryEgress,publicNpmRegistry } from './npm-registry-egress.mjs';
 
 const MAX_CAPTURE=16*1024*1024;
 const supportedNode=version=>/^(?:24\.(?:1[5-9]|[2-9]\d|\d{3,})\.\d+|26\.\d+\.\d+)$/.test(version);
@@ -51,7 +52,7 @@ export function verifyPushRefs(input,head){
   }
 }
 
-const baseline=['scripts/ci-windows-shards.test.mjs','scripts/tool-capability-docs.test.mjs','scripts/consumer-lock.test.mjs','scripts/write-build-info.test.mjs','scripts/local-preflight.test.mjs'];
+const baseline=['scripts/ci-windows-shards.test.mjs','scripts/tool-capability-docs.test.mjs','scripts/consumer-lock.test.mjs','scripts/write-build-info.test.mjs','scripts/local-preflight.test.mjs','scripts/npm-registry-egress.test.mjs'];
 const native=['dist/native_writer.test.js','dist/native_host_process.test.js','dist/windows_acl.test.js','dist/host_config_paths.test.js','dist/cross_os_audit.test.js'];
 const registration=['dist/registrations.test.js','dist/project.test.js','dist/project_inventory.test.js'];
 const transport=['dist/mcp_project_binding.test.js','dist/mcp_project_reports.test.js','dist/mcp_global_reports.test.js','dist/mcp_proxy_security.test.js','dist/lsp_guard_goals.test.js','dist/phase1_proxy_pool.test.js','scripts/mcp-transport-parity.test.mjs','scripts/mcp-owned-pools.test.mjs','scripts/mcp-tool-matrix.test.mjs'];
@@ -120,10 +121,16 @@ function main(){
     node(['--test','--test-reporter=tap','--test-concurrency=2',...(mode==='commit'?affectedTests(files,all):all)],mode==='commit'?900_000:3_600_000);
     if(mode==='push'){
       node(['dist/cli.js','companion','ci-gate','--json']);
-      npmRun(['audit','--audit-level=high'],300_000);
+      assert.ok(!existsSync(join(root,'.npmrc')),'Project npm configuration requires explicit registry review before this gate');
+      assertPublicNpmLock(JSON.parse(readFileSync(join(root,'npm-shrinkwrap.json'),'utf8')));
+      const egress=npmRegistryEgress(process.env);
+      // Only public-registry npm operations receive the validated egress.
+      run(process.execPath,[npm,'audit','--audit-level=high','--registry='+publicNpmRegistry],root,{...env,...egress},300_000);
       node(['scripts/verify-bundle-source.mjs']);
       npmRun(['pack','--ignore-scripts','--dry-run','--json']);
-      npmRun(['run','test:package']);
+      // Build already completed above. Run the exact package acceptance script
+      // with its explicit npm CLI path; it strips egress from native fixtures.
+      run(process.execPath,['scripts/verify-packed-install.mjs'],root,{...env,...egress,npm_execpath:npm},900_000);
     }
     const current=exactCheckout(root,mode);
     assert.deepEqual(current,snapshot,'Source/index changed during preflight; repeat on exact bytes');

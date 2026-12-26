@@ -7,12 +7,14 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { createHash, randomBytes } from 'node:crypto';
 import { readConsumerLock, assertInstalledProductionGraph, assertCanonicalProductionTree, verifyBundleReceipt, assertBundleManifest } from './consumer-lock.mjs';
+import { assertPublicNpmLock,npmRegistryEgress,publicNpmRegistry,withoutRegistryEgress } from './npm-registry-egress.mjs';
 
 const root = process.cwd();
 const temp = realpathSync(mkdtempSync(join(tmpdir(), 'harness-buddy-packed-')));
 const npmCli = process.env.npm_execpath;
 assert.ok(npmCli, 'run this verifier with npm run');
-const inheritedEnv = { ...process.env };
+const egress=npmRegistryEgress(process.env);
+const inheritedEnv = withoutRegistryEgress(process.env);
 for (const key of Object.keys(inheritedEnv)) if (/^npm_config_/i.test(key) || /(?:API_KEY|TOKEN|SECRET|CREDENTIAL)/i.test(key)) delete inheritedEnv[key];
 const env = { ...inheritedEnv, HOME: temp, USERPROFILE: temp, APPDATA: join(temp,'appdata'), LOCALAPPDATA: join(temp,'localappdata'), XDG_CONFIG_HOME: join(temp,'xdg-config'), XDG_DATA_HOME: join(temp,'xdg-data'), HARNESS_BUDDY_HOME: join(temp, 'data'), HARNESS_BUDDY_SKILL_ROOTS: join(temp, 'empty-skills'), OPENAI_API_KEY: '', CODEX_API_KEY: '', CODEX_HOME: join(temp, 'no-codex'), PATH: join(temp, 'empty-path'), npm_config_userconfig: join(temp, 'npmrc'), npm_config_globalconfig: join(temp, 'global-npmrc') };
 mkdirSync(env.PATH);
@@ -20,8 +22,8 @@ mkdirSync(env.HARNESS_BUDDY_SKILL_ROOTS);
 mkdirSync(env.HARNESS_BUDDY_HOME, { recursive: true });
 writeFileSync(env.npm_config_userconfig, '');
 writeFileSync(env.npm_config_globalconfig, '');
-const run = (args, options = {}) => {
-  const result = spawnSync(process.execPath, [npmCli, ...args], { cwd: root, encoding: 'utf8', env, timeout: 120_000, ...options });
+const run = (args, options = {}, network = false) => {
+  const result = spawnSync(process.execPath, [npmCli, ...args,...(network?['--registry='+publicNpmRegistry]:[])], { cwd: root, encoding: 'utf8', env:network?{...env,...egress}:env, timeout: 120_000, ...options });
   if (result.error) throw result.error;
   assert.equal(result.status, 0, `${args.join(' ')} failed\n${result.stderr}`);
   return result.stdout.trim();
@@ -74,6 +76,8 @@ const packedProjectStatus = (cli, project, projectEnv, launchArgs = []) => {
 
 try {
   const {raw: canonicalShrinkwrap, lock: canonicalLock} = readConsumerLock(root);
+  assert.ok(!existsSync(join(root,'.npmrc')),'Project npm configuration requires explicit registry review before package acceptance');
+  assertPublicNpmLock(canonicalLock);
   const stage = join(temp,'pack-source');
   mkdirSync(stage);
   const manifest = JSON.parse(readFileSync(join(root,'package.json'),'utf8'));
@@ -87,7 +91,7 @@ try {
     mkdirSync(dirname(join(stage,name)),{recursive:true});
     cpSync(join(root,name),join(stage,name),{recursive:true});
   }
-  run(['ci','--omit=dev','--ignore-scripts','--no-audit','--no-fund'],{cwd:stage});
+  run(['ci','--omit=dev','--ignore-scripts','--no-audit','--no-fund'],{cwd:stage},true);
   assert.deepEqual(readFileSync(join(stage,'npm-shrinkwrap.json')),canonicalShrinkwrap);
   assertCanonicalProductionTree(canonicalLock,JSON.parse(readFileSync(join(stage,'node_modules','.package-lock.json'),'utf8')));
   const canonicalBundle=verifyBundleReceipt(canonicalLock,canonicalShrinkwrap,stage);
@@ -108,7 +112,7 @@ try {
   const workflowStarted = Date.now();
   const timings = {};
   let timingStart = Date.now();
-  run(['install', '--ignore-scripts', '--prefix', prefix, '--no-audit', '--no-fund', join(temp, pack.filename)], { cwd: temp });
+  run(['install', '--ignore-scripts', '--prefix', prefix, '--no-audit', '--no-fund', join(temp, pack.filename)], { cwd: temp },true);
   timings.installationMs = Date.now() - timingStart;
   const tree = JSON.parse(run(['ls', '--prefix', prefix, '--omit=dev', '--all', '--json'], { cwd: temp }));
   const serialized = JSON.stringify(tree);
