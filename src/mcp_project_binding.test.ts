@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, realpathSync, renameSync, rmSync, existsSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -34,8 +34,9 @@ function fixture() {
 }
 function titles(reply: Reply): string[] { return body<{ results: { title: string }[] }>(reply).results.map(row => row.title).sort(); }
 
-test('stdio workers retain owner-selected project across calls and explicit global stays global', () => {
+test('stdio workers retain owner-selected project across calls and explicit global stays global', async () => {
   const f = fixture();
+  let retirementUnconfirmed = false;
   try {
     const cli = resolve('dist/cli.js');
     const requests = [
@@ -45,13 +46,113 @@ test('stdio workers retain owner-selected project across calls and explicit glob
       call(4, 'workspace_handoff', { workspace: 'workspace-b' }), call(5, 'project_register', { apply: true }),
       call(6, 'mcp_proxy_discover'), call(7, 'mcp_proxy_call', { serverName: 'unapproved-fixture', toolName: 'read', arguments: {} })
     ];
-    const run = (flags: string[]) => {
-      const result = spawnSync(process.execPath, [cli, 'mcp', 'serve', ...flags], { cwd: f.launch, input: requests.map(row => JSON.stringify(row)).join('\n') + '\n', encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOME: f.home }, timeout: 30_000 });
-      assert.equal(result.status, 0, result.stderr);
-      const replies = result.stdout.trim().split('\n').map(line => JSON.parse(line) as Reply);
-      return (id: number) => replies.find(reply => reply.id === id)!;
-    };
-    const unregistered = run(['--project', f.a]);
+    // Keep one actual stdio server per launcher selection. The former batch
+    // charged all six concurrent tools, NTFS authority checks, initialization
+    // and owned worker retirement to a single 30s spawn deadline, and gave
+    // no phase or matching reply when that deadline expired. An individual
+    // operation and EOF retirement still have the same 30s bound.
+    const run = (scope: 'unregistered' | 'registered' | 'global' | 'admin', flags: string[]) => new Promise<(id: number) => Reply>((resolveRun, rejectRun) => {
+      const child = spawn(process.execPath, [cli, 'mcp', 'serve', ...flags], {
+        cwd: f.launch, env: { ...process.env, HARNESS_BUDDY_HOME: f.home }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+      });
+      const replies = new Map<number, Reply>();
+      const maxBytes = 1024 * 1024; // same as spawnSync default buffer limit
+      let pending = '';
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
+      let cursor = 0;
+      let phase = 'initialize';
+      let deadline = 0;
+      let failure: Error | undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let forced: ReturnType<typeof setTimeout> | undefined;
+      let closed = false;
+      const stop = (reason: string) => {
+        if (failure || closed) return;
+        failure = new Error(`MCP ${scope} ${phase}: ${reason}; matched replies=${replies.size}, stderr bytes=${stderrBytes}.`);
+        clearTimeout(timer);
+        child.stdin.destroy();
+        // Forced parent termination cannot prove its native child retirement.
+        // Keep the exact private test fixture even if the parent later closes.
+        retirementUnconfirmed = true;
+        try { child.kill('SIGKILL'); } catch { /* close or bounded refusal below */ }
+        forced = setTimeout(() => {
+          if (closed) return;
+          retirementUnconfirmed = true;
+          child.stdout.destroy(); child.stderr.destroy(); child.unref();
+          rejectRun(new Error(`MCP ${scope} ${phase}: owned child close unconfirmed; exact disposable fixture retained.`));
+        }, 2_000);
+      };
+      const arm = () => {
+        clearTimeout(timer);
+        deadline = performance.now() + 30_000;
+        timer = setTimeout(() => stop('30s operation deadline exceeded'), 30_000);
+      };
+      const send = () => {
+        if (failure || closed) return;
+        const request = requests[cursor];
+        if (!request) {
+          phase = 'EOF worker retirement';
+          arm();
+          child.stdin.end();
+          return;
+        }
+        if (!('id' in request)) {
+          child.stdin.write(JSON.stringify(request) + '\n');
+          cursor++;
+          send();
+          return;
+        }
+        phase = request.method === 'tools/call' && 'params' in request && request.params && 'name' in request.params
+          ? String(request.params.name) : request.method;
+        arm();
+        child.stdin.write(JSON.stringify(request) + '\n');
+      };
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderrBytes += chunk.byteLength;
+        if (stderrBytes > maxBytes) stop('stderr exceeded byte bound');
+      });
+      child.stdin.on('error', () => stop('stdin failed'));
+      child.on('error', () => stop('child process failed'));
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (chunk: string) => {
+        if (failure) return;
+        if (performance.now() >= deadline) { stop('reply arrived after the monotonic operation deadline'); return; }
+        stdoutBytes += Buffer.byteLength(chunk);
+        if (stdoutBytes > maxBytes) { stop('stdout exceeded byte bound'); return; }
+        pending += chunk;
+        for (let end = pending.indexOf('\n'); end >= 0; end = pending.indexOf('\n')) {
+          const line = pending.slice(0, end); pending = pending.slice(end + 1);
+          const request = requests[cursor];
+          try {
+            const reply = JSON.parse(line) as Reply & { jsonrpc?: string; error?: unknown };
+            if (!request || !('id' in request) || typeof request.id !== 'number' || reply.jsonrpc !== '2.0'
+                || reply.id !== request.id || replies.has(request.id) || reply.error !== undefined || !reply.result)
+              throw new Error('Unmatched or refused reply.');
+            // A saturated event loop may deliver stdout before its overdue
+            // timeout callback. Admission uses monotonic time, not callback order.
+            if (performance.now() >= deadline) { stop('reply arrived after the monotonic operation deadline'); return; }
+            replies.set(request.id, reply);
+            cursor++;
+            send();
+          } catch { stop('invalid, refused or unmatched JSON-RPC reply'); return; }
+        }
+      });
+      child.once('close', (code, signal) => {
+        closed = true;
+        clearTimeout(timer); clearTimeout(forced);
+        if (failure) { rejectRun(failure); return; }
+        const onTime = performance.now() < deadline;
+        if (!onTime || phase !== 'EOF worker retirement' || code !== 0 || signal !== null || pending.trim() || cursor !== requests.length || replies.size !== requests.filter(request => 'id' in request).length) {
+          retirementUnconfirmed = true;
+          rejectRun(new Error(`MCP ${scope} ${phase}: incomplete exact shutdown (onTime=${onTime}, exit=${code}, signal=${signal}, matched replies=${replies.size}, stderr bytes=${stderrBytes}); exact disposable fixture retained.`));
+          return;
+        }
+        resolveRun(id => { const reply = replies.get(id); assert.ok(reply, `Missing expected reply ${id}`); return reply; });
+      });
+      send();
+    });
+    const unregistered = await run('unregistered', ['--project', f.a]);
     assert.equal(body<{ registration: string }>(unregistered(2)).registration, 'unverified');
     assert.equal(unregistered(3).result?.isError, true);
     for (const id of [6, 7]) {
@@ -59,22 +160,25 @@ test('stdio workers retain owner-selected project across calls and explicit glob
       assert.match(unregistered(id).result?.content?.[0]?.text ?? '', /register|registration/i);
     }
     const registered = spawnSync(process.execPath, [cli, 'registrations', 'register', 'project', '--path', f.a, '--apply'], { cwd: f.launch, encoding: 'utf8', env: { ...process.env, HARNESS_BUDDY_HOME: f.home }, timeout: 30_000 });
-    assert.equal(registered.status, 0, registered.stderr);
-    const a = run(['--project', f.a]);
+    if (registered.error || registered.status !== 0 || registered.signal !== null) {
+      retirementUnconfirmed = true;
+      throw new Error(`MCP exact fixture registration process failed (exit=${registered.status}, signal=${registered.signal}, spawnError=${Boolean(registered.error)}); disposable fixture retained.`);
+    }
+    const a = await run('registered', ['--project', f.a]);
     assert.deepEqual(body<{ projectId: string; scope: string }>(a(2)).projectId, projectStatus(f.a).projectId);
     assert.deepEqual(titles(a(3)), ['Global fixture', 'Project A']);
     assert.equal(a(4).result?.isError, true); assert.equal(a(5).result?.isError, true);
     for (const path of [f.a, f.b, f.launch]) assert.equal(existsSync(join(path, 'AGENTS.md')), false);
-    const global = run(['--global']);
+    const global = await run('global', ['--global']);
     assert.deepEqual(body(global(2)), { scope: 'global', registered: false, projectId: null });
     assert.deepEqual(titles(global(3)), ['Global fixture']);
     assert.equal(global(4).result?.isError, true); assert.equal(global(5).result?.isError, true);
-    const admin = run(['--admin', '--project', f.a]);
+    const admin = await run('admin', ['--admin', '--project', f.a]);
     assert.equal(body<{ registered: boolean }>(admin(5)).registered, true);
     assert.ok(existsSync(join(f.a, 'AGENTS.md')));
     assert.equal(existsSync(join(f.b, 'AGENTS.md')), false);
     assert.equal(existsSync(join(f.launch, 'AGENTS.md')), false);
-  } finally { rmSync(f.root, { recursive: true, force: true }); }
+  } finally { if (!retirementUnconfirmed) rmSync(f.root, { recursive: true, force: true }); }
 });
 
 test('loopback HTTP listeners bind one project; daemon global cannot use tool arguments to select another', async () => {

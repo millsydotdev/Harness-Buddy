@@ -408,7 +408,25 @@ function directoryReview(a:BigIntStats,b:BigIntStats):boolean{
   if(a.mtimeNs===b.mtimeNs)aclRefusal('ACL_TARGET_DIRECTORY_METADATA_CHANGED');
   return true;
 }
+function sameEmptyReservation(a:BigIntStats,b:BigIntStats):boolean{
+  return a.size===0n&&b.size===0n&&samePhysicalFile(a,b)&&a.birthtimeNs===b.birthtimeNs;
+}
+function assertEmptyReservation(path:string,expected:BigIntStats):void{
+  const fd=openSync(path,constants.O_RDONLY|(constants.O_NOFOLLOW??0)|(constants.O_NONBLOCK??0));
+  try{
+    const opened=fstatSync(fd,{bigint:true});
+    if(!sameEmptyReservation(expected,opened)||!sameObject(expected,opened)||readSync(fd,Buffer.alloc(1),0,1,0)!==0)
+      aclRefusal('ACL_TARGET_FILE_CHANGED');
+    const readback=fstatSync(fd,{bigint:true}),named=identity(path,'file');
+    if(!sameEmptyReservation(expected,readback)||!sameObject(expected,readback)||
+      !sameEmptyReservation(expected,named)||!sameObject(expected,named))
+      aclRefusal('ACL_TARGET_FILE_CHANGED');
+  }finally{closeSync(fd);}
+}
 export function windowsPrivateAcls(requests:AclRequest[]):(string|undefined)[]{
+  return reviewWindowsPrivateAcls(requests);
+}
+function reviewWindowsPrivateAcls(requests:AclRequest[],emptyReservation?:string):(string|undefined)[]{
   if(!WINDOWS)return requests.map(()=>undefined);
   if(requests.length>32)throw new Error('Windows ACL path review limit exceeded.');
   const existing:{index:number;path:string;kind:'file'|'directory';children:boolean;before:BigIntStats}[]=[];
@@ -427,8 +445,16 @@ export function windowsPrivateAcls(requests:AclRequest[]):(string|undefined)[]{
   const receipts=inspect(existing);
   const reviewed=existing.map((row,i)=>{
     const after=identity(row.path,row.kind);
-    const recheck=row.kind==='directory'?directoryReview(row.before,after):false;
-    if(row.kind==='file'&&!sameObject(row.before,after))aclRefusal('ACL_TARGET_FILE_CHANGED');
+    let recheck=row.kind==='directory'?directoryReview(row.before,after):false;
+    if(row.kind==='file'&&!sameObject(row.before,after)){
+      // A cooperating SQLite reservation may touch timestamps as concurrent
+      // handles acquire/release an otherwise empty lock database. Never
+      // accept changed content, links, identity or mode, and never relax
+      // ordinary database, sidecar, registry or native wiring admission.
+      if(row.path!==emptyReservation||!sameEmptyReservation(row.before,after))aclRefusal('ACL_TARGET_FILE_CHANGED');
+      assertEmptyReservation(row.path,after);
+      recheck=true;
+    }
     return {row,after,receipt:receipts[i]!,recheck};
   });
   const drift=reviewed.filter(row=>row.recheck);
@@ -437,13 +463,21 @@ export function windowsPrivateAcls(requests:AclRequest[]):(string|undefined)[]{
     // whose child namespace changed. Both exact descriptors must agree;
     // a real owner/DACL change or replacement is never adopted.
     const rechecked=inspect(drift.map(({row})=>row));
-    for(const [i,row] of drift.entries())if(rechecked[i]!==row.receipt)aclRefusal('ACL_TARGET_DIRECTORY_DESCRIPTOR_CHANGED');
+    for(const [i,row] of drift.entries())if(rechecked[i]!==row.receipt)
+      aclRefusal(row.row.kind==='directory'?'ACL_TARGET_DIRECTORY_DESCRIPTOR_CHANGED':'ACL_TARGET_FILE_CHANGED');
     // Do not let the additional native query weaken the original file
     // fences, nor adopt new drift on a previously stable directory.
     for(const checked of reviewed){
       const after=identity(checked.row.path,checked.row.kind);
       if(checked.row.kind==='file'){
-        if(!sameObject(checked.after,after))aclRefusal('ACL_TARGET_FILE_CHANGED');
+        if(checked.row.path===emptyReservation&&checked.recheck){
+          // Only the original admitted metadata drift is eligible. The
+          // second native receipt and final named/opened EOF read must retain
+          // its exact metadata, including ctime/mtime. A new ACL/identity or
+          // timestamp change after that receipt is never accepted or retried.
+          if(!sameEmptyReservation(checked.after,after)||!sameObject(checked.after,after))aclRefusal('ACL_TARGET_FILE_CHANGED');
+          assertEmptyReservation(checked.row.path,checked.after);
+        }else if(!sameObject(checked.after,after))aclRefusal('ACL_TARGET_FILE_CHANGED');
       }else if(directoryReview(checked.after,after)&&!checked.recheck)aclRefusal('ACL_TARGET_DIRECTORY_NEW_DRIFT');
     }
   }
@@ -467,13 +501,33 @@ export function ensureWindowsPrivateDirectory(path:string):void{
   }
 }
 export function verifyWindowsPrivateFile(path:string):void{windowsPrivateAcl(path,'file');}
-export function ensureWindowsPrivateFile(path:string):void{
+export function ensureWindowsPrivateFile(path:string,reviewWith:AclRequest[]=[]):void{
   if(!WINDOWS)return;
+  if(reviewWith.length>=32)throw new Error('Windows ACL path review limit exceeded.');
   ensureWindowsPrivateDirectory(dirname(path));
   let fd:number|undefined;
   try{fd=openSync(path,'wx',0o600);}catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;}
   if(fd!==undefined)closeSync(fd);
-  verifyWindowsPrivateFile(path);
+  // Review these same-boundary companion paths with the just-created file
+  // in a single native invocation. No ACL verdict is reused across writes.
+  windowsPrivateAcls([{path,kind:'file'},...reviewWith]);
+}
+/** Narrow admission for the existing never-written telemetry SQLite reservation
+ * only. The mutable DB and every sidecar continue to require ordinary strict
+ * authority. Readers never create the lock. A timestamp-only change to the
+ * exact empty file requires two freshly equal native descriptors and exact
+ * named/opened zero-byte proof; no transaction body is retried. */
+export function windowsTelemetryReservation(home:string,readOnly:boolean):void{
+  if(!WINDOWS)return;
+  const directory=resolve(home),path=join(directory,'hook-activity-lock.sqlite');
+  const sidecars=['-wal','-shm','-journal'].map(suffix=>({path:path+suffix,kind:'file' as const,optional:true}));
+  windowsPrivateAcls([{path:directory,kind:'directory',children:true},...sidecars]);
+  if(!readOnly){
+    let fd:number|undefined;
+    try{fd=openSync(path,'wx',0o600);}catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;}
+    if(fd!==undefined)closeSync(fd);
+  }
+  reviewWindowsPrivateAcls([{path:directory,kind:'directory',children:true},{path,kind:'file'},...sidecars],path);
 }
 export function writePrivateNewFile(path:string,content:Buffer|string,mode=0o600):void{
   if(!WINDOWS){writeFileSync(path,content,{mode,flag:'wx'});return;}

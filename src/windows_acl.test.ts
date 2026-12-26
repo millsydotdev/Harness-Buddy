@@ -5,7 +5,7 @@ import { chmodSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdt
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { ensureWindowsPrivateDirectory,moveWindowsAclNewFile,prepareWindowsAclReplacement,replaceWindowsAclFile,windowsPrivateAcl,writePrivateNewFile } from './windows_acl.js';
+import { ensureWindowsPrivateDirectory,moveWindowsAclNewFile,prepareWindowsAclReplacement,replaceWindowsAclFile,windowsPrivateAcl,windowsTelemetryReservation,writePrivateNewFile } from './windows_acl.js';
 import { readRegistry,writeRegistry,rebuildIndex,searchIndex } from './store.js';
 import { editNativeInstruction } from './native_writer.js';
 import { approveCapabilityActivation,importCapability,nativeSkillLinked,restoreWiring,trustCapability,unpublishNativeSkill,wireCapability } from './capabilities.js';
@@ -186,6 +186,31 @@ test('native Windows private store refuses broad and unknown DACL grants before 
     assert.throws(()=>rebuildIndex(home),/owner\/DACL authority/);
     assert.equal(existsSync(index),false);
     assert.equal(readFileSync(sidecar,'utf8'),'authored non-database sentinel');
+    // A sidecar admitted in the pre-create snapshot must still be reviewed
+    // alongside the new database before SQLite opens it. Change the real
+    // authored sidecar just as the final native ACL request is invoked.
+    setFixtureAcl(sidecar,'file','private');
+    const originalSpawn=childProcess.spawnSync;
+    let finalBatches=0;
+    childProcess.spawnSync=((...args:unknown[])=>{
+      const options=args[2] as {env?:NodeJS.ProcessEnv}|undefined;
+      const raw=options?.env?.HB_WINDOWS_ACL_REQUEST;
+      if(raw){
+        const request=JSON.parse(raw) as {op?:string;rows?:{path:string}[]};
+        if(request.op==='inspect'&&request.rows?.some(row=>row.path===index)&&request.rows.some(row=>row.path===sidecar)){
+          finalBatches++;
+          setFixtureAcl(sidecar,'file','broad');
+        }
+      }
+      return Reflect.apply(originalSpawn,childProcess,args);
+    }) as typeof childProcess.spawnSync;
+    syncBuiltinESMExports();
+    try{
+      assert.throws(()=>rebuildIndex(home),/owner\/DACL authority/);
+      assert.equal(finalBatches,1);
+      assert.equal(statSync(index).size,0,'SQLite must not open the rejected empty file');
+      assert.equal(readFileSync(sidecar,'utf8'),'authored non-database sentinel');
+    }finally{childProcess.spawnSync=originalSpawn;syncBuiltinESMExports();}
 
   }finally{rmSync(root,{recursive:true,force:true});}
 });
@@ -669,4 +694,88 @@ test('native Windows same-byte competing named owner during confirmation is neve
     assert.deepEqual(readFileSync(native),expected);assert.deepEqual(readFileSync(retired),expected);
     assert.equal(existsSync(join(backupDir,backup)),true);
   }finally{Object.assign(fs,{openSync:originalOpen});syncBuiltinESMExports();rmSync(root,{recursive:true,force:true});}
+});
+
+test('telemetry reservation admits only empty same-object timestamp drift with repeated exact native authority',winOnly,()=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-win-telemetry-reservation-identity-')));
+  const path=join(root,'hook-activity-lock.sqlite');
+  const refused=(reason:string)=>(error:unknown)=>error instanceof Error
+    && error.message==='Windows private owner/DACL authority could not be verified; no unqualified access is allowed ('+reason+').'
+    && !Object.hasOwn(error,'cause') && !String(error.stack).includes(root);
+  const originalSpawn=childProcess.spawnSync;
+  let inspections=0;
+  const observe=(mutate:()=>void,afterSecond?:()=>void)=>{
+    inspections=0;
+    childProcess.spawnSync=((...args:unknown[])=>{
+      const options=args[2] as {env?:NodeJS.ProcessEnv}|undefined;
+      const raw=options?.env?.HB_WINDOWS_ACL_REQUEST;
+      const result=Reflect.apply(originalSpawn,childProcess,args);
+      if(raw){
+        const request=JSON.parse(raw) as {op?:string;rows?:{path:string}[]};
+        if(request.op==='inspect'&&request.rows?.some(row=>row.path===path)){
+          ++inspections;
+          if(inspections===1)mutate();
+          else if(inspections===2)afterSecond?.();
+        }
+      }
+      return result;
+    }) as typeof childProcess.spawnSync;
+    syncBuiltinESMExports();
+  };
+  const touch=()=>fs.utimesSync(path,new Date('2020-01-01T00:00:00Z'),new Date('2020-01-02T00:00:00Z'));
+  const restore=()=>{childProcess.spawnSync=originalSpawn;syncBuiltinESMExports();};
+  try{
+    setFixtureAcl(root,'directory','private');
+    windowsTelemetryReservation(root,false);
+    const before=statSync(path,{bigint:true}),acl=windowsPrivateAcl(path);
+    assert.equal(before.size,0n);assert.ok(acl);
+    observe(touch);
+    windowsTelemetryReservation(root,true);
+    assert.equal(inspections,2,'first real descriptor plus exactly one fresh reservation recheck');
+    restore();
+    const after=statSync(path,{bigint:true});
+    assert.deepEqual([after.dev,after.ino,after.birthtimeNs,after.size],[before.dev,before.ino,before.birthtimeNs,0n]);
+    assert.equal(windowsPrivateAcl(path),acl);
+
+    // The same exact change remains a refusal for ordinary file admission.
+    observe(()=>fs.utimesSync(path,new Date('2020-01-03T00:00:00Z'),new Date('2020-01-04T00:00:00Z')));
+    assert.throws(()=>windowsPrivateAcl(path),refused('ACL_TARGET_FILE_CHANGED'));
+    restore();
+
+    // A non-empty reservation must retain the original strict file rule.
+    fs.writeFileSync(path,'authored nonempty reservation sentinel');
+    observe(touch);
+    assert.throws(()=>windowsTelemetryReservation(root,true),refused('ACL_TARGET_FILE_CHANGED'));
+    restore();
+    assert.equal(readFileSync(path,'utf8'),'authored nonempty reservation sentinel');
+    fs.writeFileSync(path,'');
+
+    // A changed DACL must fail its new independent actual native review.
+    observe(()=>{setFixtureAcl(path,'file','broad');touch();});
+    assert.throws(()=>windowsTelemetryReservation(root,true),/owner\/DACL authority/);
+    assert.equal(inspections,2);restore();
+    setFixtureAcl(path,'file','private');
+
+    // A broad ACL introduced AFTER the second actual native descriptor
+    // cannot be hidden behind still-empty bytes and the same physical inode.
+    observe(()=>fs.utimesSync(path,new Date('2020-01-05T00:00:00Z'),new Date('2020-01-06T00:00:00Z')),
+      ()=>{
+        const prior=statSync(path,{bigint:true});setFixtureAcl(path,'file','broad');
+        const changed=statSync(path,{bigint:true});
+        assert.deepEqual([changed.dev,changed.ino,changed.birthtimeNs,changed.size],[prior.dev,prior.ino,prior.birthtimeNs,0n]);
+        assert.notEqual(changed.ctimeNs,prior.ctimeNs,'actual DACL mutation must change the admitted metadata receipt');
+      });
+    assert.throws(()=>windowsTelemetryReservation(root,true),refused('ACL_TARGET_FILE_CHANGED'));
+    assert.equal(inspections,2);restore();
+    assert.throws(()=>windowsPrivateAcl(path),/owner\/DACL authority/);
+    setFixtureAcl(path,'file','private');
+
+    // Replacement, even with the same empty contents and current-owner ACL,
+    // is a different physical reservation and must never be adopted.
+    observe(()=>{fs.renameSync(path,path+'.old');fs.writeFileSync(path,'',{flag:'wx'});});
+    assert.throws(()=>windowsTelemetryReservation(root,true),refused('ACL_TARGET_FILE_CHANGED'));
+    restore();
+    assert.equal(readFileSync(path).length,0);
+    assert.equal(readFileSync(path+'.old').length,0);
+  }finally{restore();rmSync(root,{recursive:true,force:true});}
 });

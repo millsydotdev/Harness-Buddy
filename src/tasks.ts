@@ -34,7 +34,7 @@ const validPriorities = new Set<TaskPriority>(['low', 'normal', 'high']);
 
 function dbFor(home: string): DatabaseSync {
   mkdirSync(home, { recursive: true, mode: 0o700 });
-  const db = new DatabaseSync(join(home, 'tasks.sqlite'));
+  const db = new DatabaseSync(join(home, 'tasks.sqlite'), { timeout: 5000 });
   db.exec(`
     PRAGMA journal_mode=WAL;
     PRAGMA busy_timeout=5000;
@@ -64,7 +64,11 @@ function dbFor(home: string): DatabaseSync {
 
 function readDbFor(home: string): DatabaseSync | undefined {
   const path = join(home, 'tasks.sqlite');
-  return existsSync(path) ? new DatabaseSync(path, { readOnly: true }) : undefined;
+  // Match the existing writer-side busy policy from connection open onward.
+  // Concurrent MCP readers may briefly contend on WAL read/recovery locks.
+  // A persistent or unrelated error still propagates; never synthesize an
+  // empty task list or a permissive gate when a database is locked.
+  return existsSync(path) ? new DatabaseSync(path, { readOnly: true, timeout: 5000 }) : undefined;
 }
 
 export function taskProjectKey(projectPath: string): string {

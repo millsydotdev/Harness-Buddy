@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { homedir } from 'node:os';
-import { ensureWindowsPrivateDirectory,ensureWindowsPrivateFile,verifyWindowsPrivateFile,windowsPrivateAcls,writePrivateNewFile } from './windows_acl.js';
+import { ensureWindowsPrivateDirectory,ensureWindowsPrivateFile,verifyWindowsPrivateFile,windowsPrivateAcls,windowsTelemetryReservation,writePrivateNewFile } from './windows_acl.js';
 import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
@@ -222,10 +222,17 @@ function assertWindowsRegistryAuthority(home:string):void{
 function openPrivateStoreDb(path:string,options?:{readOnly?:boolean}):DatabaseSync{
   if(process.platform==='win32'){
     const sidecars=['-wal','-shm','-journal'].map(suffix=>({path:path+suffix,kind:'file' as const,optional:true}));
-    windowsPrivateAcls([{path:dirname(path),kind:'directory',children:true,optional:!options?.readOnly},...sidecars]);
-    if(options?.readOnly)windowsPrivateAcls([{path:dirname(path),kind:'directory',children:true},{path,kind:'file'}]);
-    else ensureWindowsPrivateFile(path);
-    windowsPrivateAcls(sidecars);
+    // Read-only: every target is checked together before opening SQLite;
+    // sidecars still get a fresh final admission. Writable: keep the
+    // pre-create sidecar/parent gate, then freshly inspect the database
+    // and the sidecars together after exclusive empty-file preparation.
+    if(options?.readOnly){
+      windowsPrivateAcls([{path:dirname(path),kind:'directory',children:true},...sidecars,{path,kind:'file'}]);
+      windowsPrivateAcls(sidecars);
+    }else{
+      windowsPrivateAcls([{path:dirname(path),kind:'directory',children:true,optional:true},...sidecars]);
+      ensureWindowsPrivateFile(path,sidecars);
+    }
   }
   return options===undefined?new DatabaseSync(path):new DatabaseSync(path,options);
 }
@@ -918,6 +925,7 @@ function withHookActivityStore<T>(home:string, readOnly:boolean, action:(db:Data
   let lock:DatabaseSync|undefined;
   let acquired=false;
   let primary=false;
+  let stage='reservation';
   try {
     if(process.platform==='win32'){
       let existingLock=true;
@@ -926,20 +934,24 @@ function withHookActivityStore<T>(home:string, readOnly:boolean, action:(db:Data
       // absence detection and mutable DB ACL review. A read-only operation
       // must not create a reservation; require a real qualified writer first.
       if(readOnly&&!existingLock)throw new Error('Local telemetry reservation is missing; a trusted local telemetry write must initialize it before read. Retry after that write completes.');
-      if(readOnly){
-        // SQLite URI mode=rw opens only the existing reservation; unlike
-        // default open/create it cannot silently create a missing lock.
-        windowsPrivateAcls([{path:home,kind:'directory',children:true},{path:lockPath,kind:'file'},
-          ...['-wal','-shm','-journal'].map(suffix=>({path:lockPath+suffix,kind:'file' as const,optional:true}))]);
-        const uri=pathToFileURL(lockPath);uri.searchParams.set('mode','rw');
-        lock=new DatabaseSync(uri.href);
-      }else lock=openPrivateStoreDb(lockPath);
+      windowsTelemetryReservation(home,readOnly);
+      // Both a writer and a reader now require the existing exact qualified
+      // reservation, never a silent SQLite create after authority readback.
+      const uri=pathToFileURL(lockPath);uri.searchParams.set('mode','rw');
+      lock=new DatabaseSync(uri.href);
+      stage='reservation-acquire';
       beginRegistryWriteLock(lock,'Telemetry');
       acquired=true;
     }
+    stage='mutable-database-admission';
     const db=openPrivateStoreDb(path,readOnly?{readOnly:true}:undefined);
+    stage='mutable-database-operation';
     try{return action(db);}finally{db.close();}
-  }catch(error){primary=true;throw error;}finally{
+  }catch(error){
+    primary=true;
+    if(process.env.HARNESS_BUDDY_TESTING==='1')writeSync(2,'HB_TEST_TELEMETRY_ADMISSION_STAGE:'+stage+'\n');
+    throw error;
+  }finally{
     if(lock){
       try{if(acquired)lock.exec('ROLLBACK;');}catch(error){if(!primary)throw error;}
       finally{lock.close();}
@@ -1100,31 +1112,33 @@ type IndexedSearchRow = Pick<SkillRecord, 'id' | 'name' | 'description' | 'sha25
 
 export type SearchHit = Pick<SkillRecord, 'id' | 'name' | 'description' | 'sha256'> & { score: number; logicalId?: string; namespace?: string; version?: string | null; contentHash?: string; selected?: boolean; pinned?: boolean; archived?: boolean; runtimeEligible?: boolean };
 
+/** FTS query against an already-admitted private SQLite read transaction. */
+function querySearchRows(db: DatabaseSync, query: string, limit: number, trustedOnly: boolean, includePartialMatches = false): IndexedSearchRow[] {
+  const rawTerms = [...new Set(query.match(/[\p{L}\p{N}_-]+/gu) ?? [])];
+  if (!rawTerms.length) return [];
+  const terms = rawTerms.slice(0, 40);
+  const phrases = terms.map(term => `"${term.replaceAll('"', '""')}"*`);
+  const trusted = trustedOnly ? ' AND s.runtime_trusted = 1 AND s.instruction_loading = 1 AND s.runtime_eligible = 1' : '';
+  const select = `SELECT s.id, s.name, s.description, s.sha256, s.record_json, s.preferred, skill_search.body AS search_body, rank AS score FROM skill_search JOIN skills s USING (id) WHERE skill_search MATCH ?${trusted} ORDER BY rank LIMIT ?`;
+  const cap = Math.max(1, Math.min(limit, 100));
+  if (phrases.length > 1) {
+    const exact = db.prepare(select).all(phrases.join(' AND '), cap) as IndexedSearchRow[];
+    if (exact.length) {
+      if (!includePartialMatches || exact.length >= cap) return exact;
+      const ids = new Set(exact.map(row => row.id));
+      const partial = db.prepare(select).all(phrases.join(' OR '), cap) as IndexedSearchRow[];
+      return [...exact, ...partial.filter(row => !ids.has(row.id))].slice(0, cap);
+    }
+  }
+  return db.prepare(select).all(phrases.join(' OR '), cap) as IndexedSearchRow[];
+}
+
 function searchRows(query: string, limit: number, home: string, trustedOnly: boolean, includePartialMatches = false): IndexedSearchRow[] {
   if (!query.trim()) throw new Error('Search query cannot be empty.');
   syncIndexIfStale(home);
   const db = openPrivateStoreDb(join(home, 'index.sqlite'), { readOnly: true });
-  try {
-    return withCurrentIndex(db, home, () => {
-      const rawTerms = [...new Set(query.match(/[\p{L}\p{N}_-]+/gu) ?? [])];
-      if (!rawTerms.length) return [];
-      const terms = rawTerms.slice(0, 40);
-      const phrases = terms.map(term => `"${term.replaceAll('"', '""')}"*`);
-      const trusted = trustedOnly ? ' AND s.runtime_trusted = 1 AND s.instruction_loading = 1 AND s.runtime_eligible = 1' : '';
-      const select = `SELECT s.id, s.name, s.description, s.sha256, s.record_json, s.preferred, skill_search.body AS search_body, rank AS score FROM skill_search JOIN skills s USING (id) WHERE skill_search MATCH ?${trusted} ORDER BY rank LIMIT ?`;
-      const cap = Math.max(1, Math.min(limit, 100));
-      if (phrases.length > 1) {
-        const exact = db.prepare(select).all(phrases.join(' AND '), cap) as IndexedSearchRow[];
-        if (exact.length) {
-          if (!includePartialMatches || exact.length >= cap) return exact;
-          const ids = new Set(exact.map(row => row.id));
-          const partial = db.prepare(select).all(phrases.join(' OR '), cap) as IndexedSearchRow[];
-          return [...exact, ...partial.filter(row => !ids.has(row.id))].slice(0, cap);
-        }
-      }
-      return db.prepare(select).all(phrases.join(' OR '), cap) as IndexedSearchRow[];
-    });
-  } finally { db.close(); }
+  try { return withCurrentIndex(db, home, () => querySearchRows(db, query, limit, trustedOnly, includePartialMatches)); }
+  finally { db.close(); }
 }
 
 function withCurrentIndex<T>(db: DatabaseSync, home: string, query: () => T): T {
@@ -1150,27 +1164,32 @@ export function searchIndex(query: string, limit = 20, home = dataHome(), truste
 export function searchTrustedSkills(query: string, limit = 100, home = dataHome()): (SearchHit & { preferred: boolean; skill: SkillRecord; textMatches: string[]; searchText: string })[] {
   const allTerms = [...new Set(query.match(/[\p{L}\p{N}_-]+/gu) ?? [])].map(term => term.toLowerCase());
   const terms = allTerms.slice(0, 48);
-  const indexed = searchRows(query, limit, home, true, true).map(({ record_json, preferred, search_body, ...hit }) => {
-    const wordSet = new Set(search_body.toLowerCase().match(/[\p{L}\p{N}_-]+/gu) ?? []);
-    const uniqueWords = [...wordSet];
-    const textMatches = terms.filter(term => wordSet.has(term) || (term.length >= 4 && uniqueWords.some(word => word.startsWith(term))));
-    return { ...hit, preferred: preferred === 1, skill: JSON.parse(record_json) as SkillRecord, textMatches, searchText: search_body };
-  });
+  if (!query.trim()) throw new Error('Search query cannot be empty.');
+  // FTS and metadata are one logical search. Keep both under the same
+  // already-qualified private index handle and exact registry revision
+  // fence. Opening and qualifying a second SQLite snapshot is redundant,
+  // especially on Windows, and could merge results from different revisions.
   syncIndexIfStale(home);
   const db = openPrivateStoreDb(join(home, 'index.sqlite'), { readOnly: true });
   try {
-    const metadata = withCurrentIndex(db, home, () => {
+    return withCurrentIndex(db, home, () => {
+      const indexed = querySearchRows(db, query, limit, true, true).map(({ record_json, preferred, search_body, ...hit }) => {
+        const wordSet = new Set(search_body.toLowerCase().match(/[\p{L}\p{N}_-]+/gu) ?? []);
+        const uniqueWords = [...wordSet];
+        const textMatches = terms.filter(term => wordSet.has(term) || (term.length >= 4 && uniqueWords.some(word => word.startsWith(term))));
+        return { ...hit, preferred: preferred === 1, skill: JSON.parse(record_json) as SkillRecord, textMatches, searchText: search_body };
+      });
       const prefixes = [...new Set(terms.flatMap(term => term.length >= 5 ? [term, term.slice(0, -1)] : [term]).filter(term => term.length >= 2))].slice(0, 36);
-      if (!prefixes.length) return [];
+      if (!prefixes.length) return indexed.filter((hit, index) => indexed.findIndex(row => row.id === hit.id) === index).slice(0, Math.max(1, Math.min(limit, 100)));
       const conditions = prefixes.flatMap(() => ['lower(s.name) LIKE ?', 'lower(s.description) LIKE ?']);
       const rank = prefixes.flatMap(() => ['(lower(s.name) LIKE ?)', '(lower(s.description) LIKE ?)']).join(' + ');
       const trusted = ' AND s.runtime_trusted = 1 AND s.instruction_loading = 1 AND s.runtime_eligible = 1';
       const rows = db.prepare(`SELECT s.id, s.name, s.description, s.sha256, s.record_json, s.preferred FROM skills s WHERE (${conditions.join(' OR ')})${trusted} ORDER BY (${rank}) DESC, s.id LIMIT ?`).all(...prefixes.flatMap(term => [`%${term}%`, `%${term}%`]), ...prefixes.flatMap(term => [`%${term}%`, `%${term}%`]), Math.max(1, Math.min(limit, 100))) as IndexedSearchRow[];
-      return rows.map(({ record_json, preferred, ...hit }) => ({ ...hit, score: 0, preferred: preferred === 1, skill: JSON.parse(record_json) as SkillRecord, textMatches: [], searchText: `${hit.name} ${hit.description}` }));
+      const metadata = rows.map(({ record_json, preferred, ...hit }) => ({ ...hit, score: 0, preferred: preferred === 1, skill: JSON.parse(record_json) as SkillRecord, textMatches: [], searchText: `${hit.name} ${hit.description}` }));
+      const byId = new Map<string, (typeof indexed)[number]>(metadata.map(hit => [hit.id, hit]));
+      for (const hit of indexed) if (!byId.has(hit.id)) byId.set(hit.id, hit);
+      return [...byId.values()].slice(0, Math.max(1, Math.min(limit, 100)));
     });
-    const byId = new Map<string, (typeof indexed)[number]>(metadata.map(hit => [hit.id, hit]));
-    for (const hit of indexed) if (!byId.has(hit.id)) byId.set(hit.id, hit);
-    return [...byId.values()].slice(0, Math.max(1, Math.min(limit, 100)));
   } finally { db.close(); }
 }
 

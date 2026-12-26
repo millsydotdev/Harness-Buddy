@@ -5,3 +5,4 @@ skills/harness-buddy/SKILL.md text eol=lf
 npm-shrinkwrap.json text eol=lf
 licenses/third-party/production-bundle.json text eol=lf
 licenses/third-party/yoga-layout-3.2.1-LICENSE.txt text eol=lf
+/docs/TOOL-CAPABILITY-MATRIX.md text eol=lf

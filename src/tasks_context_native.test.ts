@@ -291,3 +291,72 @@ test('context search survives a real held WAL exclusive lock and returns the exa
     rmSync(base, { recursive: true, force: true });
   }
 });
+
+test('task completion gate survives a real held WAL exclusive lock and preserves exact enforced blockers', async () => {
+  const base = temp('harness-buddy-task-wal-');
+  let worker: Worker | undefined;
+  try {
+    const projectDir = join(base, 'app');
+    mkdirSync(projectDir);
+    const saved = addTask({ projectPath: projectDir, title: 'Required task lock witness', home: base });
+    const policy = setTaskGatePolicy(projectDir, true, base);
+    const lockState = new Int32Array(new SharedArrayBuffer(4));
+    worker = new Worker(`
+      const { parentPort, workerData } = require('node:worker_threads');
+      const { DatabaseSync } = require('node:sqlite');
+      const db = new DatabaseSync(workerData.path);
+      const state = new Int32Array(workerData.state);
+      db.exec('PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;');
+      db.prepare('SELECT count(*) FROM task_policy').get();
+      parentPort.once('message', (msg) => {
+        if (msg !== 'release') throw Error('Unexpected lock fixture message');
+        setTimeout(() => {
+          Atomics.store(state, 0, 1);
+          db.exec('COMMIT'); db.close(); parentPort.postMessage('released');
+        }, 200);
+      });
+      parentPort.postMessage('locked');
+    `, { eval: true, workerData: { path: join(base, 'tasks.sqlite'), state: lockState.buffer } });
+    const [locked] = await once(worker, 'message', { signal: AbortSignal.timeout(10000) });
+    assert.equal(locked, 'locked');
+    let noWait: DatabaseSync | undefined;
+    try {
+      assert.throws(() => {
+        noWait = new DatabaseSync(join(base, 'tasks.sqlite'), { readOnly: true, timeout: 0 });
+        noWait.prepare('SELECT enforce_gate FROM task_policy').get();
+      }, (error: unknown) => {
+        const sqlite = error as { code?: string; errcode?: number };
+        return sqlite?.code === 'ERR_SQLITE_ERROR' && typeof sqlite.errcode === 'number' && (sqlite.errcode & 0xff) === 5;
+      }, 'A real immediate task-policy reader must observe SQLITE_BUSY while the holder retains the lock');
+    } finally { noWait?.close(); }
+    assert.equal(Atomics.load(lockState, 0), 0, 'Holder has not yet admitted release');
+    const release = once(worker, 'message', { signal: AbortSignal.timeout(10000) });
+    void release.catch(() => {});
+    worker.postMessage('release');
+    const gate = checkTaskCompletionGate(projectDir, base);
+    assert.equal(Atomics.load(lockState, 0), 1, 'Successful gate requires admitted holder release');
+    assert.deepEqual(gate, {
+      projectKey: policy.projectKey,
+      enforceGate: true,
+      allowed: false,
+      totalTasks: 1,
+      openRequiredCount: 1,
+      openInProgressCount: 0,
+      blockingTasks: [{ id: saved.id, title: saved.title, status: 'pending', sourceHarness: 'cli' }]
+    });
+    assert.deepEqual(await release, ['released']);
+    updateTask({ id: saved.id, status: 'done', home: base });
+    assert.deepEqual(checkTaskCompletionGate(projectDir, base), {
+      projectKey: policy.projectKey,
+      enforceGate: true,
+      allowed: true,
+      totalTasks: 1,
+      openRequiredCount: 0,
+      openInProgressCount: 0,
+      blockingTasks: []
+    });
+  } finally {
+    if (worker) await worker.terminate();
+    rmSync(base, { recursive: true, force: true });
+  }
+});

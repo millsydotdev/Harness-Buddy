@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, linkSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { nativeHostProcess } from './native_host_process.js';
 import { authoredNativeHostFixture } from './test_native_host_fixture.test-helper.js';
 import { spawnSync } from 'node:child_process';
@@ -135,8 +135,8 @@ exit $LASTEXITCODE
   for(const directory of [isolated,roaming,local,temp])mkdirSync(directory);
   const processEnvironment:NodeJS.ProcessEnv={SystemRoot:systemRoot,WINDIR:systemRoot,PATH:[system,dirname(process.execPath)].join(delimiter),
     PSModulePath:join(powershell,'Modules'),HB_SHORTCUT_MACHINE_MODULES:join(powershell,'Modules'),HOME:isolated,USERPROFILE:isolated,APPDATA:roaming,LOCALAPPDATA:local,TEMP:temp,TMP:temp};
-  const runPowerShell=(body:string,args:string[])=>spawnSync(shell,['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(body,'utf16le').toString('base64')],{
-    cwd:project,env:{...processEnvironment,HB_SHORTCUT_FIXTURE:JSON.stringify({script:result.path,args})},encoding:'utf8',timeout:30000,maxBuffer:128*1024,windowsHide:true,killSignal:'SIGKILL',shell:false});
+  const runPowerShell=(body:string,args:string[],cwd=project)=>spawnSync(shell,['-NoLogo','-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(body,'utf16le').toString('base64')],{
+    cwd,env:{...processEnvironment,HB_SHORTCUT_FIXTURE:JSON.stringify({script:result.path,args})},encoding:'utf8',timeout:30000,maxBuffer:128*1024,windowsHide:true,killSignal:'SIGKILL',shell:false});
   // Diagnose native PowerShell bootstrap/module availability separately from
   // the actual installed shortcut. Neither probe substitutes for execution.
   const bootstrap=runPowerShell("$ErrorActionPreference='Stop'; [Console]::WriteLine('native-powershell-ready')",[]);
@@ -147,14 +147,49 @@ exit $LASTEXITCODE
   assert.equal(json.error,undefined,'Actual Windows PowerShell JSON module failed: '+json.error?.message);
   assert.equal(json.status,0,json.stderr);
   assert.equal(json.stdout.trim(),'native-json-ready');
-  const invoke=(args:string[])=>runPowerShell(script,args);
+  const invoke=(args:string[],cwd=project)=>runPowerShell(script,args,cwd);
+  // Windows PowerShell/Node can expand a valid DOS 8.3 spelling of cwd
+  // (the actual hosted runner returned runneradmin instead of RUNNER~1).
+  // Require the same exact directory through the native filesystem, not
+  // the same textual alias. Never normalize, omit or relax argv itself.
+  const expectedCwd=realpathSync.native(project);
+  const expectedDirectory=statSync(expectedCwd,{bigint:true});
+  assert.ok(expectedDirectory.isDirectory()&&expectedDirectory.ino!==0n);
+  const verifyForwarded=(output:string,expectedArgs:string[])=>{
+    const received:unknown=JSON.parse(output);
+    assert.ok(received&&typeof received==='object'&&!Array.isArray(received));
+    const result=received as {args?:unknown;cwd?:unknown};
+    assert.deepEqual(Object.keys(result).sort(),['args','cwd']);
+    assert.deepEqual(result.args,expectedArgs,'native shortcut must preserve every argv element exactly');
+    assert.ok(typeof result.cwd==='string'&&isAbsolute(result.cwd),'native shortcut must report an absolute cwd');
+    const nativeCwd=realpathSync.native(result.cwd);
+    const directory=statSync(nativeCwd,{bigint:true});
+    assert.ok(directory.isDirectory()&&directory.ino!==0n);
+    assert.equal(nativeCwd,expectedCwd,'actual native cwd differs from the selected project');
+    assert.deepEqual([directory.dev,directory.ino,directory.birthtimeNs],
+      [expectedDirectory.dev,expectedDirectory.ino,expectedDirectory.birthtimeNs],'actual native cwd physical identity differs');
+  };
   const plain=invoke([]);if(plain.error)throw plain.error;
-  assert.equal(plain.status,0,plain.stderr);assert.deepEqual(JSON.parse(plain.stdout),{args:['tui'],cwd:realpathSync(project)});
+  assert.equal(plain.status,0,plain.stderr);verifyForwarded(plain.stdout,['tui']);
   const args=['tui','--snapshot','two words','','a"b','end\\','%PATH%','!EXAMPLE!','&','|','<','>','^','(x)','\"','C:\\directory with space\\'];
   const exact=invoke(args);if(exact.error)throw exact.error;
-  assert.equal(exact.status,0,exact.stderr);assert.deepEqual(JSON.parse(exact.stdout),{args,cwd:realpathSync(project)});
+  assert.equal(exact.status,0,exact.stderr);verifyForwarded(exact.stdout,args);
+  // Exercise an independently created real filesystem alias even when 8.3
+  // names are disabled on the runner, plus prove the oracle rejects another
+  // physical directory with the same leaf name. No synthetic launcher output.
+  const alias=join(environment.home!,'project junction');symlinkSync(project,alias,'junction');
+  const aliasIdentity=statSync(alias,{bigint:true});
+  assert.equal(aliasIdentity.ino,expectedDirectory.ino);
+  assert.equal(aliasIdentity.dev,expectedDirectory.dev);
+  const aliased=invoke(args,alias);if(aliased.error)throw aliased.error;
+  assert.equal(aliased.status,0,aliased.stderr);verifyForwarded(aliased.stdout,args);
+  const foreignParent=join(environment.home!,'different project parent');mkdirSync(foreignParent);
+  const foreign=join(foreignParent,'project with spaces');mkdirSync(foreign);
+  const unrelated=invoke(args,foreign);if(unrelated.error)throw unrelated.error;
+  assert.equal(unrelated.status,0,unrelated.stderr);
+  assert.throws(()=>verifyForwarded(unrelated.stdout,args),/actual native cwd differs/);
   const failure=invoke(['--fixture-exit']);if(failure.error)throw failure.error;
-  assert.equal(failure.status,73,failure.stderr);assert.deepEqual(JSON.parse(failure.stdout).args,['--fixture-exit']);
+  assert.equal(failure.status,73,failure.stderr);verifyForwarded(failure.stdout,['--fixture-exit']);
   assert.equal(inspectHbShortcut(environment).installed,true);
   const before=readFileSync(result.path),identity=lstatSync(result.path,{bigint:true});
   assert.equal(installHbShortcut(environment).status,'already-installed');

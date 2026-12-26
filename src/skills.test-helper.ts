@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { performance } from 'node:perf_hooks';
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -11,6 +12,7 @@ import { reviewSkill } from './review.js';
 import { tools } from './tool_catalog.js';
 
 const temporaryDirectories: string[] = [];
+const retainedDirectories = new Set<string>();
 export const temp = (): string => {
   const path = realpathSync(mkdtempSync(join(tmpdir(), 'harness-buddy-test-')));
   temporaryDirectories.push(path);
@@ -33,10 +35,44 @@ export function withReceiptSession(messages: Record<string, unknown>[]): Record<
   result.splice(initialized + 1, 0, { jsonrpc: '2.0', id: 70000, method: 'tools/call', params: { name: 'skill_session_start', arguments: { sessionId: testSessionId } } });
   return result;
 }
-afterEach(() => { for (const path of temporaryDirectories.splice(0)) rmSync(path, { recursive: true, force: true }); });
+afterEach(() => {
+  let failed = false;
+  for (const path of temporaryDirectories.splice(0)) {
+    if (retainedDirectories.delete(path)) continue;
+    try { rmSync(path, { recursive: true, force: true }); }
+    catch { failed = true; }
+  }
+  if (failed) throw new Error('Owned test fixture removal failed; remaining fixture bytes were retained.');
+});
 
 export async function withMcpSession(home: string, run: (request: (method: string, params?: Record<string, unknown>) => Promise<{ content?: { text?: string }[]; isError?: boolean } | undefined>) => Promise<void>): Promise<void> {
   const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', join(process.cwd(), 'dist/cli.js'), 'mcp', 'serve', '--admin'], { cwd: temp(), env: { ...process.env, HARNESS_BUDDY_HOME: home }, stdio: ['pipe', 'pipe', 'pipe'] });
+  // Capture the exact test-owned roots (including cwd) before any async work.
+  // An abnormal child exit cannot prove retirement of its nested native workers.
+  const ownedRoots = [...temporaryDirectories];
+  let transportFailed = false;
+  let eofRequested = false;
+  let closed: { code: number | null; signal: NodeJS.Signals | null; at: number; afterEof: boolean } | undefined;
+  child.on('error', () => { transportFailed = true; });
+  child.stdin.on('error', () => { transportFailed = true; });
+  child.stdout.on('error', () => { transportFailed = true; });
+  child.stderr.on('error', () => { transportFailed = true; });
+  child.stderr.resume(); // drain diagnostics without recording private output
+  const completion = new Promise<void>(resolve => {
+    child.once('close', (code, signal) => {
+      closed = { code, signal, at: performance.now(), afterEof: eofRequested };
+      resolve();
+    });
+  });
+  const waitForClose = async (until: number): Promise<boolean> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([completion, new Promise<void>(resolve => {
+        timer = setTimeout(resolve, Math.max(0, until - performance.now()));
+      })]);
+      return closed !== undefined && closed.at <= until;
+    } finally { if (timer !== undefined) clearTimeout(timer); }
+  };
   const lines = createInterface({ input: child.stdout });
   const replies = lines[Symbol.asyncIterator]();
   let requestId = 0;
@@ -55,7 +91,29 @@ export async function withMcpSession(home: string, run: (request: (method: strin
     await run(request);
   } finally {
     lines.close();
-    child.kill();
+    child.stdout.resume();
+    const deadline = performance.now() + 30_000;
+    // stdin EOF is the actual server's drain/worker-retirement contract.
+    // Its internal worker retirement watchdog is 20 seconds; require terminal
+    // close, exit zero, no signal, and no pipe/spawn failure within this bound.
+    if (!closed && child.exitCode === null && child.signalCode === null) {
+      eofRequested = true;
+      try { child.stdin.end(); } catch { transportFailed = true; }
+    }
+    const timely = await waitForClose(deadline);
+    if (!timely || !closed?.afterEof || closed.code !== 0 || closed.signal !== null || transportFailed) {
+      for (const path of ownedRoots) retainedDirectories.add(path);
+      // Only this exact child handle, never a PID lookup, process group,
+      // unrelated host, or a retry that could conceal uncertain retirement.
+      if (!closed && child.exitCode === null && child.signalCode === null) {
+        try { child.kill('SIGKILL'); } catch { /* still uncertain */ }
+      }
+      if (!closed) await waitForClose(performance.now() + 5_000);
+      if (!closed) {
+        child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy(); child.unref();
+      }
+      throw new Error('Owned MCP session retirement was not confirmed; private test fixtures retained.');
+    }
   }
 }
 

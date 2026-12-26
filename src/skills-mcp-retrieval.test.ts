@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { spawn, spawnSync } from 'node:child_process';
-import { createInterface } from 'node:readline';
+import { spawnSync } from 'node:child_process';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -345,25 +344,12 @@ test('MCP receipts verify complete paged skill and resource delivery and project
   const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
   trustSkill(skill.id, home);
   setSkillPermission(skill.id, 'supportingResources', true, home);
-  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', join(process.cwd(), 'dist/cli.js'), 'mcp', 'serve', '--admin'], {
-    cwd: temp(), env: { ...process.env, HARNESS_BUDDY_HOME: home }, stdio: ['pipe', 'pipe', 'pipe']
-  });
-  const lines = createInterface({ input: child.stdout });
-  const replies = lines[Symbol.asyncIterator]();
-  let requestId = 0;
-  const request = async (method: string, params?: Record<string, unknown>) => {
-    const id = ++requestId;
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, ...(params ? { params } : {}) })}\n`);
-    const line = await replies.next();
-    assert.equal(line.done, false);
-    const reply = JSON.parse(line.value) as { id: number; result?: { content?: { text?: string }[]; isError?: boolean; protocolVersion?: string; instructions?: string } };
-    assert.equal(reply.id, id);
-    if (method === 'tools/call') assert.equal(reply.result?.isError, false, reply.result?.content?.[0]?.text);
-    return reply.result;
-  };
-  try {
-    await request('initialize', { protocolVersion: '2025-06-18' });
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+  await withMcpSession(home, async requestRaw => {
+    const request = async (method: string, params?: Record<string, unknown>) => {
+      const result = await requestRaw(method, params);
+      if (method === 'tools/call') assert.equal(result?.isError, false, result?.content?.[0]?.text);
+      return result;
+    };
     const projectBefore = JSON.parse((await request('tools/call', { name: 'project_status', arguments: {} }))!.content![0]!.text!) as { projectId: string; registered: boolean; action: string };
     assert.equal(projectBefore.registered, false);
     const preview = JSON.parse((await request('tools/call', { name: 'project_register', arguments: {} }))!.content![0]!.text!) as { action: string; applied: boolean; registered: boolean };
@@ -398,10 +384,7 @@ test('MCP receipts verify complete paged skill and resource delivery and project
     assert.equal(receipt.requirements.state, 'complete-closure');
     assert.ok(receipt.reads.every(read => read.complete && read.calls > 1));
     assert.ok(receipt.reads.some(read => read.kind === 'resource' && read.path === 'references/large.md'));
-  } finally {
-    lines.close();
-    child.kill();
-  }
+  });
 });
 
 test('malformed project guidance does not block MCP skill retrieval', () => {
