@@ -3,11 +3,11 @@ import { parseDocument } from 'yaml';
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, opendirSync, readSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
-import { importCapability, inspectCapability } from './capabilities.js';
+import { importCapability, inspectCapability, parseNativeEntrypoints } from './capabilities.js';
 import { classifySkillFile, getSkill, importSkills, scanSkills } from './skills.js';
 import { dataHome, readRegistry, registryRevision } from './store.js';
 import { REVIEWED_RULE_REFERENCE_MARKER,hasReviewedRuleReferenceMarker } from './types.js';
-import type { CapabilityKind, SkillFile } from './types.js';
+import type { CapabilityKind, CapabilityNativeEntrypoints, SkillFile } from './types.js';
 
 // This is a local administrator's reviewed-bundle intake, NOT discovery, a signature
 // verifier, runtime approval, an installer, or a network client. The manifest SHA is
@@ -29,6 +29,7 @@ type RuleApplicability = {format:'copilot-instructions';applyTo:string;excludeAg
 type ReviewedManifest = {
   schemaVersion: 1|2; sourceScope?:'standalone-rule-reference'; parentTree?:string; applicability?:RuleApplicability; repository: string; repositoryId: number; revision: string; rootTree: string;
   packagePath: string; entryPath: string; kind: CapabilityKind; name: string; snapshotFileMode:'0400'|'0444';
+  nativeEntrypoints?: CapabilityNativeEntrypoints;
   files: SourceFile[]; license: { path: string; spdx: 'MIT' | 'Apache-2.0' };
   review: { verdict: 'PASS'|'PASS-UNTRUSTED-RULE-REFERENCE'; receiptSha256: string; acquisitionSha256: string };
 };
@@ -123,7 +124,9 @@ function manifest(input: Input): ReviewedManifest {
       !['MIT','Apache-2.0'].includes(m.license.spdx) || m.review?.verdict !== (standalone(m)?'PASS-UNTRUSTED-RULE-REFERENCE':'PASS') ||
       !hex64.test(m.review.receiptSha256) || !hex64.test(m.review.acquisitionSha256))
     throw new Error('Invalid or non-PASS reviewed candidate manifest.');
+  if(m.nativeEntrypoints!==undefined)m.nativeEntrypoints=parseNativeEntrypoints(m.nativeEntrypoints,m.kind);
   if(standalone(m)){
+    if(m.nativeEntrypoints!==undefined)throw new Error('Standalone rule references cannot declare native entrypoint metadata.');
     if(m.sourceScope!=='standalone-rule-reference'||m.kind!=='rule'||!m.parentTree||!hex40.test(m.parentTree)||
        m.packagePath!==m.entryPath.slice(0,m.entryPath.lastIndexOf('/'))||
        !/^(?:instructions|\.github\/instructions)(?:\/[A-Za-z0-9._-]+)*\/[a-z0-9]+(?:-[a-z0-9]+)*\.instructions\.md$/.test(m.entryPath))throw new Error('Unsupported standalone rule source scope.');
@@ -138,6 +141,10 @@ function manifest(input: Input): ReviewedManifest {
   }
   if (!m.files.some(f=>f.path===m.entryPath) || !m.files.some(f=>f.path===m.license.path))
     throw new Error('Reviewed entry or applicable license missing from exact manifest.');
+  for(const path of Object.values(m.nativeEntrypoints?.byHarness??{})){
+    const entry=m.files.find(file=>file.path===m.packagePath+'/'+path);
+    if(!entry||entry.mode!=='100644')throw new Error('Reviewed native entrypoint must be an exact non-executable file in the reviewed package.');
+  }
   return m;
 }
 function bindIndependentReceipts(m:ReviewedManifest,input:Input){
@@ -146,7 +153,7 @@ function bindIndependentReceipts(m:ReviewedManifest,input:Input){
   if(hash(reviewBytes)!==m.review.receiptSha256||hash(acquisitionBytes)!==m.review.acquisitionSha256)
     throw new Error('Independent review or acquisition receipt digest mismatch.');
   type ReviewFile={path:string;gitBlob:string;mode:string;size:number};
-  type ReviewRow={repo:string;commit:string;rootTree:string;parentTree?:string;sourceScope?:string;applicability?:RuleApplicability;registrationEligible?:boolean;runtimeEligible?:boolean;kind?:CapabilityKind;skillPath?:string;entryPath?:string;sha256:string;verdict:string;eligible:boolean;license:string|{spdx:string};reviewedManifestFiles:ReviewFile[]};
+  type ReviewRow={repo:string;commit:string;rootTree:string;parentTree?:string;sourceScope?:string;applicability?:RuleApplicability;nativeEntrypoints?:CapabilityNativeEntrypoints;registrationEligible?:boolean;runtimeEligible?:boolean;kind?:CapabilityKind;skillPath?:string;entryPath?:string;sha256:string;verdict:string;eligible:boolean;license:string|{spdx:string};reviewedManifestFiles:ReviewFile[]};
   type AcquisitionRow={repo:string;commit:string;rootTree?:string;parentTree?:string;path:string;bytes:number;mode:string;gitBlob:string;sha256:string};
   const review=JSON.parse(text(reviewBytes)) as {items:ReviewRow[]};
   const acquired=JSON.parse(text(acquisitionBytes)) as AcquisitionRow[];
@@ -161,6 +168,8 @@ function bindIndependentReceipts(m:ReviewedManifest,input:Input){
     throw new Error('Independent reviewer did not approve this exact candidate for untrusted registration.');
   if(standalone(m)&&(row.sourceScope!==m.sourceScope||row.parentTree!==m.parentTree||row.registrationEligible!==true||row.runtimeEligible!==false||
       JSON.stringify(normalizeApplicability(row.applicability))!==JSON.stringify(m.applicability)))throw new Error('Independent standalone rule reference approval or applicability differs.');
+  const reviewedEntrypoints=row.nativeEntrypoints===undefined?undefined:parseNativeEntrypoints(row.nativeEntrypoints,m.kind);
+  if(JSON.stringify(reviewedEntrypoints??null)!==JSON.stringify(m.nativeEntrypoints??null))throw new Error('Independent review does not bind the exact native entrypoint metadata.');
   // Forward subset checks alone allow a reviewed support file to vanish from
   // the supplied acquisition, manifest and staged package together. Reverse-bind
   // the exact independently reviewed acquisition scope, including ancestor notices.
@@ -310,6 +319,7 @@ function verify(input:Input){
   const plan={version:1,target,repository:m.repository,repositoryId:m.repositoryId,revision:m.revision,rootTree:m.rootTree,
     sourceUrl,kind:m.kind,name:m.name,manifestSha256:input.manifestSha256,packageSha256,
     reviewReceiptSha256:m.review.receiptSha256,acquisitionSha256:m.review.acquisitionSha256,license:m.license,
+    ...(m.nativeEntrypoints?{nativeEntrypoints:m.nativeEntrypoints}:{}),
     files:files.length,metadataOnly,registrationEligible:!metadataOnly,...(standalone(m)?{referenceOnly:true,runtimeEligible:false,nativeWiringEligible:false,applicability:m.applicability,parentTree:m.parentTree}: {})};
   return {m,plan,contents,files,planId:hash(JSON.stringify(plan))};
 }
@@ -383,6 +393,7 @@ export function applyReviewedCandidate(input:Input&{planId:string}){
     if(admission)ruleAdmissions.set(admission,{kind:m.kind,name:m.name,home,revision,sourceUrl:plan.sourceUrl,manifestSha256:input.manifestSha256,packageSha256:plan.packageSha256,markerSha256:hash(contents.get(referenceMarker)!),stage});
     let saved:ReturnType<typeof importCapability>;
     try { saved=importCapability(m.kind,stage,{home,name:m.name,description:standalone(m)?'Reviewed standalone rule reference; not eligible for runtime or native use.':'Reviewed local GitHub candidate; runtime approval still required.',
+      ...(m.nativeEntrypoints?{nativeEntrypoints:m.nativeEntrypoints}:{}),
       allowDeclarativeAgents:input.allowDeclarativeAgents===true,expectedPackageSha256:plan.packageSha256,
       expectedRevision:revision,refuseRegistryRecovery:true,reviewedSource:{url:plan.sourceUrl,manifestSha256:input.manifestSha256},...(admission?{reviewedRuleAdmission:admission}:{})}); }
     finally{if(admission)ruleAdmissions.delete(admission);}

@@ -23,9 +23,9 @@ import { assertGeminiSkillManifestName,assertGeminiSkillNamespace } from './gemi
 import { parseClaudeWorkflow, inspectClaudePluginWorkflows } from './claude_workflow.js';
 import { parseGooseRecipe } from './goose_recipe.js';
 import { recordAuditEvent } from './security_guard.js';
-import { REVIEWED_RULE_REFERENCE_MARKER,hasReviewedRuleReferenceMarker,assertReviewedRuleReferenceRecord } from './types.js';
+import { REVIEWED_RULE_REFERENCE_MARKER,hasReviewedRuleReferenceMarker,assertReviewedRuleReferenceRecord,capabilityNativeEntrypointsHash } from './types.js';
 import { assertReviewedStandaloneRuleAdmission } from './reviewed_candidate_intake.js';
-import type { CapabilityKind, CapabilityRecord, Registry, SkillFile } from './types.js';
+import type { CapabilityKind, CapabilityNativeEntrypoints, CapabilityRecord, Registry, SkillFile } from './types.js';
 import type { NativeHarness } from './harness_adapters.js';
 import { harnessAdapterEnabled, nativeRoots, projectNativeRoots } from './harness_adapters.js';
 import { selectedHostEnvironment } from './host_config_paths.js';
@@ -38,7 +38,23 @@ const skippedDirs = new Set(['.git', 'node_modules', '.cache', '__pycache__']);
 const sensitivePath = /(^|\/)(\.env(?:\..*)?|credentials?(?:\..*)?|secrets?(?:\..*)?|id_(?:rsa|ed25519)|[^/]*(?:private[-_]?key|token|secret)[^/]*)$/i;
 const sensitiveContent = /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{24,}|AKIA[0-9A-Z]{16})\b|["'](?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|client[_-]?secret|secret|token|authorization|x-api-key)["']\s*:\s*["'](?!\$\{)[^"']{8,}["']/i;
 
-type CapabilityOptions = { name?: string; description?: string; home?: string; allowDeclarativeAgents?: boolean; pinnedSourceUrl?: string; expectedPackageSha256?: string; expectedRevision?: string | null; refuseRegistryRecovery?: boolean; reviewedSource?: { url: string; manifestSha256: string }; reviewedRuleAdmission?:object; strictCursorRuleSource?:boolean };
+export type CapabilityOptions = { name?: string; description?: string; home?: string; allowDeclarativeAgents?: boolean; pinnedSourceUrl?: string; expectedPackageSha256?: string; expectedRevision?: string | null; refuseRegistryRecovery?: boolean; reviewedSource?: { url: string; manifestSha256: string }; reviewedRuleAdmission?:object; strictCursorRuleSource?:boolean; nativeEntrypoints?: CapabilityNativeEntrypoints };
+
+export function parseNativeEntrypoints(value:unknown,kind:CapabilityKind):CapabilityNativeEntrypoints{
+  if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('Native entrypoint metadata must be a versioned object.');
+  const row=value as Record<string,unknown>;
+  if(Object.keys(row).sort().join(',')!=='byHarness,version'||row.version!==1||!row.byHarness||typeof row.byHarness!=='object'||Array.isArray(row.byHarness))throw new Error('Native entrypoint metadata requires version 1 and a byHarness map.');
+  if(!['rule','agent','subagent'].includes(kind))throw new Error('Native entrypoint metadata currently applies only to native rule and declarative agent definitions.');
+  const raw=row.byHarness as Record<string,unknown>,byHarness:Record<string,string>={};
+  if(!Object.keys(raw).length||Object.keys(raw).length>9)throw new Error('Native entrypoint metadata must name at least one supported harness and no more than nine.');
+  for(const harness of Object.keys(raw).sort()){
+    const path=raw[harness];
+    if(!Object.hasOwn(nativeRoots,harness)||typeof path!=='string'||path.length>1024||isAbsolute(path)||path.includes('\\')||path.split('/').some(part=>!part||part==='.'||part==='..'))throw new Error('Native entrypoint metadata contains an unsupported harness or unsafe relative path.');
+    if(kind==='rule'?!/\.(?:md|mdc)$/i.test(path):!/\.(?:md|toml)$/i.test(path))throw new Error('Native entrypoint file extension does not match its capability kind.');
+    byHarness[harness]=path;
+  }
+  return {version:1,byHarness};
+}
 
 const MAX_CAPABILITY_DEPTH=16;
 const MAX_CAPABILITY_ENTRIES=2048;
@@ -133,7 +149,14 @@ export function importCapability(kind: CapabilityKind, source: string, options: 
   const reviewed=options.reviewedSource;
   if(reviewed&&(pinned||!/^https:\/\/github\.com\/[a-z0-9_.-]+\/[a-z0-9_.-]+\/blob\/[a-f0-9]{40}\/[A-Za-z0-9._/-]+$/.test(reviewed.url)||! /^[a-f0-9]{64}$/.test(reviewed.manifestSha256)||! /^[a-f0-9]{64}$/.test(options.expectedPackageSha256??'')||options.expectedRevision===undefined))throw new Error('Invalid exact reviewed capability provenance.');
   if(options.strictCursorRuleSource&&(kind!=='rule'||!options.expectedPackageSha256||!/^[a-f0-9]{64}$/.test(options.expectedPackageSha256)))throw new Error('Strict Cursor rule import requires an exact reviewed rule package digest.');
+  const nativeEntrypoints=options.nativeEntrypoints===undefined?undefined:parseNativeEntrypoints(options.nativeEntrypoints,kind);
   const tree = options.strictCursorRuleSource?readStrictCursorRulePackage(root):packageFiles(root,2);
+  if(nativeEntrypoints!==undefined){
+    for(const [harness,path] of Object.entries(nativeEntrypoints.byHarness)){
+      const file=tree.files.find(candidate=>candidate.path===path);
+      if(!file||file.mode!==0||!(['instructions','documentation','text-reference','template'].includes(file.classification??'')||/\.mdc$/i.test(file.path)&&file.classification==='unknown'))throw new Error('Native entrypoint must name one exact non-executable text file in the complete package.');
+    }
+  }
   const referenceOnly=hasReviewedRuleReferenceMarker(tree.files);
   if(referenceOnly){
     const markers=tree.files.filter(file=>hasReviewedRuleReferenceMarker([file]));
@@ -149,13 +172,19 @@ export function importCapability(kind: CapabilityKind, source: string, options: 
   if (existing) {
     readVerifiedCapability(existing.id,home, options.refuseRegistryRecovery === true,options.strictCursorRuleSource===true);
     if(referenceOnly)throw new Error('Standalone rule reference already exists; use exact reviewed intake deduplication.');
-    if (existing.sources.some(sourceRecord => sourceRecord.path === provenance.path)) return existing;
-    existing.sources.push(provenance);
-    writeRegistry(registry, home, options.expectedRevision);
+    let changed=false;
+    if(!existing.sources.some(sourceRecord => sourceRecord.path === provenance.path)){existing.sources.push(provenance);changed=true;}
+    for(const [harness,path] of Object.entries(nativeEntrypoints?.byHarness??{})){
+      const prior=existing.nativeEntrypoints?.byHarness[harness];
+      if(prior&&prior!==path)throw new Error('Exact package already has a different native entrypoint for this harness.');
+      if(!prior){existing.nativeEntrypoints??={version:1,byHarness:{}};existing.nativeEntrypoints.byHarness[harness]=path;existing.nativeEntrypointsHash=capabilityNativeEntrypointsHash(existing.nativeEntrypoints);changed=true;}
+    }
+    if(changed)writeRegistry(registry, home, options.expectedRevision);
     return existing;
   }
   const record: CapabilityRecord = {
     id, kind, name, description, sha256: tree.sha256, files: tree.files, packageFormatVersion:2,
+    ...(nativeEntrypoints?{nativeEntrypoints,nativeEntrypointsHash:capabilityNativeEntrypointsHash(nativeEntrypoints)}:{}),
     sources: [provenance],
     reviewRequired: true, reviewReasons: ['New capability package requires explicit review.', ...(reviewed ? ['Reviewed local intake manifest: '+reviewed.manifestSha256+'; no runtime permission granted.'] : [])],
     runtimeTrust: 'untrusted', importedAt: new Date().toISOString()
@@ -228,6 +257,7 @@ export function approveCapabilityActivation(id: string, home = dataHome(), revie
   record.activationHash = record.sha256;
   const permissionsHash=workflowActivationPermissionsHash(record.kind,reviewedHarness);
   if(permissionsHash&&!retainedAll) record.activationPermissionsHash=permissionsHash;
+  if(record.nativeEntrypointsHash)record.activationNativeEntrypointsHash=record.nativeEntrypointsHash;
   writeRegistry(registry, home);
   try { recordAuditEvent({ harness: 'admin', category: 'policy', action: 'capability-activate-approve', decision: 'allow', reason: `Approved capability activation ${record.id} (${record.sha256.slice(0, 12)}) for ${reviewedHarness ?? 'all supported harnesses'}.`, home }); } catch { /* non-blocking audit */ }
   return {...record,activationPermissions:impliedPermissionsForKind(record.kind,reviewedHarness)};
@@ -1127,6 +1157,44 @@ export function previewCursorBundleRule(name:string,files:readonly string[],byte
   try{const payload=cursorRulePayload(name,files,bytes,base,scope);if(!verifyNativeConfigHealth('cursor','rule',[payload]).ok)return 'Invalid Cursor project rule.';return undefined;}
   catch{return 'Cursor project rule source or destination is not safely qualified; no component can be imported.';}
 }
+function logicalNativeDefinitionFiles(capability:CapabilityRecord,harness:NativeHarness,files:readonly SkillFile[]):SkillFile[]{
+  const declared=capability.nativeEntrypoints?.byHarness[harness];
+  let selected:SkillFile|undefined;
+  if(declared)selected=files.find(file=>file.path===declared);
+  else if(files.length===1)selected=files[0];
+  else throw new Error('Multi-file native packages require one explicit per-harness entrypoint; package files remain intact.');
+  if(!selected||selected.mode!==0||!(['instructions','documentation','text-reference','template'].includes(selected.classification??'')||/\.mdc$/i.test(selected.path)&&selected.classification==='unknown'))throw new Error('Native entrypoint must be one exact non-executable text file in the verified package.');
+  return [selected];
+}
+export function assertNoPackageSiblingReferences(file:SkillFile,bytes:Buffer):void{
+  if(!/\.(?:md|mdc)$/i.test(file.path))return;
+  const text=new TextDecoder('utf-8',{fatal:true}).decode(bytes);
+  const local=(value:string)=>!/^\s*(?:https?:|mailto:|#|data:|\/\/)/i.test(value);
+  const patterns=[
+    /\[[^\]]*\]\(\s*(?:<([^>\r\n]+)>|([^\s)]+))/g,
+    /^\s{0,3}\[[^\]]+\]:\s*(?:<([^>\r\n]+)>|(\S+))/gm,
+    /\b(?:href|src)\s*=\s*["']([^"']+)["']/gi,
+    /\b(?:href|src)\s*=\s*(?!["'])([^\s>]+)/gi,
+    /^\s*(?:!include|!import|@include|@import)\s+["']?([^\s"']+)/gim,
+    /\{\{\s*(?:include|import)\s+([^}\s]+)\s*\}\}/gi,
+    /(?:^|[\s(])@((?:(?:~\/|\.\.?\/|\/)[A-Za-z0-9._~-]+(?:\/[A-Za-z0-9._~-]+)*(?:\.[A-Za-z0-9._-]+)?)|(?:(?:[A-Za-z0-9._~-]+\/)+[A-Za-z0-9._~-]+(?:\.[A-Za-z0-9._-]+)?)|(?:[A-Za-z0-9._~-]+\.[A-Za-z0-9]{1,16}))(?=$|[\s)#])/gm
+  ];
+  for(const pattern of patterns)for(const match of text.matchAll(pattern)){
+    const target=match[1]??match[2]??'';
+    if(local(target))throw new Error('Native definition references package siblings; this adapter has no verified companion-file projection, so the complete package is retained but not wired.');
+  }
+}
+/** Validate and retain the exact bytes already captured from the verified package. */
+export function projectVerifiedNativeDefinition(file:SkillFile,bytes:Buffer):Buffer{
+  if(file.mode!==0||bytes.length!==file.size||createHash('sha256').update(bytes).digest('hex')!==file.sha256)throw new Error('Capability package integrity check failed during native definition projection.');
+  return bytes;
+}
+function verifiedNativeEntryBytes(file:SkillFile,packageRoot:string,verifiedContents?:ReadonlyMap<string,Buffer>):Buffer{
+  const captured=readBoundedCapabilityFile(join(packageRoot,file.path),true),bytes=verifiedContents?.get(file.path)??captured.contents;
+  if(captured.mode!==file.mode||!captured.contents.equals(bytes))throw new Error('Capability package integrity check failed during native definition projection.');
+  return projectVerifiedNativeDefinition(file,bytes);
+}
+
 function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness, homeDir: string, packageRoot: string, scope: WiringScope = 'global', skillResourcePaths?: Set<string>, missingOnly=false, verifiedContents?:ReadonlyMap<string,Buffer>): { path: string; content: Buffer; mode?: number }[] {
   if (capability.kind === 'plugin' && harness === 'claude') {
     const manifestPath = join(packageRoot, '.claude-plugin', 'plugin.json');
@@ -1166,11 +1234,14 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
   }
   if(isCursorRule(capability.kind,harness)){
     if(capability.sources.some(source=>source.harness==='pinned GitHub rule'||source.harness.toLowerCase().includes('standalone rule')))throw new Error('Cursor project rule does not reinterpret foreign source applicability.');
-    const file=capability.files[0],bytes=file&&verifiedContents?.get(file.path);
-    if(capability.files.length!==1||!file||file.mode!==0||!bytes||bytes.length!==file.size||createHash('sha256').update(bytes).digest('hex')!==file.sha256)throw new Error('Cursor project rule requires exact verified non-executable registered bytes.');
+    const file=logicalNativeDefinitionFiles(capability,harness,capability.files)[0];
+    if(!file)throw new Error('Cursor project rule requires exact verified non-executable registered bytes.');
+    const bytes=verifiedNativeEntryBytes(file,packageRoot,verifiedContents);
+    assertNoPackageSiblingReferences(file,bytes);
     return [cursorRulePayload(capability.name,[file.path],bytes,homeDir,scope)];
   }
   if (capability.kind !== 'mcp' && capability.kind !== 'hook' && capability.kind !== 'lsp') {
+    if(['prompt-command','shell-command'].includes(capability.kind)&&capability.files.length!==1)throw new Error(`${capability.kind} wiring requires one native definition file.`);
     let payloadFiles = capability.files;
     if (capability.kind === 'rule' && capability.sources.some(source => source.harness === 'pinned GitHub rule')) {
       const expected = [`${capability.name}.instructions.md`, 'GITHUB-PROVENANCE.json', 'LICENSE'].sort();
@@ -1179,6 +1250,16 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
       }
       payloadFiles = capability.files.filter(file => file.path === `${capability.name}.instructions.md`);
     }
+    if(capability.kind==='rule'||capability.kind==='agent'||capability.kind==='subagent')payloadFiles=logicalNativeDefinitionFiles(capability,harness,payloadFiles);
+    const verifiedProjection=new Map<string,Buffer>();
+    if(capability.kind==='rule'||capability.kind==='agent'||capability.kind==='subagent'){
+      const entry=payloadFiles[0];
+      if(!entry)throw new Error('Native definition projection requires exact verified package bytes.');
+      const bytes=verifiedNativeEntryBytes(entry,packageRoot,verifiedContents);
+      assertNoPackageSiblingReferences(entry,bytes);
+      verifiedProjection.set(entry.path,projectVerifiedNativeDefinition(entry,bytes));
+    }
+    const readPackageBytes=(file:SkillFile):Buffer=>verifiedProjection.get(file.path)??readFileSync(join(packageRoot,file.path));
     return payloadFiles.filter(file => capability.kind !== 'skill' || file.path === 'SKILL.md' || !skillResourcePaths || skillResourcePaths.has(file.path)).map(file => {
       if (capability.kind === 'skill') {
         if(harness==='gemini'){
@@ -1188,11 +1269,11 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
           if(file.path==='SKILL.md'){if(mode!==0)throw new Error('Gemini SKILL.md must be non-executable.');assertGeminiSkillManifestName(contents,capability.name);}
           return {path:capability.name+'/'+file.path,content:contents,mode};
         }
-        return { path: capability.kind==='skill'?capability.name+'/'+file.path:join(capability.name,file.path), content: readFileSync(join(packageRoot, file.path)), ...(file.mode === undefined ? {} : { mode: file.mode }) };
+        return { path: capability.kind==='skill'?capability.name+'/'+file.path:join(capability.name,file.path), content: readPackageBytes(file), ...(file.mode === undefined ? {} : { mode: file.mode }) };
       }
       if (capability.kind === 'rule') {
-        if (payloadFiles.length !== 1 || !/\.(?:md|mdc)$/i.test(file.path)) throw new Error('Rule wiring requires one Markdown rule file.');
-        const rawText = readFileSync(join(packageRoot, file.path), 'utf8');
+        if (!/\.(?:md|mdc)$/i.test(file.path)) throw new Error('Rule wiring requires one Markdown rule file.');
+        const rawText = readPackageBytes(file).toString('utf8');
         if (harness==='pi') {
           if(!file.path.toLowerCase().endsWith('.md')||file.path.toLowerCase().endsWith('.instructions.md')||capability.sources.some(source=>source.harness==='pinned GitHub rule'||source.harness.toLowerCase().includes('standalone rule')))throw new Error('Pi context rules require plain reviewed Markdown without host-specific source applicability.');
           const target=piRuleAuthority(homeDir,scope),name=piRuleDestination(homeDir,scope);
@@ -1200,7 +1281,7 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
           const original=readNativeDefinitionForMerge(join(target,name),'Pi context rule',missingOnly);
           const ownerText=original===undefined?'':decoder.decode(original);
           if(original&&!Buffer.from(ownerText,'utf8').equals(original))throw new Error('Pi context encoding cannot be preserved byte-for-byte.');
-          const rule=decoder.decode(readFileSync(join(packageRoot,file.path)));
+          const rule=decoder.decode(readPackageBytes(file));
           assertNoRawSecrets(rule,'Pi context rule');
           const merged=mergeCheckedManagedRule(ownerText,capability.name,rule,harness,scope);
           const content=Buffer.from(merged,'utf8');
@@ -1215,7 +1296,7 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
           const original = existing === undefined ? '' : decoder.decode(existing);
           // TextDecoder strips a UTF-8 BOM; preserve every original byte instead.
           if (existing && !Buffer.from(original, 'utf8').equals(existing)) throw new Error('Goose hints encoding cannot be preserved byte-for-byte.');
-          const rule = decoder.decode(readFileSync(join(packageRoot, file.path)));
+          const rule = decoder.decode(readPackageBytes(file));
           assertNoRawSecrets(rule, 'Goose hints rule');
           const content = Buffer.from(mergeCheckedManagedRule(original,capability.name,rule,harness,scope),'utf8');
           if (content.length > MAX_CAPABILITY_FILE_BYTES) throw new Error('Goose hints exceeds the checked text size limit.');
@@ -1227,7 +1308,7 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
           const decoder=new TextDecoder('utf-8',{fatal:true});
           const ownerText=original===undefined?'':decoder.decode(original);
           if(original&&!Buffer.from(ownerText,'utf8').equals(original))throw new Error(label+' encoding cannot be preserved byte-for-byte.');
-          const rule=decoder.decode(readFileSync(join(packageRoot,file.path)));
+          const rule=decoder.decode(readPackageBytes(file));
           assertNoRawSecrets(rule,label+' rule');
           const content=Buffer.from(mergeCheckedManagedRule(ownerText,capability.name,rule,harness,scope),'utf8');
           if(content.length>MAX_CAPABILITY_FILE_BYTES)throw new Error(label+' exceeds checked text size limit.');
@@ -1235,7 +1316,7 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
         }
         if (harness === 'antigravity') {
           if (!file.path.toLowerCase().endsWith('.md')) throw new Error('Antigravity modular rule requires a Markdown definition with native trigger metadata.');
-          const raw = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(join(packageRoot, file.path)));
+          const raw = new TextDecoder('utf-8', { fatal: true }).decode(readPackageBytes(file));
           const rendered = Buffer.from(renderAntigravityRule(raw, capability.description), 'utf8');
           const path = capability.name + '.md';
           const destination=join(nativeCapabilityTarget('rule',harness,homeDir,scope)!,path);
@@ -1248,7 +1329,7 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
         if (capability.files.length !== 1 || !file.path.toLowerCase().endsWith('.md')) throw new Error('Pi prompt templates require one Markdown definition.');
         const target = nativeCapabilityTarget(capability.kind, harness, homeDir, scope)!;
         assertPiPromptDirectory(target);
-        const raw = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(join(packageRoot, file.path)));
+        const raw = new TextDecoder('utf-8', { fatal: true }).decode(readPackageBytes(file));
         const content = Buffer.from(renderPiPrompt(raw, capability.description), 'utf8');
         const path = capability.name + '.md';
         if (missingOnly) assertNativeDestinationAbsent(join(target,path),'Pi prompt'); else assertPiPromptDestination(join(target, path), content, scope === 'project' ? join(piPromptAuthority(homedir(), 'global'), 'prompts') : undefined);
@@ -1257,7 +1338,7 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
       if (harness === 'gemini' && (capability.kind === 'workflow' || capability.kind === 'prompt-command')) {
         if (capability.files.length !== 1 || !/\.(?:md|toml)$/i.test(file.path)) throw new Error('Gemini commands require one Markdown or native TOML definition.');
         const extension = file.path.toLowerCase().endsWith('.toml') ? '.toml' : '.md';
-        const raw = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(join(packageRoot, file.path)));
+        const raw = new TextDecoder('utf-8', { fatal: true }).decode(readPackageBytes(file));
         const content = renderGeminiCommand(raw, extension, capability.description);
         const path = capability.name + '.toml';
         const bytes = Buffer.from(content, 'utf8');
@@ -1267,7 +1348,7 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
       }
       if (isClaudeWorkflow(capability.kind,harness)) {
         if (capability.files.length !== 1 || !file.path.endsWith('.js')) throw new Error('Claude saved workflows require one native JavaScript definition, not Markdown.');
-        const content = readFileSync(join(packageRoot,file.path));
+        const content = readPackageBytes(file);
         parseClaudeWorkflow(new TextDecoder('utf-8',{fatal:true}).decode(content),capability.name);
         const path = nativeWorkflowDefinitionPath(capability.kind,capability.name,harness)!;
         const destination=join(nativeCapabilityTarget(capability.kind,harness,homeDir,scope)!,path);
@@ -1276,7 +1357,7 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
       }
       if (isGooseRecipe(capability.kind,harness)) {
         if (capability.files.length !== 1 || !/\.(?:md|yaml|yml)$/i.test(file.path)) throw new Error('Goose recipes require one native YAML file or approved Markdown prompt template.');
-        const raw = readFileSync(join(packageRoot,file.path));
+        const raw = readPackageBytes(file);
         const source = new TextDecoder('utf-8',{fatal:true}).decode(raw);
         const content = /\.md$/i.test(file.path) ? Buffer.from(renderGooseYamlRecipe(source,capability.name),'utf8') : raw;
         parseGooseRecipe(new TextDecoder('utf-8',{fatal:true}).decode(content));
@@ -1288,19 +1369,19 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
       if (capability.kind === 'workflow') {
         if (capability.files.length !== 1 || !/\.(?:md|toml|yaml|yml)$/i.test(file.path)) throw new Error('Workflow wiring requires one native Markdown, TOML, or YAML workflow file.');
         const extension = file.path.slice(file.path.lastIndexOf('.')).toLowerCase();
-        const rawBytes = readFileSync(join(packageRoot, file.path));
+        const rawBytes = readPackageBytes(file);
         if (extension !== '.md') throw new Error(`${harness} workflow definitions require Markdown.`);
         return { path: `${capability.name}${extension}`, content: rawBytes };
       }
       if (capability.kind === 'tool') {
         if (harness !== 'opencode' || capability.files.length !== 1 || !/\.(?:ts|js)$/i.test(file.path)) throw new Error('OpenCode tool wiring requires one TypeScript or JavaScript tool module.');
         const extension = file.path.slice(file.path.lastIndexOf('.')).toLowerCase();
-        return { path: `${capability.name}${extension}`, content: readFileSync(join(packageRoot, file.path)) };
+        return { path: `${capability.name}${extension}`, content: readPackageBytes(file) };
       }
       if (['agent', 'subagent', 'prompt-command', 'shell-command'].includes(capability.kind)) {
-        if (capability.files.length !== 1 || !/\.(?:md|toml)$/i.test(file.path)) throw new Error(`${capability.kind} wiring requires one native definition file.`);
+        if (!/\.(?:md|toml)$/i.test(file.path)) throw new Error(`${capability.kind} wiring requires one native definition file.`);
         const extension = file.path.slice(file.path.lastIndexOf('.')).toLowerCase();
-        const content = readFileSync(join(packageRoot, file.path));
+        const content = readPackageBytes(file);
         if (harness === 'codex' && ['agent', 'subagent'].includes(capability.kind)) {
           if (extension === '.toml') return { path: `${capability.name}.toml`, content };
           // Deterministically convert standard premade Markdown agent definitions to Codex TOML.

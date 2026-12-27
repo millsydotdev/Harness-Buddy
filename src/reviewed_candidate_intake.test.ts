@@ -10,11 +10,11 @@ import { resolvePromptCapabilities } from './capability_routing.js';
 import { trustedSkill } from './skills.js';
 import { readRegistry,writeRegistry } from './store.js';
 import { registerPortablePackage } from './remote.js';
-import type { CapabilityKind } from './types.js';
+import type { CapabilityKind, CapabilityNativeEntrypoints } from './types.js';
 
 const hash=(b:Buffer|string)=>createHash('sha256').update(b).digest('hex');
 const license='MIT License\nCopyright (c) Fixture Author\nPermission is hereby granted, free of charge, to all recipients.\nTHE SOFTWARE IS PROVIDED "AS IS".\n';
-function fixture(root:string,kind:CapabilityKind,options:{pass?:boolean;mode?:'100644'|'100755';file?:string}={}){
+function fixture(root:string,kind:CapabilityKind,options:{pass?:boolean;mode?:'100644'|'100755';file?:string;nativeEntrypoints?:CapabilityNativeEntrypoints;reviewedEntrypoints?:CapabilityNativeEntrypoints|null}={}){
   const snapshot=join(root,'source'),home=join(root,'data'),manifest=join(root,'reviewed.json'),reviewReceipt=join(root,'review-receipt.json'),acquisitionReceipt=join(root,'acquisition-receipt.json');
   mkdirSync(home,{recursive:true,mode:0o700});
   const snapshotFileMode=process.platform==='win32'?'0444':'0400';
@@ -27,11 +27,12 @@ function fixture(root:string,kind:CapabilityKind,options:{pass?:boolean;mode?:'1
     return {path:r.path,mode:r.mode,bytes:b.length,sha256:hash(b),gitBlob:createHash('sha1').update('blob '+b.length+'\0').update(b).digest('hex')};
   });
   const repo='example/fixtures',commit='a'.repeat(40),rootTree='b'.repeat(40);
-  const reviewBytes=JSON.stringify({items:[{repo,commit,rootTree,kind,entryPath,sha256:files[0]!.sha256,verdict:options.pass===false?'REVIEW':'PASS',eligible:options.pass!==false,license:{spdx:'MIT'},reviewedManifestFiles:files.map(f=>({path:f.path,gitBlob:f.gitBlob,mode:f.mode,size:f.bytes}))}]});
+  const reviewedEntrypoints=options.reviewedEntrypoints===null?undefined:options.reviewedEntrypoints??options.nativeEntrypoints;
+  const reviewBytes=JSON.stringify({items:[{repo,commit,rootTree,kind,entryPath,sha256:files[0]!.sha256,verdict:options.pass===false?'REVIEW':'PASS',eligible:options.pass!==false,license:{spdx:'MIT'},...(reviewedEntrypoints?{nativeEntrypoints:reviewedEntrypoints}:{}),reviewedManifestFiles:files.map(f=>({path:f.path,gitBlob:f.gitBlob,mode:f.mode,size:f.bytes}))}]});
   const acquisitionBytes=JSON.stringify(files.map(f=>({repo,commit,...f})));
   writeFileSync(reviewReceipt,reviewBytes);writeFileSync(acquisitionReceipt,acquisitionBytes);
   const m={schemaVersion:1,repository:repo,repositoryId:123,revision:commit,rootTree,
-    packagePath,entryPath,kind,name:'example',snapshotFileMode,files,license:{path:'LICENSE',spdx:'MIT'},review:{verdict:options.pass===false?'REVIEW':'PASS',receiptSha256:hash(reviewBytes),acquisitionSha256:hash(acquisitionBytes)}};
+    packagePath,entryPath,kind,name:'example',snapshotFileMode,files,...(options.nativeEntrypoints?{nativeEntrypoints:options.nativeEntrypoints}:{}),license:{path:'LICENSE',spdx:'MIT'},review:{verdict:options.pass===false?'REVIEW':'PASS',receiptSha256:hash(reviewBytes),acquisitionSha256:hash(acquisitionBytes)}};
   const bytes=JSON.stringify(m);writeFileSync(manifest,bytes);
   return {snapshot,manifest,manifestSha256:hash(bytes),reviewReceipt,acquisitionReceipt,home,m,entry:join(snapshot,entryPath)};
 }
@@ -62,6 +63,28 @@ test('reviewed local skill and passive capability use exact existing untrusted i
       assert.equal(second.registered,false);assert.ok('duplicate' in second);assert.equal(second.duplicate,true);
       assert.deepEqual(readFileSync(join(f.home,'registry.json')),before);
     }
+  }finally{rmSync(root,{recursive:true,force:true});}
+});
+test('reviewed capability intake requires independent receipt binding and registers explicit native map untrusted',()=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-reviewed-entrypoint-')));
+  try{
+    const map:CapabilityNativeEntrypoints={version:1,byHarness:{codex:'example.md'}};
+    const f=fixture(join(root,'qualified'),'rule',{nativeEntrypoints:map}),input={...f,allowDeclarativeAgents:true};
+    const preview=previewReviewedCandidate(input);
+    assert.deepEqual(preview.plan.nativeEntrypoints,map);
+    assert.equal(existsSync(join(f.home,'registry.json')),false);
+    const applied=applyReviewedCandidate({...input,planId:preview.planId});
+    assert.equal(applied.registered,true);assert.ok('id' in applied&&'runtimeTrust' in applied);if(!('id' in applied&&'runtimeTrust' in applied))throw new Error('Synthetic reviewed import did not register a capability.');assert.equal(applied.runtimeTrust,'untrusted');
+    const record=inspectCapability(applied.id,f.home).capability;
+    assert.deepEqual(record.nativeEntrypoints,map);
+    assert.equal(record.activationHash,undefined);
+    const host=join(root,'host');mkdirSync(host);
+    const native=previewCapabilityWiring(record.id,'codex',host,f.home,'project');
+    assert.equal(native.health.ok,true);assert.equal(existsSync(join(host,'.codex','AGENTS.md')),false);
+
+    const mismatch=fixture(join(root,'mismatch'),'rule',{nativeEntrypoints:map,reviewedEntrypoints:null});
+    assert.throws(()=>previewReviewedCandidate(mismatch),/does not bind the exact native entrypoint metadata/);
+    assert.equal(existsSync(join(mismatch.home,'registry.json')),false);
   }finally{rmSync(root,{recursive:true,force:true});}
 });
 test('all runtime-bearing kinds and disabled agent declarations remain metadata-only',()=>{

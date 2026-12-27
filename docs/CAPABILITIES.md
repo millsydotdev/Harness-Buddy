@@ -8,6 +8,7 @@ Registry v4 records all twelve resource kinds: skill, rule, workflow, tool, MCP,
 harness-buddy capability list
 harness-buddy capability search "code review"
 harness-buddy capability import tool ./lookup --name lookup --description "Look up approved local records"
+harness-buddy capability import rule ./rules --name local-rules --native-entrypoints '{"version":1,"byHarness":{"codex":"rule.md","cursor":"rule.mdc"}}'
 harness-buddy capability trust tool--lookup--<hash>
 harness-buddy capability approve-activation tool--lookup--<hash>
 harness-buddy capability approve-sync tool--lookup--<hash>
@@ -27,6 +28,8 @@ harness-buddy plugin rollback <transaction-id>
 ```
 
 Imports reject credential-like paths and common literal secrets. New records start untrusted. Native wiring requires exact-hash runtime trust plus a separate activation approval; existing Agent Skills use their runtime trust and executable-resource policy. Wiring creates a private rollback snapshot. Restore refuses if a wired file changed after activation.
+
+`--native-entrypoints` accepts one version-1 JSON object with a `byHarness` map. Each value is one safe package-relative definition path, for example `{"version":1,"byHarness":{"codex":"rule.md"}}`. The file remains part of the complete package and package digest, including its license and companions; the map separately selects the logical native definition and is bound by a metadata digest. Changing the map invalidates any prior entrypoint activation approval. Multi-file native rules and declarative agents need a map for each target harness. Definition files that reference sibling files are refused until that harness has a verified companion-file projection. Bundle components use the same object in `nativeEntrypoints`; reviewed intake manifests and their independent review receipt must bind the same map.
 
 ## Native support
 

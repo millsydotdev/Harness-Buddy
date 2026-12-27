@@ -840,8 +840,9 @@ export function workflowActivationPermissionsHash(kind:CapabilityKind,harness?:s
     : ['native-workflow-permissions-v1',kind,harness,impliedPermissionsForKind(kind,harness)];
   return createHash('sha256').update(JSON.stringify(contract)).digest('hex');
 }
-export function capabilityActivationCurrent(capability:Pick<CapabilityRecord,'kind'|'sha256'|'activationHash'|'activationPermissionsHash'>,harness?:string):boolean {
+export function capabilityActivationCurrent(capability:Pick<CapabilityRecord,'kind'|'sha256'|'activationHash'|'activationPermissionsHash'|'nativeEntrypointsHash'|'activationNativeEntrypointsHash'>,harness?:string):boolean {
   if(capability.activationHash!==capability.sha256) return false;
+  if(capability.nativeEntrypointsHash!==undefined&&capability.activationNativeEntrypointsHash!==capability.nativeEntrypointsHash)return false;
   const all=workflowActivationPermissionsHash(capability.kind);
   if(!all||capability.activationPermissionsHash===all) return true;
   if(harness===undefined) return false;

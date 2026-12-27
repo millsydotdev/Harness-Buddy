@@ -5,7 +5,7 @@ import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, opend
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { REVIEWED_RULE_REFERENCE_MARKER,hasReviewedRuleReferenceMarker,assertReviewedRuleReferenceRecord } from './types.js';
+import { REVIEWED_RULE_REFERENCE_MARKER,hasReviewedRuleReferenceMarker,assertReviewedRuleReferenceRecord,capabilityNativeEntrypointsHash } from './types.js';
 import { assertReviewedStandaloneRuleAdmission } from './reviewed_candidate_intake.js';
 import type { CapabilityKind, Registry, SkillPermissions, SkillRecord, TrustPolicy } from './types.js';
 import { normalizeRegistry, logicalPackageId, canonicalSource, validPackageProvenance, normalizeSemVer } from './packages.js';
@@ -449,7 +449,7 @@ export function readRegistry(home = dataHome(), refuseRecovery = false): Registr
         for (const source of skill.sources) if (typeof source.path !== 'string' || typeof source.harness !== 'string' || typeof source.firstSeen !== 'string' || (source.rootPath !== undefined && (typeof source.rootPath !== 'string' || !isAbsolute(source.rootPath)))) throw new Error('Invalid skill provenance record.');
       }
       for (const capability of registry.capabilities) {
-        if (!capabilityKinds.includes(capability.kind) || typeof capability.name !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(capability.name) || typeof capability.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(capability.sha256) || capability.id !== `${capability.kind}--${capability.name}--${capability.sha256.slice(0, 16)}` || typeof capability.description !== 'string' || !capability.description.trim() || capability.description.length > 1024 || !Array.isArray(capability.files) || !Array.isArray(capability.sources) || !Array.isArray(capability.reviewReasons) || capability.reviewReasons.some(reason => typeof reason !== 'string') || typeof capability.reviewRequired !== 'boolean' || !['untrusted', 'trusted', 'quarantined'].includes(capability.runtimeTrust) || [capability.trustHash, capability.activationHash, capability.activationPermissionsHash, capability.syncApprovalHash].some(hash => hash !== undefined && !/^[a-f0-9]{64}$/.test(hash))) throw new Error('Invalid capability registry record.');
+        if (!capabilityKinds.includes(capability.kind) || typeof capability.name !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(capability.name) || typeof capability.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(capability.sha256) || capability.id !== `${capability.kind}--${capability.name}--${capability.sha256.slice(0, 16)}` || typeof capability.description !== 'string' || !capability.description.trim() || capability.description.length > 1024 || !Array.isArray(capability.files) || !Array.isArray(capability.sources) || !Array.isArray(capability.reviewReasons) || capability.reviewReasons.some(reason => typeof reason !== 'string') || typeof capability.reviewRequired !== 'boolean' || !['untrusted', 'trusted', 'quarantined'].includes(capability.runtimeTrust) || [capability.trustHash, capability.activationHash, capability.activationPermissionsHash, capability.activationNativeEntrypointsHash, capability.nativeEntrypointsHash, capability.syncApprovalHash].some(hash => hash !== undefined && !/^[a-f0-9]{64}$/.test(hash))) throw new Error('Invalid capability registry record.');
         const paths = new Set<string>();
         for (const file of capability.files) {
           if (typeof file.path !== 'string' || isAbsolute(file.path) || file.path.includes('\\') || file.path.split('/').some(part => !part || part === '.' || part === '..') || typeof file.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(file.sha256) || !Number.isSafeInteger(file.size) || file.size < 0 || paths.has(file.path)) throw new Error('Unsafe or duplicate capability file path or metadata in registry.');
@@ -457,6 +457,18 @@ export function readRegistry(home = dataHome(), refuseRecovery = false): Registr
           paths.add(file.path);
         }
         if(capability.packageFormatVersion!==undefined&&capability.packageFormatVersion!==2)throw new Error('Invalid capability package format metadata.');
+        if(capability.nativeEntrypoints!==undefined){
+          const nativeHosts=new Set(['codex','claude','gemini','opencode','antigravity','pi','cursor','goose','freebuff']);
+          if(capability.nativeEntrypoints.version!==1||!capability.nativeEntrypoints.byHarness||typeof capability.nativeEntrypoints.byHarness!=='object'||Array.isArray(capability.nativeEntrypoints.byHarness))throw new Error('Invalid native entrypoint metadata version.');
+          const entries=Object.entries(capability.nativeEntrypoints.byHarness);
+          if(!entries.length||entries.length>9)throw new Error('Invalid native entrypoint metadata host count.');
+          for(const [harness,path] of entries){
+            const file=typeof path==='string'?capability.files.find(candidate=>candidate.path===path):undefined;
+            const extension=typeof path==='string'&&(capability.kind==='rule'?/\.(?:md|mdc)$/i.test(path):/\.(?:md|toml)$/i.test(path));
+            if(!['rule','agent','subagent'].includes(capability.kind)||!nativeHosts.has(harness)||typeof path!=='string'||!extension||isAbsolute(path)||path.includes('\\')||path.split('/').some(part=>!part||part==='.'||part==='..')||!file||file.mode!==0||!(['instructions','documentation','text-reference','template'].includes(file.classification??'')||/\.mdc$/i.test(file.path)&&file.classification==='unknown'))throw new Error('Invalid native entrypoint metadata.');
+          }
+          if(capability.nativeEntrypointsHash!==capabilityNativeEntrypointsHash(capability.nativeEntrypoints))throw new Error('Native entrypoint metadata digest mismatch.');
+        }else if(capability.nativeEntrypointsHash!==undefined||capability.activationNativeEntrypointsHash!==undefined)throw new Error('Native entrypoint digest has no entrypoint metadata.');
         if (!capability.files.length || !capability.sources.every(source => typeof source.path === 'string' && typeof source.harness === 'string' && typeof source.firstSeen === 'string')) throw new Error('Invalid capability package files or provenance.');
       }
       assertUniqueCapabilityReferences(registry.capabilities);

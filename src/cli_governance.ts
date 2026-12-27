@@ -2,7 +2,7 @@ import { impliedPermissionsForKind } from './native_config.js';
 import { execFileSync } from 'node:child_process';
 import { applyProjectBlueprint, generateBlueprintLock, initProjectBlueprint, previewProjectBlueprint } from './blueprints.js';
 import { applyBundlePlan, listBundleStatus, previewBundlePlan, rollbackBundle } from './bundles.js';
-import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, discoverPlugins, importCapability, inspectCapability, loadTrustedCapability, pluginStatus, previewCapabilityWiring, resolveTrustedCapabilities, restoreWiring, searchCapabilities, setPluginEnabled, trustCapability, wireCapability, type NativeHarness, type WiringScope } from './capabilities.js';
+import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, discoverPlugins, importCapability, inspectCapability, loadTrustedCapability, parseNativeEntrypoints, pluginStatus, previewCapabilityWiring, resolveTrustedCapabilities, restoreWiring, searchCapabilities, setPluginEnabled, trustCapability, wireCapability, type NativeHarness, type WiringScope } from './capabilities.js';
 import type { CliCommandContext } from './cli_companion.js';
 import { getProjectPreferences, lintSkillDirectory, listCollections, removeFromCollection, searchSkillsWithCollections, setProjectPreferences, upsertCollection } from './collections_lint.js';
 import { generateShellCompletion, type ShellKind } from './completions.js';
@@ -138,10 +138,12 @@ export function handleGovernanceCliCommand(ctx: CliCommandContext): boolean {
       if (action === 'import') {
         const kind = first as CapabilityKind;
         const source = second ?? '';
-        if (!kind || !source) throw new Error('Usage: harness-buddy capability import <kind> <directory> [--name <name>] [--description <text>] [--allow-declarative-agents]');
+        if (!kind || !source) throw new Error('Usage: harness-buddy capability import <kind> <directory> [--name <name>] [--description <text>] [--native-entrypoints <version-1-json>] [--allow-declarative-agents]');
         const name = flagValue('--name', '');
         const description = flagValue('--description', '');
-        output(importCapability(kind, source, { ...(name ? { name } : {}), ...(description ? { description } : {}), allowDeclarativeAgents: rest.includes('--allow-declarative-agents'), home }));
+        const nativeRaw=flagValue('--native-entrypoints','');
+        const nativeEntrypoints=nativeRaw?parseNativeEntrypoints(JSON.parse(nativeRaw) as unknown,kind):undefined;
+        output(importCapability(kind, source, { ...(name ? { name } : {}), ...(description ? { description } : {}), ...(nativeEntrypoints?{nativeEntrypoints}:{}), allowDeclarativeAgents: rest.includes('--allow-declarative-agents'), home }));
         return true;
       }
       if (action === 'trust' && first) { output(trustCapability(first, home)); return true; }

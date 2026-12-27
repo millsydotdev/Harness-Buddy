@@ -2,11 +2,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import semver from 'semver';
-import { approveCapabilityActivation, capabilitySupportInfo, importCapability, nativeCapabilityTarget, previewOpenCodeBundleDefinition, previewOpenCodeBundleConfig, previewCursorBundleRule, readCursorBundleRuleSource, previewCapabilityWiring, restoreWiring, trustCapability, wireCapability, type CapabilitySupport, type NativeHarness, type WiringScope } from './capabilities.js';
+import { approveCapabilityActivation, assertNoPackageSiblingReferences, capabilitySupportInfo, importCapability, nativeCapabilityTarget, parseNativeEntrypoints, previewOpenCodeBundleDefinition, previewOpenCodeBundleConfig, previewCursorBundleRule, readCursorBundleRuleSource, previewCapabilityWiring, restoreWiring, trustCapability, wireCapability, type CapabilitySupport, type NativeHarness, type WiringScope } from './capabilities.js';
 import { assertNoRawSecrets, impliedPermissionsForKind, workflowDefinitionFormatIssue, workflowProjectedFilename } from './native_config.js';
 import { importSkills, scanSkills, trustSkill } from './skills.js';
 import { dataHome } from './store.js';
-import type { CapabilityKind } from './types.js';
+import type { CapabilityKind, CapabilityNativeEntrypoints } from './types.js';
 
 const allowedBundleKinds: CapabilityKind[] = ['skill', 'rule', 'workflow', 'prompt-command', 'shell-command', 'tool', 'hook', 'mcp', 'lsp', 'plugin', 'agent', 'subagent'];
 
@@ -20,6 +20,7 @@ export type BundleComponentManifest = {
   required?: boolean;
   dependsOn?: string[];
   conflictsWith?: string[];
+  nativeEntrypoints?: CapabilityNativeEntrypoints;
 };
 
 export type BundleManifest = {
@@ -51,6 +52,7 @@ export type BundleComponentPreview = {
   dependsOn: string[];
   conflictsWith: string[];
   issues: string[];
+  nativeEntrypoints?: CapabilityNativeEntrypoints;
 };
 
 export type BundlePreviewPlan = {
@@ -124,7 +126,7 @@ function writeBundleState(state: BundleStateFile, home: string): void {
   writeFileSync(bundleStatePath(home), `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
 }
 
-function hashDirectorySafe(rootDir: string, relPath: string, cursorRule=false): { fullPath: string; sha256: string; referencedCredentials: string[]; files: string[]; singleContent?: Buffer; cursorPackageSha256?:string } {
+function hashDirectorySafe(rootDir: string, relPath: string, cursorRule=false): { fullPath: string; sha256: string; referencedCredentials: string[]; files: string[]; contents?:Map<string,Buffer>; modes?:Map<string,number>; singleContent?: Buffer; cursorPackageSha256?:string } {
   const base = realpathSync(resolve(rootDir));
   const candidate = resolve(base, relPath);
   if (candidate !== base && !candidate.startsWith(`${base}${sep}`)) {
@@ -145,9 +147,11 @@ function hashDirectorySafe(rootDir: string, relPath: string, cursorRule=false): 
     const {bytes,mode,packageSha256}=readCursorBundleRuleSource(join(physical,entry.name),entry.name);
     const referencedCredentials=assertNoRawSecrets(bytes.toString('utf8'),'Cursor bundle rule');
     const digest=createHash('sha256').update(bytes).digest('hex');
-    return {fullPath:physical,sha256:createHash('sha256').update(`${entry.name}\0${digest}\0${bytes.length}\0${mode}`).digest('hex'),referencedCredentials:[...referencedCredentials].sort(),files:[entry.name],singleContent:bytes,cursorPackageSha256:packageSha256};
+    return {fullPath:physical,sha256:createHash('sha256').update(`${entry.name}\0${digest}\0${bytes.length}\0${mode}`).digest('hex'),referencedCredentials:[...referencedCredentials].sort(),files:[entry.name],contents:new Map([[entry.name,bytes]]),modes:new Map([[entry.name,mode&0o777]]),singleContent:bytes,cursorPackageSha256:packageSha256};
   }
   const files: { rel: string; sha256: string; size: number; mode: number }[] = [];
+  const contents=new Map<string,Buffer>();
+  const modes=new Map<string,number>();
   const referenced = new Set<string>();
   let singleContent:Buffer|undefined;
   const walk = (dir: string): void => {
@@ -159,6 +163,8 @@ function hashDirectorySafe(rootDir: string, relPath: string, cursorRule=false): 
       const bytes = readFileSync(target);
       singleContent=files.length===0&&bytes.length<=128*1024?bytes:undefined;
       const rel = relative(physical, target).split(sep).join('/');
+      contents.set(rel,bytes);
+      modes.set(rel,lstatSync(target).mode&0o777);
       if (rel.endsWith('.json')) {
         const parsed = JSON.parse(bytes.toString('utf8')) as unknown;
         for (const ref of assertNoRawSecrets(parsed, `${relPath}/${rel}`)) referenced.add(ref);
@@ -171,7 +177,7 @@ function hashDirectorySafe(rootDir: string, relPath: string, cursorRule=false): 
   walk(physical);
   if (!files.length) throw new Error(`Bundle component directory is empty: ${relPath}`);
   const digest = createHash('sha256').update(files.map(f => `${f.rel}\0${f.sha256}\0${f.size}\0${f.mode}`).join('\n')).digest('hex');
-  return { fullPath: physical, sha256: digest, referencedCredentials: [...referenced].sort(), files: files.map(file => file.rel), ...(files.length===1&&singleContent?{singleContent}:{}) };
+  return { fullPath: physical, sha256: digest, referencedCredentials: [...referenced].sort(), files: files.map(file => file.rel), contents, modes, ...(files.length===1&&singleContent?{singleContent}:{}) };
 }
 
 function projectedDefinitionPath(kind: CapabilityKind, name: string, harness: NativeHarness, files: string[]): string | undefined {
@@ -211,6 +217,7 @@ function loadBundleManifest(bundleDir: string): BundleManifest {
     if (typeof component.name !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(component.name)) throw new Error(`Invalid component name: ${component.name}`);
     if (typeof component.version !== 'string' || !semver.valid(component.version)) throw new Error(`Invalid SemVer version for component ${component.id}`);
     if (typeof component.path !== 'string' || !component.path.trim()) throw new Error(`Missing component path for ${component.id}`);
+    if(component.nativeEntrypoints!==undefined)component.nativeEntrypoints=parseNativeEntrypoints(component.nativeEntrypoints,component.kind);
   }
   return parsed as BundleManifest;
 }
@@ -273,19 +280,31 @@ function buildBundlePlan(
     let sha256 = '';
     let referencedCredentials: string[] = [];
     let files: string[] = [];
+    let projectionFiles:string[]=[];
     let singleContent:Buffer|undefined;
     try {
       const hashed = hashDirectorySafe(physicalBundleDir,component.path,harness==='cursor'&&component.kind==='rule');
       sha256 = hashed.sha256;
       referencedCredentials = hashed.referencedCredentials;
       files = hashed.files;
+      projectionFiles=files;
       singleContent=hashed.singleContent;
+      if(['rule','agent','subagent'].includes(component.kind)){
+        const selectedEntry=component.nativeEntrypoints?.byHarness[harness];
+        if(selectedEntry){
+          const entryMode=hashed.modes?.get(selectedEntry);
+          if(!hashed.files.includes(selectedEntry)||entryMode===undefined||(entryMode&0o111)!==0)throw new Error('Explicit native entrypoint is missing from the package or is executable.');
+          projectionFiles=[selectedEntry];singleContent=hashed.contents?.get(selectedEntry);
+          if(!singleContent)throw new Error('Explicit native entrypoint bytes were not captured from the verified package.');
+          if(/\.(?:md|mdc)$/i.test(selectedEntry))assertNoPackageSiblingReferences({path:selectedEntry,mode:0,size:singleContent.length,sha256:createHash('sha256').update(singleContent).digest('hex')} as never,singleContent);
+        }else if(hashed.files.length>1)throw new Error('Multi-file native bundle component requires an explicit version-1 entrypoint for the selected harness.');
+      }
       if(harness==='opencode'&&(component.kind==='mcp'||component.kind==='lsp'))hashedConfigSources.set(component.id,{files,content:singleContent});
     } catch (error) {
       issues.push(error instanceof Error ? error.message : 'Component validation failed.');
     }
 
-    const formatIssue=sha256&&adapterSupport==='native'?(workflowDefinitionFormatIssue(component.kind,harness,files)??(harness==='opencode'?previewOpenCodeBundleDefinition(component.kind,component.name,files,singleContent,homeDir,scope):harness==='cursor'&&component.kind==='rule'?previewCursorBundleRule(component.name,files,singleContent,homeDir,scope):undefined)):undefined;
+    const formatIssue=sha256&&adapterSupport==='native'?(workflowDefinitionFormatIssue(component.kind,harness,projectionFiles)??(harness==='opencode'?previewOpenCodeBundleDefinition(component.kind,component.name,projectionFiles,singleContent,homeDir,scope):harness==='cursor'&&component.kind==='rule'?previewCursorBundleRule(component.name,projectionFiles,singleContent,homeDir,scope):undefined)):undefined;
     const rawSupport=formatIssue?'unsupported' as const:adapterSupport;
     if(formatIssue) issues.push(formatIssue);
     let selected: boolean;
@@ -325,6 +344,7 @@ function buildBundlePlan(
       referencedCredentials,
       dependsOn: component.dependsOn ?? [],
       conflictsWith: component.conflictsWith ?? [],
+      ...(component.nativeEntrypoints?{nativeEntrypoints:component.nativeEntrypoints}:{}),
       issues
     };
   });
@@ -354,7 +374,9 @@ function buildBundlePlan(
     if (!preview.selected || preview.support !== 'native' || !preview.sha256) continue;
     const manifestComponent = componentMap.get(preview.id)!;
     const hash = hashDirectorySafe(physicalBundleDir,manifestComponent.path,harness==='cursor'&&preview.kind==='rule');
-    const relativePath = projectedDefinitionPath(preview.kind, preview.name, harness, hash.files);
+    const nativeFile=preview.nativeEntrypoints?.byHarness[harness];
+    const projectionFiles=nativeFile?[nativeFile]:hash.files;
+    const relativePath = projectedDefinitionPath(preview.kind, preview.name, harness, projectionFiles);
     if (!relativePath || !preview.destination) continue;
     // Native standalone .js/.ts tools share a logical basename. Commands
     // (workflow/prompt/shell) also share one namespace, regardless of kind.
@@ -518,6 +540,7 @@ export function applyBundlePlan(
           name: component.name,
           description: `${plan.bundleName}@${plan.bundleVersion} component ${component.id}`,
           allowDeclarativeAgents: allowAgents,
+          ...(component.nativeEntrypoints?{nativeEntrypoints:component.nativeEntrypoints}:{}),
           ...(plan.harness==='cursor'&&component.kind==='rule'?{expectedPackageSha256:cursorPackageDigests.get(component.id)!,strictCursorRuleSource:true,refuseRegistryRecovery:true}: {})
         });
         trustCapability(imported.id, home);

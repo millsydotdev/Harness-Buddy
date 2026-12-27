@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 export type SkillFile = { path: string; sha256: string; size: number; mode?: number; classification?: 'instructions' | 'documentation' | 'text-reference' | 'template' | 'binary' | 'executable' | 'unknown' };
 
 export type SkillRecord = {
@@ -17,6 +19,11 @@ export type SkillRecord = {
 };
 
 export type CapabilityKind = 'skill' | 'rule' | 'workflow' | 'tool' | 'mcp' | 'lsp' | 'prompt-command' | 'shell-command' | 'agent' | 'subagent' | 'plugin' | 'hook';
+/** Explicit logical native definition selected from an otherwise complete package. */
+export type CapabilityNativeEntrypoints = { version: 1; byHarness: Record<string,string> };
+export function capabilityNativeEntrypointsHash(entries:CapabilityNativeEntrypoints):string {
+  return createHash('sha256').update(JSON.stringify({version:entries.version,byHarness:Object.fromEntries(Object.entries(entries.byHarness).sort(([a],[b])=>a.localeCompare(b)))})).digest('hex');
+}
 export type CapabilityRecord = {
   packageFormatVersion?: 2;
   id: string;
@@ -25,6 +32,8 @@ export type CapabilityRecord = {
   description: string;
   sha256: string;
   files: SkillFile[];
+  nativeEntrypoints?: CapabilityNativeEntrypoints;
+  nativeEntrypointsHash?: string;
   sources: { path: string; harness: string; firstSeen: string }[];
   reviewRequired: boolean;
   reviewReasons: string[];
@@ -32,6 +41,7 @@ export type CapabilityRecord = {
   trustHash?: string;
   activationHash?: string;
   activationPermissionsHash?: string;
+  activationNativeEntrypointsHash?: string;
   syncApprovalHash?: string;
   importedAt: string;
 };
@@ -47,7 +57,7 @@ export function assertReviewedRuleReferenceRecord(item:CapabilityRecord):void {
   }
   const markers=item.files.filter(file=>hasReviewedRuleReferenceMarker([file]));
   if(item.kind!=='rule'||markers.length!==1||markers[0]?.path!==REVIEWED_RULE_REFERENCE_MARKER||markers[0]?.mode!==0||
-      item.packageFormatVersion!==2||item.runtimeTrust!=='untrusted'||!item.reviewRequired||item.trustHash!==undefined||item.activationHash!==undefined||item.activationPermissionsHash!==undefined||item.syncApprovalHash!==undefined||
+      item.packageFormatVersion!==2||item.runtimeTrust!=='untrusted'||!item.reviewRequired||item.trustHash!==undefined||item.activationHash!==undefined||item.activationPermissionsHash!==undefined||item.activationNativeEntrypointsHash!==undefined||item.nativeEntrypointsHash!==undefined||item.nativeEntrypoints!==undefined||item.syncApprovalHash!==undefined||
       item.sources.length!==1||item.sources[0]?.harness!=='reviewed standalone rule reference'||!/^https:\/\/github\.com\/[a-z0-9_.-]+\/[a-z0-9_.-]+\/blob\/[a-f0-9]{40}\/[A-Za-z0-9._/-]+\.instructions\.md$/.test(item.sources[0].path))
     throw new Error('Reviewed standalone rule reference has invalid reserved marker or runtime authority.');
 }
