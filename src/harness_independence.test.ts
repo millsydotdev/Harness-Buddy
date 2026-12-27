@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { detectActiveHarness } from './harness.js';
-import { harnessAdapterEnabled, listHarnessAdapters, registerHarnessAdapter, setHarnessAdapterEnabled, unregisterHarnessAdapter } from './harness_adapters.js';
+import { harnessAdapterEnabled, listHarnessAdapters, listNativeHarnessAdapters, registerHarnessAdapter, setHarnessAdapterEnabled, unregisterHarnessAdapter } from './harness_adapters.js';
 import { harnessCapabilityMatrix } from './harness.js';
 import { resolveSkills } from './resolver.js';
 import { readRegistry, writeRegistry } from './store.js';
@@ -37,7 +37,8 @@ test('the adapter registry supports independent registration, disablement, and d
 test('every declared adapter has an independent capability entry, including MCP-only clients', () => {
   const adapters = listHarnessAdapters({ includeDisabled: true });
   const matrix = harnessCapabilityMatrix().harnesses;
-  assert.equal(adapters.length, 10);
+  assert.equal(adapters.length, 14);
+  assert.deepEqual(adapters.filter(item=>item.integration==='inventory-only').map(item=>item.id).sort(),['kiro','qwen']);
   assert.equal(adapters.some(item => item.id === 'openai-agents-sdk'), false);
   assert.deepEqual(adapters.map(item => item.id).sort(), matrix.map(item => item.id as string).filter(id => id !== 'custom').sort());
   for (const adapter of adapters) {
@@ -47,6 +48,16 @@ test('every declared adapter has an independent capability entry, including MCP-
     if (adapter.integration === 'mcp-only') {
       assert.equal(caps.mcp, 'partial');
       assert.equal(caps.skill, 'unsupported');
+    } else if (adapter.integration === 'inventory-only') {
+      assert.ok(['kiro','qwen'].includes(adapter.id));
+      assert.deepEqual(adapter.capabilities, []);
+      assert.equal(row.declaredSupport,'unsupported');
+      assert.equal(row.verificationStatus,'inventory-only');
+      assert.equal(row.connected,null);assert.equal(row.mcpConfigured,null);
+      assert.equal(row.hostHandshake,'not-observed');
+      assert.equal(caps.skill, 'unsupported');
+      assert.equal(caps.mcp, 'unsupported');
+      assert.ok(Object.values(caps).every(value => value === 'unsupported' || value === 'disabled-by-policy'));
     } else if (adapter.integration === 'manual-native') {
       assert.equal(adapter.id, 'aider');
       assert.equal(caps.rule, 'native');
@@ -54,6 +65,37 @@ test('every declared adapter has an independent capability entry, including MCP-
       assert.equal(caps.skill, 'unsupported');
     } else assert.equal(caps.skill, 'native');
   }
+});
+
+test('Qwen and Kiro are listed as inventory-only and never enter native setup or detection', () => {
+  for(const id of ['qwen','kiro']){
+    const adapter=listHarnessAdapters({includeDisabled:true}).find(row=>row.id===id);
+    assert.deepEqual(adapter,{id,integration:'inventory-only',capabilities:[]});
+    assert.equal(listNativeHarnessAdapters().some(row=>row.id===id),false);
+    assert.throws(()=>registerHarnessAdapter({id,integration:'native',capabilities:['skills']}),/Reserved inventory-only host/);
+  }
+  assert.equal(detectActiveHarness({ QWEN_CODE: '1' }), undefined);
+  assert.equal(detectActiveHarness({ KIRO_CLI: '1' }), undefined);
+  assert.throws(() => registerHarnessAdapter({ id: 'fixture-inventory', integration: 'inventory-only', capabilities: ['skills'] }), /cannot declare runtime capabilities/);
+  const cli = readFileSync(join(process.cwd(), 'src/cli_main.ts'), 'utf8');
+  assert.match(cli, /adapter\.integration === 'manual-native' \|\| adapter\.integration === 'mcp-only'/);
+});
+
+test('guided setup refuses both inventory-only hosts before writes',()=>{
+  const root=temp();
+  try{
+    const home=join(root,'home'),data=join(root,'data');mkdirSync(home);
+    const env={...process.env,HOME:home,USERPROFILE:home,HARNESS_BUDDY_HOME:data,PATH:''};
+    const cli=join(process.cwd(),'dist','cli.js');
+    for(const id of ['qwen','kiro']){
+      const result=spawnSync(process.execPath,[cli,'setup','--guided','--harness',id],{cwd:root,env,encoding:'utf8'});
+      assert.notEqual(result.status,0);
+      assert.match(result.stderr,/Unsupported or disabled harness adapter/);
+      assert.equal(existsSync(data),false);
+      assert.equal(existsSync(join(home,'.qwen')),false);
+      assert.equal(existsSync(join(home,'.kiro')),false);
+    }
+  }finally{rmSync(root,{recursive:true,force:true});}
 });
 
 test('removing the Codex adapter does not prevent shared core discovery', () => {

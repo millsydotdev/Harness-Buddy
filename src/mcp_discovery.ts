@@ -1,16 +1,16 @@
 import { constants, closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parse as parseYaml } from 'yaml';
-import { assertSafeMcpDefinition, parseJsoncObject } from './native_config.js';
+import { assertSafeMcpDefinition, parseCopilotMcpObject, parseJsoncObject } from './native_config.js';
 import { parseCodexMcpTables } from './mcp_config_parse.js';
-import { gooseConfigDirectory, piAgentDirectory } from './host_config_paths.js';
+import { gooseConfigDirectory, piAgentDirectory, zedConfigLocation } from './host_config_paths.js';
 import type { HarnessAdapterId } from './harness_adapters.js';
 
 type Scope = 'global' | 'project';
 type Adapter = HarnessAdapterId;
 type ConfigFormat = 'toml' | 'json' | 'yaml';
 type JsonObject = Record<string, unknown>;
-export const MCP_DISCOVERY_HARNESSES = ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'pi', 'cursor', 'goose', 'freebuff', 'aider'] as const;
+export const MCP_DISCOVERY_HARNESSES = ['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'pi', 'cursor', 'goose', 'freebuff', 'copilot', 'zed', 'aider'] as const;
 const knownHarness = new Set<string>(MCP_DISCOVERY_HARNESSES);
 const MAX_CONFIG_BYTES = 1024 * 1024;
 const MAX_SERVERS = 250;
@@ -39,6 +39,8 @@ export type McpDiscoveryReport = {
   readOnly: true;
   executed: false;
   networkAccess: false;
+  /** Candidate files are inspected independently; host precedence/effective selection is not resolved. */
+  effectiveConfigurationResolved: false;
   harnesses: { id: Adapter; inspection: 'configured-files' | 'no-config-found' | 'partial' | 'manual-only'; associations: number }[];
   associations: McpConfigAssociation[];
   issues: { harness: Adapter; scope: Scope; source: string; reason: 'unreadable-or-unsafe-file' | 'unsupported-config' | 'limit-reached' }[];
@@ -46,11 +48,16 @@ export type McpDiscoveryReport = {
 
 type ConfigTarget = { harness: Adapter; scope: Scope; source: string; root: string; file: string; format: ConfigFormat };
 
-function serverContainers(harness: Adapter, format: ConfigFormat, source: string, project?: string): { servers: JsonObject; scope?: Scope }[] {
+function serverContainers(harness: Adapter, format: ConfigFormat, source: string, project?: string, scope?: Scope): { servers: JsonObject; scope?: Scope }[] {
   if (format === 'toml') return [{ servers: parseCodexMcpTables(source) }];
   const parsed = format === 'yaml' ? parseYaml(source, { maxAliasCount: 20 }) as unknown : parseJsoncObject(source, 'MCP configuration');
   const obj = asObject(parsed);
   if (!obj) throw new Error('Invalid MCP config.');
+  if (harness === 'zed') {
+    const servers = own(obj, 'context_servers');
+    if (servers !== undefined && !asObject(servers)) throw new Error('Invalid Zed context_servers mapping.');
+    return [{ servers: asObject(servers) ?? {} }];
+  }
   if (harness === 'goose') {
     const declared = own(obj, 'extensions');
     if (declared !== undefined && !asObject(declared)) throw new Error('Invalid Goose extensions configuration.');
@@ -63,6 +70,10 @@ function serverContainers(harness: Adapter, format: ConfigFormat, source: string
   if (harness === 'opencode') {
     const mcp = asObject(own(obj, 'mcp'));
     return [{ servers: asObject(mcp && own(mcp, 'servers')) ?? mcp ?? {} }];
+  }
+  if (harness === 'copilot') {
+    if (!scope) throw new Error('Copilot MCP scope is required.');
+    return [{ servers: parseCopilotMcpObject(obj, scope) }];
   }
   const rows = [{ servers: asObject(own(obj, 'mcpServers')) ?? asObject(own(obj, 'servers')) ?? {} }];
   if (harness === 'claude' && project) {
@@ -146,10 +157,11 @@ function normalize(harness: Adapter, scope: Scope, source: string, name: string,
 }
 
 /** Exact native file locations, no arbitrary directory crawling, no environment value/secret store reads. */
-export function discoverMcpConfigurations(options: { home: string; project: string; harness?: Adapter; codexHome?: string; claudeConfigDir?: string; piAgentDir?: string; opencodeConfig?: string; xdgConfigHome?: string; goosePathRoot?: string; appData?: string }): McpDiscoveryReport {
+export function discoverMcpConfigurations(options: { home: string; project: string; harness?: Adapter; codexHome?: string; claudeConfigDir?: string; piAgentDir?: string; opencodeConfig?: string; xdgConfigHome?: string; goosePathRoot?: string; appData?: string; copilotHome?: string; zedConfigOverride?: string }): McpDiscoveryReport {
   if (options.harness && !knownHarness.has(options.harness)) throw new Error('Unsupported MCP discovery harness.');
   const home = resolve(options.home), project = resolve(options.project);
   const targets: ConfigTarget[] = [];
+  const issues: McpDiscoveryReport['issues'] = [];
   const add = (harness: Adapter, scope: Scope, source: string, root: string, file: string, format: ConfigFormat = 'json') => {
     if (!options.harness || options.harness === harness) targets.push({ harness, scope, source, root: resolve(root), file, format });
   };
@@ -160,6 +172,20 @@ export function discoverMcpConfigurations(options: { home: string; project: stri
   local('codex', '.codex/config.toml', 'toml');
   add('claude', 'global', 'CLAUDE_CONFIG_DIR/.claude.json', options.claudeConfigDir ?? home, '.claude.json');
   local('claude', '.mcp.json');
+  let invalidCopilotHome = options.copilotHome !== undefined && (!isAbsolute(options.copilotHome) || resolve(options.copilotHome) !== options.copilotHome);
+  if (options.copilotHome !== undefined && !invalidCopilotHome) {
+    try { const st = lstatSync(options.copilotHome); invalidCopilotHome = st.isSymbolicLink() || !st.isDirectory() || realpathSync(options.copilotHome) !== options.copilotHome; }
+    catch { invalidCopilotHome = true; }
+  }
+  if (!invalidCopilotHome) add('copilot', 'global', 'COPILOT_HOME/mcp-config.json', options.copilotHome ?? join(home, '.copilot'), 'mcp-config.json');
+  local('copilot', '.mcp.json'); local('copilot', '.github/mcp.json');
+  if (!options.harness || options.harness === 'zed') {
+    const zedOverride = options.zedConfigOverride ?? (process.platform === 'win32' ? options.appData : options.xdgConfigHome);
+    const zed = zedConfigLocation(home, zedOverride);
+    if (zed) add('zed', 'global', zed.source, zed.root, zed.file);
+    else issues.push({ harness:'zed', scope:'global', source:process.platform === 'win32' ? 'APPDATA/Zed/settings.json' : 'XDG_CONFIG_HOME/zed/settings.json', reason:'unreadable-or-unsafe-file' });
+  }
+  local('zed', '.zed/settings.json');
   user('gemini', '.gemini/settings.json'); local('gemini', '.gemini/settings.json');
   user('antigravity', '.gemini/config/mcp_config.json'); local('antigravity', '.agents/mcp_config.json');
   add('pi', 'global', 'PI_CODING_AGENT_DIR/mcp.json', piAgentDirectory(home, options.piAgentDir ?? ''), 'mcp.json');
@@ -177,10 +203,10 @@ export function discoverMcpConfigurations(options: { home: string; project: stri
     const parent = resolve(path, '..');
     add('opencode', 'global', 'OPENCODE_CONFIG', parent, relative(parent, path));
   }
-  const issues: McpDiscoveryReport['issues'] = [];
   const associations: McpConfigAssociation[] = [];
   const found = new Set<Adapter>(), seenFile = new Set<string>();
   const addIssue = (target: ConfigTarget, reason: McpDiscoveryReport['issues'][number]['reason']) => issues.push({ harness: target.harness, scope: target.scope, source: target.source, reason });
+  if (invalidCopilotHome && (!options.harness || options.harness === 'copilot')) issues.push({ harness: 'copilot', scope: 'global', source: 'COPILOT_HOME/mcp-config.json', reason: 'unreadable-or-unsafe-file' });
   for (const target of targets) {
     let source: string;
     try {
@@ -226,7 +252,7 @@ export function discoverMcpConfigurations(options: { home: string; project: stri
     }
     found.add(target.harness);
     try {
-      const containers = serverContainers(target.harness, target.format, source, target.scope === 'global' ? project : undefined);
+      const containers = serverContainers(target.harness, target.format, source, target.scope === 'global' ? project : undefined, target.scope);
       for (const container of containers) {
         const entries = Object.entries(container.servers);
         if (entries.length > MAX_SERVERS) addIssue(target, 'limit-reached');
@@ -239,7 +265,7 @@ export function discoverMcpConfigurations(options: { home: string; project: stri
     } catch { addIssue(target, 'unsupported-config'); }
   }
   const unique = [...new Map(associations.map(row => [JSON.stringify([row.harness, row.scope, row.source, row.name]), row])).values()];
-  return { schemaVersion: 1, readOnly: true, executed: false, networkAccess: false, associations: unique, issues,
+  return { schemaVersion: 1, readOnly: true, executed: false, networkAccess: false, effectiveConfigurationResolved: false, associations: unique, issues,
     harnesses: MCP_DISCOVERY_HARNESSES.filter(id => !options.harness || options.harness === id).map(id => ({ id,
       inspection: id === 'aider' ? 'manual-only' : issues.some(issue => issue.harness === id) ? 'partial' : found.has(id) ? 'configured-files' : 'no-config-found',
       associations: unique.filter(row => row.harness === id).length })) };

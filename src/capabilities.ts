@@ -214,15 +214,34 @@ export function importCapability(kind: CapabilityKind, source: string, options: 
 function readVerifiedCapability(id: string, home: string, refuseRegistryRecovery = false, strictCursorRule=false): { capability: CapabilityRecord; path: string; contents: Map<string, Buffer> } {
   const capability = readRegistry(home, refuseRegistryRecovery).capabilities.find(item => item.id === id);
   if (!capability) throw new Error(`Unknown capability id: ${id}`);
-  const path = join(home, 'library', 'capabilities', id, capability.name);
+  const libraryPath = join(home, 'library', 'capabilities');
+  const path = join(libraryPath, id, capability.name);
   if(capability.packageFormatVersion!==2)throw new Error('Legacy capability lacks mode/classification integrity. Re-import and explicitly approve the new exact digest.');
-  const physicalLibrary=realpathSync(join(home,'library','capabilities'));
+  const packageOwner = lstatSync(path, { bigint: true });
+  if (!packageOwner.isDirectory() || packageOwner.isSymbolicLink()) throw new Error('Capability package root is not an ordinary directory.');
+  const packageOwnerIdentity = JSON.stringify({dev:String(packageOwner.dev),ino:String(packageOwner.ino),ctimeNs:String(packageOwner.ctimeNs),mtimeNs:String(packageOwner.mtimeNs),birthtimeNs:String(packageOwner.birthtimeNs),size:String(packageOwner.size),mode:String(packageOwner.mode)});
+  const physicalLibrary=realpathSync(libraryPath);
   const physicalPath=realpathSync(path);
   if(physicalPath!==join(physicalLibrary,id,capability.name))throw new Error('Capability package escaped its exact library owner.');
-  const actual = packageFiles(path,capability.packageFormatVersion,strictCursorRule&&capability.kind==='rule');
+  // Hash the exact physical root captured above. Hashing the lexical path can
+  // follow an enclosing OS path alias after it has been retargeted, while later
+  // native reads still use the originally captured physical root.
+  const actual = packageFiles(physicalPath,capability.packageFormatVersion,strictCursorRule&&capability.kind==='rule');
+  const packageOwnerAfter = lstatSync(path, { bigint: true });
+  if (!packageOwnerAfter.isDirectory() || packageOwnerAfter.isSymbolicLink() ||
+      JSON.stringify({dev:String(packageOwnerAfter.dev),ino:String(packageOwnerAfter.ino),ctimeNs:String(packageOwnerAfter.ctimeNs),mtimeNs:String(packageOwnerAfter.mtimeNs),birthtimeNs:String(packageOwnerAfter.birthtimeNs),size:String(packageOwnerAfter.size),mode:String(packageOwnerAfter.mode)}) !== packageOwnerIdentity ||
+      realpathSync(path) !== physicalPath || realpathSync(libraryPath) !== physicalLibrary) {
+    throw new Error('Capability package path changed during integrity verification.');
+  }
   if (actual.sha256 !== capability.sha256 || JSON.stringify(actual.files) !== JSON.stringify(capability.files)) throw new Error(`Capability package integrity check failed: ${id}`);
   assertReviewedRuleReferenceRecord(capability);
-  return { capability, path, contents: actual.contents };
+  // Keep subsequent verified file reads on the canonical root. On macOS the
+  // system temp prefix may be an OS-managed alias (for example /var ->
+  // /private/var); retaining the lexical alias makes readBoundedCapabilityFile
+  // correctly reject it as an unresolved path. The package root and all files
+  // were just verified against the physical library owner above, so returning
+  // that captured canonical root preserves the no-follow/symlink checks.
+  return { capability, path: physicalPath, contents: actual.contents };
 }
 
 export function inspectCapability(id: string, home = dataHome(), refuseRegistryRecovery = false): { capability: CapabilityRecord; path: string } {
@@ -351,7 +370,26 @@ function assertPiPromptDestination(path: string, desired: Buffer, globalPromptRo
 function isGeminiNamed(kind: CapabilityKind, harness: NativeHarness): boolean {
   return harness === 'gemini' && (kind === 'workflow' || kind === 'prompt-command' || kind === 'subagent');
 }
+function geminiGlobalHome(baseDir:string):string {
+  const defaultHome=process.env.HOME??process.env.USERPROFILE??homedir();
+  const configured=resolve(baseDir)===resolve(defaultHome)?process.env.GEMINI_CLI_HOME:undefined;
+  if(configured&&!isAbsolute(configured))throw new Error('Gemini CLI home must be absolute.');
+  return resolve(configured||baseDir);
+}
+function geminiGlobalConfigDirectory(baseDir:string):string {
+  return join(geminiGlobalHome(baseDir),'.gemini');
+}
+function usesGeminiGlobalHome(kind:CapabilityKind,harness:NativeHarness,scope:WiringScope):boolean {
+  const root=rootsForScope(scope)[harness][kind];
+  return harness==='gemini'&&scope==='global'&&root!==undefined&&kind!=='lsp';
+}
+function geminiSkillNamespaceRoot(baseDir:string,scope:WiringScope):string {
+  return scope==='global'?geminiGlobalHome(baseDir):resolve(baseDir);
+}
 function isClaudeWorkflow(kind: CapabilityKind, harness: NativeHarness): boolean { return harness === 'claude' && kind === 'workflow'; }
+function usesClaudeGlobalConfigDir(kind:CapabilityKind,harness:NativeHarness,scope:WiringScope):boolean {
+  return harness==='claude'&&scope==='global'&&rootsForScope(scope)[harness][kind]?.startsWith('.claude/')===true;
+}
 function isGooseRecipe(kind: CapabilityKind, harness: NativeHarness): boolean { return harness === 'goose' && (kind === 'workflow' || kind === 'prompt-command'); }
 function isNativeWorkflow(kind: CapabilityKind, harness: NativeHarness): boolean { return isClaudeWorkflow(kind,harness) || isGooseRecipe(kind,harness); }
 function isOpenCodeNamed(kind: CapabilityKind,harness: NativeHarness): boolean {
@@ -460,12 +498,15 @@ export function previewOpenCodeBundleDefinition(kind:CapabilityKind,name:string,
   }catch{return 'OpenCode selected native definition namespace or destination is occupied or ambiguous; roll back an owned previous bundle before re-previewing changed named files.';}
   return undefined;
 }
+function claudeGlobalConfigDirectory(baseDir:string):string {
+  const configured = selectedHostEnvironment(baseDir).CLAUDE_CONFIG_DIR;
+  if (configured && !isAbsolute(configured)) throw new Error('Claude config directory must be absolute.');
+  return resolve(configured || join(baseDir,'.claude'));
+}
 function workflowAuthority(harness: NativeHarness, baseDir: string, scope: WiringScope): string {
   if (scope === 'project') return resolve(baseDir);
   if (harness === 'goose') return resolve(activeGooseConfigDirectory(baseDir));
-  const configured = selectedHostEnvironment(baseDir).CLAUDE_CONFIG_DIR;
-  if (configured && !isAbsolute(configured)) throw new Error('Claude workflow config directory must be absolute.');
-  return resolve(configured || join(baseDir,'.claude'));
+  return claudeGlobalConfigDirectory(baseDir);
 }
 function isCursorRule(kind:CapabilityKind,harness:NativeHarness):boolean{return kind==='rule'&&harness==='cursor';}
 function namedLabel(harness: NativeHarness): string {
@@ -625,8 +666,14 @@ function requireWindowsAclReceipt(path:string,expected:string|undefined):void{
   if(process.platform!=='win32')return;
   if(typeof expected!=='string'||expected.length>16*1024||!expected.startsWith('O:')||windowsPrivateAcl(path)!==expected)throw new Error('Native Windows prior owner/DACL receipt is absent or changed; explicit review required.');
 }
-function writeGooseHints(path: string, expected: Buffer | undefined, bytes: Buffer, mode: number, label = 'Goose hints', captureNamed = false, missingOnly=false,priorWindowsAcl?:string,captureWindows?:(authority:WindowsPostAuthority)=>void): NamedFileIdentity | undefined {
+function writeGooseHints(path: string, expected: Buffer | undefined, bytes: Buffer, mode: number, label = 'Goose hints', captureNamed = false, missingOnly=false,priorWindowsAcl?:string,captureWindows?:(authority:WindowsPostAuthority)=>void,expectedWindowsPrior?:WindowsPostAuthority): NamedFileIdentity | undefined {
   if (bytes.length > MAX_CAPABILITY_FILE_BYTES) throw new Error(label + ' exceeds the checked text size limit.');
+  if(expectedWindowsPrior){
+    if(process.platform!=='win32'||expected===undefined)throw new Error(label+' exact Windows prior owner receipt is invalid.');
+    const prior=windowsPrivateRecord(path,MAX_CAPABILITY_FILE_BYTES);
+    if(!sameWindowsOwner(prior.authority.identity,expectedWindowsPrior.identity)||prior.authority.aclSha256!==expectedWindowsPrior.aclSha256||prior.authority.sha256!==expectedWindowsPrior.sha256||!prior.bytes.equals(expected))throw new Error(label+' exact Windows prior physical owner, bytes, ACL, or mode changed.');
+    windowsPrivateAcl(dirname(path),'directory',true);
+  }
   if (missingOnly) {
     if (expected!==undefined) throw new Error('Doctor cannot replace a native owner file.');
     assertNativeDestinationAbsent(path,label);
@@ -653,7 +700,7 @@ function writeGooseHints(path: string, expected: Buffer | undefined, bytes: Buff
     try {
       try { prepareWindowsAclReplacement(temporary,priorWindowsAcl);writeFileSync(fd, bytes); fchmodSync(fd, mode); fsyncSync(fd);if(process.platform==='win32'){windowsWrittenIdentity=namedIdentity(fstatSync(fd,{bigint:true}));windowsWrittenAcl=windowsPrivateAcl(temporary);} } finally { closeSync(fd); }
       verifyGooseHints(path, expected, label);
-      if(process.platform==='win32')replaceWindowsAclFile(temporary,path,priorWindowsAcl,expected,bytes);else renameSync(temporary,path);
+      if(process.platform==='win32')replaceWindowsAclFile(temporary,path,priorWindowsAcl,expected,bytes,expectedWindowsPrior?.identity);else renameSync(temporary,path);
     } finally { try { unlinkSync(temporary); } catch { /* Already renamed or removed. */ } }
   }
   if (missingOnly) {
@@ -668,7 +715,7 @@ function writeGooseHints(path: string, expected: Buffer | undefined, bytes: Buff
   }
   return identity;
 }
-export function nativeCapabilityTarget(kind: CapabilityKind, harness: NativeHarness, baseDir = process.env.HOME ?? process.cwd(), scope: WiringScope = 'global'): string | undefined {
+export function nativeCapabilityTarget(kind: CapabilityKind, harness: NativeHarness, baseDir = process.env.HOME ?? process.env.USERPROFILE ?? homedir(), scope: WiringScope = 'global'): string | undefined {
   if(isCursorRule(kind,harness)&&scope!=='project')return undefined;
   if (isPiPrompt(kind, harness)) return scope === 'global' ? join(piPromptAuthority(baseDir, scope), 'prompts') : resolve(baseDir, '.pi/prompts');
   if (isPiRule(kind,harness)) return piRuleAuthority(baseDir,scope);
@@ -679,6 +726,12 @@ export function nativeCapabilityTarget(kind: CapabilityKind, harness: NativeHarn
     return scope === 'global' ? join(authority,harness === 'claude' ? 'workflows' : 'recipes') : join(authority,harness === 'claude' ? '.claude/workflows' : '.goose/recipes');
   }
   const root = rootsForScope(scope)[harness][kind];
+  if (usesClaudeGlobalConfigDir(kind,harness,scope) && root) {
+    return join(claudeGlobalConfigDirectory(baseDir), root.slice('.claude/'.length));
+  }
+  if(usesGeminiGlobalHome(kind,harness,scope)&&root){
+    return root==='.'?geminiGlobalHome(baseDir):join(geminiGlobalHome(baseDir),root);
+  }
   return root ? resolve(baseDir, root) : undefined;
 }
 
@@ -817,10 +870,16 @@ function windowsPrivateRecord(path:string,max:number):{bytes:Buffer;authority:Wi
   if(JSON.stringify(before)!==JSON.stringify(after)||windowsPrivateAcl(path)!==acl)throw new Error('Windows private file changed during owner receipt verification.');
   return {bytes,authority:{identity:after,aclSha256:shaBytes(acl),sha256:shaBytes(bytes)}};
 }
+// Compare historical publication authority using stable physical identity,
+// exact size and actual native mode. Mutable timestamps are checked in full
+// within every fresh read, not against an earlier successful publication;
+// an exact intentionally restored DACL need not restore NTFS change time.
+function sameWindowsOwner(a:NamedFileIdentity,b:NamedFileIdentity):boolean{
+  return a.dev===b.dev&&a.ino===b.ino&&a.birthtimeNs===b.birthtimeNs&&a.size===b.size&&a.mode===b.mode;
+}
 function requireWindowsPost(path:string,authority:WindowsPostAuthority,max=MAX_CAPABILITY_FILE_BYTES):Buffer{
   const fresh=windowsPrivateRecord(path,max);
-  const sameIdentity=(a:NamedFileIdentity,b:NamedFileIdentity)=>a.dev===b.dev&&a.ino===b.ino&&a.birthtimeNs===b.birthtimeNs;
-  if(!sameIdentity(fresh.authority.identity,authority.identity)||fresh.authority.aclSha256!==authority.aclSha256||fresh.authority.sha256!==authority.sha256)throw new Error('Windows native file physical owner/DACL or bytes changed after publication; explicit review required.');
+  if(!sameWindowsOwner(fresh.authority.identity,authority.identity)||fresh.authority.aclSha256!==authority.aclSha256||fresh.authority.sha256!==authority.sha256)throw new Error('Windows native file physical owner/DACL or bytes changed after publication; explicit review required.');
   return fresh.bytes;
 }
 function checkedWindowsPost(value:unknown,expected:string):value is WindowsPostAuthority{
@@ -1303,7 +1362,7 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
           return { path: '.goosehints', content };
         }
         if (harness === 'codex' || harness === 'gemini' || harness === 'freebuff' || harness === 'opencode') {
-          const relFile=managedRuleRelativePath(harness,homeDir,scope),destPath=join(homeDir,relFile),label=managedRuleLabel(harness);
+          const relFile=managedRuleRelativePath(harness,homeDir,scope),destinationRoot=usesGeminiGlobalHome('rule',harness,scope)?geminiGlobalHome(homeDir):homeDir,destPath=join(destinationRoot,relFile),label=managedRuleLabel(harness);
           const original=readNativeDefinitionForMerge(destPath,label,missingOnly);
           const decoder=new TextDecoder('utf-8',{fatal:true});
           const ownerText=original===undefined?'':decoder.decode(original);
@@ -1482,6 +1541,7 @@ function validateCodexCommandHook(handler: Record<string, unknown>): void {
 /** Shared native configuration renderer. Bundle admission uses the exact
  * hashed source bytes through its callback, not a fabricated registry row. */
 function configurationPayloads(kind:'mcp'|'lsp'|'hook',sourceFiles:readonly {path:string}[],readSource:(path:string)=>string,harness:NativeHarness,homeDir:string,scope:WiringScope,readConfig:(path:string)=>Record<string,unknown>=readJsonObject,readConfigText:(path:string)=>string=readNativeConfigText):{path:string;content:Buffer}[]{
+  const configBase=harness==='gemini'&&scope==='global'?geminiGlobalHome(homeDir):homeDir;
   if (kind === 'lsp') {
     const lspFile = sourceFiles.length === 1 && ['lsp.json', 'lsp_config.json', '.lsp.json'].includes(sourceFiles[0]!.path)
       ? sourceFiles[0]!.path
@@ -1509,9 +1569,9 @@ function configurationPayloads(kind:'mcp'|'lsp'|'hook',sourceFiles:readonly {pat
                   ? (scope === 'project' ? '.goose/lsp.json' : '.config/goose/lsp.json')
                   : undefined;
     if (!targetRel) throw new Error('Harness does not support LSP configuration wiring.');
-    const outputPath = join(homeDir, targetRel);
+    const outputPath = join(configBase, targetRel);
     const merged = mergeNativeLspConfig(harness, readConfig(outputPath), packageConfig);
-    return [{ path: relative(homeDir, outputPath), content: Buffer.from(`${JSON.stringify(merged, null, 2)}\n`) }];
+    return [{ path: relative(configBase, outputPath), content: Buffer.from(`${JSON.stringify(merged, null, 2)}\n`) }];
   }
   const allowedMcpFiles = ['mcp.json', 'mcp_config.json', 'mcp.yaml', 'mcp.yml', 'mcp.toml'];
   const configFile = kind === 'hook'
@@ -1577,7 +1637,7 @@ function configurationPayloads(kind:'mcp'|'lsp'|'hook',sourceFiles:readonly {pat
   const resolvedFile = harness === 'opencode' && (kind === 'mcp' || kind === 'hook') && existsSync(join(homeDir, openCodeJsonc)) && !existsSync(join(homeDir, openCodeJson))
     ? openCodeJsonc
     : file;
-  const outputPath = join(homeDir, resolvedFile);
+  const outputPath = join(configBase, resolvedFile);
   let current = readConfig(outputPath);
   if (kind === 'hook' && harness === 'gemini') assertGeminiHookPackage(packageConfig, current);
   if (kind === 'hook') {
@@ -1643,9 +1703,9 @@ function configurationPayloads(kind:'mcp'|'lsp'|'hook',sourceFiles:readonly {pat
     const rawExisting = readConfigText(outputPath);
     const topKey = kind === 'hook' ? 'hooks' : (harness === 'opencode' ? 'mcp' : 'mcpServers');
     const patched = patchJsoncTopLevelKey(rawExisting, topKey, current[topKey]);
-    return [{ path: relative(homeDir, outputPath), content: Buffer.from(patched.endsWith('\n') ? patched : `${patched}\n`, 'utf8') }];
+    return [{ path: relative(configBase, outputPath), content: Buffer.from(patched.endsWith('\n') ? patched : `${patched}\n`, 'utf8') }];
   }
-  return [{ path: harness==='freebuff' && kind==='mcp' ? 'mcp.json' : relative(homeDir, outputPath), content: Buffer.from(`${JSON.stringify(current, null, 2)}\n`) }];
+  return [{ path: harness==='freebuff' && kind==='mcp' ? 'mcp.json' : relative(configBase, outputPath), content: Buffer.from(`${JSON.stringify(current, null, 2)}\n`) }];
 }
 
 /** The pinned host expands these raw tokens before parsing config. Only a
@@ -1686,7 +1746,7 @@ export function previewOpenCodeBundleConfig(kind:'mcp'|'lsp',sourceFiles:readonl
   }catch{return {ok:false,usesRawSubstitutions:false};}
 }
 
-export function previewCapabilityWiring(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome(), scope: WiringScope = 'global', allowDeclarativeAgents = false): { harness: NativeHarness; scope: WiringScope; id: string; kind: CapabilityKind; name: string; support: string; target: string; destinations: { path: string; existed: boolean; bytes: number }[]; permissions: string[]; health: NativeConfigHealthReport; openCodeConfigUsesRawSubstitutions?:boolean } {
+export function previewCapabilityWiring(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.env.USERPROFILE ?? homedir(), home = dataHome(), scope: WiringScope = 'global', allowDeclarativeAgents = false): { harness: NativeHarness; scope: WiringScope; id: string; kind: CapabilityKind; name: string; support: string; target: string; destinations: { path: string; existed: boolean; bytes: number }[]; permissions: string[]; health: NativeConfigHealthReport; openCodeConfigUsesRawSubstitutions?:boolean } {
   let capability: CapabilityRecord;
   let packageRoot: string;
   let verifiedContents:ReadonlyMap<string,Buffer>|undefined;
@@ -1703,7 +1763,7 @@ export function previewCapabilityWiring(id: string, harness: NativeHarness, home
   const support = capabilitySupport(capability.kind, harness, scope, allowDeclarativeAgents);
   const target = nativeCapabilityTarget(capability.kind, harness, homeDir, scope);
   if (!rootsForScope(scope)[harness][capability.kind] || support !== 'native' || !target) throw new Error(`${capability.kind} wiring is not implemented for ${harness} (${scope}); support is ${support}.`);
-  if(capability.kind==='skill'&&harness==='gemini')assertGeminiSkillNamespace(homeDir,capability.name);
+  if(capability.kind==='skill'&&harness==='gemini')assertGeminiSkillNamespace(geminiSkillNamespaceRoot(homeDir,scope),capability.name);
   const payloads = capabilityPayloads(capability, harness, resolve(homeDir), packageRoot, scope,undefined,false,verifiedContents);
   if(isOpenCodeNamed(capability.kind,harness))for(const payload of payloads)assertOpenCodeNamedDestination(capability.kind,homeDir,scope,target,payload.path,payload.content);
   const health = verifyNativeConfigHealth(harness, capability.kind, payloads);
@@ -1719,7 +1779,7 @@ export function previewCapabilityWiring(id: string, harness: NativeHarness, home
 }
 
 type NativeMissingRepair = { path:string; sha256:string; transaction:string; receiptSha256:string; inventorySha256:string; authority:ResolvedNativeDriftAuthority; };
-export function wireCapability(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome(), scope: WiringScope = 'global', allowDeclarativeAgents = false, writer?: NativeWriterToken, missingRepair?:NativeMissingRepair): { transaction: string; harness: NativeHarness; scope: WiringScope; id: string; target: string; support: string; health: NativeConfigHealthReport } {
+export function wireCapability(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.env.USERPROFILE ?? homedir(), home = dataHome(), scope: WiringScope = 'global', allowDeclarativeAgents = false, writer?: NativeWriterToken, missingRepair?:NativeMissingRepair): { transaction: string; harness: NativeHarness; scope: WiringScope; id: string; target: string; support: string; health: NativeConfigHealthReport } {
   if(!writer&&isSharedInstructionWriter('rule',harness,scope)&&readRegistry(home,true).capabilities.some(item=>item.id===id&&item.kind==='rule')){
     // Reject reference-only, disabled, untrusted or stale permission records
     // before resolving any native destination or taking a lease that may
@@ -1746,7 +1806,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
     if(harness==='gemini'){
       const registry=readRegistry(home,true),verified=getSkill(id,home,registry);
       if(!harnessAdapterEnabled(harness)||!runtimeEligibility(registry,verified.skill).eligible||!skillPermissions(verified.skill,home).instructionLoading)throw new Error('Gemini native skill activation requires current runtime eligibility.');
-      assertGeminiSkillNamespace(homeDir,verified.skill.name);
+      assertGeminiSkillNamespace(geminiSkillNamespaceRoot(homeDir,scope),verified.skill.name);
     }
     return withNativeWriter(home, target, 'wire-skill', lease => wireCapability(id,harness,homeDir,home,scope,allowDeclarativeAgents,lease,missingRepair));
   }
@@ -1794,17 +1854,19 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
     assertGooseRuleDirectory(target,'OpenCode staged plugin');
     assertOpenCodeStagedPluginUnregistered({id,target,homeDir:resolve(homeDir),scope});
   }
-  const authority = isPiRule(capability.kind,harness) ? piRuleAuthority(homeDir,scope) : isPiPrompt(capability.kind, harness) ? piPromptAuthority(homeDir, scope) : isGooseRule(capability.kind, harness) ? gooseRuleAuthority(homeDir, scope) : isNativeWorkflow(capability.kind,harness) ? workflowAuthority(harness,homeDir,scope) : isOpenCodeNamed(capability.kind,harness) ? openCodeDefinitionAuthority(homeDir,scope) : resolve(homeDir);
+  const authority = isPiRule(capability.kind,harness) ? piRuleAuthority(homeDir,scope) : isPiPrompt(capability.kind, harness) ? piPromptAuthority(homeDir, scope) : isGooseRule(capability.kind, harness) ? gooseRuleAuthority(homeDir, scope) : isNativeWorkflow(capability.kind,harness) ? workflowAuthority(harness,homeDir,scope) : isOpenCodeNamed(capability.kind,harness) ? openCodeDefinitionAuthority(homeDir,scope) : usesClaudeGlobalConfigDir(capability.kind,harness,scope) ? claudeGlobalConfigDirectory(homeDir) : usesGeminiGlobalHome(capability.kind,harness,scope) ? geminiGlobalHome(homeDir) : resolve(homeDir);
   if (target !== authority && !target.startsWith(`${authority}${sep}`)) throw new Error('Harness target escapes the target directory.');
   if (isPiPrompt(capability.kind, harness)) assertPiPromptDirectory(target);
   else if (isPiRule(capability.kind,harness)) { if(piRuleAuthority(homeDir,scope)!==target)throw new Error('Pi context rule target changed.'); piRuleDestination(homeDir,scope); }
   else if(isSharedProjectInstructions(capability.kind,harness,scope))assertGooseRuleDirectory(target,managedRuleLabel(harness));
   else if (isGooseRule(capability.kind, harness)) assertGooseRuleDirectory(target);
   else if (isNativeWorkflow(capability.kind,harness)||isOpenCodeNamed(capability.kind,harness)||cursorRule) assertGooseRuleDirectory(target,namedLabel(harness));
+  else if(usesClaudeGlobalConfigDir(capability.kind,harness,scope))assertGooseRuleDirectory(target,'Claude native definition');
+  else if(usesGeminiGlobalHome(capability.kind,harness,scope))assertGooseRuleDirectory(target,'Gemini CLI native definition');
   else assertNoSymlinkPath(authority, target);
   if (existsSync(target) && lstatSync(target).isSymbolicLink()) throw new Error(`Refusing to replace a symlinked harness target: ${target}`);
   if (missingRepair && !isDoctorRepairableSingleFile(capability.kind,harness)) throw new Error('Doctor missing-only repair requires an explicitly repairable checked native definition.');
-  if(capability.kind==='skill'&&harness==='gemini')assertGeminiSkillNamespace(homeDir,capability.name);
+  if(capability.kind==='skill'&&harness==='gemini')assertGeminiSkillNamespace(geminiSkillNamespaceRoot(homeDir,scope),capability.name);
   const payloads = capabilityPayloads(capability, harness, resolve(homeDir), packageRoot, scope, skillResourcePaths,Boolean(missingRepair),verifiedContents);
   if(isOpenCodeNamed(capability.kind,harness))for(const payload of payloads)assertOpenCodeNamedDestination(capability.kind,homeDir,scope,target,payload.path,payload.content,Boolean(missingRepair));
   if (missingRepair && (payloads.length!==1 || resolve(target,payloads[0]!.path)!==missingRepair.path || createHash('sha256').update(payloads[0]!.content).digest('hex')!==missingRepair.sha256)) throw new Error('Native repair payload no longer matches the confirmed publication.');
@@ -1945,6 +2007,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
     } else snapshot.files.push({ path: payload.path, existed: false, afterSha256: createHash('sha256').update(payload.content).digest('hex') });
   }
   if (missingRepair) assertNativeRepairInventoryCurrent(missingRepair,home,id,harness,scope,homeDir);
+  if(usesGeminiGlobalHome(capability.kind,harness,scope)&&nativeCapabilityTarget(capability.kind,harness,homeDir,scope)!==target)throw new Error('Gemini CLI global home changed before native publication.');
   const backup = join(backupDir, `capability-wire-${transaction}.json`);
   writePrivateNewFile(backup,JSON.stringify(snapshot,null,2)+'\n');
   if (capability.kind === 'skill'||openCodeStagedPlugin||openCodeNamed||cursorRule||isSharedInstructionWriter(capability.kind,harness,scope)) {
@@ -1977,7 +2040,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
       const currentPaths=new Set(skillResourcePathsForPermissions(verified,current));
       const fresh=capabilityPayloads({...verified.skill,kind:'skill'},harness,resolve(homeDir),verified.path,scope,currentPaths);
       if(fresh.length!==payloads.length||fresh.some((item,index)=>item.path!==payloads[index]?.path||item.mode!==payloads[index]?.mode||!item.content.equals(payloads[index]!.content)))throw new Error('Gemini native skill permitted payload changed before publication.');
-      assertGeminiSkillNamespace(homeDir,capability.name);
+      assertGeminiSkillNamespace(geminiSkillNamespaceRoot(homeDir,scope),capability.name);
     }
     markNativeWriterMutation(writer);
   }
@@ -2082,7 +2145,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
     if (checkedSingleFile && postWritePayloads.some((written,index)=>!written.content.equals(payloads[index]!.content))) throw new Error('Native definition changed before readback.');
     const postHealth = verifyNativeConfigHealth(harness, capability.kind, postWritePayloads);
     if (!postHealth.ok) throw new Error('Post-write native configuration health verification failed.');
-    if(capability.kind==='skill'&&harness==='gemini'){assertNativeWriter(writer,home,leaseTarget);assertGeminiSkillNamespace(homeDir,capability.name);if(postWritePayloads.some((written,index)=>!written.content.equals(payloads[index]!.content)))throw new Error('Gemini native skill publication changed before readback.');}
+    if(capability.kind==='skill'&&harness==='gemini'){assertNativeWriter(writer,home,leaseTarget);assertGeminiSkillNamespace(geminiSkillNamespaceRoot(homeDir,scope),capability.name);if(postWritePayloads.some((written,index)=>!written.content.equals(payloads[index]!.content)))throw new Error('Gemini native skill publication changed before readback.');}
     if (publication) {
       const desired = new Set(publication.files.map(file => file.path));
       for (const prior of priorPublication?.files ?? []) if (!desired.has(prior.path)) {
@@ -2177,7 +2240,7 @@ export function resolveTrustedCapabilities(query: string, options: { kind?: Capa
   return valid;
 }
 
-export function nativeSkillLinked(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome(), scope: WiringScope = 'global'): boolean {
+export function nativeSkillLinked(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.env.USERPROFILE ?? homedir(), home = dataHome(), scope: WiringScope = 'global'): boolean {
   const registry = readRegistry(home);
   const skill = registry.skills.find(item => item.id === id);
   const target = nativeCapabilityTarget('skill', harness, homeDir, scope);
@@ -2192,7 +2255,7 @@ export function nativeSkillLinked(id: string, harness: NativeHarness, homeDir = 
       assertHistoricalPublicationInventory(manifest,getSkill(id,home));
       for(const file of manifest.files){const row=confirmation.files.find(candidate=>candidate.path===file.path);if(!row||!('authority' in row))return false;requireWindowsPost(resolve(target,file.path),row.authority);}
     }
-    if(harness==='gemini')assertGeminiSkillNamespace(homeDir,skill.name);
+    if(harness==='gemini')assertGeminiSkillNamespace(geminiSkillNamespaceRoot(homeDir,scope),skill.name);
     const trusted = getSkill(id, home);
     const verified = trusted.skill;
     const allowed = new Set(trustedSkillResourcePaths(trusted, home));
@@ -2211,7 +2274,7 @@ export function nativeSkillLinked(id: string, harness: NativeHarness, homeDir = 
   } catch { return false; }
 }
 
-export function knownNativeSkillPublications(id: string, homeDir = process.env.HOME ?? process.cwd(), home = dataHome(), scope: WiringScope = 'global'): NativeHarness[] {
+export function knownNativeSkillPublications(id: string, homeDir = process.env.HOME ?? process.env.USERPROFILE ?? homedir(), home = dataHome(), scope: WiringScope = 'global'): NativeHarness[] {
   const skill = readRegistry(home).skills.find(item => item.id === id);
   if (!skill) return [];
   return (['codex', 'claude', 'gemini', 'opencode', 'antigravity', 'pi', 'cursor', 'goose', 'freebuff'] as NativeHarness[]).filter(harness => {
@@ -2227,7 +2290,7 @@ export function knownNativeSkillPublications(id: string, homeDir = process.env.H
   });
 }
 
-export function managedNativeSkillPublications(harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome(), scope: WiringScope = 'global'): string[] {
+export function managedNativeSkillPublications(harness: NativeHarness, homeDir = process.env.HOME ?? process.env.USERPROFILE ?? homedir(), home = dataHome(), scope: WiringScope = 'global'): string[] {
   const target = nativeCapabilityTarget('skill', harness, homeDir, scope);
   if (!target) return [];
   const registry = readRegistry(home);
@@ -2242,7 +2305,7 @@ export function managedNativeSkillPublications(harness: NativeHarness, homeDir =
   }).map(skill => skill.id);
 }
 
-export function unpublishNativeSkill(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.cwd(), home = dataHome(), scope: WiringScope = 'global', dryRun = false, writer?: NativeWriterToken): number {
+export function unpublishNativeSkill(id: string, harness: NativeHarness, homeDir = process.env.HOME ?? process.env.USERPROFILE ?? homedir(), home = dataHome(), scope: WiringScope = 'global', dryRun = false, writer?: NativeWriterToken): number {
   const target = nativeCapabilityTarget('skill', harness, homeDir, scope);
   if (!target) throw new Error(`Skill publication is not implemented for ${harness}.`);
   if (!dryRun && !writer) return withNativeWriter(home,target,'unpublish-skill',lease=>unpublishNativeSkill(id,harness,homeDir,home,scope,false,lease));
@@ -2564,7 +2627,7 @@ export function assertNativeDriftRepair(item: { transaction: string; capabilityI
   return {baseDir:candidate.baseDir,scope,missing:{path:candidate.destination,sha256:candidate.expectedSha256,transaction:candidate.transaction,receiptSha256:candidate.receiptSha256,inventorySha256:inventory.sha256,authority:selected}};
 }
 
-export function restoreWiring(transaction: string, home = dataHome(), homeDir = process.env.HOME ?? process.cwd(), writer?: NativeWriterToken): { transaction: string; restored: number } {
+export function restoreWiring(transaction: string, home = dataHome(), homeDir = process.env.HOME ?? process.env.USERPROFILE ?? homedir(), writer?: NativeWriterToken): { transaction: string; restored: number } {
   if (!/^[0-9a-f-]{36}$/.test(transaction)) throw new Error('Invalid wiring transaction identifier.');
   const backup = join(home, 'backups', `capability-wire-${transaction}.json`);
   if (!existsSync(backup)) throw new Error('No matching capability wiring backup exists.');
@@ -2581,8 +2644,8 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
       ? resolve(snapshot.homeDir, '.gemini/config')
       : snapshot.operation === 'plugin-state' && snapshot.harness === 'codex' && snapshot.kind === 'plugin'
         ? resolve(snapshot.homeDir, '.codex')
-        : expectedRoot ? (isPiPrompt(snapshot.kind, snapshot.harness) || isPiRule(snapshot.kind,snapshot.harness) || isGooseRule(snapshot.kind, snapshot.harness) || isNativeWorkflow(snapshot.kind,snapshot.harness) || isOpenCodeNamed(snapshot.kind,snapshot.harness) ? nativeCapabilityTarget(snapshot.kind, snapshot.harness, snapshot.homeDir, snapshotScope) : resolve(snapshot.homeDir, expectedRoot)) : undefined;
-  const legacyGeminiSkillTarget = snapshot.harness === 'gemini' && snapshot.kind === 'skill' ? resolve(snapshot.homeDir, '.gemini/skills') : undefined;
+        : expectedRoot ? (isPiPrompt(snapshot.kind, snapshot.harness) || isPiRule(snapshot.kind,snapshot.harness) || isGooseRule(snapshot.kind, snapshot.harness) || isNativeWorkflow(snapshot.kind,snapshot.harness) || isOpenCodeNamed(snapshot.kind,snapshot.harness) || usesClaudeGlobalConfigDir(snapshot.kind,snapshot.harness,snapshotScope) || usesGeminiGlobalHome(snapshot.kind,snapshot.harness,snapshotScope) ? nativeCapabilityTarget(snapshot.kind, snapshot.harness, snapshot.homeDir, snapshotScope) : resolve(snapshot.homeDir, expectedRoot)) : undefined;
+  const legacyGeminiSkillTarget = snapshot.harness === 'gemini' && snapshot.kind === 'skill' && snapshotScope==='global' ? join(geminiGlobalConfigDirectory(snapshot.homeDir), 'skills') : undefined;
   const expectedPluginStateFile = snapshot.harness === 'antigravity' ? 'config.json' : snapshot.harness === 'codex' ? 'config.toml' : 'opencode.json';
   if (snapshot.version !== 1 || typeof snapshot.target !== 'string' || typeof snapshot.homeDir !== 'string' || resolve(snapshot.homeDir) !== resolve(homeDir) || !expectedTarget || resolve(snapshot.target) !== expectedTarget && resolve(snapshot.target) !== legacyGeminiSkillTarget || !Array.isArray(snapshot.files) || snapshot.operation === 'plugin-state' && (snapshot.files.length !== 1 || snapshot.files[0]?.path !== expectedPluginStateFile)) throw new Error('Invalid wiring backup.');
   const openCodePluginState=snapshot.kind==='plugin'&&snapshot.harness==='opencode'&&snapshot.operation==='plugin-state';
@@ -2634,7 +2697,9 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
   } else if (isGooseRule(snapshot.kind, snapshot.harness)) {
     if (!/^rule--[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/.test(snapshot.id) || snapshot.files.length !== 1 || snapshot.files[0]?.path !== '.goosehints') throw new Error('Invalid Goose hints rollback record.');
     assertGooseRuleDirectory(snapshot.target);
-  } else assertNoSymlinkPath(resolve(snapshot.homeDir), resolve(snapshot.target));
+  } else if(usesClaudeGlobalConfigDir(snapshot.kind,snapshot.harness,snapshotScope))assertGooseRuleDirectory(snapshot.target,'Claude native definition rollback');
+  else if(usesGeminiGlobalHome(snapshot.kind,snapshot.harness,snapshotScope))assertGooseRuleDirectory(snapshot.target,'Gemini CLI native definition rollback');
+  else assertNoSymlinkPath(resolve(snapshot.homeDir), resolve(snapshot.target));
   const publicationChange = snapshot.publicationManifest;
   let windowsPrevious:ManagedSkillPublication|undefined;
   let windowsPreviousReceipt:ReturnType<typeof assertWindowsPriorSkillAux>|undefined;
@@ -2674,6 +2739,7 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
   }
   const restoreFiles: typeof snapshot.files = [];
   const unchangedManagedRules: typeof snapshot.files = [];
+  const unchangedWindowsNamed: typeof snapshot.files = [];
   for (const file of snapshot.files) {
     const target = resolve(snapshot.target, file.path);
     if (!target.startsWith(`${resolve(snapshot.target)}${sep}`)) throw new Error('Unsafe path in wiring backup.');
@@ -2692,11 +2758,11 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
       if (!name || snapshot.files.length !== 1 || file.path !== name + '.md') throw new Error('Invalid Antigravity rule rollback record.');
       assertAntigravityRulePath(target);
     }
-    if (confirmedNamedIdentity) assertNamedIdentity(target,file.afterSha256,confirmedNamedIdentity);
+    if (confirmedNamedIdentity&&!winPost) assertNamedIdentity(target,file.afterSha256,confirmedNamedIdentity);
+    const windowsPostRow=winPost?.value.files.find(item=>item.path===file.path);
     if(winPost&&publicationRecordPresent(target)){
-      const row=winPost.value.files.find(item=>item.path===file.path);
-      if(!row||!('authority' in row))throw new Error('Windows native rollback post-write receipt is missing.');
-      requireWindowsPost(target,row.authority);
+      if(!windowsPostRow||!('authority' in windowsPostRow))throw new Error('Windows native rollback post-write receipt is missing.');
+      requireWindowsPost(target,windowsPostRow.authority);
     }
     const aclChecked=Boolean(winPost)||isCheckedSingleFile(snapshot.kind,snapshot.harness,snapshotScope)||openCodePluginState||snapshot.kind==='skill'&&snapshot.harness==='gemini';
     if(aclChecked&&process.platform==='win32'&&file.existed){
@@ -2717,7 +2783,7 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
     if (isPiPrompt(snapshot.kind, snapshot.harness) && (lstatSync(target).nlink !== 1 || realpathSync(target) !== target)) throw new Error('Pi prompt identity changed after activation; rollback stopped.');
     if (isGooseRule(snapshot.kind, snapshot.harness)) readGooseHints(target);
     if (lstatSync(target).isSymbolicLink() || !statSync(target).isFile()) throw new Error(`Harness file changed after activation; rollback stopped: ${target}`);
-    const currentBytes = snapshot.kind==='skill'&&snapshot.harness==='gemini'?geminiOwned?.contents:isCheckedSingleFile(snapshot.kind,snapshot.harness,snapshotScope)||openCodePluginState ? readGooseHints(target, 'Native managed definition') : winPost?windowsPrivateRecord(target,MAX_CAPABILITY_FILE_BYTES).bytes:readFileSync(target);
+    const currentBytes = snapshot.kind==='skill'&&snapshot.harness==='gemini'?geminiOwned?.contents:isCheckedSingleFile(snapshot.kind,snapshot.harness,snapshotScope)||openCodePluginState ? readGooseHints(target, 'Native managed definition') : winPost&&windowsPostRow&&'authority' in windowsPostRow?requireWindowsPost(target,windowsPostRow.authority):winPost?undefined:readFileSync(target);
     if (!currentBytes) throw new Error('Native definition disappeared before rollback.');
     const actual = createHash('sha256').update(currentBytes).digest('hex');
     if (actual !== file.afterSha256) {
@@ -2736,6 +2802,11 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
     if (isNamedExclusive(snapshot.kind, snapshot.harness) && file.existed) {
       // Identical-byte idempotent publication never rewrites an existing file.
       if (createHash('sha256').update(Buffer.from(file.content ?? '', 'base64')).digest('hex') !== actual) throw new Error('Invalid named-definition rollback record.');
+      if(winPost){
+        if(!windowsPostRow||!('authority' in windowsPostRow))throw new Error('Windows named rollback owner receipt is missing.');
+        requireWindowsPost(target,windowsPostRow.authority);
+        unchangedWindowsNamed.push(file);
+      }
       continue;
     }
     restoreFiles.push(file);
@@ -2745,30 +2816,32 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
   for (const file of restoreFiles) {
     const target = resolve(snapshot.target, file.path);
     const capture=winPost?(owner:WindowsPostAuthority)=>{restoredWindows.set(target,owner);}:undefined;
-    if(winPost&&publicationRecordPresent(target)){const row=winPost.value.files.find(item=>item.path===file.path);if(!row||!('authority' in row))throw new Error('Windows native rollback post-write receipt missing.');requireWindowsPost(target,row.authority);}
+    const windowsPostRow=winPost?.value.files.find(item=>item.path===file.path);
+    const windowsExpected=windowsPostRow&&'authority' in windowsPostRow?windowsPostRow.authority:undefined;
+    if(winPost&&publicationRecordPresent(target)){if(!windowsExpected)throw new Error('Windows native rollback post-write receipt missing.');requireWindowsPost(target,windowsExpected);}
     if(snapshot.kind==='skill'&&snapshot.harness==='gemini'){
       assertNativeWriter(writer,home,restoreLeaseTarget);
       const current=readGeminiManagedSkillFile(target);
       if(file.afterExists===false){if(current)throw new Error('Gemini removed skill file reappeared before rollback.');if(file.existed)writeGooseHints(target,undefined,Buffer.from(file.content??'','base64'),file.mode??0o600,'Gemini managed skill',false,false,file.windowsAcl,capture);}
       else{
         if(!current||createHash('sha256').update(current.contents).digest('hex')!==file.afterSha256||file.afterMode!==undefined&&current.nativeMode!==file.afterMode)throw new Error('Gemini skill owner bytes or mode changed before rollback.');
-        if(file.existed)writeGooseHints(target,current.contents,Buffer.from(file.content??'','base64'),file.mode??0o600,'Gemini managed skill',false,false,file.windowsAcl,capture);else{assertGeminiManagedSkillBytes(target,current.contents,current.nativeMode);unlinkSync(target);}
+        if(file.existed)writeGooseHints(target,current.contents,Buffer.from(file.content??'','base64'),file.mode??0o600,'Gemini managed skill',false,false,file.windowsAcl,capture,windowsExpected);else{assertGeminiManagedSkillBytes(target,current.contents,current.nativeMode);if(windowsExpected)requireWindowsPost(target,windowsExpected);unlinkSync(target);}
       }
     }else if (openCodePluginState) {
-      const current=readGooseHints(target,'OpenCode plugin configuration');
+      const current=windowsExpected?requireWindowsPost(target,windowsExpected):readGooseHints(target,'OpenCode plugin configuration');
       if(!current||createHash('sha256').update(current).digest('hex')!==file.afterSha256) throw new Error('OpenCode plugin configuration changed; rollback refused.');
-      if(file.existed) writeGooseHints(target,current,Buffer.from(file.content??'','base64'),file.mode??0o600,'OpenCode plugin configuration',false,false,file.windowsAcl,capture);
-      else { verifyGooseHints(target,current,'OpenCode plugin configuration'); unlinkSync(target); }
+      if(file.existed) writeGooseHints(target,current,Buffer.from(file.content??'','base64'),file.mode??0o600,'OpenCode plugin configuration',false,false,file.windowsAcl,capture,windowsExpected);
+      else { verifyGooseHints(target,current,'OpenCode plugin configuration'); if(windowsExpected)requireWindowsPost(target,windowsExpected);unlinkSync(target); }
     } else if (isCheckedManagedRule(snapshot.kind,snapshot.harness,snapshotScope)) {
       const label = managedRuleLabel(snapshot.harness);
       if(isSharedProjectInstructions(snapshot.kind,snapshot.harness,snapshotScope)&&(snapshot.target!==resolve(snapshot.homeDir)||file.path!=='AGENTS.md'))throw new Error('Shared project instruction rollback target changed.');
       if(snapshot.harness==='pi'&&(piRuleAuthority(snapshot.homeDir,snapshotScope)!==snapshot.target||piRuleDestination(snapshot.homeDir,snapshotScope)!==file.path))throw new Error('Pi context rule rollback target changed.');
       if (snapshot.harness === 'codex' && file.path !== codexRuleDestination(snapshot.homeDir, snapshotScope)) throw new Error('Codex rule rollback target changed.');
       if (snapshot.harness === 'opencode' && file.path !== openCodeRuleDestination(resolve(snapshot.homeDir), snapshotScope)) throw new Error('OpenCode rule rollback target changed.');
-      const current = readGooseHints(target, label);
+      const current = windowsExpected?requireWindowsPost(target,windowsExpected):readGooseHints(target, label);
       if (!current || createHash('sha256').update(current).digest('hex') !== file.afterSha256) throw new Error(label + ' changed after activation; rollback stopped.');
-      if (file.existed) writeGooseHints(target, current, Buffer.from(file.content ?? '', 'base64'), file.mode ?? 0o600, label,false,false,file.windowsAcl,capture);
-      else { verifyGooseHints(target, current, label); unlinkSync(target); }
+      if (file.existed) writeGooseHints(target, current, Buffer.from(file.content ?? '', 'base64'), file.mode ?? 0o600, label,false,false,file.windowsAcl,capture,windowsExpected);
+      else { verifyGooseHints(target, current, label); if(windowsExpected)requireWindowsPost(target,windowsExpected);unlinkSync(target); }
     } else if (isNamedExclusive(snapshot.kind, snapshot.harness)) {
       const label = namedLabel(snapshot.harness);
       if(cursorRule){assertNativeWriter(writer,home,restoreLeaseTarget);assertGooseRuleDirectory(snapshot.target,'Cursor project rule');}
@@ -2782,12 +2855,13 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
       if (!current || createHash('sha256').update(current).digest('hex') !== file.afterSha256) throw new Error(label + ' changed after activation; rollback stopped.');
       verifyGooseHints(target,current,label);
       if (!confirmedNamedIdentity) throw new Error('Named native definition physical identity is unavailable; rollback stopped.');
-      assertNamedIdentity(target,file.afterSha256,confirmedNamedIdentity);
+      if(winPost){if(!windowsExpected)throw new Error('Windows named rollback owner receipt is missing.');requireWindowsPost(target,windowsExpected);}
+      else assertNamedIdentity(target,file.afterSha256,confirmedNamedIdentity);
       unlinkSync(target);
     } else if(winPost){
-      const current=publicationRecordPresent(target)?windowsPrivateRecord(target,MAX_CAPABILITY_FILE_BYTES).bytes:undefined;
-      if(file.existed)writeGooseHints(target,current,Buffer.from(file.content??'','base64'),file.mode??0o600,'Native Windows definition',false,false,file.windowsAcl,capture);
-      else if(current)unlinkSync(target);
+      const current=publicationRecordPresent(target)?windowsExpected?requireWindowsPost(target,windowsExpected):undefined:undefined;
+      if(file.existed)writeGooseHints(target,current,Buffer.from(file.content??'','base64'),file.mode??0o600,'Native Windows definition',false,false,file.windowsAcl,capture,windowsExpected);
+      else if(current){if(!windowsExpected)throw new Error('Windows native removal owner receipt missing.');requireWindowsPost(target,windowsExpected);unlinkSync(target);}
     } else if (file.existed) {
       mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
       writeFileSync(target, Buffer.from(file.content ?? '', 'base64'), { mode: file.mode ?? 0o600 });
@@ -2818,13 +2892,13 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
         return {path:row.path,authority:restored};
       });
       let restoredManifest:WindowsPostAuthority|undefined;
-      writeGooseHints(publicationChange.path,currentManifest,Buffer.from(publicationChange.previous),0o600,'Managed Windows prior skill publication',false,false,prior.manifestAcl,owner=>{restoredManifest=owner;});
+      writeGooseHints(publicationChange.path,currentManifest,Buffer.from(publicationChange.previous),0o600,'Managed Windows prior skill publication',false,false,prior.manifestAcl,owner=>{restoredManifest=owner;},winPost.value.publication.authority);
       if(!restoredManifest||restoredManifest.sha256!==prior.manifest.sha256||restoredManifest.aclSha256!==prior.manifest.aclSha256)throw new Error('Windows prior skill manifest restore readback failed.');
       requireWindowsPost(publicationChange.path,restoredManifest,128*1024);
       const refreshed:WindowsWireConfirmation={...previousReceipt.confirmation,files:restoredFiles,publication:{path:publicationChange.path,authority:restoredManifest}};
       requireWindowsPost(previousReceipt.backup,prior.backup,WINDOWS_WIRE_BACKUP_MAX);
       requireWindowsPost(previousReceipt.backup+'.confirmed',prior.confirmation,WINDOWS_WIRE_CONFIRM_MAX);
-      writeGooseHints(previousReceipt.backup+'.confirmed',oldConfirmBytes,Buffer.from(JSON.stringify(refreshed)),0o600,'Windows prior skill owner confirmation',false,false,prior.confirmationAcl);
+      writeGooseHints(previousReceipt.backup+'.confirmed',oldConfirmBytes,Buffer.from(JSON.stringify(refreshed)),0o600,'Windows prior skill owner confirmation',false,false,prior.confirmationAcl,undefined,prior.confirmation);
       windowsManifestConfirmation(publicationChange.path,windowsPrevious,publicationChange.previous);
     }else {
       const temporary = `${publicationChange.path}.${randomUUID()}.tmp`;
@@ -2847,6 +2921,12 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
     requireWindowsAclReceipt(target,file.windowsAcl);
     if((statSync(target).mode&0o777)!==file.mode)throw new Error('Native managed rule mode changed before receipt retirement.');
     if(winPost){const row=winPost.value.files.find(item=>item.path===file.path);if(!row||!('authority' in row))throw new Error('Windows native rollback post-write receipt missing.');requireWindowsPost(target,row.authority);}
+  }
+  for(const file of unchangedWindowsNamed){
+    const target=resolve(snapshot.target,file.path);
+    const row=winPost?.value.files.find(item=>item.path===file.path);
+    if(!row||!('authority' in row))throw new Error('Windows named rollback owner receipt is missing.');
+    requireWindowsPost(target,row.authority);
   }
   if(winBackup&&winPost){
     requireWindowsPost(backup,winBackup.authority,WINDOWS_WIRE_BACKUP_MAX);
@@ -3013,7 +3093,7 @@ function assertOpenCodePluginStateRollback(snapshot:WiringSnapshot,home:string):
 }
 
 type PluginHostState={packageIntegrity:PluginPackageIntegrity; registration:PluginRegistration; activationApproved:boolean; runtimeObserved:false};
-export function pluginStatus(home=dataHome(),homeDir=process.env.HOME??process.cwd(),env:NodeJS.ProcessEnv=selectedHostEnvironment(homeDir)): {id:string;name:string;trusted:boolean;activationApproved:boolean;installed:boolean;integrity:PluginPackageIntegrity;targets:Record<NativeHarness,string>;hostStates:Record<NativeHarness,PluginHostState>}[] {
+export function pluginStatus(home=dataHome(),homeDir=process.env.HOME??process.env.USERPROFILE??homedir(),env:NodeJS.ProcessEnv=selectedHostEnvironment(homeDir)): {id:string;name:string;trusted:boolean;activationApproved:boolean;installed:boolean;integrity:PluginPackageIntegrity;targets:Record<NativeHarness,string>;hostStates:Record<NativeHarness,PluginHostState>}[] {
   return readRegistry(home).capabilities.filter(item=>item.kind==='plugin').map(item=>{
     const hostStates=Object.fromEntries((Object.keys(nativeRoots) as NativeHarness[]).map(harness=>{
       const packageIntegrity=pluginPackageIntegrity(item,harness,homeDir);
@@ -3029,7 +3109,7 @@ export function pluginStatus(home=dataHome(),homeDir=process.env.HOME??process.c
   });
 }
 
-export function discoverPlugins(home = dataHome(), homeDir = process.env.HOME ?? process.cwd()): { harness: NativeHarness; name: string; path: string; registered: boolean }[] {
+export function discoverPlugins(home = dataHome(), homeDir = process.env.HOME ?? process.env.USERPROFILE ?? homedir()): { harness: NativeHarness; name: string; path: string; registered: boolean }[] {
   const registry = readRegistry(home);
   const result: { harness: NativeHarness; name: string; path: string; registered: boolean }[] = [];
   for (const harness of ['claude', 'gemini', 'opencode', 'antigravity', 'codex', 'cursor', 'pi', 'goose'] as const) {
@@ -3049,7 +3129,7 @@ export function discoverPlugins(home = dataHome(), homeDir = process.env.HOME ??
   return result;
 }
 
-export function setPluginEnabled(id: string, harness: NativeHarness, enabled: boolean, home = dataHome(), homeDir = process.env.HOME ?? process.cwd(), env: NodeJS.ProcessEnv = process.env, cliPath: string = harness): { id: string; harness: NativeHarness; enabled: boolean; output: string; transaction?: string; configurationStatus?: 'configured'|'not-configured'; runtimeObserved?: false } {
+export function setPluginEnabled(id: string, harness: NativeHarness, enabled: boolean, home = dataHome(), homeDir = process.env.HOME ?? process.env.USERPROFILE ?? homedir(), env: NodeJS.ProcessEnv = process.env, cliPath: string = harness): { id: string; harness: NativeHarness; enabled: boolean; output: string; transaction?: string; configurationStatus?: 'configured'|'not-configured'; runtimeObserved?: false } {
   const { capability } = inspectCapability(id, home);
   if (capability.kind !== 'plugin') throw new Error('Plugin lifecycle actions require a plugin capability.');
   if (!harnessAdapterEnabled(harness) || pluginPackageIntegrity(capability,harness,homeDir)!=='valid') throw new Error('Plugin must be wired with matching content for this exact host before changing its enabled state.');

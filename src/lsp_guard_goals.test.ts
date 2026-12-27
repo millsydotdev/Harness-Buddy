@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { performance } from 'node:perf_hooks';
+import { createInterface } from 'node:readline';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -92,35 +95,83 @@ process.stdin.on('data', (chunk) => {
   return script;
 }
 
-async function mcpSessionCall(home: string, cwd: string, toolName: string, toolArgs: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
-  return new Promise((res, rej) => {
-    const child = spawn(process.execPath, [cliPath, 'mcp', 'serve'], {
-      cwd,
-      env: { ...process.env, HARNESS_BUDDY_HOME: home },
-      stdio: ['pipe', 'pipe', 'pipe']
-    });
-    let out = '';
-    const timer = setTimeout(() => { child.kill('SIGKILL'); rej(new Error(`MCP timeout for ${toolName}`)); }, 10_000);
-    child.stdout.on('data', (chunk: Buffer) => {
-      out += chunk.toString('utf8');
-      for (const line of out.split('\n')) {
-        if (!line.trim()) continue;
-        try {
-          const parsed = JSON.parse(line) as { id?: number; result?: { content?: { text?: string }[]; isError?: boolean } };
-          if (parsed.id === 2) {
-            clearTimeout(timer);
-            child.kill('SIGTERM');
-            const text = parsed.result?.content?.[0]?.text ?? '{}';
-            res(JSON.parse(text) as Record<string, unknown>);
-          }
-        } catch { /* wait for full line */ }
-      }
-    });
-    child.on('error', err => { clearTimeout(timer); rej(err); });
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2026-07-28', capabilities: {}, clientInfo: { name: 'test-client', version: '1.0.0' } } })}\n`);
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })}\n`);
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: toolName, arguments: toolArgs } })}\n`);
+// The seven tool checks are one runtime session, not seven redundant CLI
+// boots and worker imports. Keep the existing ten-second first-tool budget
+// (including initialization) and ten seconds for every subsequent real call.
+async function openMcpSession(home: string, cwd: string) {
+  const deadline = performance.now() + 10_000;
+  const child = spawn(process.execPath, [cliPath, 'mcp', 'serve'], {
+    cwd,
+    env: { ...process.env, HARNESS_BUDDY_HOME: home },
+    stdio: ['pipe', 'pipe', 'pipe'],
+    shell: false
   });
+  const closed = once(child, 'close');
+  // Observe startup failure even if it occurs before the first response wait.
+  void closed.catch(() => {});
+  child.stderr.resume(); // Never include raw child stderr in fixture errors.
+  child.stdin.on('error', () => {}); // Child exit and the reply are authoritative.
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const replies = lines[Symbol.asyncIterator]();
+  let lastId = 0, firstTool = true;
+  const bounded = async <T>(work: Promise<T>, timeout: number, phase: string): Promise<T> => {
+    if (timeout <= 0) throw new Error(`MCP timeout for ${phase}`);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([work, new Promise<never>((_res, reject) => {
+        timer = setTimeout(() => reject(new Error(`MCP timeout for ${phase}`)), timeout);
+      })]);
+    } finally { if (timer !== undefined) clearTimeout(timer); }
+  };
+  const request = async (method: string, params: Record<string, unknown>, phase: string, timeout: number) => {
+    if (timeout <= 0) throw new Error(`MCP timeout for ${phase}`);
+    const id = ++lastId;
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    const line = await bounded(Promise.race([
+      replies.next(),
+      closed.then(() => { throw new Error(`MCP child exited before ${phase} reply`); },
+        () => { throw new Error(`MCP child failed before ${phase} reply`); })
+    ]), timeout, phase);
+    if (line.done) throw new Error(`MCP child closed stdout before ${phase} reply`);
+    let parsed: { id?: number; error?: unknown; result?: { protocolVersion?: string; content?: { text?: string }[]; isError?: boolean } };
+    try { parsed = JSON.parse(line.value); }
+    catch { throw new Error(`Invalid MCP JSON for ${phase}`); }
+    assert.equal(parsed.id, id, `Unexpected MCP response ID for ${phase}`);
+    assert.ok(parsed.error === undefined, `MCP protocol error for ${phase}`);
+    assert.ok(parsed.result, `Missing MCP result for ${phase}`);
+    return parsed.result;
+  };
+  const close = async (requireClean: boolean) => {
+    child.stdin.end();
+    try {
+      const [code, signal] = await bounded(closed, 10_000, 'owned session shutdown');
+      if (requireClean) { assert.equal(code, 0); assert.equal(signal, null); }
+    } catch (error) {
+      child.kill('SIGKILL');
+      await bounded(closed, 10_000, 'owned session retirement').catch(() => {});
+      if (requireClean) throw error;
+    } finally { lines.close(); }
+  };
+  try {
+    // This remains the original modern-version initialize request, which
+    // negotiates the server's supported legacy initialize contract.
+    const initialized = await request('initialize', {
+      protocolVersion: '2026-07-28', capabilities: {}, clientInfo: { name: 'test-client', version: '1.0.0' }
+    }, 'initialize', deadline - performance.now());
+    assert.equal(initialized.protocolVersion, '2025-11-25');
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} })}\n`);
+    const call = async (toolName: string, toolArgs: Record<string, unknown> = {}): Promise<Record<string, unknown>> => {
+      const timeout = firstTool ? deadline - performance.now() : 10_000;
+      firstTool = false;
+      const result = await request('tools/call', { name: toolName, arguments: toolArgs }, toolName, timeout);
+      assert.equal(result.isError, false, `MCP tool failed for ${toolName}`);
+      const text = result.content?.[0]?.text;
+      assert.equal(typeof text, 'string');
+      try { return JSON.parse(text!) as Record<string, unknown>; }
+      catch { throw new Error(`Invalid MCP tool JSON for ${toolName}`); }
+    };
+    return { call, close };
+  } catch (error) { await close(false); throw error; }
 }
 
 test('LSP: language detection, preset registration, native multi-harness wiring + rollback, pack discovery, and live stdio JSON-RPC queries', async () => {
@@ -513,20 +564,25 @@ test('Goals, Milestones, SHA-bound Verification Gate, Unified Stop Gate, Cross-H
     const lspRec = registerLspServer({ name: 'mcp-mock-ts', command: process.execPath, args: [mockScript], extensions: ['.ts'], home });
     approveLspServer('mcp-mock-ts', lspRec.sha256, home);
 
-    const mcpLspStatus = await mcpSessionCall(home, project, 'lsp_status');
-    assert.equal(mcpLspStatus.schemaVersion, 1);
-    const mcpLspQuery = await mcpSessionCall(home, project, 'lsp_query', { filePath: 'index.ts', operation: 'symbols' });
-    assert.equal(mcpLspQuery.ok, true);
-    const mcpGoalStatus = await mcpSessionCall(home, project, 'goal_status');
-    assert.equal((mcpGoalStatus.gate as { allowed: boolean }).allowed, false);
-    const mcpChk = await mcpSessionCall(home, project, 'checkpoint_latest');
-    assert.equal((mcpChk.checkpoint as { id: string }).id, savedChk.id);
-    const mcpAudit = await mcpSessionCall(home, project, 'audit_recent');
-    assert.ok(Array.isArray(mcpAudit.events) && (mcpAudit.events as unknown[]).length >= 1);
-    const mcpDoctor = await mcpSessionCall(home, project, 'companion_doctor');
-    assert.equal(mcpDoctor.ok, true);
-    const mcpBudget = await mcpSessionCall(home, project, 'prompt_budget');
-    assert.equal(mcpBudget.schemaVersion, 1);
+    const session = await openMcpSession(home, project);
+    let passed = false;
+    try {
+      const mcpLspStatus = await session.call('lsp_status');
+      assert.equal(mcpLspStatus.schemaVersion, 1);
+      const mcpLspQuery = await session.call('lsp_query', { filePath: 'index.ts', operation: 'symbols' });
+      assert.equal(mcpLspQuery.ok, true);
+      const mcpGoalStatus = await session.call('goal_status');
+      assert.equal((mcpGoalStatus.gate as { allowed: boolean }).allowed, false);
+      const mcpChk = await session.call('checkpoint_latest');
+      assert.equal((mcpChk.checkpoint as { id: string }).id, savedChk.id);
+      const mcpAudit = await session.call('audit_recent');
+      assert.ok(Array.isArray(mcpAudit.events) && (mcpAudit.events as unknown[]).length >= 1);
+      const mcpDoctor = await session.call('companion_doctor');
+      assert.equal(mcpDoctor.ok, true);
+      const mcpBudget = await session.call('prompt_budget');
+      assert.equal(mcpBudget.schemaVersion, 1);
+      passed = true;
+    } finally { await session.close(passed); }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

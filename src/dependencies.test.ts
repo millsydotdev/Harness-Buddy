@@ -158,3 +158,18 @@ test('dependency identities stay scoped and exhaustion never claims an unsatisfi
   assert.equal(bounded.status, 'incomplete');
   assert.equal(bounded.reason?.reason, 'solver-limit');
 });
+
+test('catalogue planning preserves shared-content budgets and deterministic late directed conflicts', () => {
+  const a = { ...candidate('shared-a', logical('1'), '1', '1.0.0'), manifestBytes: 20, packageBytes: 30, resourceBytes: 4, executableBytes: 1, instructionTokens: 10 };
+  const b = { ...a, logicalId: logical('2'), manifestBytes: 40, packageBytes: 60, resourceBytes: 8, executableBytes: 2, instructionTokens: 20 };
+  const c = { ...candidate('last', logical('3'), '3', '1.0.0'), manifestBytes: 50, packageBytes: 70, resourceBytes: 9, executableBytes: 3, instructionTokens: 30 };
+  const roots = [a,b,c].map(row => ({logicalId:row.logicalId}));
+  const plan = resolveDependencyLock(roots,[a,b,c]);
+  assert.equal(plan.status,'resolved');
+  assert.deepEqual([plan.usage.packages,plan.usage.depth,plan.usage.edges,plan.usage.manifestBytes,plan.usage.packageBytes,plan.usage.resourceBytes,plan.usage.executableBytes,plan.usage.instructionTokens],[3,0,0,90,130,17,5,50]);
+  const late = resolveDependencyLock(roots,[a,b,{...c,conflicts:[a.logicalId,b.logicalId]}]);
+  assert.equal(late.status,'conflict');
+  // Both earlier declarations match, but the originally sorted first pair
+  // remains authoritative, including a reverse-direction conflict.
+  assert.deepEqual(late.conflicts[0],{kind:'explicit-conflict',dependency:c.logicalId,logicalId:c.logicalId,candidates:[c.contentId,a.contentId]});
+});

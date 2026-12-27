@@ -764,7 +764,7 @@ async function main(): Promise<void> {
         observeSetupPhase('begin', 'checked-preview');
         const includeHooks = rest.includes('--enable-hooks');
         const requestedHarnesses = rest.filter((value, index) => rest[index - 1] === '--harness');
-        const manualHarnesses = listHarnessAdapters().filter(adapter => adapter.integration !== 'native').map(adapter => adapter.id);
+        const manualHarnesses = listHarnessAdapters().filter(adapter => adapter.integration === 'manual-native' || adapter.integration === 'mcp-only').map(adapter => adapter.id);
         const selectedHarnesses = rest.includes('--all') ? [...nativeHarnesses, ...manualHarnesses] : [...new Set(requestedHarnesses)];
         const unsupportedHarnesses = selectedHarnesses.filter(name => !nativeHarnesses.includes(name as NativeHarness) && !manualHarnesses.includes(name));
         if (unsupportedHarnesses.length) throw new Error(`Unsupported or disabled harness adapter(s): ${unsupportedHarnesses.join(', ')}. Choose from: ${[...nativeHarnesses, ...manualHarnesses].join(', ')}.`);
@@ -1396,6 +1396,10 @@ async function main(): Promise<void> {
         const selected = selectors[0] as typeof MCP_DISCOVERY_HARNESSES[number] | undefined;
         // Only location variables are inspected; credentials and host stores
         // are not resolved or exported by read-only inventory.
+        // This CLI has no alternate-user home selector. The current process's
+        // explicit location overrides belong to the current OS user even when
+        // a Windows shell's HOME differs from os.homedir() (USERPROFILE).
+        // Keep selectedHostEnvironment for APIs with a caller-selected home.
         const locations = {
           codexHome: process.env.CODEX_HOME,
           claudeConfigDir: process.env.CLAUDE_CONFIG_DIR,
@@ -1404,11 +1408,17 @@ async function main(): Promise<void> {
           xdgConfigHome: process.env.XDG_CONFIG_HOME,
           goosePathRoot: process.env.GOOSE_PATH_ROOT,
           appData: process.env.APPDATA,
+          copilotHome: process.env.COPILOT_HOME,
         };
+        const zedConfigOverride = process.platform === 'win32' ? process.env.APPDATA : process.env.XDG_CONFIG_HOME;
         output(discoverMcpConfigurations({
           home: homedir(), project: flagValue('--project', process.cwd()),
           ...(selected ? { harness: selected } : {}),
-          ...Object.fromEntries(Object.entries(locations).filter(([, value]) => Boolean(value))),
+          // Explicit empty COPILOT_HOME is invalid, not an omitted override.
+          ...Object.fromEntries(Object.entries(locations).filter(([key, value]) => key === 'copilotHome' ? value !== undefined : Boolean(value))),
+          // Preserve explicit empty Zed overrides without changing the legacy
+          // location handling of other inventory adapters.
+          ...(zedConfigOverride !== undefined ? { zedConfigOverride } : {}),
         }));
         return;
       }
@@ -1432,7 +1442,7 @@ async function main(): Promise<void> {
       if (action === 'list' || action === 'detect' || action === 'status') {
         const rows = harnessStatus();
         if (action === 'detect') output(rows.filter(item => item.detected));
-        else if (action === 'list') output(rows.map(item => ({ ...item, state: item.verified ? 'live-verified' : item.mcpConfigured === true ? 'mcp-configured' : item.nativeResourcesPresent === true ? 'resources-found' : item.connected === null && item.detected ? 'connection-unknown' : item.detected ? 'detected' : item.installed ? 'installed' : 'unsupported' })));
+        else if (action === 'list') output(rows.map(item => ({ ...item, state: (item.id==='qwen'||item.id==='kiro')?'inventory-only':item.verified ? 'live-verified' : item.mcpConfigured === true ? 'mcp-configured' : item.nativeResourcesPresent === true ? 'resources-found' : item.connected === null && item.detected ? 'connection-unknown' : item.detected ? 'detected' : item.installed ? 'installed' : 'unsupported' })));
         else output(rows);
         return;
       }

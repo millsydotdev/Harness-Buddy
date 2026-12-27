@@ -4,13 +4,16 @@ import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { Worker } from 'node:worker_threads';
 import { DatabaseSync } from 'node:sqlite';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import {
   approveCapabilityActivation,
   capabilitySupport,
   importCapability,
+  inspectCapability,
   restoreWiring,
   trustCapability,
   wireCapability
@@ -114,6 +117,116 @@ test('Opt-in declarative native agent definitions wire to Antigravity (global + 
     assert.equal(existsSync(join(projectDir, '.agents/agents/code-reviewer.md')), false);
   } finally {
     rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity agent wire accepts a real package behind an OS-style aliased library parent and rolls back both scopes', () => {
+  const physicalBase = realpathSync(temp('harness-buddy-native-alias-'));
+  const aliasBase = join(dirname(physicalBase), `${basename(physicalBase)}-path-alias`);
+  try {
+    symlinkSync(physicalBase, aliasBase, 'junction');
+    const fakeHome = join(physicalBase, 'home');
+    const projectDir = join(physicalBase, 'project');
+    const library = join(aliasBase, 'library');
+    const agentSrc = join(physicalBase, 'agent-src');
+    mkdirSync(fakeHome, { recursive: true });
+    mkdirSync(projectDir, { recursive: true });
+    mkdirSync(agentSrc, { recursive: true });
+    writeFileSync(join(agentSrc, 'reviewer.md'), '---\nname: code-reviewer\ndescription: Reviews diffs for correctness and security.\nmodel: inherit\n---\n\nReview carefully.\n');
+
+    const cap = importCapability('agent', agentSrc, {
+      home: library,
+      name: 'code-reviewer',
+      description: 'Synthetic declarative agent path-alias fixture.',
+      allowDeclarativeAgents: true,
+      nativeEntrypoints: { version: 1, byHarness: { antigravity: 'reviewer.md' } }
+    });
+    const aliasedPackage = join(library, 'library', 'capabilities', cap.id, cap.name);
+    assert.equal(lstatSync(aliasedPackage).isSymbolicLink(), false, 'the package root itself is an ordinary directory');
+    assert.notEqual(realpathSync(aliasedPackage), aliasedPackage, 'only an enclosing path alias is present');
+    trustCapability(cap.id, library);
+    approveCapabilityActivation(cap.id, library);
+
+    const globalTx = wireCapability(cap.id, 'antigravity', fakeHome, library, 'global', true);
+    const globalDefinition = join(fakeHome, '.gemini/config/agents/code-reviewer.md');
+    assert.equal(readFileSync(globalDefinition, 'utf8'), readFileSync(join(agentSrc, 'reviewer.md'), 'utf8'));
+    restoreWiring(globalTx.transaction, library, fakeHome);
+    assert.equal(existsSync(globalDefinition), false);
+
+    const projectTx = wireCapability(cap.id, 'antigravity', projectDir, library, 'project', true);
+    const projectDefinition = join(projectDir, '.agents/agents/code-reviewer.md');
+    assert.equal(readFileSync(projectDefinition, 'utf8'), readFileSync(join(agentSrc, 'reviewer.md'), 'utf8'));
+    restoreWiring(projectTx.transaction, library, projectDir);
+    assert.equal(existsSync(projectDefinition), false);
+
+    const packagePath = join(library, 'library', 'capabilities', cap.id, cap.name);
+    const movedPackage = `${packagePath}.real-directory`;
+    renameSync(packagePath, movedPackage);
+    symlinkSync(movedPackage, packagePath, 'junction');
+    try {
+      assert.throws(() => inspectCapability(cap.id, library), /package root is not an ordinary directory/);
+    } finally {
+      rmSync(packagePath, { force: true });
+      renameSync(movedPackage, packagePath);
+    }
+  } finally {
+    rmSync(aliasBase, { recursive: true, force: true });
+    rmSync(physicalBase, { recursive: true, force: true });
+  }
+});
+
+test('verified capability read refuses an enclosing alias retarget between path capture and package hashing', () => {
+  const physicalA = realpathSync(temp('harness-buddy-native-retarget-a-'));
+  const physicalB = realpathSync(temp('harness-buddy-native-retarget-b-'));
+  const aliasBase = join(dirname(physicalA), `${basename(physicalA)}-retarget-alias`);
+  const originalRealpathSync = fs.realpathSync;
+  try {
+    symlinkSync(physicalA, aliasBase, 'junction');
+    const library = join(aliasBase, 'library');
+    const agentSrc = join(physicalA, 'agent-src');
+    mkdirSync(agentSrc, { recursive: true });
+    writeFileSync(join(agentSrc, 'reviewer.md'), '---\nname: code-reviewer\ndescription: Reviews diffs for correctness and security.\nmodel: inherit\n---\n\nReview carefully.\n');
+    const cap = importCapability('agent', agentSrc, {
+      home: library,
+      name: 'code-reviewer',
+      description: 'Synthetic alias-retarget fixture.',
+      allowDeclarativeAgents: true,
+      nativeEntrypoints: { version: 1, byHarness: { antigravity: 'reviewer.md' } }
+    });
+    const sourcePackage = join(physicalA, 'library', 'library', 'capabilities', cap.id, cap.name);
+    const secondPackage = join(physicalB, 'library', 'library', 'capabilities', cap.id, cap.name);
+    mkdirSync(dirname(secondPackage), { recursive: true });
+    cpSync(sourcePackage, secondPackage, { recursive: true });
+    writeFileSync(join(sourcePackage, 'reviewer.md'), '# Changed after the valid package was copied.\n');
+
+    const aliasedPackage = join(library, 'library', 'capabilities', cap.id, cap.name);
+    let retargeted = false;
+    Object.assign(fs, {
+      realpathSync: (...args: Parameters<typeof fs.realpathSync>) => {
+        const result = Reflect.apply(originalRealpathSync, fs, args) as ReturnType<typeof fs.realpathSync>;
+        if (!retargeted && args[0] === aliasedPackage) {
+          retargeted = true;
+          rmSync(aliasBase, { force: true });
+          symlinkSync(physicalB, aliasBase, 'junction');
+        }
+        return result;
+      }
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.throws(() => inspectCapability(cap.id, library), /package path changed|integrity check failed/i);
+      assert.equal(retargeted, true, 'the enclosing path alias changed after its first physical resolution');
+      assert.equal(realpathSync(aliasedPackage), secondPackage, 'the lexical alias now points at the alternate fixture tree');
+    } finally {
+      Object.assign(fs, { realpathSync: originalRealpathSync });
+      syncBuiltinESMExports();
+    }
+  } finally {
+    Object.assign(fs, { realpathSync: originalRealpathSync });
+    syncBuiltinESMExports();
+    rmSync(aliasBase, { recursive: true, force: true });
+    rmSync(physicalA, { recursive: true, force: true });
+    rmSync(physicalB, { recursive: true, force: true });
   }
 });
 

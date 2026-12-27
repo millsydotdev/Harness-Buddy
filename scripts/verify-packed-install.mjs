@@ -105,6 +105,10 @@ try {
   assert.ok(pack.files.some(file => file.path === 'dist/native_host_process.js'), 'packed archive omitted native host process authority implementation');
   assert.ok(pack.files.some(file=>file.path==='dist/windows_acl.js'),'packed archive omitted Windows ACL authority');
   assert.ok(pack.files.some(file => file.path === 'dist/gemini_skill_namespace.js'), 'packed archive omitted Gemini skill namespace authority implementation');
+  const inventoryModules=['qwen_inventory.js','kiro_inventory.js','ordinary_native_inventory.js'];
+  for(const module of inventoryModules)assert.ok(pack.files.some(file=>file.path==='dist/'+module),'packed archive omitted an inventory runtime module: '+module);
+  for(const test of ['qwen_inventory.test.js','kiro_inventory.test.js','qwen_status.test.js','kiro_status.test.js'])
+    assert.ok(!pack.files.some(file=>file.path==='dist/'+test),'packed archive included an inventory test: '+test);
   assert.ok(pack.files.some(file=>file.path==='scripts/verify-native-host-discovery.mjs'),'packed archive omitted explicit native host qualification operator');
   assert.ok(pack.files.some(file=>file.path==='licenses/third-party/yoga-layout-3.2.1-LICENSE.txt'),'packed archive omitted supplemental Yoga notice');
   assert.ok(pack.files.some(file=>file.path==='licenses/third-party/production-bundle.json'),'packed archive omitted production receipt');
@@ -130,6 +134,7 @@ try {
   assert.deepEqual(readFileSync(join(bundledRoot,'dist','native_host_process.js')),readFileSync(join(root,'dist','native_host_process.js')),'installed native host process bytes differ from the qualified build');
   assert.deepEqual(readFileSync(join(bundledRoot,'dist','windows_acl.js')),readFileSync(join(root,'dist','windows_acl.js')),'installed Windows ACL authority bytes differ');
   assert.deepEqual(readFileSync(join(bundledRoot,'dist','gemini_skill_namespace.js')),readFileSync(join(root,'dist','gemini_skill_namespace.js')),'installed Gemini skill namespace bytes differ from the qualified build');
+  for(const module of inventoryModules)assert.deepEqual(readFileSync(join(bundledRoot,'dist',module)),readFileSync(join(root,'dist',module)),'installed inventory runtime bytes differ: '+module);
   assert.deepEqual(readFileSync(join(bundledRoot,'dist','registrations.js')),readFileSync(join(root,'dist','registrations.js')),'installed registration authority bytes differ');
   assert.deepEqual(readFileSync(join(bundledRoot,'dist','mcp_project_binding.js')),readFileSync(join(root,'dist','mcp_project_binding.js')),'installed MCP project binding authority bytes differ');
   const nativeOperator=join(bundledRoot,'scripts','verify-native-host-discovery.mjs');
@@ -154,8 +159,18 @@ try {
   assert.equal(tuiImport.status, 0, `packed TUI module graph failed to load\n${tuiImport.stderr}`);
   timingStart = Date.now();
   const initialized = spawnSync(process.execPath, [cli, 'init', '--json'], { encoding: 'utf8', env, timeout: 30_000 });
-  assert.equal(initialized.status, 0, initialized.stderr);
-  timings.firstCoreOperationMs = Date.now() - timingStart;
+  const firstCoreOperationMs = Date.now() - timingStart;
+  assert.equal(initialized.status, 0, JSON.stringify({
+    event: 'packed-init-spawn-failed',
+    status: initialized.status,
+    signal: initialized.signal ?? null,
+    errorCode: initialized.error?.code ?? null,
+    elapsedMs: firstCoreOperationMs,
+    stdoutBytes: Buffer.byteLength(initialized.stdout ?? ''),
+    stderrBytes: Buffer.byteLength(initialized.stderr ?? ''),
+    output: 'redacted',
+  }));
+  timings.firstCoreOperationMs = firstCoreOperationMs;
   timingStart = Date.now();
   const version = spawnSync(process.execPath, [cli, '--version'], { encoding: 'utf8', env });
   assert.equal(version.status, 0, version.stderr);

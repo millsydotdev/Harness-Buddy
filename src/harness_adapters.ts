@@ -1,7 +1,7 @@
 /** Shared adapter registry. Native configuration remains owned by each adapter implementation. */
 export type HarnessAdapterId =
   | 'codex' | 'claude' | 'gemini' | 'opencode' | 'antigravity' | 'pi' | 'cursor' | 'goose' | 'freebuff'
-  | 'aider';
+  | 'aider' | 'copilot' | 'zed' | 'qwen' | 'kiro';
 
 
 export type CapabilityPathKind = 'agent' | 'subagent' | 'rule' | 'prompt-command' | 'workflow' | 'shell-command' | 'tool' | 'skill' | 'plugin' | 'hook' | 'mcp' | 'lsp';
@@ -33,7 +33,7 @@ export const projectNativeRoots: Record<NativeHarness, Partial<Record<Capability
 
 export type HarnessAdapter = {
   id: string;
-  integration: 'native' | 'mcp-only' | 'manual-native';
+  integration: 'native' | 'mcp-only' | 'manual-native' | 'inventory-only';
   capabilities: readonly ('skills' | 'mcp' | 'hooks' | 'native-config' | 'rules')[];
 };
 
@@ -47,6 +47,12 @@ const builtIns: HarnessAdapter[] = [
   { id: 'cursor', integration: 'native', capabilities: ['skills', 'mcp', 'hooks', 'native-config'] },
   { id: 'goose', integration: 'native', capabilities: ['skills', 'mcp', 'hooks', 'native-config'] },
   { id: 'freebuff', integration: 'native', capabilities: ['skills', 'mcp', 'native-config'] },
+  // Qwen and Kiro are exposed by harness status as bounded read-only
+  // inventory only. Neither has native roots or runtime capabilities here.
+  { id: 'qwen', integration: 'inventory-only', capabilities: [] },
+  { id: 'kiro', integration: 'inventory-only', capabilities: [] },
+  { id: 'copilot', integration: 'mcp-only', capabilities: ['mcp'] },
+  { id: 'zed', integration: 'mcp-only', capabilities: ['mcp'] },
   { id: 'aider', integration: 'manual-native', capabilities: ['rules'] }
 ];
 
@@ -55,7 +61,9 @@ const disabled = new Set<string>();
 for (const adapter of builtIns) adapters.set(adapter.id, Object.freeze({ ...adapter, capabilities: Object.freeze([...adapter.capabilities]) }));
 
 export function registerHarnessAdapter(adapter: HarnessAdapter): void {
-  if (!adapter || !/^[a-z][a-z0-9-]{0,63}$/.test(adapter.id) || !['native', 'mcp-only', 'manual-native'].includes(adapter.integration) || !Array.isArray(adapter.capabilities)) throw new Error('Invalid harness adapter registration.');
+  if (!adapter || !/^[a-z][a-z0-9-]{0,63}$/.test(adapter.id) || !['native', 'mcp-only', 'manual-native', 'inventory-only'].includes(adapter.integration) || !Array.isArray(adapter.capabilities)) throw new Error('Invalid harness adapter registration.');
+  if (adapter.integration === 'inventory-only' && adapter.capabilities.length) throw new Error('Inventory-only harness adapters cannot declare runtime capabilities.');
+  if ((adapter.id==='qwen'||adapter.id==='kiro')&&adapter.integration!=='inventory-only')throw new Error('Reserved inventory-only host cannot declare a native integration.');
   if (adapters.has(adapter.id)) throw new Error(`Harness adapter is already registered: ${adapter.id}.`);
   adapters.set(adapter.id, Object.freeze({ ...adapter, capabilities: Object.freeze([...adapter.capabilities]) }));
   disabled.delete(adapter.id);

@@ -144,24 +144,42 @@ export function resolveDependencyLock(roots: DependencyRoot[], candidates: Depen
     return { rows: all, compatible, ...(identities.length === 1 ? { identity: identities[0] } : {}), label: declaration.name, ...(declaration.range ? { range: declaration.range } : {}) };
   };
   const measureUsage = (state: State): PackageLock['usage'] => {
-    const selected = [...state.selected.values()];
-    const once = new Map(selected.map(item => [item.contentId, item]));
+    // Preserve the existing last-selected content-ID accounting and metric
+    // order, without allocating five copies of the same selected values.
+    const once = new Map<string, DependencyCandidate>();
+    for (const item of state.selected.values()) once.set(item.contentId, item);
+    let manifestBytes = 0, packageBytes = 0, resourceBytes = 0, executableBytes = 0, instructionTokens = 0, edges = 0;
+    for (const item of once.values()) {
+      manifestBytes += item.manifestBytes;
+      packageBytes += item.packageBytes ?? item.manifestBytes;
+      resourceBytes += item.resourceBytes ?? 0;
+      executableBytes += item.executableBytes ?? 0;
+      instructionTokens += item.instructionTokens ?? 0;
+    }
+    for (const rows of state.edges.values()) edges += rows.length;
     return {
-      candidateVersions: explored, solverSteps: steps, packages: selected.length, depth: maxGraphDepth(state.edges, rootIds),
-      edges: [...state.edges.values()].reduce((total, edges) => total + edges.length, 0),
-      manifestBytes: sumUnique(once, item => item.manifestBytes), packageBytes: sumUnique(once, item => item.packageBytes ?? item.manifestBytes),
-      resourceBytes: sumUnique(once, item => item.resourceBytes ?? 0), executableBytes: sumUnique(once, item => item.executableBytes ?? 0),
-      instructionTokens: sumUnique(once, item => item.instructionTokens ?? 0)
+      candidateVersions: explored, solverSteps: steps, packages: state.selected.size,
+      depth: edges === 0 ? 0 : maxGraphDepth(state.edges, rootIds),
+      edges, manifestBytes, packageBytes, resourceBytes, executableBytes, instructionTokens
     };
   };
   const checkComplete = (state: State): { usage?: PackageLock['usage']; failure?: DependencyConflict; reason?: NonNullable<PackageLock['reason']> } => {
     const cycle = findCycle(state.edges);
     if (cycle) return { failure: { kind: 'cycle', dependency: cycle.join(' -> '), candidates: cycle } };
-    const explicit = [...state.selected.values()].sort(compareCandidate);
-    for (let index = 0; index < explicit.length; index++) for (const other of explicit.slice(index + 1)) {
-      const a = explicit[index]!; const aRefs = new Set([a.name, a.logicalId, a.contentId]);
-      const bRefs = new Set([other.name, other.logicalId, other.contentId]);
-      if ((a.conflicts ?? []).some(value => bRefs.has(value)) || (other.conflicts ?? []).some(value => aRefs.has(value))) return { failure: { kind: 'explicit-conflict', dependency: a.logicalId, logicalId: a.logicalId, candidates: [a.contentId, other.contentId] } };
+    // With no explicit declarations there is no pair to inspect. Otherwise
+    // retain the original sorted pair order and deterministic first conflict.
+    if ([...state.selected.values()].some(item => item.conflicts?.length)) {
+      const explicit = [...state.selected.values()].sort(compareCandidate);
+      for (let index = 0; index < explicit.length; index++) {
+        const a = explicit[index]!;
+        const aRefs = new Set([a.name, a.logicalId, a.contentId]);
+        for (let otherIndex = index + 1; otherIndex < explicit.length; otherIndex++) {
+          const other = explicit[otherIndex]!;
+          if (!a.conflicts?.length && !other.conflicts?.length) continue;
+          const bRefs = new Set([other.name, other.logicalId, other.contentId]);
+          if ((a.conflicts ?? []).some(value => bRefs.has(value)) || (other.conflicts ?? []).some(value => aRefs.has(value))) return { failure: { kind: 'explicit-conflict', dependency: a.logicalId, logicalId: a.logicalId, candidates: [a.contentId, other.contentId] } };
+        }
+      }
     }
     const usage = measureUsage(state);
     lastUsage = usage;
@@ -305,7 +323,12 @@ function compareCandidate(a: DependencyCandidate, b: DependencyCandidate): numbe
 }
 function group<T>(items: T[], key: (item: T) => string): Map<string, T[]> {
   const result = new Map<string, T[]>();
-  for (const item of items) result.set(key(item), [...(result.get(key(item)) ?? []), item]);
+  for (const item of items) {
+    const id = key(item);
+    const rows = result.get(id);
+    if (rows) rows.push(item);
+    else result.set(id, [item]);
+  }
   return result;
 }
 function cloneState(state: { selected: Map<string, DependencyCandidate>; edges: Map<string, { logicalId: string; contentId: string; range?: string }[]>; expanded: Set<string> }): typeof state {
@@ -338,5 +361,4 @@ function maxGraphDepth(edges: Map<string, { logicalId: string }[]>, roots: Set<s
   };
   return Math.max(0, ...[...roots].map(walk));
 }
-function sumUnique(map: Map<string, DependencyCandidate>, value: (item: DependencyCandidate) => number): number { return [...map.values()].reduce((total, item) => total + value(item), 0); }
 function zeroUsage(): PackageLock['usage'] { return { candidateVersions: 0, solverSteps: 0, packages: 0, depth: 0, edges: 0, manifestBytes: 0, packageBytes: 0, resourceBytes: 0, executableBytes: 0, instructionTokens: 0 }; }

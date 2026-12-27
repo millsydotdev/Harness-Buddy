@@ -7,7 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { parse as parseYaml, parseDocument, stringify as stringifyYaml } from 'yaml';
 import { readRegistry, dataHome, estimateTokens, lastHookActivityForSession, recordHookActivity, recordSkillToolTrace, skillPermissions, type HookActivity } from './store.js';
-import { piAgentDirectory, activeGooseConfigDirectory, selectedHostEnvironment } from './host_config_paths.js';
+import { piAgentDirectory, activeGooseConfigDirectory, selectedHostEnvironment, activeZedConfigLocation } from './host_config_paths.js';
 import { runtimeEligibility } from './lifecycle-state.js';
 import { getSkill, packageMatches, parseManifest, trustedSkill, trustedSkillResourcePaths } from './skills.js';
 import { routeSkillTask } from './routing.js';
@@ -19,11 +19,13 @@ import { searchMemories } from './memory.js';
 import { projectStatus } from './project.js';
 import { BUILD_ID, PRODUCT_VERSION } from './product.js';
 import type { CapabilityKind } from './types.js';
-import { parseJsoncObject } from './native_config.js';
+import { parseCopilotMcpObject, parseJsoncObject } from './native_config.js';
 import { editNativeInstruction } from './native_writer.js';
 import { validateManagedRuleBoundaries } from './goose_rule.js';
 import { parseCodexMcpTables } from './mcp_config_parse.js';
 import { connectOpenCodeMcp, openCodeGlobalConfigRoot } from './opencode_setup.js';
+import { qwenInventory } from './qwen_inventory.js';
+import { kiroInventory } from './kiro_inventory.js';
 export { detectActiveHarness } from './harness_adapters.js';
 
 const start = '<!-- harness-buddy:begin -->';
@@ -1006,7 +1008,7 @@ function hasSkillPackage(root: string): boolean {
   return visit(root, 3);
 }
 
-type McpConfigFile = { path: string; format: 'json' | 'jsonc' | 'yaml'; servers: 'mcpServers' | 'opencode' | 'extensions'; claudeProject?: string };
+type McpConfigFile = { path: string; format: 'json' | 'jsonc' | 'yaml'; servers: 'mcpServers' | 'opencode' | 'extensions' | 'copilot' | 'zed'; copilotScope?: 'global' | 'project'; claudeProject?: string };
 
 // Status is read-only and can attest the exact local launcher declaration,
 // never a connection, authenticated host or actual tool execution.
@@ -1091,6 +1093,11 @@ function exactHarnessBuddyMcpConfigured(files: McpConfigFile[], library: string)
           openCodeV2 = Object.hasOwn(mcp, 'servers');
           mapping = openCodeV2 ? configObject(mcp.servers) : mcp;
           if (Object.hasOwn(mcp, 'servers') && Object.entries(mcp).some(([name, value]) => name !== 'servers' && value && typeof value === 'object' && !Array.isArray(value) && ['local', 'remote'].includes(String((value as Record<string, unknown>).type)))) throw new Error('Ambiguous OpenCode MCP schema.');
+        } else if (file.servers === 'copilot') {
+          if (!file.copilotScope) throw new Error('Copilot MCP scope is unavailable.');
+          mapping = parseCopilotMcpObject(data, file.copilotScope);
+        } else if (file.servers === 'zed') {
+          if (data.context_servers !== undefined) mapping = configObject(data.context_servers);
         } else {
           if (data[file.servers] !== undefined) mapping = configObject(data[file.servers]);
         }
@@ -1178,7 +1185,7 @@ export function recordHarnessVerification(input: { harness: string; route: strin
   return record;
 }
 
-export function harnessStatus(home = process.env.HOME ?? homedir(), project: string | null = process.cwd(), library = dataHome()): { observedScope: 'global' | 'project+global'; id: string; installed: boolean; detected: boolean; connected: boolean | null; mcpConfigured: boolean | null; verified: boolean; hostHandshake: 'not-observed'; nativeResourcesPresent: boolean | null; verification?: HarnessVerificationStatus; mechanism: string }[] {
+export function harnessStatus(home = process.env.HOME ?? homedir(), project: string | null = process.cwd(), library = dataHome()): { observedScope: 'global' | 'project+global'; id: string; installed: boolean; detected: boolean; connected: boolean | null; mcpConfigured: boolean | null; verified: boolean; hostHandshake: 'not-observed'; nativeResourcesPresent: boolean | null; mcpDeclarationCandidate?: boolean | null; verification?: HarnessVerificationStatus; mechanism: string }[] {
   const harnessBuddyMcpConfigured = (files: McpConfigFile[]) => exactHarnessBuddyMcpConfigured(files, library);
   const projectPaths = (...relative: string[]): string[] => project === null ? [] : relative.map(path => join(project, path));
   const projectConfig = (relative: string, format: McpConfigFile['format'], servers: McpConfigFile['servers']): McpConfigFile[] => projectPaths(relative).map(path => ({ path, format, servers }));
@@ -1187,7 +1194,18 @@ export function harnessStatus(home = process.env.HOME ?? homedir(), project: str
   const codexDetected = codexInstalled && existsSync(codexHome()) && [join(home, '.agents/skills'), join(codexHome(), 'skills')].some(hasSkillPackage);
   const claudeConfig = process.env.CLAUDE_CONFIG_DIR ?? home;
   const piAgent = piAgentDirectory(home);
+  const copilotEnv = selectedHostEnvironment(home);
+  let copilotHome: string | undefined;
+  if (copilotEnv.COPILOT_HOME === undefined) copilotHome = join(home, '.copilot');
+  else if (isAbsolute(copilotEnv.COPILOT_HOME) && resolve(copilotEnv.COPILOT_HOME) === copilotEnv.COPILOT_HOME) {
+    try {
+      const st = lstatSync(copilotEnv.COPILOT_HOME);
+      if (st.isDirectory() && !st.isSymbolicLink() && realpathSync(copilotEnv.COPILOT_HOME) === copilotEnv.COPILOT_HOME) copilotHome = copilotEnv.COPILOT_HOME;
+    } catch { /* invalid explicit override has no default-root fallback */ }
+  }
   const openCodeEnv = selectedHostEnvironment(home);
+  const zedLocation = activeZedConfigLocation(home);
+  const zedSettings = zedLocation && join(zedLocation.root, zedLocation.file);
   let openCodeRoot = join(home, '.config/opencode');
   let openCodeFiles: McpConfigFile[] | null = null;
   try {
@@ -1200,6 +1218,12 @@ export function harnessStatus(home = process.env.HOME ?? homedir(), project: str
   } catch { /* Do not claim config under unresolved override. */ }
   const freebuffDetected = Boolean(executable('freebuff')) || existsSync(join(home, '.config/Freebuff')) || existsSync(join(home, '.freebuff'));
   const piSkills = [join(piAgent, 'skills'), join(home, '.agents/skills'), ...projectPaths('.pi/skills', '.agents/skills')].some(hasSkillPackage);
+  const qwenExecutable=Boolean(executable('qwen'));
+  let qwenLaunch:ReturnType<typeof runtimeLaunchDescriptor>|undefined;
+  try{qwenLaunch=runtimeLaunchDescriptor(undefined,library);}catch{/* absence is not configuration */}
+  const qwen=qwenInventory(home,project,qwenLaunch);
+  const kiro=kiroInventory(home,project,qwenLaunch);
+  const kiroExecutable=Boolean(executable('kiro-cli'));
   const rows = [
     { id: 'codex', installed: codexInstalled, detected: codexDetected, connected: codexGatewayConnected() && codexPromptHookConnected(), mcpConfigured: codexMcpConfiguredFromConfig(codexHome(), library), verified: false, mechanism: 'user-level UserPromptSubmit hook and Codex App Server' },
     { id: 'claude', installed: Boolean(executable('claude')), detected: Boolean(executable('claude')) && existsSync(process.env.CLAUDE_CONFIG_DIR ?? join(home, '.claude')), connected: hasSkillPackage(join(process.env.CLAUDE_CONFIG_DIR ?? join(home, '.claude'), 'skills')) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(claudeConfig, '.claude.json'), format: 'json', servers: 'mcpServers', ...(project === null ? {} : { claudeProject: project }) }, ...projectConfig('.mcp.json', 'json', 'mcpServers')]), verified: false, mechanism: 'native skills or MCP; configuration presence is checked separately' },
@@ -1210,6 +1234,10 @@ export function harnessStatus(home = process.env.HOME ?? homedir(), project: str
     { id: 'antigravity', installed: Boolean(executable('antigravity') ?? executable('agy')), detected: Boolean(executable('antigravity') ?? executable('agy')) && existsSync(join(home, '.gemini')), connected: ([join(home, '.gemini/config/skills'), join(home, '.gemini/antigravity-cli/skills'), join(home, '.gemini/antigravity/skills')].some(hasSkillPackage) || antigravityPromptHookConnected(home)) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(home, '.gemini/config/mcp_config.json'), format: 'json', servers: 'mcpServers' }, ...projectConfig('.agents/mcp_config.json', 'json', 'mcpServers')]), verified: false, mechanism: 'Antigravity Desktop or agy CLI candidate; native configuration presence is not host connection or loading' },
     { id: 'goose', installed: Boolean(executable('goose')), detected: Boolean(executable('goose')), connected: hasSkillPackage(join(home, '.agents/skills')) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(activeGooseConfigDirectory(home), 'config.yaml'), format: 'yaml', servers: 'extensions' }]), verified: false, mechanism: 'shared Agent Skills root or configured MCP; live session is checked separately' },
     { id: 'freebuff', installed: freebuffDetected, detected: freebuffDetected, connected: (projectPaths('.agents/skills').some(hasSkillPackage) || hasSkillPackage(join(home, '.agents/skills'))) ? true : null, mcpConfigured: harnessBuddyMcpConfigured([{ path: join(home, '.agents/mcp.json'), format: 'json', servers: 'mcpServers' }, ...projectConfig('.agents/mcp.json', 'json', 'mcpServers')]), verified: false, mechanism: 'native .agents/skills, project AGENTS.md, or stdio MCP from .agents/mcp.json; Desktop approval of the server is separate' },
+    { id: 'kiro', installed: kiroExecutable, detected: kiroExecutable || kiro.configurationRootPresent, connected: null, mcpConfigured: null, verified: false, mechanism: 'Read-only ordinary Kiro CLI user/project skill candidates and exact named MCP declaration candidates; shared .agents/skills is documented for 3.7.1+ but version is unobserved. Agent, project and global precedence, includeMcpJson, workflow opt-in, permissions, loading and host handshake are unresolved' },
+    { id: 'qwen', installed: qwenExecutable, detected: qwenExecutable || qwen.configurationRootPresent, connected: null, mcpConfigured: null, verified: false, mechanism: 'Read-only ordinary Qwen Code user/project skill candidates and exact named MCP declaration candidates only; linked, system, other configuration, effective precedence, permissions, loading and host handshake are unresolved' },
+    { id: 'copilot', installed: Boolean(executable('copilot')), detected: Boolean(executable('copilot')) || Boolean(copilotHome && existsSync(copilotHome)), connected: null, mcpConfigured: harnessBuddyMcpConfigured([...(copilotHome ? [{ path: join(copilotHome, 'mcp-config.json'), format: 'json' as const, servers: 'copilot' as const, copilotScope: 'global' as const }] : []), ...projectConfig('.mcp.json', 'json', 'copilot').map(file => ({ ...file, copilotScope: 'project' as const })), ...projectConfig('.github/mcp.json', 'json', 'copilot').map(file => ({ ...file, copilotScope: 'project' as const }))]), verified: false, mechanism: 'Copilot CLI candidate MCP files only; effective precedence and live use are unresolved' },
+    { id: 'zed', installed: Boolean(executable('zed')), detected: Boolean(executable('zed')) || Boolean(zedSettings && existsSync(zedSettings)), connected: null, mcpConfigured: zedSettings ? harnessBuddyMcpConfigured([{ path: zedSettings, format: 'jsonc', servers: 'zed' }, ...projectConfig('.zed/settings.json', 'jsonc', 'zed')]) : null, verified: false, mechanism: 'Zed MCP settings presence only; read-only inventory, no Zed launch, MCP approval, or ACP registration' },
     { id: 'aider', installed: Boolean(executable('aider')), detected: Boolean(executable('aider')), connected: null, mcpConfigured: null, verified: false, mechanism: 'Native manual read-only conventions via aider-rule plan; no native MCP adapter' },
     { id: 'custom', installed: Boolean(process.env.HARNESS_BUDDY_CUSTOM_HARNESS), detected: Boolean(process.env.HARNESS_BUDDY_CUSTOM_HARNESS), connected: false, mcpConfigured: null, verified: false, mechanism: 'unsupported adapter' }
   ];
@@ -1218,6 +1246,10 @@ export function harnessStatus(home = process.env.HOME ?? homedir(), project: str
     const verification = verifications[row.id as VerifiedHarness];
     // A caller-supplied --observed flag is not an authenticated host session or
     // an observed MCP protocol receipt. Preserve history without promoting it.
+    if(row.id==='qwen')return { ...row, observedScope, verified:false, hostHandshake:'not-observed' as const,
+      nativeResourcesPresent:qwen.skillCandidate,mcpDeclarationCandidate:qwen.mcpDeclarationCandidate };
+    if(row.id==='kiro')return { ...row, observedScope, verified:false, hostHandshake:'not-observed' as const,
+      nativeResourcesPresent:kiro.skillCandidate,mcpDeclarationCandidate:kiro.mcpDeclarationCandidate };
     if (!verification) return { ...row, observedScope, verified: false, hostHandshake: 'not-observed' as const, nativeResourcesPresent: row.connected };
     const adapterEnabled = harnessAdapterEnabled(row.id);
     let currentPackage = false;
@@ -1822,6 +1854,10 @@ const harnessContractMeta: Record<string, { declaredSupport: 'supported' | 'mcp-
   pi: { declaredSupport: 'supported', minimumVersion: '1.0.0', hookEvent: 'hooks.json', nativeConfigPaths: ['~/.pi/agent/mcp.json', '~/.pi/agent/lsp.json', '~/.pi/agent/hooks.json', '~/.pi/agent/skills/', '~/.pi/agent/rules/', '~/.pi/agent/commands/', '~/.pi/agent/plugins/', '~/.pi/agent/agents/'] },
   goose: { declaredSupport: 'supported', minimumVersion: '1.50.0', hookEvent: 'hooks.json', nativeConfigPaths: ['~/.config/goose/config.yaml', '~/.config/goose/lsp.json', '~/.config/goose/hooks.json', '~/.config/goose/rules/', '~/.config/goose/recipes/', '~/.config/goose/plugins/', '~/.config/goose/agents/', '~/.agents/skills/'] },
   freebuff: { declaredSupport: 'supported', minimumVersion: null, hookEvent: null, nativeConfigPaths: ['~/.agents/mcp.json', '~/.agents/skills/', 'AGENTS.md'] },
+  kiro: { declaredSupport: 'unsupported', minimumVersion: null, hookEvent: null, nativeConfigPaths: ['~/.kiro/skills/', '~/.agents/skills/ (Kiro CLI 3.7.1+)', '~/.kiro/settings/mcp.json', '<project>/.kiro/skills/', '<project>/.agents/skills/ (Kiro CLI 3.7.1+)', '<project>/.kiro/settings/mcp.json'] },
+  qwen: { declaredSupport: 'unsupported', minimumVersion: null, hookEvent: null, nativeConfigPaths: ['~/.qwen/skills/', '~/.agents/skills/', '~/.qwen/settings.json', '<project>/.qwen/skills/', '<project>/.agents/skills/', '<project>/.qwen/settings.json'] },
+  copilot: { declaredSupport: 'mcp-only', minimumVersion: null, hookEvent: null, nativeConfigPaths: ['${COPILOT_HOME}/mcp-config.json', '<project>/.mcp.json', '<project>/.github/mcp.json'] },
+  zed: { declaredSupport: 'mcp-only', minimumVersion: null, hookEvent: null, nativeConfigPaths: ['${XDG_CONFIG_HOME}/zed/settings.json', '%APPDATA%/Zed/settings.json', '<project>/.zed/settings.json'] },
   aider: { declaredSupport: 'supported', minimumVersion: null, hookEvent: null, nativeConfigPaths: [] },
   custom: { declaredSupport: 'unsupported', minimumVersion: null, hookEvent: null, nativeConfigPaths: [] }
 };
@@ -1856,7 +1892,7 @@ export function harnessCapabilityMatrix(
         return { support, evidence };
       };
       const global = describeScope('global');
-      const verificationStatus = row.verified
+      const verificationStatus = (row.id==='qwen'||row.id==='kiro') ? 'inventory-only' : row.verified
         ? 'live-verified'
         : (row.connected === true || row.mcpConfigured === true)
           ? 'configured-unverified'
@@ -1875,6 +1911,7 @@ export function harnessCapabilityMatrix(
         nativeResourcesPresent: row.nativeResourcesPresent,
         hostHandshake: row.hostHandshake,
         mcpConfigured: row.mcpConfigured,
+        ...((row.id==='qwen'||row.id==='kiro')?{mcpDeclarationCandidate:row.mcpDeclarationCandidate}:{}),
         verificationStatus,
         ...(row.verification ? { verification: row.verification } : {}),
         capabilities: global.support,

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { gooseConfigDirectory } from './host_config_paths.js';
+import { gooseConfigDirectory, zedConfigLocation } from './host_config_paths.js';
+import { harnessStatus } from './harness.js';
 import { discoverMcpConfigurations } from './mcp_discovery.js';
 import { assertSafeMcpDefinition, mergeCodexTomlMcp, parseJsoncObject, parseMcpConfigText, patchJsoncTopLevelKey, redactSecretsInText } from './native_config.js';
 
@@ -35,7 +36,7 @@ test('bounded discovery covers native shapes without executing commands or expos
     const str = JSON.stringify(report);
     assert.equal(report.executed,false);
     assert.equal(report.networkAccess,false);
-    assert.equal(report.harnesses.length,10);
+    assert.equal(report.harnesses.length,12);
     assert.equal(report.harnesses.find(h=>h.id==='aider')?.inspection,'manual-only');
     assert.equal(report.associations.every(row=>row.liveVerified===false),true);
     assert.equal(report.associations.find(row=>row.harness==='codex'&&row.name==='cloudflare')?.transport,'streamable-http');
@@ -59,6 +60,190 @@ test('bounded discovery covers native shapes without executing commands or expos
     assert.equal(discoverMcpConfigurations({home,project,harness:'codex'}).associations.every(row=>row.harness==='codex'),true);
     assert.throws(()=>discoverMcpConfigurations({home,project,harness:'openai-agents-sdk' as never}),/Unsupported/);
   } finally { rmSync(root,{recursive:true,force:true}); }
+});
+
+test('Copilot CLI MCP inventory reads exact user and project files without starting configured servers', () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'hb-copilot-mcp-')));
+  const home = join(root, 'home'), osProfile = join(root, 'os-profile'), project = join(root, 'project'), copilotHome = join(root, 'copilot-home');
+  const config = (where: string, value: unknown) => { mkdirSync(dirname(where), { recursive: true }); writeFileSync(where, JSON.stringify(value)); };
+  try {
+    mkdirSync(home, { recursive: true }); mkdirSync(osProfile, { recursive: true }); mkdirSync(project, { recursive: true }); mkdirSync(copilotHome, { recursive: true });
+    const marker = join(root, 'must-not-execute');
+    config(join(copilotHome, 'mcp-config.json'), { mcpServers: { global: { command: process.execPath, args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)},'ran')`] } } });
+    config(join(project, '.mcp.json'), { '$schema': 'https://example.test/schema.json', projectBare: { command: process.execPath, args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)},'ran')`] } });
+    config(join(project, '.github/mcp.json'), { mcpServers: { projectGithub: { command: 'uvx', args: ['server-name'] } } });
+    const report = discoverMcpConfigurations({ home, project, copilotHome, harness: 'copilot' });
+    assert.equal(report.readOnly, true); assert.equal(report.executed, false); assert.equal(report.networkAccess, false);
+    assert.equal(report.effectiveConfigurationResolved, false);
+    assert.deepEqual(report.associations.map(row => row.name).sort(), ['global', 'projectBare', 'projectGithub']);
+    assert.deepEqual(report.associations.map(row => row.scope).sort(), ['global', 'project', 'project']);
+    assert.ok(report.associations.every(row => row.harness === 'copilot' && row.liveVerified === false));
+    assert.ok(report.associations.some(row => row.source === 'COPILOT_HOME/mcp-config.json'));
+    assert.ok(report.associations.some(row => row.source === '.github/mcp.json'));
+    assert.equal(JSON.stringify(report).includes(root), false);
+    assert.equal(existsSync(marker), false);
+    // Both candidate user homes are authored and isolated. Windows os.homedir()
+    // uses USERPROFILE, so divergent HOME must not suppress the explicit override.
+    for (const userHome of [home, osProfile]) config(join(userHome, '.copilot/mcp-config.json'), { mcpServers: { mustNotDefault: { command: 'never-run' } } });
+    const runCli = (override: string) => spawnSync(process.execPath, ['dist/cli.js', 'harness', 'mcp-inventory', '--project', project, '--harness', 'copilot', '--json'], {
+      encoding: 'utf8', timeout: 10000,
+      env: { ...process.env, HOME: home, USERPROFILE: osProfile, COPILOT_HOME: override, HARNESS_BUDDY_HOME: join(root, 'library') }
+    });
+    const cli = runCli(copilotHome);
+    assert.equal(cli.status, 0, cli.stderr);
+    const cliReport = JSON.parse(cli.stdout) as typeof report;
+    assert.deepEqual(cliReport.associations.map(row => row.name).sort(), ['global', 'projectBare', 'projectGithub']);
+    assert.equal(cliReport.executed, false); assert.equal(cliReport.networkAccess, false);
+    for (const invalid of ['', 'relative/copilot']) {
+      const result = runCli(invalid); assert.equal(result.status, 0, result.stderr);
+      const refused = JSON.parse(result.stdout) as typeof report;
+      assert.ok(refused.issues.some(issue => issue.harness === 'copilot' && issue.scope === 'global' && issue.source === 'COPILOT_HOME/mcp-config.json' && issue.reason === 'unreadable-or-unsafe-file'));
+      assert.deepEqual(refused.associations.map(row => row.name).sort(), ['projectBare', 'projectGithub']);
+      assert.equal(refused.executed, false); assert.equal(refused.networkAccess, false);
+    }
+    assert.equal(existsSync(marker), false);
+    assert.throws(() => discoverMcpConfigurations({ home, project, copilotHome, harness: 'openai-agents-sdk' as never }), /Unsupported/);
+    const write = (path: string, value: unknown) => writeFileSync(path, JSON.stringify(value));
+    const globalPath = join(copilotHome, 'mcp-config.json');
+    const projectPath = join(project, '.mcp.json');
+    const githubPath = join(project, '.github/mcp.json');
+    const goodGlobal = { mcpServers: { global: { command: 'never-run' } }, $schema: 'https://example.test/schema.json' };
+    const goodProject = { project: { command: 'never-run' }, $schema: 'https://example.test/schema.json' };
+    const cases: Array<{ path: string; source: string; scope: 'global' | 'project'; value: unknown }> = [
+      { path: globalPath, source: 'COPILOT_HOME/mcp-config.json', scope: 'global', value: { loneServer: { command: 'never-run' } } },
+      { path: globalPath, source: 'COPILOT_HOME/mcp-config.json', scope: 'global', value: { mcpServers: { ok: { command: 'never-run' } }, extra: {} } },
+      { path: projectPath, source: '.mcp.json', scope: 'project', value: { mcpServers: { ok: { command: 'never-run' } }, bare: { command: 'never-run' } } },
+      { path: projectPath, source: '.mcp.json', scope: 'project', value: { good: { command: 'never-run' }, metadata: true } },
+      ...([false, {}, null] as const).flatMap(schema => [
+        { path: globalPath, source: 'COPILOT_HOME/mcp-config.json', scope: 'global' as const, value: { mcpServers: { ok: { command: 'never-run' } }, $schema: schema } },
+        { path: projectPath, source: '.mcp.json', scope: 'project' as const, value: { mcpServers: { ok: { command: 'never-run' } }, $schema: schema } },
+      ]),
+    ];
+    for (const row of cases) {
+      // Restore every unrelated candidate before each case so a prior
+      // malformed source cannot satisfy this case's issue assertion.
+      write(globalPath, goodGlobal); write(projectPath, goodProject); write(githubPath, { mcpServers: { github: { command: 'never-run' } } });
+      write(row.path, row.value);
+      const checked = discoverMcpConfigurations({ home, project, copilotHome, harness: 'copilot' });
+      assert.ok(checked.issues.some(issue => issue.harness === 'copilot' && issue.source === row.source && issue.scope === row.scope && issue.reason === 'unsupported-config'));
+      assert.ok(!checked.associations.some(item => item.harness === 'copilot' && item.source === row.source));
+      const oldHome=process.env.HOME,oldCopilot=process.env.COPILOT_HOME;
+      try {
+        process.env.HOME=home;process.env.COPILOT_HOME=copilotHome;
+        assert.equal(harnessStatus(home,project,join(root,'library')).find(item=>item.id==='copilot')?.mcpConfigured,null);
+      } finally {
+        if(oldHome===undefined)delete process.env.HOME;else process.env.HOME=oldHome;
+        if(oldCopilot===undefined)delete process.env.COPILOT_HOME;else process.env.COPILOT_HOME=oldCopilot;
+      }
+    }
+    write(globalPath, { mcpServers: { global: { command: 'never-run' } } });
+    write(projectPath, { projectBare: { command: 'never-run' } });
+    const relativeOverride = discoverMcpConfigurations({ home, project, copilotHome: 'relative/copilot', harness: 'copilot' });
+    assert.ok(relativeOverride.issues.some(issue => issue.harness === 'copilot' && issue.scope === 'global' && issue.reason === 'unreadable-or-unsafe-file'));
+    assert.ok(!relativeOverride.associations.some(row => row.scope === 'global'));
+    assert.equal(JSON.stringify(relativeOverride).includes('relative/copilot'), false);
+    const linkedHome = join(root, 'copilot-link');
+    // Windows directory junctions need no separate symlink-creation privilege.
+    symlinkSync(copilotHome, linkedHome, process.platform === 'win32' ? 'junction' : 'dir');
+    assert.ok(lstatSync(linkedHome).isSymbolicLink());
+    assert.equal(realpathSync(linkedHome), copilotHome);
+    const linkedOverride = discoverMcpConfigurations({ home, project, copilotHome: linkedHome, harness: 'copilot' });
+    assert.ok(linkedOverride.issues.some(issue => issue.harness === 'copilot' && issue.scope === 'global' && issue.reason === 'unreadable-or-unsafe-file'));
+    assert.ok(!linkedOverride.associations.some(row => row.scope === 'global'));
+    assert.equal(JSON.stringify(linkedOverride).includes(root), false);
+    assert.equal(JSON.stringify(report).includes('effectiveConfigurationResolved'), true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// Use a wholly disposable host environment, including Windows roaming and
+// user profile locations. Never inherit another harness's location overrides.
+function zedFixture(root: string) {
+  const home=join(root,'home'), osProfile=join(root,'os-profile'), project=join(root,'project'), xdg=join(root,'xdg'), appData=join(root,'roaming');
+  const library=join(root,'library'), bin=join(root,'bin'), localAppData=join(root,'local');
+  for(const dir of [home,osProfile,project,xdg,appData,library,bin,localAppData])mkdirSync(dir,{recursive:true});
+  const env:NodeJS.ProcessEnv={HOME:home,USERPROFILE:osProfile,APPDATA:appData,LOCALAPPDATA:localAppData,XDG_CONFIG_HOME:xdg,HARNESS_BUDDY_HOME:library,PATH:bin,TMP:root,TEMP:root,TMPDIR:root};
+  // Windows needs its system-root process bootstrap; this is not a user config path.
+  if(process.platform==='win32'&&process.env.SystemRoot)env.SystemRoot=process.env.SystemRoot;
+  const overrideKey=process.platform==='win32'?'APPDATA':'XDG_CONFIG_HOME';
+  const override=env[overrideKey]!;
+  const location=zedConfigLocation(home,override)!;
+  const fallbacks=[home,osProfile].map(userHome=>zedConfigLocation(userHome,undefined)!);
+  const inventoryHome=process.platform==='win32'?osProfile:home;
+  return {home,osProfile,inventoryHome,project,xdg,appData,library,env,overrideKey,location,fallbacks};
+}
+
+test('Zed MCP inventory reads the current platform global and project JSONC without executing servers or claiming ACP', () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'hb-zed-mcp-'));
+  const config = (where: string, text: string) => { mkdirSync(dirname(where), { recursive: true }); writeFileSync(where, text); };
+  try {
+    const {inventoryHome,project,xdg,appData,env,overrideKey,location,fallbacks}=zedFixture(root);
+    const marker = join(root, 'must-not-execute');
+    config(join(location.root,location.file), JSON.stringify({context_servers:{global:{command:process.execPath,args:['-e', 'require("node:fs").writeFileSync('+JSON.stringify(marker)+',"ran")']}}}));
+    config(join(project,'.zed/settings.json'), '// Zed project MCP settings\n'+JSON.stringify({tab_size:2,context_servers:{project:{command:'uvx',args:['server-name']}}}));
+    for(const fallback of fallbacks)config(join(fallback.root,fallback.file),JSON.stringify({context_servers:{mustNotDefault:{command:'not-launched'}}}));
+    const options={home:inventoryHome,project,xdgConfigHome:xdg,appData,harness:'zed' as const};
+    const report = discoverMcpConfigurations(options);
+    assert.equal(report.readOnly, true); assert.equal(report.executed, false); assert.equal(report.networkAccess, false);
+    assert.equal(report.effectiveConfigurationResolved,false);
+    assert.deepEqual(report.associations.map(row => row.name).sort(), ['global', 'project']);
+    assert.deepEqual(report.associations.map(row => row.scope).sort(), ['global', 'project']);
+    assert.ok(report.associations.every(row => row.harness === 'zed' && row.liveVerified === false));
+    assert.ok(report.associations.some(row => row.source === location.source));
+    assert.ok(report.associations.some(row => row.source === '.zed/settings.json'));
+    assert.equal(JSON.stringify(report).includes(root), false);
+    const cli = (override?: string) => {
+      const result=spawnSync(process.execPath,['dist/cli.js','harness','mcp-inventory','--project',project,'--harness','zed','--json'],{
+        encoding:'utf8',timeout:10000,env:override===undefined?env:{...env,[overrideKey]:override},
+      });
+      assert.equal(result.status,0,result.stderr);return JSON.parse(result.stdout) as typeof report;
+    };
+    const cliReport=cli();
+    assert.deepEqual(cliReport.associations.map(row => row.name).sort(), ['global','project']);
+    assert.equal(cliReport.executed,false); assert.equal(cliReport.networkAccess,false); assert.equal(cliReport.effectiveConfigurationResolved,false);
+    for(const invalid of ['', 'relative/config']) {
+      const invalidOptions=process.platform==='win32'?{...options,appData:invalid}:{...options,xdgConfigHome:invalid};
+      for(const refused of [discoverMcpConfigurations(invalidOptions),cli(invalid)]){
+        assert.deepEqual(refused.associations.map(row=>row.name),['project']);
+        assert.deepEqual(refused.issues,[{harness:'zed',scope:'global',source:location.source,reason:'unreadable-or-unsafe-file'}]);
+        assert.equal(refused.harnesses[0]?.inspection,'partial');
+        assert.equal(JSON.stringify(refused).includes(root),false);
+      }
+    }
+    assert.equal(existsSync(marker), false);
+    assert.throws(() => discoverMcpConfigurations({ home:inventoryHome, project, harness: 'openai-agents-sdk' as never }), /Unsupported/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('Zed host status isolates the actual platform settings owner and refuses unresolved overrides without claiming a handshake', () => {
+  const root = mkdtempSync(join(realpathSync(tmpdir()), 'hb-zed-status-'));
+  const config = (where: string, value: unknown) => { mkdirSync(dirname(where), { recursive: true }); writeFileSync(where, JSON.stringify(value)); };
+  try {
+    const {home,osProfile,project,library,env,overrideKey,location,fallbacks}=zedFixture(root);
+    config(join(location.root,location.file),{context_servers:{example:{command:'not-launched'}}});
+    for(const fallback of fallbacks)config(join(fallback.root,fallback.file),{context_servers:{mustNotDefault:{command:'not-launched'}}});
+    config(join(project,'.zed/settings.json'),{context_servers:{projectExample:{command:'not-launched'}}});
+    const peer=join(root,'selected-peer');mkdirSync(peer);
+    const peerLocation=zedConfigLocation(peer,undefined)!;
+    config(join(peerLocation.root,peerLocation.file),{context_servers:{peerExample:{command:'not-launched'}}});
+    const status=(selectedHome:string,override?:string)=>{
+      const child=spawnSync(process.execPath,['--input-type=module','-e',
+        'import {harnessStatus} from "./dist/harness.js";const [home,project,library]=process.argv.slice(1);console.log(JSON.stringify(harnessStatus(home,project,library).find(row=>row.id==="zed")));',
+        selectedHome,project,library],{encoding:'utf8',timeout:10000,env:override===undefined?env:{...env,[overrideKey]:override}});
+      assert.equal(child.status,0,child.stderr);
+      return JSON.parse(child.stdout);
+    };
+    const row = status(home);
+    assert.equal(row.detected, true);assert.equal(row.mcpConfigured, false);
+    assert.equal(row.verified,false);assert.equal(row.hostHandshake,'not-observed');
+    assert.match(row.mechanism,/no Zed launch.*ACP registration/);
+    for(const invalid of ['', 'relative/config'])assert.equal(status(home,invalid).mcpConfigured,null);
+    // This separate OS profile, like any explicitly selected peer, does not
+    // inherit the shell HOME's overrides when status is explicitly scoped.
+    assert.equal(status(osProfile,'relative/config').mcpConfigured,false);
+    // An explicitly different home ignores the ambient host override, even when invalid.
+    assert.equal(status(peer,'relative/config').detected,true);
+    assert.equal(status(peer,'relative/config').mcpConfigured,false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test('JSONC normalization preserves quoted comma and rejects ambiguous duplicate keys, token joining', () => {

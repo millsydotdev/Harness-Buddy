@@ -504,6 +504,21 @@ test('native Windows checked text replacement and real Pi rollback preserve exac
     writePrivateNewFile(replacement,replacementBytes);
     assert.equal(windowsPrivateAcl(replacement),stageAcl);
     const replacementIdentity=lstatSync(replacement,{bigint:true}),oldTargetIdentity=lstatSync(newTarget,{bigint:true});
+    // A same-byte, same-DACL replacement is still a different owner. A
+    // caller that captured the old physical owner must refuse to adopt it.
+    const sameBytesStage=join(project,'same-bytes-stage');
+    writePrivateNewFile(sameBytesStage,stagedBytes);
+    assert.equal(windowsPrivateAcl(sameBytesStage),stageAcl);
+    replaceWindowsAclFile(sameBytesStage,newTarget,stageAcl,stagedBytes,stagedBytes);
+    const substitutedIdentity=lstatSync(newTarget,{bigint:true});
+    assert.notEqual(substitutedIdentity.ino,oldTargetIdentity.ino);
+    assert.equal(windowsPrivateAcl(newTarget),stageAcl);
+    assert.deepEqual(readFileSync(newTarget),stagedBytes);
+    assert.throws(()=>replaceWindowsAclFile(replacement,newTarget,stageAcl,stagedBytes,replacementBytes,{
+      dev:String(oldTargetIdentity.dev),ino:String(oldTargetIdentity.ino),birthtimeNs:String(oldTargetIdentity.birthtimeNs),mode:String(oldTargetIdentity.mode),
+    }),/ACL_REPLACE_PRIOR_PHYSICAL_OWNER_CHANGED/);
+    assert.deepEqual(readFileSync(newTarget),stagedBytes);
+    assert.deepEqual(readFileSync(replacement),replacementBytes);
     assert.deepEqual(realAclPhases(()=>replaceWindowsAclFile(replacement,newTarget,stageAcl,stagedBytes,replacementBytes)),
       ['inspect:3','replace-qualify','prepare','inspect:1','replace-prepare','inspect:1','replace-readback','inspect:3','inspect:1','inspect:1','inspect:1','inspect:1','inspect:1']);
     assert.equal(existsSync(replacement),false);
@@ -540,6 +555,51 @@ test('native Windows checked text replacement and real Pi rollback preserve exac
     assert.equal(windowsPrivateAcl(file),changedAcl);
     setFixtureAcl(file,'file','different-private');
     assert.equal(windowsPrivateAcl(file),acl);
+    const restoredOwner=lstatSync(file,{bigint:true});
+    const backup=join(data,'backups','capability-wire-'+wired.transaction+'.json'),confirmation=backup+'.confirmed';
+    const backupBytes=readFileSync(backup),confirmationBytes=readFileSync(confirmation);
+    // A same-owner native mode change cannot consume the rollback receipt.
+    // Windows chmod toggles the actual read-only attribute/mode rather than
+    // pretending POSIX group bits represent the DACL.
+    try{
+      chmodSync(file,0o400);
+      const changedMode=lstatSync(file,{bigint:true});
+      assert.equal(changedMode.dev,restoredOwner.dev);assert.equal(changedMode.ino,restoredOwner.ino);
+      assert.equal(changedMode.birthtimeNs,restoredOwner.birthtimeNs);assert.notEqual(changedMode.mode,restoredOwner.mode);
+      assert.equal(windowsPrivateAcl(file),acl);assert.deepEqual(readFileSync(file),published);
+      assert.throws(()=>restoreWiring(wired.transaction,data,project),/physical owner\/DACL or bytes changed/);
+      assert.deepEqual(readFileSync(backup),backupBytes);assert.deepEqual(readFileSync(confirmation),confirmationBytes);
+    }finally{chmodSync(file,Number(restoredOwner.mode&0o777n));}
+    assert.equal(lstatSync(file,{bigint:true}).mode,restoredOwner.mode);
+    // Swap only the exact native owner after rollback admission and before
+    // staging. Real native reads, ACL application and replacement are used;
+    // the interceptor merely schedules the competing same-byte file rename.
+    const retired=file+'.retired-fixture',originalOpen=fs.openSync;
+    let intercepted=false;
+    try{
+      Object.assign(fs,{openSync:(...args:Parameters<typeof fs.openSync>)=>{
+        if(!intercepted&&typeof args[0]==='string'&&args[0].startsWith(project)&&args[0].includes('.hb-goose-hints-')&&args[1]==='wx'){
+          intercepted=true;
+          fs.renameSync(file,retired);writePrivateNewFile(file,published);
+          setFixtureAcl(file,'file','different-private');
+          assert.equal(windowsPrivateAcl(file),acl);
+          assert.notEqual(lstatSync(file,{bigint:true}).ino,restoredOwner.ino);
+        }
+        return Reflect.apply(originalOpen,fs,args);
+      }});syncBuiltinESMExports();
+      assert.throws(()=>restoreWiring(wired.transaction,data,project),/ACL_REPLACE_PRIOR_PHYSICAL_OWNER_CHANGED/);
+    }finally{Object.assign(fs,{openSync:originalOpen});syncBuiltinESMExports();}
+    assert.equal(intercepted,true);
+    assert.deepEqual(readFileSync(file),published);assert.deepEqual(readFileSync(retired),published);
+    assert.equal(windowsPrivateAcl(file),acl);assert.equal(windowsPrivateAcl(retired),acl);
+    assert.deepEqual(readFileSync(backup),backupBytes);assert.deepEqual(readFileSync(confirmation),confirmationBytes);
+    assert.equal(readdirSync(project).some(name=>name.startsWith('.hb-goose-hints-')||name.startsWith('.hb-acl-backup-')),false);
+    // Restore the actual admitted physical file and exact ACL, not its
+    // mutable historical change timestamp. Explicit retry must succeed.
+    fs.unlinkSync(file);fs.renameSync(retired,file);
+    const admittedAgain=lstatSync(file,{bigint:true});
+    assert.equal(admittedAgain.ino,restoredOwner.ino);assert.equal(admittedAgain.birthtimeNs,restoredOwner.birthtimeNs);
+    assert.equal(admittedAgain.mode,restoredOwner.mode);
     restoreWiring(wired.transaction,data,project);
     assert.deepEqual(readFileSync(file),owner);
     assert.equal(windowsPrivateAcl(file),acl);

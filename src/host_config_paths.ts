@@ -1,4 +1,4 @@
-import { isAbsolute, join, resolve } from 'node:path';
+import { isAbsolute, join, resolve, posix, win32 } from 'node:path';
 import { homedir } from 'node:os';
 
 type Locations = { piAgentDir?: string; goosePathRoot?: string; xdgConfigHome?: string; appData?: string };
@@ -28,4 +28,20 @@ export function activeGooseConfigDirectory(home: string): string {
     ...(env.XDG_CONFIG_HOME ? { xdgConfigHome: env.XDG_CONFIG_HOME } : {}),
     ...(env.APPDATA ? { appData: env.APPDATA } : {}),
   });
+}
+
+/** A Zed user file belongs to the selected home or one explicitly admitted
+ * absolute local config root. Empty, relative and drive-relative overrides
+ * are unresolved, not permission to inspect a different default root. */
+export function zedConfigLocation(home: string, override: string | undefined, platform = process.platform): { root: string; file: string; source: string } | null {
+  const windows = platform === 'win32', paths = windows ? win32 : posix;
+  const file = windows ? 'Zed/settings.json' : 'zed/settings.json';
+  const source = (windows ? 'APPDATA/' : 'XDG_CONFIG_HOME/') + file;
+  if (override !== undefined && (!override.trim() || override.includes('\0') || !paths.isAbsolute(override) ||
+    (windows && !/^[A-Za-z]:[\\/]/.test(override)))) return null;
+  return { root: override ?? paths.join(home, windows ? 'AppData/Roaming' : '.config'), file, source };
+}
+export function activeZedConfigLocation(home: string): ReturnType<typeof zedConfigLocation> {
+  const env = selectedHostEnvironment(home);
+  return zedConfigLocation(home, process.platform === 'win32' ? env.APPDATA : env.XDG_CONFIG_HOME);
 }

@@ -19,6 +19,8 @@ export interface TuiHarnessRow {
   detected: boolean;
   connected: boolean | null;
   mcpConfigured: boolean | null;
+  nativeResourcesPresent?: boolean | null;
+  mcpDeclarationCandidate?: boolean | null;
   verified: boolean;
   mechanism: string;
   version?: string | null;
@@ -40,6 +42,8 @@ const harnessNames: Readonly<Record<string, string>> = {
   pi: 'Pi',
   cursor: 'Cursor',
   goose: 'Goose',
+  qwen: 'Qwen Code',
+  kiro: 'Kiro CLI',
   freebuff: 'FreeBuff',
   aider: 'Aider'
 };
@@ -172,7 +176,7 @@ export function buildTuiDashboardModel(options: { projectPath?: string; home?: s
       const nativeKinds = Object.keys((contract?.capabilities ?? {}) as Record<string, unknown>);
       const harnessCapabilities = nativeKinds.map(kind => {
         const nativeId = row.id as Parameters<typeof capabilitySupportInfo>[1];
-        const isNative = row.id in harnessNames && row.id !== 'aider';
+        const isNative = row.id in harnessNames && row.id !== 'aider' && row.id !== 'qwen' && row.id !== 'kiro';
         const globalInfo = isNative ? capabilitySupportInfo(kind as CapabilityKind, nativeId, 'global') : undefined;
         const projectInfo = isNative ? capabilitySupportInfo(kind as CapabilityKind, nativeId, 'project') : undefined;
         const global = globalInfo?.support ?? String((contract?.capabilities as Record<string, unknown> | undefined)?.[kind] ?? 'unsupported');
@@ -196,6 +200,7 @@ export function buildTuiDashboardModel(options: { projectPath?: string; home?: s
       detected: row.detected,
       connected: row.connected,
       mcpConfigured: row.mcpConfigured,
+      ...((row.id==='qwen'||row.id==='kiro')?{nativeResourcesPresent:row.nativeResourcesPresent,mcpDeclarationCandidate:row.mcpDeclarationCandidate}:{}),
       verified: row.verified,
       mechanism: row.mechanism,
       version: row.verification?.version ?? null,
@@ -206,7 +211,7 @@ export function buildTuiDashboardModel(options: { projectPath?: string; home?: s
       projectConfigurationLocations: [...new Set(projectLocations)],
       capabilities: harnessCapabilities,
       resources: [...(resourceCounts.get(row.id) ?? new Map())].map(([kind, count]) => ({ kind, count }))
-    }; }).filter(row => row.id in harnessNames && isUserFacingHarness(row));
+    }; }).filter(row => row.id in harnessNames && (isUserFacingHarness(row)||(row.id==='qwen'||row.id==='kiro')&&(row.installed||row.detected||row.nativeResourcesPresent===true||row.mcpDeclarationCandidate===true)));
     model.skills = registry.skills.map(skill => ({
       id: skill.id,
       name: skill.name,
@@ -326,6 +331,7 @@ export function buildTuiDashboardModel(options: { projectPath?: string; home?: s
 }
 
 export function harnessStatusLabel(row: TuiHarnessRow): string {
+  if(row.id==='qwen'||row.id==='kiro')return 'Inventory only';
   if (row.verified) return 'Verified';
   if (row.mcpConfigured === true) return 'MCP configured';
   if (row.connected === true) return 'Resources found';

@@ -619,13 +619,14 @@ function flushReplacementFile(path:string,receipt:BigIntStats):void{
   }catch{aclRefusal('ACL_REPLACE_FLUSH');}
   finally{if(fd!==undefined)closeSync(fd);}
 }
-export function replaceWindowsAclFile(source:string,target:string,expected:string|undefined,prior:Buffer,next:Buffer):void{
+export function replaceWindowsAclFile(source:string,target:string,expected:string|undefined,prior:Buffer,next:Buffer,expectedPhysical?:{dev:string;ino:string;birthtimeNs:string;mode:string}):void{
   if(!WINDOWS)throw new Error('Windows ACL replacement is not available on this platform.');
   source=resolve(source);target=resolve(target);
   if(!expected||prior.length>maxConfigBytes||next.length>maxConfigBytes||dirname(source)!==dirname(target)||source===target)throw new Error('Unqualified Windows native replacement.');
   const dir=dirname(target);
   const parent=identity(dir,'directory'),admittedSource=identity(source,'file'),admittedTarget=identity(target,'file');
   if(admittedSource.dev!==parent.dev||admittedTarget.dev!==parent.dev||admittedSource.ino===0n||admittedTarget.ino===0n||admittedSource.ino===admittedTarget.ino||admittedSource.size!==BigInt(next.length)||admittedTarget.size!==BigInt(prior.length))aclRefusal('ACL_REPLACE_STAGE_CHANGED');
+  if(expectedPhysical&&(String(admittedTarget.dev)!==expectedPhysical.dev||String(admittedTarget.ino)!==expectedPhysical.ino||String(admittedTarget.birthtimeNs)!==expectedPhysical.birthtimeNs||String(admittedTarget.mode)!==expectedPhysical.mode))aclRefusal('ACL_REPLACE_PRIOR_PHYSICAL_OWNER_CHANGED');
   const [parentAcl,sourceAcl,targetAcl]=windowsPrivateAcls([{path:dir,kind:'directory',children:true},{path:source,kind:'file'},{path:target,kind:'file'}]);
   if(sourceAcl!==expected||targetAcl!==expected)throw new Error('Windows native owner/DACL changed before replacement.');
   if(!parentAcl)aclRefusal('ACL_REPLACE_PARENT_DESCRIPTOR_CHANGED');

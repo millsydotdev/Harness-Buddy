@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { importCapability, previewCapabilityWiring, projectVerifiedNativeDefinition, type NativeHarness } from './capabilities.js';
@@ -72,8 +72,24 @@ test('native agent paths project exact definitions from complete packages and re
     assert.throws(()=>previewCapabilityWiring(ambiguous.id,'codex',join(root,'ambiguous-host'),library,'project'),/explicit per-harness entrypoint/);
     assert.throws(()=>importCapability('rule',bad,{home:library,name:'bad-version',nativeEntrypoints:{version:2,byHarness:{codex:'first.md'}} as never}),/version 1/);
 
-    const executable=join(root,'executable');mkdirSync(executable);writeFileSync(join(executable,'rule.md'),authoredRule);chmodSync(join(executable,'rule.md'),0o700);
-    assert.throws(()=>importCapability('rule',executable,{home:library,name:'unsafe-entrypoint',nativeEntrypoints:nativeMap('codex','rule.md')}),/non-executable text file/);
+    const executable=join(root,'executable');mkdirSync(executable);const modeFixture=join(executable,'rule.md');writeFileSync(modeFixture,authoredRule);chmodSync(modeFixture,0o700);
+    const observedExecuteBits=statSync(modeFixture).mode&0o111;
+    if(process.platform==='win32')assert.equal(observedExecuteBits,0,'Windows does not expose POSIX execute bits through chmod/stat; test native executable extensions separately.');
+    else {
+      assert.notEqual(observedExecuteBits,0,'POSIX must expose the executable mode set by chmod.');
+      assert.throws(()=>importCapability('rule',executable,{home:library,name:'unsafe-entrypoint',nativeEntrypoints:nativeMap('codex','rule.md')}),/non-executable text file/);
+    }
+
+    const executableExtension=join(root,'executable-extension');mkdirSync(executableExtension);
+    writeFileSync(join(executableExtension,'rule.exe'),Buffer.from('MZ\0Synthetic executable fixture; never launched.'));
+    writeFileSync(join(executableExtension,'LICENSE.txt'),'Synthetic license.\n');
+    assert.throws(()=>importCapability('rule',executableExtension,{home:library,name:'unsafe-extension',nativeEntrypoints:nativeMap('codex','rule.exe')}),/file extension does not match|non-executable text file/);
+
+    const reparse=join(root,'reparse-package'),external=join(root,'external-package-files');mkdirSync(reparse);mkdirSync(external);
+    writeFileSync(join(reparse,'rule.md'),authoredRule);writeFileSync(join(reparse,'LICENSE.txt'),'Synthetic license.\n');
+    writeFileSync(join(external,'companion.txt'),'Outside the package root.\n');
+    symlinkSync(external,join(reparse,'linked-directory'),'junction');
+    assert.throws(()=>importCapability('rule',reparse,{home:library,name:'reparse-package',nativeEntrypoints:nativeMap('codex','rule.md')}),/symbolic links/);
 
     const linked=join(root,'linked');mkdirSync(linked);
     writeFileSync(join(linked,'rule.md'),'# Linked fixture\n\nSee [companion](companion.md).\n');writeFileSync(join(linked,'companion.md'),'Retain this linked sibling.\n');writeFileSync(join(linked,'LICENSE.txt'),'Synthetic license.\n');

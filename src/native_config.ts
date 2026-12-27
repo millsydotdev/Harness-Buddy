@@ -73,6 +73,24 @@ export function parseJsoncObject(source: string, label = 'JSONC'): Record<string
   return parsed as Record<string, unknown>;
 }
 
+/** Copilot's MCP shape is scope-specific: global always wraps mcpServers;
+ * project files may use either that exact wrapper or a bare server map. */
+export function parseCopilotMcpObject(data: Record<string, unknown>, scope: 'global' | 'project'): Record<string, unknown> {
+  const keys = Object.keys(data);
+  const schemaOk = !Object.hasOwn(data, '$schema') || typeof data.$schema === 'string';
+  const wrapper = Object.hasOwn(data, 'mcpServers');
+  if (!schemaOk) throw new Error('Invalid Copilot MCP $schema value.');
+  if (scope === 'global' && !wrapper) throw new Error('Global Copilot MCP configuration requires mcpServers.');
+  if (wrapper) {
+    if (keys.some(key => key !== 'mcpServers' && key !== '$schema')) throw new Error('Ambiguous Copilot MCP wrapper.');
+    const servers = data.mcpServers;
+    if (!servers || typeof servers !== 'object' || Array.isArray(servers)) throw new Error('Invalid Copilot MCP server mapping.');
+    return servers as Record<string, unknown>;
+  }
+  if (keys.some(key => key !== '$schema' && (!data[key] || typeof data[key] !== 'object' || Array.isArray(data[key])))) throw new Error('Invalid bare project Copilot MCP mapping.');
+  return Object.fromEntries(Object.entries(data).filter(([key]) => key !== '$schema'));
+}
+
 /** JSON.parse accepts duplicate object properties; configuration must not. */
 function rejectDuplicateJsonKeys(source: string): void {
   let pos = 0;
