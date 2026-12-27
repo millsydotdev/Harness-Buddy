@@ -33,6 +33,11 @@ const heavy = {
   'dist/lsp_guard_goals.test.js': 720,
   'dist/maintenance_isolated_recovery.test.js': 1020,
   'dist/native_drift_privacy.test.js': 180,
+  // Windows Node 24/26 runs 51966468426 completed this exclusive file in
+  // 27.5/28.3 minutes. Use a 35-minute scheduling estimate so it starts near
+  // the beginning of its shard instead of being stranded behind other long
+  // suites; this changes placement only, never coverage or execution limits.
+  'dist/native_workflow.test.js': 2100,
   'dist/opencode_native_definition.test.js': 1380,
   'dist/phase1_proxy_pool.test.js': 420,
   'dist/phase3_blueprints_lint_http.test.js': 120,

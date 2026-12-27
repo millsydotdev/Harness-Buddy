@@ -43,6 +43,10 @@ test('Windows CI partitions the actual compiled and script test globs exactly, i
   assert.deepEqual([...files].sort(),rows.map(row=>row.path).sort());
   assert.ok(files.includes('dist/windows_acl.test.js'));
   assert.ok(files.includes('scripts/ci-windows-shards.test.mjs'));
+  const nativeWorkflow=rows.find(row=>row.path==='dist/native_workflow.test.js');
+  assert.equal(nativeWorkflow?.weight,2100,'Windows native workflow timing must use its measured runtime, not source size');
+  const nativeWorkflowShard=groups.find(group=>group.files.includes('dist/native_workflow.test.js'));
+  assert.equal(nativeWorkflowShard?.files[0],'dist/native_workflow.test.js','Long exclusive Windows native workflow suite must run at the start of its shard');
   for(const family of ['skills','skills-receipts','skills-journal','skills-mcp-retrieval','skills-trust-sources','skills-evaluation','skills-package-identity','skills-native-catalogue','skills-native-wiring','skills-gateways','skills-hooks','skills-portable']) assert.ok(files.includes('dist/'+family+'.test.js'), 'Missing maintained skill test family');
   assert.ok(!files.includes('dist/skills.test-helper.js'));
   assert.ok(partition(Array.from({length:WINDOWS_SHARD_COUNT},(_,i)=>({path:'test-'+i,weight:1})),WINDOWS_SHARD_COUNT).every(group=>group.files.length===1));

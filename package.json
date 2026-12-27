@@ -47,6 +47,7 @@
     "dist/blueprints.js",
     "dist/bundles.js",
     "dist/capabilities.js",
+    "dist/claude_hook.js",
     "dist/aider_rule.js",
     "dist/ci_gate.js",
     "dist/cli.js",

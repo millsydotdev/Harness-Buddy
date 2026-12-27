@@ -16,8 +16,10 @@ const native='---\ndescription: "Authored fixture"\nglobs: "src/**/*.ts"\nalways
 test('Cursor project rule literal MDC subset preserves declared activation and rejects foreign metadata',()=>{
   assert.equal(renderCursorMdcRule(native,'marker'),native);
   assert.match(renderCursorMdcRule(plain,'marker'),/alwaysApply: true/);
-  for(const valid of [native,'---\nalwaysApply: false\n---\n'+plain,'---\nalwaysApply: false\ndescription: Relevant fixture\n---\n'+plain])assert.doesNotThrow(()=>parseCursorMdcRule(valid));
-  for(const metadata of ['alwaysApply: true\nalwaysApply: false','alwaysApply: &mode true','alwaysApply: !custom true','alwaysApply: false\napplyTo: "**"','alwaysApply: false\nexcludeAgent: coding-agent','alwaysApply: false\nglobs: [src/**]','alwaysApply: true\nglobs: src/**','alwaysApply: "true"','description: no explicit mode','alwaysApply: false\ndescription: *unknown']){
+  const alwaysWithIgnoredFields='---\nalwaysApply: true\nglobs: src/**\ndescription: Ignored by Cursor when alwaysApply is true\n---\n'+plain;
+  for(const valid of [native,alwaysWithIgnoredFields,'---\nalwaysApply: false\n---\n'+plain,'---\nalwaysApply: false\ndescription: Relevant fixture\n---\n'+plain])assert.doesNotThrow(()=>parseCursorMdcRule(valid));
+  assert.equal(verifyNativeConfigHealth('cursor','rule',[{path:'always.mdc',content:Buffer.from(alwaysWithIgnoredFields)}]).ok,true);
+  for(const metadata of ['alwaysApply: true\nalwaysApply: false','alwaysApply: &mode true','alwaysApply: !custom true','alwaysApply: false\napplyTo: "**"','alwaysApply: false\nexcludeAgent: coding-agent','alwaysApply: false\nglobs: [src/**]','alwaysApply: "true"','description: no explicit mode','alwaysApply: false\ndescription: *unknown']){
     const bad='---\n'+metadata+'\n---\n'+plain;
     assert.throws(()=>renderCursorMdcRule(bad,'marker'));
     assert.equal(verifyNativeConfigHealth('cursor','rule',[{path:'marker.mdc',content:Buffer.from(bad)}]).ok,false);

@@ -239,6 +239,7 @@ test('OpenCode bundle previews exact hashed native definition bytes and logical 
     assert.equal(setup([{...ts,text:'import { tool } from "@opencode/plugin"; export default tool({'}]).valid,false);
     const workflow={id:'workflow',kind:'workflow' as const,name:'review-source',file:'command.md',text:command};
     assert.equal(setup([{...workflow,text:shell}]).valid,false);
+    assert.equal(setup([{...workflow,text:"---\nvariant: ignored\n---\n"+command}]).valid,false);
     const good=setup([workflow]);assert.equal(good.valid,true);
     assert.ok(good.components[0]!.permissions.includes('executable:opencode-expanded-command-shell-outside-agent-permissions'));
     assert.equal(setup([workflow,{id:'shell',kind:'shell-command',name:workflow.name,file:'shell.md',text:shell}]).valid,false);
@@ -358,3 +359,49 @@ test('OpenCode bundle rejects mixed raw MCP/LSP config before import; checked dy
     }
   }finally{rmSync(root,{recursive:true,force:true});}
 });
+
+for (const scope of ['project', 'global'] as const) {
+  test(`OpenCode ${scope} refuses a command variant the host discards without exposing its value`, t => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'hb-oc-variant-')));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const base = join(root, 'base'), data = join(root, 'data');
+    mkdirSync(base);
+    for (const kind of ['workflow', 'prompt-command', 'shell-command'] as const) {
+      const source = join(root, kind);
+      mkdirSync(source);
+      const text = '---\nmodel: example/base\n"variant": private-marker\n---\n' + (kind === 'shell-command' ? shell : command);
+      writeFileSync(join(source, 'marker.md'), text);
+      const { id } = importCapability(kind, source, { home: data, name: 'marker' });
+      trustCapability(id, data);
+      approveCapabilityActivation(id, data, 'opencode');
+      const preview = previewCapabilityWiring(id, 'opencode', base, data, scope);
+      assert.equal(preview.health.ok, false);
+      assert.match(JSON.stringify(preview.health), /variant/);
+      assert.doesNotMatch(JSON.stringify(preview.health), /private-marker/);
+      assert.throws(() => wireCapability(id, 'opencode', base, data, scope), /health check failed/);
+      assert.equal(existsSync(preview.target), false);
+    }
+  });
+
+  test(`OpenCode ${scope} preserves model, agent, subtask, body literals and unrelated owner variants`, t => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), 'hb-oc-supported-')));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const base = join(root, 'base'), data = join(root, 'data'), source = join(root, 'source');
+    const target = join(base, scope === 'project' ? '.opencode' : '.config/opencode', 'commands');
+    mkdirSync(target, { recursive: true });
+    mkdirSync(source);
+    const other = join(target, 'owner.md'), prior = '---\nvariant: owner\n---\nOwner\n';
+    writeFileSync(other, prior);
+    const text = '---\nmodel: example/base\nagent: plan\nsubtask: false\n---\nDiscuss variant: demo for $1.\n';
+    writeFileSync(join(source, 'marker.md'), text);
+    const { id } = importCapability('workflow', source, { home: data, name: 'marker' });
+    trustCapability(id, data);
+    approveCapabilityActivation(id, data, 'opencode');
+    assert.equal(previewCapabilityWiring(id, 'opencode', base, data, scope).health.ok, true);
+    const result = wireCapability(id, 'opencode', base, data, scope);
+    assert.equal(readFileSync(join(target, 'marker.md'), 'utf8'), text);
+    restoreWiring(result.transaction, data, base);
+    assert.equal(existsSync(join(target, 'marker.md')), false);
+    assert.equal(readFileSync(other, 'utf8'), prior);
+  });
+}

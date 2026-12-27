@@ -6,7 +6,32 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { parsePiPrompt, renderPiPrompt } from './pi_prompt.js';
-import { importCapability, trustCapability, approveCapabilityActivation, capabilitySupport, previewCapabilityWiring, wireCapability, restoreWiring } from './capabilities.js';
+import { pathToFileURL } from 'node:url';
+import { readNativeDriftInventory, importCapability, trustCapability, approveCapabilityActivation, capabilitySupport, previewCapabilityWiring, wireCapability, restoreWiring } from './capabilities.js';
+
+test('Pi project prompt refuses an existing global name because the native loader selects global first', () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'hb-pi-prompt-shadow-')));
+  const previousHome = process.env.HOME, previousAgent = process.env.PI_CODING_AGENT_DIR;
+  try {
+    const home = join(root, 'home'), project = join(root, 'project'), agent = join(root, 'agent'), library = join(root, 'registry'), source = join(root, 'source');
+    for (const dir of [home, project, agent, source]) mkdirSync(dir);
+    process.env.HOME = home; process.env.PI_CODING_AGENT_DIR = agent;
+    mkdirSync(join(agent, 'prompts'));
+    const owner = join(agent, 'prompts', 'review.md');
+    writeFileSync(owner, '---\ndescription: Global owner\n---\nUse global content.');
+    writeFileSync(join(source, 'review.md'), 'Project content.');
+    const record = importCapability('workflow', source, { home: library, name: 'review' });
+    trustCapability(record.id, library); approveCapabilityActivation(record.id, library);
+    assert.throws(() => previewCapabilityWiring(record.id, 'pi', project, library, 'project'), /Pi project prompt name is already loaded/);
+    assert.throws(() => wireCapability(record.id, 'pi', project, library, 'project'), /Pi project prompt name is already loaded/);
+    assert.equal(existsSync(join(project, '.pi', 'prompts', 'review.md')), false);
+    assert.equal(readFileSync(owner, 'utf8'), '---\ndescription: Global owner\n---\nUse global content.');
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    if (previousAgent === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previousAgent;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test('Pi prompt templates preserve native argument syntax and reject ambiguous metadata', () => {
   const raw = '---\ndescription: Review notes\nargument-hint: "[focus]"\n---\nReview ${1:-correctness}. $@ $ARGUMENTS';
@@ -140,5 +165,104 @@ test('Pi explicit prompt/workflow wiring uses the selected global agent root or 
   } finally {
     keys.forEach((key,index)=>{const value=before[index];if(value===undefined)delete process.env[key];else process.env[key]=value;});
     rmSync(root,{recursive:true,force:true});
+  }
+});
+
+test('Pi prompts use the native home and file URL directory across preview, apply, drift and rollback', () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'hb-pi-prompt-home-')));
+  const home = join(root, 'user'), data = join(root, 'library'), source = join(root, 'source');
+  const env = ['HOME', 'USERPROFILE', 'PI_CODING_AGENT_DIR'] as const;
+  const before = env.map(key => process.env[key]);
+  try {
+    for (const path of [home, source]) mkdirSync(path, { mode: 0o700 });
+    process.env.HOME = process.env.USERPROFILE = home;
+    writeFileSync(join(source, 'note.md'), 'Review $1.');
+    const custom = join(home, 'agent dir');
+    for (const [kind, override, directory] of [
+      ['prompt-command', '~', home],
+      ['workflow', '~/agent dir', custom],
+      ['prompt-command', pathToFileURL(custom).href, custom],
+    ] as const) {
+      const item = importCapability(kind, source, { home: data, name: 'scoped-note' });
+      trustCapability(item.id, data);
+      approveCapabilityActivation(item.id, data, 'pi');
+      process.env.PI_CODING_AGENT_DIR = override;
+      const target = join(directory, 'prompts'), file = join(target, 'scoped-note.md');
+      assert.equal(previewCapabilityWiring(item.id, 'pi', home, data).target, target);
+      assert.equal(existsSync(file), false);
+      const receipt = wireCapability(item.id, 'pi', home, data);
+      assert.equal(receipt.target, target);
+      assert.equal(parsePiPrompt(readFileSync(file, 'utf8')).body, 'Review $1.');
+      const inventory = () => readNativeDriftInventory(data, { globalHome: home });
+      assert.ok(inventory().latest.some(row => row.transaction === receipt.transaction && row.destination === file));
+      process.env.PI_CODING_AGENT_DIR = '~/different-agent';
+      assert.ok(inventory().conflicts.some(row => row.transaction === receipt.transaction));
+      assert.throws(() => restoreWiring(receipt.transaction, data, home), /Invalid wiring backup/);
+      assert.equal(existsSync(file), true);
+      process.env.PI_CODING_AGENT_DIR = directory;
+      restoreWiring(receipt.transaction, data, home);
+      assert.equal(existsSync(file), false);
+    }
+  } finally {
+    env.forEach((key, i) => { if (before[i] === undefined) delete process.env[key]; else process.env[key] = before[i]; });
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Pi refuses ambiguous global prompt roots without redirecting project or isolated-home prompts', () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'hb-pi-prompt-scope-')));
+  const home = join(root, 'user'), other = join(root, 'other'), project = join(root, 'project');
+  const data = join(root, 'library'), source = join(root, 'source');
+  const env = ['HOME', 'USERPROFILE', 'PI_CODING_AGENT_DIR'] as const;
+  const before = env.map(key => process.env[key]);
+  try {
+    for (const path of [home, other, project, source]) mkdirSync(path, { mode: 0o700 });
+    process.env.HOME = process.env.USERPROFILE = home;
+    writeFileSync(join(source, 'note.md'), 'Project note.');
+    const item = importCapability('workflow', source, { home: data, name: 'scoped-workflow' });
+    trustCapability(item.id, data);
+    approveCapabilityActivation(item.id, data, 'pi');
+    for (const bad of ['relative', '~someone/agent', '~/../outside', 'file://remote/agent',
+      'file:///broken%ZZ', 'file:///tmp/agent?extra', 'file:///tmp/agent%00']) {
+      process.env.PI_CODING_AGENT_DIR = bad;
+      assert.throws(() => previewCapabilityWiring(item.id, 'pi', home, data), /Pi prompt/);
+      assert.throws(() => wireCapability(item.id, 'pi', home, data), /Pi prompt/);
+      assert.equal(previewCapabilityWiring(item.id, 'pi', other, data).target, join(other, '.pi/agent/prompts'));
+    }
+    assert.throws(() => wireCapability(item.id, 'pi', project, data, 'project'), /Pi prompt/);
+    delete process.env.PI_CODING_AGENT_DIR;
+    const receipt = wireCapability(item.id, 'pi', project, data, 'project');
+    assert.equal(receipt.target, join(project, '.pi/prompts'));
+    assert.ok(existsSync(join(receipt.target, 'scoped-workflow.md')));
+    restoreWiring(receipt.transaction, data, project);
+    assert.equal(existsSync(join(receipt.target, 'scoped-workflow.md')), false);
+    assert.deepEqual(fs.readdirSync(home), []);
+    assert.deepEqual(fs.readdirSync(other), []);
+  } finally {
+    env.forEach((key, i) => { if (before[i] === undefined) delete process.env[key]; else process.env[key] = before[i]; });
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Pi project prompts reject global shadows with normalized agent directory overrides', () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'hb-pi-shadow-normalized-')));
+  const keys = ['HOME', 'USERPROFILE', 'PI_CODING_AGENT_DIR'] as const;
+  const before = keys.map(key => process.env[key]);
+  try {
+    const home = join(root, 'home'), project = join(root, 'project'), agent = join(home, 'agent'), library = join(root, 'data'), source = join(root, 'source');
+    for (const dir of [home, project, source, join(agent, 'prompts')]) mkdirSync(dir, { recursive: true });
+    process.env.HOME = process.env.USERPROFILE = home;
+    writeFileSync(join(agent, 'prompts', 'review.md'), 'Global owner');
+    writeFileSync(join(source, 'review.md'), 'Project content');
+    const record = importCapability('workflow', source, { home: library, name: 'review' });
+    trustCapability(record.id, library); approveCapabilityActivation(record.id, library);
+    for (const override of [agent, '~/agent', pathToFileURL(agent).href]) {
+      process.env.PI_CODING_AGENT_DIR = override;
+      assert.throws(() => previewCapabilityWiring(record.id, 'pi', project, library, 'project'), /already loaded/);
+      assert.throws(() => wireCapability(record.id, 'pi', project, library, 'project'), /already loaded/);
+    }
+  } finally {
+    keys.forEach((key, i) => { if (before[i] === undefined) delete process.env[key]; else process.env[key] = before[i]; });
+    rmSync(root, { recursive: true, force: true });
   }
 });

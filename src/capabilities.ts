@@ -9,7 +9,8 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { dataHome, isExecutableResource, readRegistry, skillPermissions, writeRegistry } from './store.js';
 import { classifySkillFile, getSkill, skillResourcePathsForPermissions, trustedSkillResourcePaths } from './skills.js';
 import { runtimeEligibility } from './lifecycle-state.js';
-import { assertNoRawSecrets, assertSafeMcpDefinition, capabilityActivationCurrent, impliedPermissionsForKind, nativeWorkflowDefinitionPath, workflowActivationPermissionsHash, mergeAntigravityHooks, mergeCodexTomlMcp, mergeGooseYamlMcp, mergeManagedRuleBlock, parseJsoncObject, parseOpenCodeNamedCommand, parseCursorMdcRule, parseMcpConfigText, patchJsoncTopLevelKey, redactSecretsInText, renderCursorMdcRule, renderGooseYamlRecipe, renderMarkdownAgentToCodexToml, toggleCodexTomlPlugin, verifyNativeConfigHealth, type NativeConfigHealthReport } from './native_config.js';
+import { assertGeminiHookPackage, assertNoRawSecrets, assertSafeMcpDefinition, capabilityActivationCurrent, impliedPermissionsForKind, nativeWorkflowDefinitionPath, workflowActivationPermissionsHash, mergeAntigravityHooks, mergeCodexTomlMcp, mergeGooseYamlMcp, mergeManagedRuleBlock, parseJsoncObject, parseOpenCodeNamedCommand, parseCursorMdcRule, parseMcpConfigText, patchJsoncTopLevelKey, redactSecretsInText, renderCursorMdcRule, renderGooseYamlRecipe, renderMarkdownAgentToCodexToml, toggleCodexTomlPlugin, verifyNativeConfigHealth, type NativeConfigHealthReport } from './native_config.js';
+import { assertClaudeHookEvents } from './claude_hook.js';
 import { renderGeminiCommand } from './gemini_command.js';
 import { piAgentDirectory } from './host_config_paths.js';
 import { renderPiPrompt } from './pi_prompt.js';
@@ -255,7 +256,35 @@ function isPiPrompt(kind: CapabilityKind, harness: NativeHarness): boolean {
   return harness === 'pi' && (kind === 'prompt-command' || kind === 'workflow');
 }
 function piPromptAuthority(baseDir: string, scope: WiringScope): string {
-  return scope === 'global' ? piAgentDirectory(baseDir) : resolve(baseDir);
+  const home = resolve(baseDir);
+  if (scope === 'project') return home;
+  const configured = selectedHostEnvironment(home).PI_CODING_AGENT_DIR;
+  if (!configured) return piAgentDirectory(home);
+
+  // Pi v1.0.1 getAgentDir()/normalizePath() expands ~ and file:// before
+  // discovering prompts. Never turn those into literal paths under the cwd.
+  const invalid = () => new Error('Pi prompt directory requires an absolute path, a home-relative path or a canonical local file URL.');
+  if (/[\0\r\n]/.test(configured)) throw invalid();
+  if (configured === '~' || configured.startsWith('~/') || (process.platform === 'win32' && configured.startsWith('~\\'))) {
+    // Pi expands against os.homedir(). Do not redirect an isolated home or
+    // allow a home-relative spelling to escape its selected authority.
+    if (home !== resolve(homedir())) throw invalid();
+    const target = join(home, configured.slice(2));
+    const suffix = relative(home, target);
+    if (isAbsolute(suffix) || suffix === '..' || suffix.startsWith('..' + sep)) throw invalid();
+    return target;
+  }
+  if (configured.startsWith('file://')) {
+    let path: string;
+    try { path = fileURLToPath(configured); } catch { throw invalid(); }
+    if (!configured.startsWith('file:///') || configured.startsWith('file:////') ||
+        /[\0\r\n]/.test(path) || pathToFileURL(path).href !== configured) throw invalid();
+    return resolve(path);
+  }
+  // A global publication has no stable host working directory. Pi also
+  // translates Unix drive aliases on Windows before resolving the path.
+  if (!isAbsolute(configured) || (process.platform === 'win32' && /^[/\\](?![/\\])/.test(configured))) throw invalid();
+  return resolve(configured);
 }
 // New native Pi prompts must never select an alias or non-directory parent,
 // including when PI_CODING_AGENT_DIR is explicitly outside HOME.
@@ -270,9 +299,18 @@ function assertPiPromptDirectory(target: string): void {
     if (dir === dirname(dir)) break;
   }
 }
-function assertPiPromptDestination(path: string, desired: Buffer): void {
+function assertPiPromptDestination(path: string, desired: Buffer, globalPromptRoot?: string): void {
   if (desired.length > MAX_CAPABILITY_FILE_BYTES) throw new Error('Pi prompt exceeds the checked text size limit.');
   assertPiPromptDirectory(dirname(path));
+  if (globalPromptRoot) {
+    assertPiPromptDirectory(globalPromptRoot);
+    const shadow = join(globalPromptRoot, basename(path));
+    try {
+      const existing = lstatSync(shadow);
+      if (!existing.isFile() || existing.isSymbolicLink() || existing.nlink !== 1) throw new Error('Pi global prompt name is ambiguous.');
+      throw new Error('Pi project prompt name is already loaded from the global prompt directory.');
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  }
   try {
     const row = lstatSync(path);
     if (!row.isFile() || row.isSymbolicLink() || row.nlink !== 1 || realpathSync(path) !== path || row.size > MAX_CAPABILITY_FILE_BYTES || !readBoundedCapabilityFile(path,true).contents.equals(desired)) throw new Error('Pi prompt destination already exists; refusing to overwrite an unrelated file.');
@@ -636,7 +674,7 @@ export function capabilitySupportInfo(kind: CapabilityKind, harness: NativeHarne
     return { support: 'unsupported', evidence: 'official-contract', reason: `Freebuff documents no ${kind} discovery surface for Harness Buddy to wire.` };
   }
   if (harness === 'codex' && kind === 'rule') {
-    return { support: 'native', evidence: 'official-contract', reason: 'Managed-block Markdown rule renderer merges idempotently into AGENTS.md without altering user prose.' };
+    return { support: 'native', evidence: 'official-contract', reason: 'Managed rules preserve owner prose in AGENTS.md and refuse a shadowing AGENTS.override.md.' };
   }
   if (harness === 'codex' && scope === 'project' && (kind === 'workflow' || kind === 'prompt-command')) {
     return { support: 'preview-only', evidence: 'official-contract', reason: 'Project workflows should use skills; legacy custom prompts are local-only and deprecated. No project prompt adapter is enabled.' };
@@ -686,13 +724,19 @@ export function capabilitySupportInfo(kind: CapabilityKind, harness: NativeHarne
       ? { support: 'native', evidence: 'official-contract', reason: `${harness} documents this agent definition format and discovery path.` }
       : { support: 'preview-only', evidence: 'adapter-fixture', reason: 'The destination has adapter fixture coverage, but native agent discovery and format are not established.' };
   }
-  if (harness === 'codex' && ['mcp', 'hook'].includes(kind)) {
+  if (harness === 'codex' && kind === 'hook') {
+    return { support: 'native', evidence: 'official-contract', reason: 'Codex command hook groups preserve supported event filters. Other handlers and ignored filters are refused. Host trust is separate.' };
+  }
+  if (harness === 'codex' && kind === 'mcp') {
     return { support: 'native', evidence: 'official-contract', reason: `Codex documents this ${kind} configuration surface.` };
   }
   if (harness === 'claude' && ['rule', 'workflow', 'prompt-command', 'mcp', 'hook', 'plugin'].includes(kind)) {
     return { support: 'native', evidence: 'official-contract', reason: `Claude Code documents this ${kind} format and discovery surface.` };
   }
-  if (harness === 'gemini' && ['workflow', 'prompt-command', 'mcp', 'hook', 'plugin'].includes(kind)) {
+  if (harness === 'gemini' && kind === 'hook') {
+    return { support: 'native', evidence: 'official-contract', reason: 'Gemini CLI supports grouped command hooks with tool patterns or exact session and compression triggers. Folder trust and merged settings remain host decisions.' };
+  }
+  if (harness === 'gemini' && ['workflow', 'prompt-command', 'mcp', 'plugin'].includes(kind)) {
     return { support: 'native', evidence: 'official-contract', reason: `Gemini CLI documents this ${kind} format and discovery surface.` };
   }
   if (harness === 'opencode' && ['workflow', 'prompt-command', 'mcp', 'plugin'].includes(kind)) {
@@ -992,13 +1036,41 @@ function openCodeRuleDestination(homeDir: string, scope: WiringScope): string {
   return relative(homeDir, target);
 }
 
+// Codex rust-v0.158.0: core/src/agents_md.rs selects the first project
+// file before trimming. codex-home/src/instructions skips blank global
+// files. Never retarget an approved merge into an owner override.
+function codexRuleDestination(baseDir: string, scope: WiringScope): string {
+  if (scope === 'global') {
+    const configured = selectedHostEnvironment(baseDir).CODEX_HOME;
+    if (configured && (!isAbsolute(configured) || resolve(configured) !== resolve(baseDir, '.codex'))) {
+      throw new Error('Custom CODEX_HOME requires a separately verified global rule authority. No rule was written.');
+    }
+  }
+  const path = scope === 'project' ? 'AGENTS.md' : '.codex/AGENTS.md';
+  const dir = dirname(resolve(baseDir, path));
+  const override = join(dir, 'AGENTS.override.md');
+  const label = 'Codex AGENTS.override.md';
+  if (scope === 'project') {
+    assertGooseRuleDirectory(dir, label);
+    try { lstatSync(override); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return path;
+      throw error;
+    }
+  } else {
+    const bytes = readGooseHints(override, label);
+    // Match Rust str::trim, including U+0085 as whitespace and keeping BOM.
+    if (!bytes || !/[^\p{White_Space}]/u.test(bytes.toString('utf8'))) return path;
+  }
+  throw new Error(label + ' takes precedence or is unsafe. Review the override before changing AGENTS.md.');
+}
+
 function managedRuleRelativePath(harness:NativeHarness,baseDir:string,scope:WiringScope):string {
   const homeDir=resolve(baseDir);
   if(harness==='pi')return piRuleDestination(homeDir,scope);
   if(harness==='goose')return '.goosehints';
   if(harness==='opencode')return openCodeRuleDestination(homeDir,scope);
   if(harness==='freebuff'&&scope==='project')return 'AGENTS.md';
-  if(harness==='codex')return scope==='project'?'AGENTS.md':'.codex/AGENTS.md';
+  if(harness==='codex')return codexRuleDestination(homeDir,scope);
   if(harness==='gemini')return scope==='project'?'GEMINI.md':'.gemini/GEMINI.md';
   throw new Error('Unsupported managed instruction authority.');
 }
@@ -1179,7 +1251,7 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
         const raw = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(join(packageRoot, file.path)));
         const content = Buffer.from(renderPiPrompt(raw, capability.description), 'utf8');
         const path = capability.name + '.md';
-        if (missingOnly) assertNativeDestinationAbsent(join(target,path),'Pi prompt'); else assertPiPromptDestination(join(target, path), content);
+        if (missingOnly) assertNativeDestinationAbsent(join(target,path),'Pi prompt'); else assertPiPromptDestination(join(target, path), content, scope === 'project' ? join(piPromptAuthority(homedir(), 'global'), 'prompts') : undefined);
         return { path, content };
       }
       if (harness === 'gemini' && (capability.kind === 'workflow' || capability.kind === 'prompt-command')) {
@@ -1261,6 +1333,69 @@ function capabilityPayloads(capability: CapabilityRecord, harness: NativeHarness
     });
   }
   return configurationPayloads(capability.kind,capability.files,path=>readFileSync(join(packageRoot,path),'utf8'),harness,homeDir,scope);
+}
+
+// openai/codex rust-v0.158.0, config/src/hook_config.rs and
+// hooks/src/events/common.rs. Only validate incoming groups. The owner
+// file can also contain native handlers outside our command permission.
+const codexMatchedEvents = new Set([
+  'PreToolUse', 'PermissionRequest', 'PostToolUse', 'PreCompact', 'PostCompact',
+  'SessionStart', 'SessionEnd', 'SubagentStart', 'SubagentStop',
+]);
+const codexUnfilteredEvents = new Set(['UserPromptSubmit', 'Stop', 'Interrupt']);
+const codexCommandFields = new Set([
+  'type', 'command', 'commandWindows', 'command_windows', 'timeout', 'async',
+  'statusMessage', 'additionalContextLimit',
+]);
+
+function codexHookEvents(config: Record<string, unknown>): Record<string, unknown> {
+  const wrapped = Object.hasOwn(config, 'hooks');
+  if (wrapped && (Object.keys(config).some(key => key !== 'hooks' && key !== 'description') ||
+      (config.description != null && typeof config.description !== 'string'))) {
+    throw new Error('Codex hook package has invalid top-level fields.');
+  }
+  const events = wrapped ? record(config.hooks, 'Codex hook events') : config;
+  if (!Object.keys(events).length) throw new Error('Codex hook package requires an event.');
+  for (const [event, groups] of Object.entries(events)) {
+    if (!codexMatchedEvents.has(event) && !codexUnfilteredEvents.has(event)) {
+      throw new Error('Codex hook event is unsupported.');
+    }
+    if (!Array.isArray(groups) || !groups.length) throw new Error('Codex hook event requires matcher groups.');
+    for (const entry of groups) {
+      const group = record(entry, 'Codex hook group');
+      if (Object.keys(group).some(key => key !== 'matcher' && key !== 'hooks') ||
+          !Array.isArray(group.hooks) || !group.hooks.length) {
+        throw new Error('Codex hook group requires a nonempty hooks array and optional matcher.');
+      }
+      const matcher = group.matcher;
+      if (matcher != null && typeof matcher !== 'string') throw new Error('Codex hook matcher must be a string.');
+      // Codex drops the matcher on these events. Never widen a filter to all occurrences.
+      if (codexUnfilteredEvents.has(event) && matcher != null && matcher !== '' && matcher !== '*') {
+        throw new Error(`Codex hook ${event} ignores its matcher. Refusing to broaden the event scope.`);
+      }
+      for (const handler of group.hooks) validateCodexCommandHook(record(handler, 'Codex hook handler'));
+    }
+  }
+  return events;
+}
+
+function validateCodexCommandHook(handler: Record<string, unknown>): void {
+  if (handler.type !== 'command') {
+    throw new Error('Codex hook approval covers lifecycle commands only. Other handler types cannot be wired.');
+  }
+  const validCommand = (value: unknown) => typeof value === 'string' && /[^\p{White_Space}]/u.test(value) && !value.includes('\0');
+  const windows = handler.commandWindows ?? handler.command_windows;
+  if (!validCommand(handler.command) || (windows != null && !validCommand(windows)) ||
+      (Object.hasOwn(handler, 'commandWindows') && Object.hasOwn(handler, 'command_windows'))) {
+    throw new Error('Codex hook requires a nonempty command and at most one nonempty Windows override.');
+  }
+  const unsigned = (value: unknown) => value == null || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0);
+  if (Object.keys(handler).some(key => !codexCommandFields.has(key)) ||
+      !unsigned(handler.timeout) || !unsigned(handler.additionalContextLimit) ||
+      (handler.async !== undefined && typeof handler.async !== 'boolean') ||
+      (handler.statusMessage != null && typeof handler.statusMessage !== 'string')) {
+    throw new Error('Codex hook command contains invalid or unsupported fields.');
+  }
 }
 
 /** Shared native configuration renderer. Bundle admission uses the exact
@@ -1363,11 +1498,13 @@ function configurationPayloads(kind:'mcp'|'lsp'|'hook',sourceFiles:readonly {pat
     : file;
   const outputPath = join(homeDir, resolvedFile);
   let current = readConfig(outputPath);
+  if (kind === 'hook' && harness === 'gemini') assertGeminiHookPackage(packageConfig, current);
   if (kind === 'hook') {
+    if (harness === 'claude') assertClaudeHookEvents(packageConfig);
     if (harness === 'antigravity') {
       current = mergeAntigravityHooks(current, packageConfig);
     } else {
-      const incoming = record(packageConfig.hooks ?? packageConfig, 'hook event');
+      const incoming = harness === 'codex' ? codexHookEvents(packageConfig) : record(packageConfig.hooks ?? packageConfig, 'hook event');
       const currentHooks = record(current.hooks ?? {}, 'hook event');
       for (const [event, value] of Object.entries(incoming)) {
         if (!Array.isArray(value)) throw new Error(`Invalid hook list for ${event}.`);
@@ -1708,7 +1845,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
       const label = namedLabel(harness);
       if (missingRepair||cursorRule) assertNativeDestinationAbsent(destination,label);
       else if(isOpenCodeNamed(capability.kind,harness))assertOpenCodeNamedDestination(capability.kind,homeDir,scope,target,payload.path,payload.content);
-      else if (harness === 'pi') assertPiPromptDestination(destination, payload.content);
+      else if (harness === 'pi') assertPiPromptDestination(destination, payload.content, scope === 'project' ? join(piPromptAuthority(homedir(), 'global'), 'prompts') : undefined);
       else assertAntigravityRulePath(destination, payload.content, label, harness === 'antigravity' ? 24000 : MAX_CAPABILITY_FILE_BYTES);
       const existing = readNativeDefinitionForMerge(destination,label,Boolean(missingRepair)||cursorRule);
       if (existing && !existing.equals(payload.content)) throw new Error(label + ' changed before checked publication.');
@@ -1802,6 +1939,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
         const label = managedRuleLabel(harness);
         if(isSharedProjectInstructions(capability.kind,harness,scope)&&(target!==resolve(homeDir)||payload.path!=='AGENTS.md'))throw new Error('Shared project instruction target changed before publication.');
         if(harness==='pi'&&(piRuleAuthority(homeDir,scope)!==target||piRuleDestination(homeDir,scope)!==payload.path))throw new Error('Pi context rule target changed before publication.');
+        if (harness === 'codex' && codexRuleDestination(homeDir, scope) !== payload.path) throw new Error('Codex rule target changed before publication.');
         if (harness === 'opencode' && openCodeRuleDestination(resolve(homeDir), scope) !== payload.path) throw new Error('OpenCode rule target changed before publication.');
         const prior = snapshot.files.find(file => file.path === payload.path)!;
         const expected=prior.existed?Buffer.from(prior.content??'','base64'):undefined;
@@ -2123,7 +2261,7 @@ function nativeDriftAllowedPaths(capability: {kind:CapabilityKind;name:string;fi
     if (harness==='pi') return [piRuleDestination(base,scope)];
     if (harness==='goose') return ['.goosehints'];
     if (harness==='opencode') return [openCodeRuleDestination(base,scope)];
-    if (harness==='codex') return [scope==='project'?'AGENTS.md':join('.codex','AGENTS.md')];
+    if (harness==='codex') return [codexRuleDestination(base,scope)];
     if (harness==='gemini') return [scope==='project'?'GEMINI.md':join('.gemini','GEMINI.md')];
     if (harness==='freebuff') return ['AGENTS.md'];
     return [name+(harness==='cursor'?'.mdc':'.md')];
@@ -2544,6 +2682,7 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
       const label = managedRuleLabel(snapshot.harness);
       if(isSharedProjectInstructions(snapshot.kind,snapshot.harness,snapshotScope)&&(snapshot.target!==resolve(snapshot.homeDir)||file.path!=='AGENTS.md'))throw new Error('Shared project instruction rollback target changed.');
       if(snapshot.harness==='pi'&&(piRuleAuthority(snapshot.homeDir,snapshotScope)!==snapshot.target||piRuleDestination(snapshot.homeDir,snapshotScope)!==file.path))throw new Error('Pi context rule rollback target changed.');
+      if (snapshot.harness === 'codex' && file.path !== codexRuleDestination(snapshot.homeDir, snapshotScope)) throw new Error('Codex rule rollback target changed.');
       if (snapshot.harness === 'opencode' && file.path !== openCodeRuleDestination(resolve(snapshot.homeDir), snapshotScope)) throw new Error('OpenCode rule rollback target changed.');
       const current = readGooseHints(target, label);
       if (!current || createHash('sha256').update(current).digest('hex') !== file.afterSha256) throw new Error(label + ' changed after activation; rollback stopped.');

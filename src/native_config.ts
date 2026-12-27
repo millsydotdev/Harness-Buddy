@@ -397,6 +397,73 @@ export function assertSafeMcpDefinition(value: unknown): void {
   }
 }
 
+// Gemini CLI v0.62.0, packages/core/src/hooks/{types,hookEventHandler,hookPlanner}.ts.
+// Tool patterns are interpreted by Gemini. Trigger matchers are exact strings.
+// With no event context the host selects every handler, even with a matcher.
+const geminiHookMatchers = new Map<string, 'tool' | 'none' | readonly string[]>([
+  ['BeforeTool', 'tool'], ['AfterTool', 'tool'],
+  ['SessionStart', ['startup', 'resume', 'clear']],
+  ['SessionEnd', ['exit', 'clear', 'logout', 'prompt_input_exit', 'other']],
+  ['PreCompress', ['manual', 'auto']],
+  ['BeforeAgent', 'none'], ['AfterAgent', 'none'], ['Notification', 'none'],
+  ['BeforeModel', 'none'], ['AfterModel', 'none'], ['BeforeToolSelection', 'none'],
+]);
+
+function geminiHookObject(value: unknown, fields?: string[]): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Gemini hook requires an object.');
+  if (fields && Object.keys(value).some(k => !fields.includes(k))) throw new Error('Gemini hook contains an unsupported or misplaced field.');
+  return value as Record<string, unknown>;
+}
+
+function assertGeminiCommandHook(value: unknown, disabled: Set<string>): void {
+  const hook = geminiHookObject(value, ['type', 'command', 'name', 'description', 'timeout', 'env']);
+  if (hook.type !== 'command' || typeof hook.command !== 'string' || !hook.command.trim() || hook.command.includes('\0')) {
+    throw new Error('Gemini hook requires a nonempty declarative command.');
+  }
+  if ((hook.name !== undefined && typeof hook.name !== 'string') ||
+      (hook.description !== undefined && typeof hook.description !== 'string') ||
+      (hook.timeout !== undefined && (typeof hook.timeout !== 'number' || !Number.isFinite(hook.timeout) || hook.timeout <= 0)) ||
+      (hook.env !== undefined && Object.values(geminiHookObject(hook.env)).some(v => typeof v !== 'string'))) {
+    throw new Error('Gemini hook has invalid command options.');
+  }
+  // HookRegistry.getHookName prefers a configured name over the command.
+  if (disabled.has(hook.name || hook.command)) throw new Error('Gemini hook is disabled in the target settings.');
+}
+
+/** Check only incoming definitions and same-file controls. Gemini owns merged settings and folder trust. */
+export function assertGeminiHookPackage(config: Record<string, unknown>, current: Record<string, unknown>): void {
+  const controls = current.hooksConfig === undefined ? {} : geminiHookObject(current.hooksConfig);
+  const names = controls.disabled === undefined ? [] : controls.disabled;
+  if (!Array.isArray(names) || names.some(n => typeof n !== 'string') ||
+      (controls.enabled !== undefined && typeof controls.enabled !== 'boolean')) {
+    throw new Error('Gemini hook controls in target settings are invalid.');
+  }
+  if (controls.enabled === false) throw new Error('Gemini hooks are disabled in the target settings.');
+  const disabled = new Set<string>(names);
+  const wrapped = Object.hasOwn(config, 'hooks');
+  if (wrapped && Object.keys(config).length !== 1) throw new Error('Gemini hook package cannot mix hooks with other settings.');
+  const events = wrapped ? geminiHookObject(config.hooks) : config;
+  if (!Object.keys(events).length) throw new Error('Gemini hook package has no events.');
+  for (const [event, groups] of Object.entries(events)) {
+    const mode = geminiHookMatchers.get(event);
+    if (!mode || !Array.isArray(groups) || !groups.length) throw new Error('Gemini hook requires a supported event and nonempty group list.');
+    for (const entry of groups) {
+      const group = geminiHookObject(entry, ['matcher', 'sequential', 'hooks']);
+      if (!Array.isArray(group.hooks) || !group.hooks.length ||
+          (group.sequential !== undefined && typeof group.sequential !== 'boolean') ||
+          (group.matcher !== undefined && typeof group.matcher !== 'string')) {
+        throw new Error('Gemini hook requires a valid group with a nonempty hooks array.');
+      }
+      const matcher = group.matcher?.trim();
+      if (matcher && matcher !== '*' && mode !== 'tool') {
+        if (mode === 'none') throw new Error(`Gemini hook event ${event} ignores the matcher. Omit it only if all occurrences are intended.`);
+        if (!mode.includes(matcher)) throw new Error(`Gemini hook event ${event} expects an exact trigger: ${mode.join(', ')}.`);
+      }
+      for (const handler of group.hooks) assertGeminiCommandHook(handler, disabled);
+    }
+  }
+}
+
 /**
  * Validates and merges Antigravity's native hooks.json format:
  * top-level named hooks mapping to `{ enabled?, SessionStart?, PreInvocation?, PostInvocation?, PreToolUse?, PostToolUse?, Stop? }`.
@@ -668,7 +735,9 @@ export function parseCursorMdcRule(source:string):void {
       if(key==='globs')globs=value;
     }else throw new Error('Unsupported Cursor rule metadata field or value.');
   }
-  if(alwaysApply===undefined||alwaysApply&&globs?.trim())throw new Error('Cursor rule requires an explicit, unambiguous activation mode.');
+  // Cursor documents that alwaysApply=true wins over description and globs.
+  // Preserve those scalar fields in the native file and let Cursor ignore them.
+  if(alwaysApply===undefined)throw new Error('Cursor rule requires an explicit, unambiguous activation mode.');
   assertNoRawSecrets(source,'Cursor project rule');
 }
 export function renderCursorMdcRule(markdown: string, ruleName: string, globs?: string[]): string {
@@ -910,7 +979,8 @@ function hasOpenCodeToolDeclaration(source:string):boolean {
 /** Conservative standalone native command subset. The host can merge YAML
  * name aliases and evaluate template shell blocks; never admit such aliases.
  * Only actual template content determines explicit shell classification. */
-export function parseOpenCodeNamedCommand(source:string):{body:string;explicitShell:boolean;ambiguousShell:boolean}{
+export function parseOpenCodeNamedCommand(source:string):{body:string;explicitShell:boolean;ambiguousShell:boolean;hasVariant:boolean}{
+  let hasVariant=false;
   if(Buffer.byteLength(source,'utf8')>128*1024||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\uFEFF]/u.test(source))throw new Error('Unsupported OpenCode command text.');
   const lines=source.split(/\r?\n/);
   let body=source;
@@ -924,6 +994,7 @@ export function parseOpenCodeNamedCommand(source:string):{body:string;explicitSh
     for(const pair of doc.contents.items){
       if(!isScalar(pair.key)||pair.key.anchor||pair.key.tag||typeof pair.key.value!=='string'||!isScalar(pair.value)||pair.value.anchor||pair.value.tag)throw new Error('OpenCode command metadata requires literal scalar fields.');
       const key=pair.key.value,value=pair.value.value;
+      if(key==='variant')hasVariant=true;
       if(key==='subtask'?typeof value!=='boolean':!['description','agent','model','variant'].includes(key)||typeof value!=='string')throw new Error('Unsupported OpenCode command metadata field or alias.');
     }
     body=lines.slice(end+1).join('\n');
@@ -931,7 +1002,7 @@ export function parseOpenCodeNamedCommand(source:string):{body:string;explicitSh
     throw new Error('Ambiguous OpenCode command metadata delimiter.');
   }
   if(!body.trim())throw new Error('OpenCode command template is empty.');
-  return {body,explicitShell:/!\x60[^\x60]+\x60/.test(body),ambiguousShell:/!\s*\x60/.test(body)};
+  return {body,hasVariant,explicitShell:/!\x60[^\x60]+\x60/.test(body),ambiguousShell:/!\s*\x60/.test(body)};
 }
 
 export function verifyNativeConfigHealth(
@@ -957,6 +1028,14 @@ export function verifyNativeConfigHealth(
         }else{
           if(!/^[a-z0-9]+(?:-[a-z0-9]+)*\.md$/.test(normalizedPath))throw new Error('Expected a direct OpenCode Markdown command.');
           const template=parseOpenCodeNamedCommand(source);
+          // OpenCode v1.18.35 accepts variant in ConfigCommandV1, but Command.state
+          // omits it and SessionPrompt.command forwards only the invocation value.
+          // Keep owner files parseable for collision checks. Block new projections.
+          if(template.hasVariant){
+            checks.push({check:'opencode-native-definition:'+normalizedPath,passed:false,
+              detail:'OpenCode ignores variant in command frontmatter. Select the variant at invocation instead.'});
+            continue;
+          }
           if(kind==='shell-command'?!template.explicitShell:template.ambiguousShell)throw new Error('Explicit OpenCode shell blocks require the shell-command kind.');
         }
         for(const ref of assertNoRawSecrets(source,normalizedPath))referencedCredentials.add(ref);
