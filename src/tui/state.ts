@@ -1,4 +1,8 @@
-export type TuiRoute = 'home' | 'harnesses' | 'library' | 'discover' | 'doctor' | 'goals' | 'replay';
+export type TuiRoute = 'home' | 'harnesses' | 'library' | 'discover' | 'tasks' | 'files' | 'problems' | 'doctor' | 'goals' | 'replay';
+export const tuiRoutes: readonly TuiRoute[] = ['home', 'harnesses', 'library', 'discover', 'tasks', 'files', 'problems'];
+export function tuiRouteForQuickKey(input:string):TuiRoute|undefined{
+  return /^[1-7]$/.test(input)?tuiRoutes[Number(input)-1]:undefined;
+}
 export type TuiFocus = 'navigation' | 'list' | 'inspector';
 export type TuiOverlay = 'search' | 'palette' | null;
 export type TuiLibrarySort = 'name' | 'kind' | 'recent';

@@ -12,6 +12,7 @@ test('authored native npm host receives an exact argument vector without shell e
   const root=realpathSync(mkdtempSync(join(tmpdir(),'hb native host ')));
   try{
     const fixture=authoredNativeHostFixture(root,'codex','process.stdout.write(JSON.stringify(process.argv.slice(2)))');
+    if(process.platform!=='win32')assert.ok(fixture.endsWith('.cjs'),'authored CommonJS host fixtures use an explicit CommonJS extension');
     const env={PATH:fixtureHostPath(fixture),PATHEXT:'.EXE;.CMD',...(process.env.SystemRoot?{SystemRoot:process.env.SystemRoot}:{})};
     const args=['value with spaces','%PATH%','!EXAMPLE!','&','a"b','end\\','file:literal'];
     assert.deepEqual(JSON.parse(runNativeHostText(fixture,args,env)),args);

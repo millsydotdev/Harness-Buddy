@@ -175,6 +175,7 @@ export function addTask(input: {
 
 export function updateTask(input: {
   id: string;
+  projectKey?: string;
   status?: TaskStatus;
   priority?: TaskPriority;
   required?: boolean;
@@ -186,18 +187,22 @@ export function updateTask(input: {
   if (input.acceptanceCheck !== undefined) assertCleanTaskText('ok', input.acceptanceCheck);
   const db = dbFor(input.home ?? dataHome());
   try {
-    const existing = db.prepare('SELECT * FROM tasks WHERE id = ?').get(input.id) as TaskRow | undefined;
+    const scopeSql=input.projectKey===undefined?'':' AND project_key = ?';
+    const scopeArgs=input.projectKey===undefined?[]:[input.projectKey];
+    const existing = db.prepare(`SELECT * FROM tasks WHERE id = ?${scopeSql}`).get(input.id,...scopeArgs) as TaskRow | undefined;
     if (!existing) throw new Error(`Unknown task ID: ${input.id}`);
     const now = new Date().toISOString();
-    db.prepare('UPDATE tasks SET status = ?, priority = ?, required = ?, acceptance_check = ?, updated_at = ? WHERE id = ?').run(
+    const changed=db.prepare(`UPDATE tasks SET status = ?, priority = ?, required = ?, acceptance_check = ?, updated_at = ? WHERE id = ?${scopeSql}`).run(
       input.status ?? existing.status,
       input.priority ?? existing.priority,
       input.required === undefined ? existing.required : (input.required ? 1 : 0),
       input.acceptanceCheck === undefined ? existing.acceptance_check : input.acceptanceCheck.trim(),
       now,
-      input.id
+      input.id,
+      ...scopeArgs
     );
-    return rowToTask(db.prepare('SELECT * FROM tasks WHERE id = ?').get(input.id) as TaskRow);
+    if(Number(changed.changes)!==1)throw new Error(`Unknown task ID: ${input.id}`);
+    return rowToTask(db.prepare(`SELECT * FROM tasks WHERE id = ?${scopeSql}`).get(input.id,...scopeArgs) as TaskRow);
   } finally {
     db.close();
   }

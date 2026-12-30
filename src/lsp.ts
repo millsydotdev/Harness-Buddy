@@ -739,6 +739,7 @@ function summarizeLspResult(operation: LspOperation, raw: unknown, projectRoot: 
   return raw ?? null;
 }
 
+type LspDiagnosticFreshness='versioned-push'|'unversioned-push'|'pull-current'|'unavailable';
 type WarmLspSession = {
   key: string;
   poolOwner?: string;
@@ -749,7 +750,10 @@ type WarmLspSession = {
   nextId: number;
   closed: boolean;
   openVersions: Map<string, number>;
+  openHashes: Map<string,string>;
   diagnosticsByUri: Map<string, unknown[]>;
+  diagnosticFreshnessByUri:Map<string,Exclude<LspDiagnosticFreshness,'unavailable'>>;
+  diagnosticPullSupported:boolean;
   diagnosticWaiters: Map<string, () => void>;
   sendNotification: (method: string, params: Record<string, unknown>) => void;
   sendRequest: (method: string, params: Record<string, unknown>, reqTimeoutMs: number) => Promise<unknown>;
@@ -825,6 +829,7 @@ async function createLspSession(
   let buffer = Buffer.alloc(0);
   const pending = new Map<number, { resolve: (val: unknown) => void; reject: (err: Error) => void }>();
   const diagnosticsByUri = new Map<string, unknown[]>();
+  const diagnosticFreshnessByUri=new Map<string,Exclude<LspDiagnosticFreshness,'unavailable'>>();
   const diagnosticWaiters = new Map<string, () => void>();
   const openVersions = new Map<string, number>();
   let childClosed = false;
@@ -855,7 +860,10 @@ async function createLspSession(
     nextId: 1,
     closed: false,
     openVersions,
+    openHashes:new Map(),
     diagnosticsByUri,
+    diagnosticFreshnessByUri,
+    diagnosticPullSupported:false,
     diagnosticWaiters,
     lastUsedAt: Date.now(),
     reusedCount: 0,
@@ -953,9 +961,15 @@ async function createLspSession(
           waiter.resolve(msg.result);
         }
       } else if (msg.method === 'textDocument/publishDiagnostics' && msg.params && typeof msg.params === 'object') {
-        const params = msg.params as { uri?: string; diagnostics?: unknown[] };
+        const params = msg.params as { uri?: string; version?: number; diagnostics?: unknown[] };
         if (Array.isArray(params.diagnostics) && typeof params.uri === 'string') {
+          const currentVersion=openVersions.get(params.uri);
+          // A pushed publication for another buffer revision must never replace
+          // diagnostics for the current open document. Once the document has
+          // changed, unversioned pushes cannot be tied to the active snapshot.
+          if(currentVersion!==undefined&&(typeof params.version==='number'?params.version!==currentVersion:currentVersion>1))continue;
           diagnosticsByUri.set(params.uri, [...params.diagnostics]);
+          diagnosticFreshnessByUri.set(params.uri,typeof params.version==='number'?'versioned-push':'unversioned-push');
           const w = diagnosticWaiters.get(params.uri);
           if (w) { diagnosticWaiters.delete(params.uri); w(); }
         }
@@ -964,7 +978,7 @@ async function createLspSession(
   });
 
   try {
-    await session.sendRequest('initialize', {
+    const initialized=await session.sendRequest('initialize', {
       processId: process.pid,
       rootUri,
       capabilities: {
@@ -979,6 +993,8 @@ async function createLspSession(
       },
       ...(server.initializationOptions ? { initializationOptions: server.initializationOptions } : {})
     }, timeoutMs);
+    const capabilities=initialized&&typeof initialized==='object'&&!Array.isArray(initialized)?(initialized as {capabilities?:unknown}).capabilities:undefined;
+    session.diagnosticPullSupported=Boolean(capabilities&&typeof capabilities==='object'&&!Array.isArray(capabilities)&&Object.hasOwn(capabilities,'diagnosticProvider')&&(capabilities as Record<string,unknown>).diagnosticProvider);
     session.sendNotification('initialized', {});
   } catch (err) {
     await session.close();
@@ -1012,6 +1028,7 @@ export async function queryLspServer(options: {
   warmReused: boolean;
   result: unknown;
   diagnosticsCount?: number;
+  diagnosticsFreshness?:LspDiagnosticFreshness;
 }> {
   const home = options.home ?? dataHome();
   const physicalProject = realpathSync(resolve(options.projectPath));
@@ -1091,15 +1108,20 @@ export async function queryLspServer(options: {
     if (physicalFile) {
       const languageId = server.languageIds[ext] ?? (ext ? ext.slice(1) : 'plaintext');
       const fileText = readFileSync(physicalFile, 'utf8');
+      const fileHash=createHash('sha256').update(fileText).digest('hex');
       const prevVersion = session.openVersions.get(fileUri) ?? 0;
       if (prevVersion === 0) {
         session.openVersions.set(fileUri, 1);
+        session.openHashes.set(fileUri,fileHash);
         session.sendNotification('textDocument/didOpen', {
           textDocument: { uri: fileUri, languageId, version: 1, text: fileText }
         });
-      } else {
+      } else if(session.openHashes.get(fileUri)!==fileHash) {
         const nextVer = prevVersion + 1;
+        session.diagnosticsByUri.delete(fileUri);
+        session.diagnosticFreshnessByUri.delete(fileUri);
         session.openVersions.set(fileUri, nextVer);
+        session.openHashes.set(fileUri,fileHash);
         session.sendNotification('textDocument/didChange', {
           textDocument: { uri: fileUri, version: nextVer },
           contentChanges: [{ text: fileText }]
@@ -1108,7 +1130,14 @@ export async function queryLspServer(options: {
     }
 
     const position = { line: Math.max(0, options.line ?? 0), character: Math.max(0, options.character ?? 0) };
+    // A diagnostics result belongs to the exact open-document snapshot present
+    // when this request starts. A later didChange must never make an older
+    // in-flight result look current.
+    const diagnosticVersionAtRequest=session.openVersions.get(fileUri);
+    const diagnosticHashAtRequest=session.openHashes.get(fileUri);
+    const diagnosticSnapshotStillCurrent=()=>session.openVersions.get(fileUri)===diagnosticVersionAtRequest&&session.openHashes.get(fileUri)===diagnosticHashAtRequest;
     let rawResult: unknown;
+    let diagnosticsFreshness:LspDiagnosticFreshness='unavailable';
 
     if (options.operation === 'workspace_symbols') {
       rawResult = await session.sendRequest('workspace/symbol', { query: (options.query ?? '').slice(0, 120) }, remaining());
@@ -1130,14 +1159,31 @@ export async function queryLspServer(options: {
       // Instant return when warm session already received cached publishDiagnostics push notifications!
       if (warmReused && session.diagnosticsByUri.has(fileUri)) {
         rawResult = session.diagnosticsByUri.get(fileUri) ?? [];
+        diagnosticsFreshness=session.diagnosticFreshnessByUri.get(fileUri)??'unavailable';
+      } else if(!session.diagnosticPullSupported) {
+        if(!session.diagnosticsByUri.has(fileUri)) {
+          await new Promise<void>(res=>{
+            const t=setTimeout(()=>{session!.diagnosticWaiters.delete(fileUri);res();},Math.min(800,remaining()));
+            session!.diagnosticWaiters.set(fileUri,()=>{clearTimeout(t);res();});
+          });
+        }
+        if(diagnosticSnapshotStillCurrent()) {
+          rawResult=session.diagnosticsByUri.get(fileUri)??[];
+          diagnosticsFreshness=session.diagnosticFreshnessByUri.get(fileUri)??'unavailable';
+        } else rawResult=[];
       } else {
         try {
           const pull = await session.sendRequest('textDocument/diagnostic', { textDocument: { uri: fileUri } }, Math.min(2000, remaining())) as { items?: unknown[] } | null;
-          if (pull && Array.isArray(pull.items)) {
+          if(!diagnosticSnapshotStillCurrent()) {
+            rawResult=[];
+          } else if (pull && Array.isArray(pull.items)) {
             session.diagnosticsByUri.set(fileUri, pull.items);
+            session.diagnosticFreshnessByUri.set(fileUri,'pull-current');
+            diagnosticsFreshness='pull-current';
             rawResult = pull.items;
           } else {
             rawResult = session.diagnosticsByUri.get(fileUri) ?? [];
+            diagnosticsFreshness=session.diagnosticFreshnessByUri.get(fileUri)??'unavailable';
           }
         } catch {
           if (!session.diagnosticsByUri.has(fileUri)) {
@@ -1146,7 +1192,10 @@ export async function queryLspServer(options: {
               session!.diagnosticWaiters.set(fileUri, () => { clearTimeout(t); res(); });
             });
           }
-          rawResult = session.diagnosticsByUri.get(fileUri) ?? [];
+          if(diagnosticSnapshotStillCurrent()) {
+            rawResult = session.diagnosticsByUri.get(fileUri) ?? [];
+            diagnosticsFreshness=session.diagnosticFreshnessByUri.get(fileUri)??'unavailable';
+          } else rawResult=[];
         }
       }
     }
@@ -1171,7 +1220,7 @@ export async function queryLspServer(options: {
       file: relFile,
       warmReused,
       result: summarized,
-      ...(options.operation === 'diagnostics' && Array.isArray(summarized) ? { diagnosticsCount: summarized.length } : {})
+      ...(options.operation === 'diagnostics' && Array.isArray(summarized) ? { diagnosticsCount: summarized.length, diagnosticsFreshness } : {})
     };
   } catch (err) {
     if (options.persistent) await session.close();

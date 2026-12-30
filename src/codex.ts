@@ -81,6 +81,24 @@ export function codexSandboxOptions(mode: string = 'read-only'): { sandboxMode: 
   return { sandboxMode: mode, approvalPolicy: mode === 'workspace-write' ? 'on-request' : 'never' };
 }
 
+/** Resolve only explicitly enabled declarative agent definitions. This reads
+ * trusted package text; it never dispatches or executes an agent. */
+export function resolveCodexCapabilities(query: string, args: Record<string, unknown>, home = dataHome()): ReturnType<typeof resolveTrustedCapabilities> {
+  const kind = typeof args.kind === 'string' ? args.kind as CapabilityKind : undefined;
+  const limit = typeof args.limit === 'number' ? args.limit : undefined;
+  return resolveTrustedCapabilities(query, {
+    ...(kind ? { kind } : {}),
+    ...(limit === undefined ? {} : { limit }),
+    allowDeclarativeAgents: args.allowDeclarativeAgents === true,
+    home
+  });
+}
+
+/** Load one exact trusted capability while preserving agent opt-in. */
+export function loadCodexCapability(id: string, args: Record<string, unknown>, home = dataHome()): ReturnType<typeof loadTrustedCapability> {
+  return loadTrustedCapability(id, home, args.allowDeclarativeAgents === true);
+}
+
 async function loadCodexSdk(): Promise<typeof import('@openai/codex-sdk')> {
   try { return await import('@openai/codex-sdk'); }
   catch (error) {
@@ -188,11 +206,10 @@ async function withAppServer<T>(cwd: string, action: (call: ServerCall, child: C
       toolBudget?.beginCall();
       const projectPath = assertBoundMcpProject(projectBinding)!;
       if (tool === 'capability_resolve') {
-        const kind = typeof args.kind === 'string' ? args.kind as CapabilityKind : undefined;
-        return respond(JSON.stringify({ results: resolveTrustedCapabilities(query, { ...(kind ? { kind } : {}), ...(typeof args.limit === 'number' ? { limit: args.limit } : {}) }) }));
+        return respond(JSON.stringify({ results: resolveCodexCapabilities(query, args) }));
       }
       if (tool === 'capability_load') {
-        return respond(JSON.stringify(loadTrustedCapability(String(args.id))));
+        return respond(JSON.stringify(loadCodexCapability(String(args.id), args)));
       }
       if (tool === 'skill_search') {
         if (typeof args.query === 'string' && args.queries === undefined) return respond(JSON.stringify(retrieval.search(query, 20)));

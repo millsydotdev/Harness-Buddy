@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { assessMcpRequestIdReservation } from './mcp_request_id_policy.js';
 import { assertBoundMcpProject, bindMcpProject, boundMcpProjectId, McpProjectScopeError, mcpRegistrationState, requireMcpRegistration, type McpProjectBinding } from './mcp_project_binding.js';
 export { assertBoundMcpProject, bindMcpProject, mcpRegistrationState, requireMcpRegistration, type McpProjectBinding } from './mcp_project_binding.js';
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
@@ -271,6 +272,10 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
   const configuredCaseId = process.env.HARNESS_BUDDY_TRACE_CASE_ID;
   const traceCaseId = configuredCaseId && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(configuredCaseId) ? configuredCaseId : undefined;
   const active = new Map<string, Worker>();
+  const usedRequestIds = new Set<string>();
+  let usedRequestIdBytes = 0;
+  let sessionClosingReason: 'duplicate-id' | 'request-id-limit' | undefined;
+  let resolveInputEnd: (() => void) | undefined;
   const idleWorkers: Worker[] = [];
   const maxIdleWorkers = 4;
   const retiringWorkers = new Set<Promise<void>>();
@@ -322,7 +327,9 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
   let pending = Buffer.alloc(0);
   let oversized = false;
   await new Promise<void>(resolveEnd => {
+    resolveInputEnd = resolveEnd;
     process.stdin.on('data', (chunk: Buffer) => {
+      if (sessionClosingReason) return;
       let start = 0;
       for (let index = 0; index < chunk.length; index++) if (chunk[index] === 10) {
         const part = chunk.subarray(start, index);
@@ -361,7 +368,7 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
   if(retirementFailed)throw new Error('Owned MCP worker cleanup is incomplete.');
 
   function enqueue(line: string): void {
-    if (!line.trim()) return;
+    if (sessionClosingReason || !line.trim()) return;
     if (tasks.size >= maxConcurrentRequests) {
       process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32000, message: 'Too many concurrent requests.' } })}\n`);
       return;
@@ -376,6 +383,7 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
   }
 
   async function processLine(line: string): Promise<void> {
+    if (sessionClosingReason) return;
     let value: unknown;
     try { value = JSON.parse(line) as unknown; }
     catch { process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error.' } })}\n`); return; }
@@ -384,11 +392,26 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
       return;
     }
     const request = value as Request;
-    if (request.jsonrpc !== '2.0' || typeof request.method !== 'string' || (Object.hasOwn(request, 'id') && !['string', 'number'].includes(typeof request.id) && request.id !== null)) {
+    const hasRequestId = Object.hasOwn(request, 'id');
+    const validRequestId = typeof request.id === 'string' || typeof request.id === 'number' && Number.isSafeInteger(request.id);
+    if (hasRequestId && validRequestId) {
+      const reservation = assessMcpRequestIdReservation(usedRequestIds, usedRequestIdBytes, request.id as string | number);
+      if (reservation.status === 'duplicate') {
+        closeInputForRequestIdViolation('duplicate-id');
+        return;
+      }
+      if (reservation.status === 'count-limit' || reservation.status === 'byte-limit') {
+        closeInputForRequestIdViolation('request-id-limit', request.id as string | number);
+        return;
+      }
+      usedRequestIds.add(reservation.key);
+      usedRequestIdBytes = reservation.nextBytes;
+    }
+    if (request.jsonrpc !== '2.0' || typeof request.method !== 'string' || hasRequestId && !validRequestId) {
       process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: typeof request.id === 'string' || typeof request.id === 'number' ? request.id : null, error: { code: -32600, message: 'Invalid request.' } })}\n`);
       return;
     }
-    const hasId = Object.hasOwn(request, 'id');
+    const hasId = hasRequestId;
     if (!hasId && request.method === 'notifications/cancelled') {
       const requestId = request.params?.requestId;
       if (typeof requestId === 'string' || typeof requestId === 'number') {
@@ -521,6 +544,18 @@ export async function runMcpServer(home = dataHome(), mode: 'runtime' | 'admin' 
       }
       if (hasId) process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: request.id, error: { code: -32603, message: error instanceof Error ? error.message : 'Internal error.' } })}\n`);
     }
+  }
+
+  function closeInputForRequestIdViolation(reason: 'duplicate-id' | 'request-id-limit', responseId?: string | number): void {
+    if (sessionClosingReason) return;
+    sessionClosingReason = reason;
+    if (reason === 'duplicate-id') process.stderr.write('MCP session closed after request ID reuse.\n');
+    else {
+      if (responseId !== undefined) process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: responseId, error: { code: -32000, message: 'MCP session request ID budget reached.' } })}\n`);
+      process.stderr.write('MCP session closed after reaching the request ID budget.\n');
+    }
+    process.stdin.destroy();
+    resolveInputEnd?.();
   }
 }
 

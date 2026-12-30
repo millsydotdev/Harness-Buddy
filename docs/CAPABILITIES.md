@@ -20,12 +20,16 @@ harness-buddy capability restore <transaction-id>
 harness-buddy plugin discover claude
 harness-buddy plugin marketplace list
 harness-buddy plugin list
+harness-buddy plugin status opencode --scope global
+harness-buddy plugin status opencode --scope project --project ./worktree
 harness-buddy plugin review <plugin-id>
 harness-buddy plugin install <plugin-id> gemini
 harness-buddy plugin enable <plugin-id> gemini
 harness-buddy plugin disable <plugin-id> claude
 harness-buddy plugin rollback <transaction-id>
 ```
+
+OpenCode scoped status reports the exact local package target selected by `--scope` and keeps configuration enablement and host-loaded state unobserved unless an authenticated server-plugin identity readback is available. Project-scoped status requires an explicit existing project directory. Project-scoped activation is currently unavailable and refused without changing configuration; global activation continues to require the native V1 schema, exact package bytes, trust, and separate activation approval.
 
 Imports reject credential-like paths and common literal secrets. New records start untrusted. Native wiring requires exact-hash runtime trust plus a separate activation approval; existing Agent Skills use their runtime trust and executable-resource policy. Wiring creates a private rollback snapshot. Restore refuses if a wired file changed after activation.
 

@@ -1,8 +1,9 @@
 import { impliedPermissionsForKind } from './native_config.js';
 import { execFileSync } from 'node:child_process';
+import { homedir } from 'node:os';
 import { applyProjectBlueprint, generateBlueprintLock, initProjectBlueprint, previewProjectBlueprint } from './blueprints.js';
 import { applyBundlePlan, listBundleStatus, previewBundlePlan, rollbackBundle } from './bundles.js';
-import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, discoverPlugins, importCapability, inspectCapability, loadTrustedCapability, parseNativeEntrypoints, pluginStatus, previewCapabilityWiring, resolveTrustedCapabilities, restoreWiring, searchCapabilities, setPluginEnabled, trustCapability, wireCapability, type NativeHarness, type WiringScope } from './capabilities.js';
+import { approveCapabilityActivation, approveCapabilitySync, capabilityStatus, discoverPlugins, importCapability, inspectCapability, loadTrustedCapability, openCodePluginScopedStatus, parseNativeEntrypoints, pluginStatus, previewCapabilityWiring, resolveTrustedCapabilities, restoreWiring, searchCapabilities, setPluginEnabled, trustCapability, wireCapability, type NativeHarness, type WiringScope } from './capabilities.js';
 import type { CliCommandContext } from './cli_companion.js';
 import { getProjectPreferences, lintSkillDirectory, listCollections, removeFromCollection, searchSkillsWithCollections, setProjectPreferences, upsertCollection } from './collections_lint.js';
 import { generateShellCompletion, type ShellKind } from './completions.js';
@@ -181,6 +182,16 @@ export function handleGovernanceCliCommand(ctx: CliCommandContext): boolean {
         try { output(JSON.parse(result)); } catch { output(result.trim()); }
         return true;
       }
+      if (action === 'status' && first === 'opencode') {
+        const selectedScope = flagValue('--scope', '');
+        if (selectedScope !== 'global' && selectedScope !== 'project') throw new Error('OpenCode plugin status requires --scope global|project.');
+        const project = flagValue('--project', '');
+        if (selectedScope === 'global' && project) throw new Error('Use --project only with --scope project.');
+        if (selectedScope === 'project' && !project) throw new Error('OpenCode project status requires --project <path>.');
+        const baseDir = selectedScope === 'project' ? project : (process.env.HOME ?? process.env.USERPROFILE ?? homedir());
+        output(openCodePluginScopedStatus(selectedScope, baseDir, home));
+        return true;
+      }
       if (['list', 'status'].includes(action ?? '')) { output(pluginStatus(home, process.env.HOME ?? process.cwd())); return true; }
       if (action === 'review' && first) { output(inspectCapability(first, home)); return true; }
       if (action === 'install' && first && second) {
@@ -194,11 +205,17 @@ export function handleGovernanceCliCommand(ctx: CliCommandContext): boolean {
       }
       if (['enable', 'disable'].includes(action ?? '') && first && second) {
         if (!['claude', 'gemini', 'opencode', 'codex', 'antigravity', 'pi', 'cursor'].includes(second)) throw new Error('Unknown plugin harness.');
+        if (second === 'opencode') {
+          const selectedScope = flagValue('--scope', '');
+          if (selectedScope !== 'global' && selectedScope !== 'project') throw new Error('OpenCode plugin enable/disable requires --scope global|project.');
+          if (selectedScope === 'project') throw new Error('Project-scoped OpenCode plugin activation is unavailable; no configuration was changed.');
+          if (flagValue('--project', '')) throw new Error('Use --project only with --scope project.');
+        }
         output(setPluginEnabled(first, second as NativeHarness, action === 'enable', home, process.env.HOME ?? process.cwd()));
         return true;
       }
       if (action === 'rollback' && first) { output(restoreWiring(first, home)); return true; }
-      throw new Error('Usage: harness-buddy plugin discover [claude] | marketplace list | list|status | review <id> | install <id> <harness> | enable|disable <id> <harness> | rollback <transaction>');
+      throw new Error('Usage: harness-buddy plugin discover [claude] | marketplace list | list | status [opencode --scope global|project --project <path>] | review <id> | install <id> <harness> | enable|disable <id> <harness> [--scope global|project] | rollback <transaction>');
     }
     case 'blueprint': {
       const [action] = rest;

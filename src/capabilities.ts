@@ -5,7 +5,7 @@ import { ensureWindowsPrivateDirectory,prepareWindowsAclReplacement,replaceWindo
 import { homedir } from 'node:os';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, opendirSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync, type BigIntStats } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { dataHome, isExecutableResource, readRegistry, skillPermissions, writeRegistry } from './store.js';
 import { classifySkillFile, getSkill, skillResourcePathsForPermissions, trustedSkillResourcePaths } from './skills.js';
 import { runtimeEligibility } from './lifecycle-state.js';
@@ -30,6 +30,7 @@ import type { NativeHarness } from './harness_adapters.js';
 import { harnessAdapterEnabled, nativeRoots, projectNativeRoots } from './harness_adapters.js';
 import { selectedHostEnvironment } from './host_config_paths.js';
 import { openCodeGlobalConfigRoot } from './opencode_setup.js';
+import { classifyOpenCodePluginEvidence, resolveOpenCodePluginTarget, type OpenCodePluginLifecycleEvidence, type OpenCodePluginScope } from './opencode-plugin-evidence.js';
 
 export type { NativeHarness } from './harness_adapters.js';
 
@@ -3093,6 +3094,46 @@ function assertOpenCodePluginStateRollback(snapshot:WiringSnapshot,home:string):
 }
 
 type PluginHostState={packageIntegrity:PluginPackageIntegrity; registration:PluginRegistration; activationApproved:boolean; runtimeObserved:false};
+export type OpenCodePluginScopedStatus=Readonly<{id:string;name:string;scope:OpenCodePluginScope;targetPath:string;evidence:OpenCodePluginLifecycleEvidence;trusted:boolean;activationApproved:boolean}>;
+
+/** Report local OpenCode package evidence for exactly one selected scope.
+ * Config and host state remain unobserved: this adapter has no authenticated
+ * OpenCode server-plugin ID readback. No config is parsed or modified here. */
+export function openCodePluginScopedStatus(scope:OpenCodePluginScope,baseDir:string,home=dataHome(),env:NodeJS.ProcessEnv=selectedHostEnvironment(baseDir)):OpenCodePluginScopedStatus[]{
+  if(scope!=='global'&&scope!=='project')throw new Error('OpenCode plugin status requires explicit global or project scope.');
+  if(env.OPENCODE_CONFIG||env.OPENCODE_CONFIG_DIR||env.OPENCODE_CONFIG_CONTENT!==undefined)throw new Error('OpenCode custom or inline configuration has no qualified scoped plugin target; status is unavailable.');
+  const base=resolve(baseDir);
+  const baseStat=lstatSync(base);
+  if(!baseStat.isDirectory()||baseStat.isSymbolicLink()||realpathSync(base)!==base)throw new Error('OpenCode status base must be an existing canonical directory.');
+  const configRoot=scope==='global'?openCodeGlobalConfigRoot(base,env):resolve(base,'.opencode');
+  const rows=readRegistry(home).capabilities.filter(item=>item.kind==='plugin');
+  return rows.map(item=>{
+    if(!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(item.name))throw new Error('OpenCode plugin name is not a safe native path segment.');
+    const installRoot=resolve(configRoot,'plugins',item.name);
+    const resolution=resolveOpenCodePluginTarget([{scope,path:installRoot}],scope);
+    if(resolution.status!=='resolved')throw new Error(`OpenCode plugin scope could not be resolved: ${resolution.reason}.`);
+    assertNoSymlinkPath(parse(configRoot).root,installRoot);
+    let installed: {targetPath:string;packageName:string;packageSha256:string}|null=null;
+    try{
+      const stat=lstatSync(installRoot);
+      if(!stat.isDirectory()||stat.isSymbolicLink()||realpathSync(installRoot)!==installRoot)throw new Error('OpenCode installed plugin path is linked or non-regular.');
+      installed={targetPath:installRoot,packageName:item.name,packageSha256:packageFiles(installRoot,2).sha256};
+    }catch(error){
+      if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;
+    }
+    const evidence=classifyOpenCodePluginEvidence({
+      target:resolution.target,
+      packageName:item.name,
+      packageSha256:item.sha256,
+      registration:{packageName:item.name,packageSha256:item.sha256},
+      installed,
+    });
+    return Object.freeze({id:item.id,name:item.name,scope,targetPath:installRoot,evidence,
+      trusted:item.packageFormatVersion===2&&item.runtimeTrust==='trusted'&&item.trustHash===item.sha256,
+      activationApproved:item.packageFormatVersion===2&&capabilityActivationCurrent(item,'opencode')});
+  });
+}
+
 export function pluginStatus(home=dataHome(),homeDir=process.env.HOME??process.env.USERPROFILE??homedir(),env:NodeJS.ProcessEnv=selectedHostEnvironment(homeDir)): {id:string;name:string;trusted:boolean;activationApproved:boolean;installed:boolean;integrity:PluginPackageIntegrity;targets:Record<NativeHarness,string>;hostStates:Record<NativeHarness,PluginHostState>}[] {
   return readRegistry(home).capabilities.filter(item=>item.kind==='plugin').map(item=>{
     const hostStates=Object.fromEntries((Object.keys(nativeRoots) as NativeHarness[]).map(harness=>{

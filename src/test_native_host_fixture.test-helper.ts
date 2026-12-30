@@ -7,7 +7,7 @@ export function authoredNativeHostFixture(root:string,name:string,body:string):s
   assert.match(name,/^[a-z0-9-]+$/);
   mkdirSync(root,{recursive:true});
   if(process.platform!=='win32'){
-    const entry=join(root,name);
+    const entry=join(root,`${name}.cjs`);
     writeFileSync(entry,`#!${process.execPath}\n${body}\n`,{mode:0o755});
     return entry;
   }

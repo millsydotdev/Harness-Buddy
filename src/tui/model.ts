@@ -12,6 +12,7 @@ import { impliedPermissionsForKind } from '../native_config.js';
 import type { CapabilityKind } from '../types.js';
 import { approvedSources } from '../approved_sources.js';
 import { listPackCatalogs } from '../pack_catalog.js';
+import { listTasks, type TrackedTask } from '../tasks.js';
 
 export interface TuiHarnessRow {
   id: string;
@@ -131,6 +132,8 @@ export interface TuiDashboardModel {
   goals: { id: string; title: string; status: string; description: string; requiredChecks: string[] }[];
   audits: TuiActivityRow[];
   replay: TuiActivityRow[];
+  tasks: TrackedTask[];
+  tasksError?: string;
   capabilityCount: number;
   policyProfile: string;
   nativeDrift: { ok: boolean; checkedFiles: number; driftedCount: number; missingCount: number };
@@ -155,6 +158,7 @@ export function buildTuiDashboardModel(options: { projectPath?: string; home?: s
     goals: [],
     audits: [],
     replay: [],
+    tasks: [],
     capabilityCount: 0,
     policyProfile: 'Unknown',
     nativeDrift: { ok: false, checkedFiles: 0, driftedCount: 0, missingCount: 0 }
@@ -256,6 +260,8 @@ export function buildTuiDashboardModel(options: { projectPath?: string; home?: s
       outcome: event.outcome,
       detail: event.summary
     }));
+    try { model.tasks=listTasks({projectPath,home}); }
+    catch(error){model.tasksError=error instanceof Error?error.message:'Task records could not be read.';}
     model.capabilityCount = capabilityRows.filter(row => row.kind !== 'skill').length;
     const projectPrefix = `${projectPath.replace(/[\\/]+$/, '')}/`;
     const inProject = (path: string): boolean => {

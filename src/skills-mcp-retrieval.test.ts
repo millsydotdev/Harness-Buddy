@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
+import { assessMcpRequestIdReservation } from './mcp_request_id_policy.js';
 import { getSkill, importSkills, loadTrustedSkill, scanSkills, setSkillPermission, trustSkill } from './skills.js';
 import { estimateTokens, readRegistry, recentSkillToolTraces, recordSkillToolTrace } from './store.js';
 import { resolveSkills } from './resolver.js';
@@ -11,6 +12,25 @@ import { searchSkillBatch } from './routing.js';
 import { dynamicToolDefinitions, dynamicToolNames, runtimeToolNames, tools } from './tool_catalog.js';
 import { retrievalWorkflow } from './guidance.js';
 import { temp, testSessionId, withReceiptSession, withMcpSession, createSkill } from './skills.test-helper.js';
+
+test('MCP request ID reservation bounds count and UTF-8 bytes without changing state on refusal', () => {
+  const limits = { maxIds: 3, maxEncodedBytes: 7 };
+  const usedIds = new Set<string>();
+  const first = assessMcpRequestIdReservation(usedIds, 0, 'a', limits);
+  assert.equal(first.status, 'reserved');
+  assert.equal(first.idBytes, 3);
+  if (first.status !== 'reserved') return;
+  usedIds.add(first.key);
+  const second = assessMcpRequestIdReservation(usedIds, first.nextBytes, 'é', limits);
+  assert.equal(second.status, 'reserved');
+  assert.equal(second.idBytes, 4);
+  if (second.status !== 'reserved') return;
+  usedIds.add(second.key);
+  assert.equal(assessMcpRequestIdReservation(usedIds, second.nextBytes, 'b', limits).status, 'byte-limit');
+  assert.equal(assessMcpRequestIdReservation(usedIds, second.nextBytes, 'a', limits).status, 'duplicate');
+  assert.equal(assessMcpRequestIdReservation(usedIds, second.nextBytes, 'c', { maxIds: 2, maxEncodedBytes: 100 }).status, 'count-limit');
+  assert.equal(usedIds.size, 2);
+});
 
 test('MCP stdio tools use runtime trust and keep supporting-resource access separate', () => {
   const root = temp();
@@ -675,7 +695,7 @@ test('MCP enforces per-call output budgets without exhausting long sessions and 
       { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'skill_load', arguments: { id: skill.id } } },
       { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'skill_search', arguments: { query: 'session budget fixture' } } },
       { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 4, reason: 'test cancellation' } },
-      { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'skill_search', arguments: { query: 'session budget fixture' } } },
+      { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'skill_search', arguments: { query: 'session budget fixture' } } },
       { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'skill_search', arguments: { query: 'session budget fixture' } } }
     ]).map(message => JSON.stringify(message)).join('\n') + '\n',
     env: { ...process.env, HARNESS_BUDDY_HOME: home }
@@ -683,17 +703,133 @@ test('MCP enforces per-call output budgets without exhausting long sessions and 
   assert.equal(result.status, 0, result.stderr);
   const replies = result.stdout.trim().split('\n').map(line => JSON.parse(line) as { id: number; result?: { isError?: boolean; content?: { text?: string }[] } });
   assert.ok([2, 3].every(id => !replies.find(reply => reply.id === id)?.result?.isError));
-  assert.equal(replies.filter(reply => reply.id === 4).length, 1);
+  assert.equal(replies.filter(reply => reply.id === 4).length, 0);
   assert.equal(replies.find(reply => reply.id === 5)?.result?.isError, false);
+  assert.equal(replies.find(reply => reply.id === 6)?.result?.isError, false);
 });
 
-test('MCP rejects duplicate request IDs and caps concurrent workers', () => {
+test('MCP keeps a cancelled request ID retired and closes without a duplicate response', () => {
+  const home = join(temp(), 'mcp-cancelled-id-data');
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], {
+    encoding: 'utf8',
+    input: [
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+      { jsonrpc: '2.0', method: 'notifications/initialized' },
+      { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'skill_search', arguments: { query: 'cancelled id fixture' } } },
+      { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 9, reason: 'fixture cancellation' } },
+      { jsonrpc: '2.0', id: 9, method: 'ping' },
+      { jsonrpc: '2.0', id: 10, method: 'ping' }
+    ].map(message => JSON.stringify(message)).join('\n') + '\n',
+    env: { ...process.env, HARNESS_BUDDY_HOME: home }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const replies = result.stdout.trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as { id: number; result?: unknown; error?: unknown });
+  assert.equal(replies.some(reply => reply.id === 9), false);
+  assert.equal(replies.some(reply => reply.id === 10), false);
+  assert.match(result.stderr, /MCP session closed after request ID reuse\./);
+});
+
+test('MCP keeps numeric and string request IDs distinct, then closes on numeric reuse', () => {
+  const home = join(temp(), 'mcp-id-types-data');
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], {
+    encoding: 'utf8',
+    input: [
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+      { jsonrpc: '2.0', method: 'notifications/initialized' },
+      { jsonrpc: '2.0', id: 7, method: 'ping' },
+      { jsonrpc: '2.0', id: '7', method: 'ping' },
+      { jsonrpc: '2.0', id: 7, method: 'ping' },
+      { jsonrpc: '2.0', id: 8, method: 'ping' }
+    ].map(message => JSON.stringify(message)).join('\n') + '\n',
+    env: { ...process.env, HARNESS_BUDDY_HOME: home }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const replies = result.stdout.trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as { id: string | number; result?: unknown });
+  assert.equal(replies.filter(reply => reply.id === 7).length, 1);
+  assert.equal(replies.filter(reply => reply.id === '7').length, 1);
+  assert.equal(replies.some(reply => reply.id === 8), false);
+});
+
+test('MCP rejects null, fractional, and unsafe-integer request IDs', () => {
+  const home = join(temp(), 'mcp-invalid-id-shape-data');
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], {
+    encoding: 'utf8',
+    input: [
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+      { jsonrpc: '2.0', method: 'notifications/initialized' },
+      { jsonrpc: '2.0', id: null, method: 'ping' },
+      { jsonrpc: '2.0', id: 1.5, method: 'ping' },
+      { jsonrpc: '2.0', id: 9007199254740992, method: 'ping' },
+      { jsonrpc: '2.0', id: 2, method: 'ping' },
+      { jsonrpc: '2.0', id: '2', method: 'ping' }
+    ].map(message => JSON.stringify(message)).join('\n') + '\n',
+    env: { ...process.env, HARNESS_BUDDY_HOME: home }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const replies = result.stdout.trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as { id: string | number | null; error?: { code?: number }; result?: unknown });
+  assert.equal(replies.filter(reply => reply.id === null && reply.error?.code === -32600).length, 1);
+  assert.equal(replies.filter(reply => reply.id === 1.5 && reply.error?.code === -32600).length, 1);
+  assert.equal(replies.filter(reply => reply.id === 9007199254740992 && reply.error?.code === -32600).length, 1);
+  assert.ok(replies.find(reply => reply.id === 2)?.result !== undefined);
+  assert.ok(replies.find(reply => reply.id === '2')?.result !== undefined);
+});
+
+test('MCP closes on cross-method duplicate IDs without an ambiguous response and drains admitted work', () => {
+  const home = join(temp(), 'mcp-cross-method-id-data');
+  const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], {
+    encoding: 'utf8',
+    input: [
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+      { jsonrpc: '2.0', method: 'notifications/initialized' },
+      { jsonrpc: '2.0', id: 'same-id', method: 'tools/call', params: { name: 'skill_search', arguments: { query: 'correlation fixture' } } },
+      { jsonrpc: '2.0', id: 2, method: 'ping' },
+      { jsonrpc: '2.0', id: 'same-id', method: 'ping' },
+      { jsonrpc: '2.0', id: 3, method: 'ping' }
+    ].map(message => JSON.stringify(message)).join('\n') + '\n',
+    env: { ...process.env, HARNESS_BUDDY_HOME: home }
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const replies = result.stdout.trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as { id: string | number; result?: unknown; error?: unknown });
+  assert.equal(replies.filter(reply => reply.id === 'same-id').length, 1);
+  assert.ok(replies.find(reply => reply.id === 'same-id')?.result !== undefined);
+  assert.ok(replies.find(reply => reply.id === 2)?.result !== undefined);
+  assert.equal(replies.some(reply => reply.id === 3), false);
+  assert.match(result.stderr, /MCP session closed after request ID reuse\./);
+});
+
+test('MCP reserves a valid ID before rejecting a malformed JSON-RPC request', () => {
+  const home = join(temp(), 'mcp-malformed-id-data');
+  for (const malformed of [
+    { jsonrpc: '2.0', id: 'reserved-id', method: 17 },
+    { jsonrpc: '1.0', id: 'reserved-id', method: 'ping' }
+  ]) {
+    const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], {
+      encoding: 'utf8',
+      input: [
+        { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+        { jsonrpc: '2.0', method: 'notifications/initialized' },
+        { jsonrpc: '2.0', id: 'reserved-id', method: 'ping' },
+        malformed,
+        { jsonrpc: '2.0', id: 2, method: 'ping' }
+      ].map(message => JSON.stringify(message)).join('\n') + '\n',
+      env: { ...process.env, HARNESS_BUDDY_HOME: home }
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const replies = result.stdout.trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as { id: string | number; result?: unknown; error?: unknown });
+    assert.equal(replies.filter(reply => reply.id === 'reserved-id').length, 1);
+    assert.ok(replies.find(reply => reply.id === 'reserved-id')?.result !== undefined);
+    assert.equal(replies.some(reply => reply.id === 2), false);
+    assert.match(result.stderr, /MCP session closed after request ID reuse\./);
+  }
+});
+
+test('MCP caps concurrent workers for distinct request IDs', () => {
   const root = temp();
   createSkill(root, 'mcp-concurrency', 'mcp-concurrency', 'Bound concurrent MCP request work.');
   const home = join(temp(), 'mcp-concurrency-data');
   const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
   trustSkill(skill.id, home);
-  const calls = [10, 10, ...Array.from({ length: 12 }, (_, index) => 11 + index)].map(id => ({
+  const calls = Array.from({ length: 14 }, (_, index) => 10 + index).map(id => ({
     jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'skill_load', arguments: { id: skill.id } }
   }));
   const result = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'dist/cli.js', 'mcp', 'serve', '--admin'], {
@@ -703,6 +839,5 @@ test('MCP rejects duplicate request IDs and caps concurrent workers', () => {
   });
   assert.equal(result.status, 0, result.stderr);
   const replies = result.stdout.trim().split('\n').map(line => JSON.parse(line) as { error?: { message: string } });
-  assert.ok(replies.some(reply => reply.error?.message === 'Duplicate in-flight request ID.'));
   assert.ok(replies.some(reply => reply.error?.message === 'Too many concurrent tool calls.'));
 });

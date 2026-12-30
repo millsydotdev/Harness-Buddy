@@ -1,14 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createElement } from 'react';
-import { renderToString } from 'ink';
+import { Box, renderToString } from 'ink';
 import { tuiLayoutMode, visibleRange } from './tui/layout.js';
 import { detectTuiTerminalCapabilities } from './tui/terminal.js';
-import { fuzzyMatch, fuzzyScore, rankedFuzzyMatches, initialTuiState, reduceTuiState } from './tui/state.js';
+import { fuzzyMatch, fuzzyScore, rankedFuzzyMatches, initialTuiState, reduceTuiState, tuiRouteForQuickKey } from './tui/state.js';
 import { buildTuiSearchIndex, managementActionsFor, rankTuiSearchResults, TuiApp } from './tui/app.js';
-import { HomeDashboard, SelectableResourceList, dashboardResourceKindCounts, filterTuiLibraryItems } from './tui/components.js';
+import { FileDraftDialog, HomeDashboard, LspNavigationDialog, ProjectReplaceDialog, ProjectSearchDialog, SelectableResourceList, ShortcutFooter, dashboardResourceKindCounts, filterTuiLibraryItems, localResourceMetadataItem } from './tui/components.js';
+import { addContext } from './context.js';
+import { listTuiLocalResourceMetadata, searchTuiLocalResourceMetadata } from './tui/local_resources.js';
 import type { TuiDashboardModel } from './tui/model.js';
 import { harnessStatusLabel, isUserFacingHarness } from './tui/model.js';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const fixture: TuiDashboardModel = {
   version: '1.0.0',
@@ -33,6 +38,7 @@ const fixture: TuiDashboardModel = {
   goals: [{ id: 'goal-1', title: 'Test goal', status: 'active', description: 'Preserved goal view fixture', requiredChecks: ['tests'] }],
   audits: [],
   replay: [{ id: 'replay-1', timestamp: '2026-12-13T00:00:00Z', source: 'hook', title: 'prompt-hook', outcome: 'ok', detail: 'Synthetic replay fixture' }],
+  tasks: [],
   capabilityCount: 1,
   policyProfile: 'balanced',
   nativeDrift: { ok: true, checkedFiles: 3, driftedCount: 0, missingCount: 0 }
@@ -147,9 +153,163 @@ test('Ink renders the real TUI shell from isolated fixture data', () => {
   assert.match(snapshot, /Your AI workspace/);
   assert.match(snapshot, /Your AI tools/);
   assert.match(snapshot, /Your resources/);
-  assert.doesNotMatch(snapshot, /3 Library.*4 Discover.*5/);
+  assert.match(snapshot, /3 Lib.*4 Find.*5 Tasks.*6 Files.*7 Issues/);
   assert.doesNotMatch(snapshot, /Internal adapter|Detection method/);
   assert.doesNotMatch(snapshot, /\u001b\[/);
+});
+
+test('Tasks route renders project scope and truthful empty and read-error states', () => {
+  const empty = renderToString(createElement(TuiApp, { model: fixture, initialRoute: 'tasks' }), { columns: 100 });
+  assert.match(empty, /Project tasks/);
+  assert.match(empty, /No tasks tracked for this project yet/);
+  assert.match(empty, /n New.*d Done.*b Block/);
+  const failed = renderToString(createElement(TuiApp, { model: { ...fixture, tasksError: 'database is locked' }, initialRoute: 'tasks' }), { columns: 100 });
+  assert.match(failed, /Tasks could not be read: database is locked/);
+});
+
+test('Files route lists actual project text files and labels previews read only', () => {
+  const root = mkdtempSync(join(tmpdir(), 'hb-tui-files-render-'));
+  try {
+    mkdirSync(join(root, 'src'));
+    writeFileSync(join(root, 'src', 'main.ts'), 'export const answer = 42;\n');
+    const snapshot = renderToString(createElement(TuiApp, { model: { ...fixture, projectPath: root }, initialRoute: 'files' }), { columns: 140 });
+    assert.match(snapshot, /Project files/);
+    assert.match(snapshot, /src/);
+    const shortcuts = renderToString(createElement(ShortcutFooter, { columns: 140, mode: 'wide', unicode: true, focus: 'list', route: 'files' }), { columns: 140 });
+    assert.match(shortcuts, /n New text file/);
+    assert.doesNotMatch(snapshot, /Saving|Save/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('Problems is a navigable route with explicit approved-LSP refresh instructions', () => {
+  assert.equal(tuiRouteForQuickKey('7'), 'problems');
+  assert.equal(tuiRouteForQuickKey('8'), undefined);
+  const output = renderToString(createElement(TuiApp, { model: fixture, initialRoute: 'problems' }), { columns: 120 });
+  assert.match(output, /Problems/);
+  assert.match(output, /Open a text file in Files, then press r/);
+  const footer = renderToString(createElement(ShortcutFooter, { columns: 140, mode: 'wide', unicode: true, focus: 'list', route: 'problems' }), { columns: 140 });
+  assert.match(footer, /r Refresh/);
+  assert.match(footer, /Enter Open/);
+});
+
+
+test('editor draft panel shows breadcrumb, tabs, selection and byte/line status across narrow and wide terminals', () => {
+  for(const columns of [38,68,96,132]){
+    const snapshot=renderToString(createElement(Box,{width:columns,height:24},createElement(FileDraftDialog,{phase:'content',name:'copy.ts',text:'const value = \"café\";\nsecond line',cursor:15,selectionAnchor:9,sourcePath:'src/deep/main.ts',kind:'existing',dirty:true,conflict:'The source changed; the draft is preserved.',tabs:[{id:'existing:src/deep/main.ts',label:'main.ts',dirty:true},{id:'new:2',label:'notes.md',dirty:false}],activeId:'existing:src/deep/main.ts',columns,rows:24,unicode:true})),{columns});
+    assert.match(snapshot,/Workspace/);assert.match(snapshot,/main\.ts/);assert.match(snapshot,/EDIT/);assert.match(snapshot,/L1|Ln 1/);assert.match(snapshot,/C16|Col 16/);assert.match(snapshot,/source changed/);
+    assert.match(snapshot,columns<96?/\^S SaveAs/:/Ctrl\+S Save As/);
+    assert.match(snapshot,columns<96?/\^PgUp\/Dn Tabs/:/Ctrl\+PgUp\/Dn Tabs/);
+    assert.match(snapshot,columns<96?/Shift\+Arrows Sel/:/Shift\+Arrows Select/);
+    assert.match(snapshot,columns<96?/Sel6/:/Sel 6/);
+    assert.doesNotMatch(snapshot,/Save existing file/);
+  }
+});
+
+test('editor dialog keeps help rows visible in short terminals', () => {
+  for(const rows of [12,16,24]){
+    const snapshot=renderToString(createElement(Box,{width:38,height:rows},createElement(FileDraftDialog,{phase:'content',name:'draft.txt',text:'one\ntwo\nthree\nfour',cursor:4,selectionAnchor:null,kind:'new',dirty:true,conflict:'External change; draft preserved.',tabs:[{id:'new:1',label:'draft.txt',dirty:true}],activeId:'new:1',columns:38,rows,unicode:true})),{columns:38});
+    assert.match(snapshot,/EDIT|NEW/);
+    assert.match(snapshot,/\^S SaveAs/);
+    if(rows>=13)assert.match(snapshot,/\^PgUp\/Dn Tabs/);
+    if(rows>=18)assert.match(snapshot,/Shift\+Arrows Sel/);
+    assert.match(snapshot,/External change/);
+  }
+});
+
+test('editor keeps an end-of-line caret inside the code viewport at every supported width', () => {
+  const text='x'.repeat(220);
+  for(const columns of [38,68,96,132]){
+    const snapshot=renderToString(createElement(Box,{width:columns,height:24},createElement(FileDraftDialog,{phase:'content',name:'long.ts',text,cursor:Array.from(text).length,selectionAnchor:null,kind:'new',dirty:true,tabs:[{id:'new:1',label:'long.ts',dirty:true}],activeId:'new:1',columns,rows:24,unicode:true})),{columns});
+    assert.match(snapshot,/▏/);
+    const caretLine=snapshot.split('\n').find(line=>line.includes('▏'));
+    assert.ok(caretLine);
+    assert.ok(caretLine.length<=columns,`caret row fits ${columns} terminal columns`);
+  }
+});
+
+test('project search dialog labels disk and dirty-buffer results and keeps result locations visible', () => {
+  const matches=[
+    {key:'disk:src/main.ts:4:3',source:'disk' as const,path:'src/main.ts',line:4,column:3,matchedText:'needle',lineText:'const needle = 1;',version:'disk-version'},
+    {key:'draft:existing:src/main.ts:5:2',source:'draft' as const,path:'src/main.ts',line:5,column:2,matchedText:'needle',lineText:'// needle in draft',bufferId:'existing:src/main.ts',dirty:true,version:'draft-version'}
+  ];
+  for(const columns of [38,68,96,132]){
+    const output=renderToString(createElement(Box,{width:columns,height:24},createElement(ProjectSearchDialog,{query:'needle',caseSensitive:false,wholeWord:false,searching:false,summary:'8 files · 0.1 MiB · 1 disk + 1 buffer matches',matches,selected:1,columns,rows:24,unicode:true})),{columns});
+    assert.match(output,/Project search/);assert.match(output,/needle/);assert.match(output,/draft\*/);assert.match(output,/disk/);assert.match(output,/src\/main\.ts:5:2/);
+  }
+});
+
+test('project search dialog budgets result rows and keeps selected range and shortcuts visible', () => {
+  const matches=Array.from({length:10},(_,index)=>({key:`disk:src/file-${index}.ts:${index+1}:3`,source:'disk' as const,path:`src/file-${index}.ts`,line:index+1,column:3,matchedText:'needle',lineText:`const needle${index} = ${index};`,version:`disk-version-${index}`}));
+  for(const columns of [38,68,96,132])for(const rows of [12,16,24]){
+    const output=renderToString(createElement(Box,{width:columns,height:rows},createElement(ProjectSearchDialog,{query:'needle',caseSensitive:false,wholeWord:false,searching:false,summary:'10 matches',matches,selected:9,columns,rows,unicode:true})),{columns});
+    assert.match(output,/Project search/);
+    assert.match(output,/10 of 10/);
+    assert.match(output,/Enter/);
+    assert.match(output,rows===12||columns<=68?/\^I Case/:/Ctrl\+I case/);
+    assert.match(output,/src\/file-9\.ts:10:3/);
+  }
+});
+
+test('replace preview labels the open buffer and shows before/after without implying disk writes', () => {
+  const snapshot=renderToString(createElement(Box,{width:80,height:24},createElement(ProjectReplaceDialog,{phase:'preview',path:'src/main.ts',line:2,before:'const needle = 1;',after:'const token = 1;',replacement:'token',columns:80,rows:24,unicode:true})),{columns:80});
+  assert.match(snapshot,/Replace one in-memory match/);assert.match(snapshot,/Open buffer/);assert.match(snapshot,/Before: const needle/);assert.match(snapshot,/After: const token/);assert.match(snapshot,/apply to draft/);
+});
+
+test('LSP navigation preview keeps exact locations and read-only controls visible at supported sizes',()=>{
+  const result={operation:'definition' as const,projectPath:'/synthetic/project',sourceFile:'src/main.ts',sourceVersion:'snapshot-v1',server:'fixture-language-server',text:'',locations:Array.from({length:8},(_,index)=>({file:index===7?'src/target.ts':'src/ref.ts',line:index,character:3,version:`target-${index}`,name:`symbol-${index}`}))};
+  for(const columns of [38,68,96,132])for(const rows of [12,16,24]){
+    const output=renderToString(createElement(Box,{width:columns,height:rows},createElement(LspNavigationDialog,{operation:'definition',filePath:'src/main.ts',line:2,character:4,loading:false,result,locations:result.locations,selected:7,columns,rows,unicode:true})),{columns});
+    assert.match(output,/Definitions/);assert.match(output,/src\/main\.ts:3:5/);assert.match(output,/snapshot OK/);assert.match(output,/src\/target\.ts:8:4/);assert.match(output,/Enter open/);
+  }
+  const loading=renderToString(createElement(Box,{width:38,height:12},createElement(LspNavigationDialog,{operation:'hover',filePath:'src/main.ts',line:0,character:0,loading:true,locations:[],selected:0,columns:38,rows:12,unicode:true})),{columns:38});
+  assert.match(loading,/Querying approved server/);assert.match(loading,/Esc dismiss/);assert.match(loading,/bounded to 8s/);
+  const preview=renderToString(createElement(Box,{width:96,height:24},createElement(LspNavigationDialog,{operation:'code_actions',filePath:'src/main.ts',line:0,character:0,loading:false,result:{...result,operation:'code_actions',text:'1. Extract constant · edit available (preview only)'},locations:[],selected:0,columns:96,rows:24,unicode:true})),{columns:96});
+  assert.match(preview,/Code-action preview/);assert.match(preview,/preview only/);assert.match(preview,/no edits applied/);
+  const longText=Array.from({length:15},(_,index)=>`Action ${index+1} · preview only`).join('\n');
+  const narrowText=renderToString(createElement(Box,{width:38,height:12},createElement(LspNavigationDialog,{operation:'code_actions',filePath:'src/main.ts',line:0,character:0,loading:false,result:{...result,operation:'code_actions',text:longText},locations:[],selected:0,textOffset:10,columns:38,rows:12,unicode:true})),{columns:38});
+  assert.match(narrowText,/Action 11/);assert.match(narrowText,/Lines 11–12 of 15/);assert.match(narrowText,/↑↓ scroll/);
+  const wideText=renderToString(createElement(Box,{width:132,height:24},createElement(LspNavigationDialog,{operation:'hover',filePath:'src/main.ts',line:0,character:0,loading:false,result:{...result,operation:'hover',text:longText},locations:[],selected:0,textOffset:8,columns:132,rows:24,unicode:true})),{columns:132});
+  assert.match(wideText,/Action 9/);assert.match(wideText,/Lines 9–12 of 15/);assert.match(wideText,/↑↓ scroll/);
+});
+
+test('Files preview shortcut footer exposes only explicit read-only language navigation',()=>{
+  const view=renderToString(createElement(ShortcutFooter,{columns:132,mode:'wide',unicode:true,focus:'inspector',route:'files',filePreview:true}),{columns:132});
+  for(const key of ['h Hover','d Definition','u References','s Symbols','a Actions','n Rename'])assert.match(view,new RegExp(key));
+  assert.doesNotMatch(view,/Completion|Apply edit|Save source/);
+  const narrow=renderToString(createElement(ShortcutFooter,{columns:38,mode:'minimal',unicode:true,focus:'inspector',route:'files',filePreview:true}),{columns:38});
+  for(const key of ['↑↓L','←→C','hH','dD','uR','sS','aA','nN'])assert.match(narrow,new RegExp(key));
+});
+
+
+test('package allowlist ships the TUI modules imported at runtime', () => {
+  const manifest=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')) as {files?:string[]};
+  assert.ok(manifest.files?.includes('dist/tui/editor.js'));
+  assert.ok(manifest.files?.includes('dist/tui/files.js'));
+  assert.ok(manifest.files?.includes('dist/tui/problems.js'));
+  assert.ok(manifest.files?.includes('dist/tui/search.js'));
+  assert.ok(manifest.files?.includes('dist/tui/lsp_navigation.js'));
+  assert.ok(manifest.files?.includes('dist/tui/local_resources.js'));
+  assert.ok(manifest.files?.includes('dist/tui/tasks.js'));
+});
+
+test('Library presents bounded scoped context metadata and discloses unavailable memory search', () => {
+  const root=mkdtempSync(join(tmpdir(),'hb-tui-local-library-'));
+  const home=join(root,'home');const project=join(root,'project');mkdirSync(project);
+  try {
+    addContext({scope:'global',kind:'convention',title:'private-context-title',body:'private-context-body searchable-context-marker',home});
+    addContext({scope:'project',projectPath:project,kind:'goal',title:'private-project-title',body:'private-project-body searchable-context-marker',home});
+    const rows=listTuiLocalResourceMetadata(project,home);
+    assert.equal(rows.length,2,'initial view only enumerates bounded context metadata');
+    const rendered=rows.map(localResourceMetadataItem);
+    assert.ok(rendered.some(item=>item.kind==='context'&&item.subtitle.includes('Personal')));
+    assert.ok(rendered.some(item=>item.kind==='context'&&item.subtitle.includes('Current project')));
+    const displayed=JSON.stringify(rendered);
+    for(const value of ['private-context-title','private-context-body','private-project-title','private-project-body'])assert.equal(displayed.includes(value),false);
+    assert.deepEqual(searchTuiLocalResourceMetadata('searchable-memory-marker',project,home),[]);
+    assert.equal(searchTuiLocalResourceMetadata('searchable-context-marker',project,home).filter(item=>item.kind==='context').length,2);
+    const library=renderToString(createElement(TuiApp,{model:fixture,initialRoute:'library'}),{columns:220});
+    assert.match(library,/memory search unavailable/);
+  } finally { rmSync(root,{recursive:true,force:true}); }
 });
 
 test('wide dashboard sizes panels to their content and lists every represented resource kind', () => {
