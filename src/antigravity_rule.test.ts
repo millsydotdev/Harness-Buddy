@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { parseAntigravityRule, renderAntigravityRule } from './antigravity_rule.js';
 import { importCapability, trustCapability, approveCapabilityActivation, previewCapabilityWiring, wireCapability, restoreWiring } from './capabilities.js';
 import { verifyNativeConfigHealth } from './native_config.js';
+import { windowsPrivateAcl } from './windows_acl.js';
 
 test('Antigravity named rules preserve documented activation modes, bound sizes, refuse file includes and invalid metadata', () => {
   const plain = 'Use clear variable names.\n';
@@ -65,13 +66,29 @@ test('Antigravity named rules publish only through exact activation and scope, p
       assert.equal(afterSame.mtimeMs,beforeSame.mtimeMs);
       assert.deepEqual(readFileSync(target),installed);
       assert.equal(existsSync(repeatedConfirmation), false);
-      const original=readFileSync(target,'utf8');writeFileSync(target,'Owner changed rule.');
-      assert.throws(()=>restoreWiring(tx.transaction,library,base),/rollback stopped/);
+      const backup=join(library,'backups','capability-wire-'+tx.transaction+'.json'),confirmation=backup+'.confirmed';
+      const backupBytes=readFileSync(backup),confirmationBytes=readFileSync(confirmation);
+      const original=readFileSync(target,'utf8'),owner=fs.lstatSync(target,{bigint:true}),acl=process.platform==='win32'?windowsPrivateAcl(target):undefined;
+      if(process.platform==='win32')assert.ok(acl);
+      writeFileSync(target,'Owner changed rule.');
+      assert.throws(()=>restoreWiring(tx.transaction,library,base),process.platform==='win32'
+        ? /Windows native file physical owner\/DACL or bytes changed after publication; explicit review required\./
+        : /rollback stopped/);
       assert.equal(readFileSync(target,'utf8'),'Owner changed rule.');
+      assert.deepEqual(readFileSync(backup),backupBytes);assert.deepEqual(readFileSync(confirmation),confirmationBytes);
       writeFileSync(target,original);
-      assert.throws(()=>restoreWiring(tx.transaction,library,base),/physical identity changed/);
-      assert.deepEqual(readFileSync(target),installed);
-      rmSync(target); // Explicit fixture-owner cleanup after the refused stale receipt.
+      if(process.platform==='win32'){
+        const restored=fs.lstatSync(target,{bigint:true});
+        assert.equal(restored.dev,owner.dev);assert.equal(restored.ino,owner.ino);assert.equal(restored.birthtimeNs,owner.birthtimeNs);assert.equal(restored.size,owner.size);assert.equal(restored.mode,owner.mode);
+        assert.equal(windowsPrivateAcl(target),acl);
+        restoreWiring(tx.transaction,library,base);
+        assert.equal(existsSync(target),false);assert.equal(existsSync(backup),false);assert.equal(existsSync(confirmation),false);
+      }else{
+        assert.throws(()=>restoreWiring(tx.transaction,library,base),/physical identity changed/);
+        assert.deepEqual(readFileSync(target),installed);
+        assert.deepEqual(readFileSync(backup),backupBytes);assert.deepEqual(readFileSync(confirmation),confirmationBytes);
+        rmSync(target); // Explicit fixture-owner cleanup after the refused stale receipt.
+      }
       const fresh = wireCapability(entry.id,'antigravity',base,library,scope);
       restoreWiring(fresh.transaction,library,base);
       assert.equal(existsSync(target),false);

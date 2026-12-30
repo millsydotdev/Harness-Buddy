@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, linkSync, symlinkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, symlinkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { parseGeminiSubagent, renderGeminiSubagent } from './gemini_subagent.js';
 import { importCapability, trustCapability, approveCapabilityActivation, capabilitySupport, previewCapabilityWiring, wireCapability, restoreWiring } from './capabilities.js';
+import { windowsPrivateAcl } from './windows_acl.js';
 
 const authored = '---\nname: read-only-helper\ndescription: Inspect authored notes.\nkind: local\ntools: [read_file, grep_search]\nmodel: inherit\nmax_turns: 8\ntimeout_mins: 2\n---\nReview notes and report, do not edit.\n';
 
@@ -76,13 +77,29 @@ test('Gemini native subagent publication needs existing opt-in, exact trust and 
       const repeated = wireCapability(entry.id, 'gemini', location, library, scope, true);
       restoreWiring(repeated.transaction, library, location);
       assert.deepEqual(readFileSync(target), bytes);
+      const backup=join(library,'backups','capability-wire-'+receipt.transaction+'.json'),confirmation=backup+'.confirmed';
+      const backupBytes=readFileSync(backup),confirmationBytes=readFileSync(confirmation);
+      const targetIdentity=process.platform==='win32'?lstatSync(target,{bigint:true}):undefined,acl=process.platform==='win32'?windowsPrivateAcl(target):undefined;
+      if(process.platform==='win32')assert.ok(acl);
       writeFileSync(target, original);
-      assert.throws(() => restoreWiring(receipt.transaction, library, location), /changed after activation/);
+      assert.throws(() => restoreWiring(receipt.transaction, library, location), process.platform==='win32'
+        ? /Windows native file physical owner\/DACL or bytes changed after publication; explicit review required\./
+        : /changed after activation/);
       assert.deepEqual(readFileSync(target), original);
+      assert.deepEqual(readFileSync(backup),backupBytes);assert.deepEqual(readFileSync(confirmation),confirmationBytes);
       writeFileSync(target, bytes);
-      assert.throws(() => restoreWiring(receipt.transaction, library, location), /physical identity changed/);
-      assert.deepEqual(readFileSync(target), bytes);
-      rmSync(target); // Explicit fixture-owner cleanup, not automatic rollback.
+      if(targetIdentity){
+        const restored=lstatSync(target,{bigint:true});
+        assert.equal(restored.dev,targetIdentity.dev);assert.equal(restored.ino,targetIdentity.ino);assert.equal(restored.birthtimeNs,targetIdentity.birthtimeNs);assert.equal(restored.size,targetIdentity.size);assert.equal(restored.mode,targetIdentity.mode);
+        assert.equal(windowsPrivateAcl(target),acl);
+        restoreWiring(receipt.transaction,library,location);
+        assert.equal(existsSync(target),false);assert.equal(existsSync(backup),false);assert.equal(existsSync(confirmation),false);
+      }else{
+        assert.throws(() => restoreWiring(receipt.transaction, library, location), /physical identity changed/);
+        assert.deepEqual(readFileSync(target), bytes);
+        assert.deepEqual(readFileSync(backup),backupBytes);assert.deepEqual(readFileSync(confirmation),confirmationBytes);
+        rmSync(target); // Explicit fixture-owner cleanup after the refused stale receipt.
+      }
       const fresh = wireCapability(entry.id, 'gemini', location, library, scope, true);
       restoreWiring(fresh.transaction, library, location);
       assert.equal(existsSync(target), false);
