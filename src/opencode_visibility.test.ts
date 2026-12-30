@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -7,7 +7,9 @@ import { test } from 'node:test';
 import { opencodeGatewayVisibility } from './opencode_visibility.js';
 
 function fixture() {
-  const root = mkdtempSync(join(tmpdir(), 'hb-opencode-visibility-'));
+  // macOS may expose the temporary directory through a /var -> /private/var alias.
+  // These fixtures exercise canonical paths, so anchor them at the physical root.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'hb-opencode-visibility-')));
   const home = join(root, 'home');
   const data = join(root, 'data');
   const config = join(home, '.config', 'opencode');
@@ -30,6 +32,31 @@ test('OpenCode visibility is a read-only global preview and reports the permissi
     assert.equal(result.permissionFormat, 'legacy');
     assert.equal(result.applyAvailable, false);
     assert.equal(readFileSync(path, 'utf8'), original);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('OpenCode visibility still rejects an explicit config-file or project-directory symlink', { skip: process.platform === 'win32' ? 'POSIX symlink fixture is unavailable on Windows' : false }, () => {
+  const f = fixture();
+  try {
+    // Canonicalize this negative fixture independently so it exercises the
+    // intended file/directory symlink rejection even when tmpdir() is /var.
+    const root = realpathSync(f.root);
+    const home = join(root, 'home');
+    const configDir = join(home, '.config', 'opencode');
+    const config = join(configDir, 'opencode.json');
+    const outside = join(root, 'outside.json');
+    mkdirSync(join(configDir, 'skills', 'harness-buddy'), { recursive: true });
+    writeFileSync(join(configDir, 'skills', 'harness-buddy', 'SKILL.md'), '---\nname: harness-buddy\ndescription: Gateway.\n---\n<!-- harness-buddy -->\n');
+    writeFileSync(outside, '{}\n');
+    symlinkSync(outside, config);
+    assert.throws(() => opencodeGatewayVisibility({ userHome: home }), /linked, non-regular, or too large/);
+    rmSync(config);
+
+    const project = join(root, 'real-project');
+    const linkedProject = join(root, 'linked-project');
+    mkdirSync(project);
+    symlinkSync(project, linkedProject, 'dir');
+    assert.throws(() => opencodeGatewayVisibility({ userHome: home, projectDir: linkedProject }), /existing canonical directory/);
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
 
