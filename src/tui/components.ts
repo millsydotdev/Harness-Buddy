@@ -689,10 +689,12 @@ export function Notification(props: { message?: string | undefined }): ReactElem
   return props.message ? h(Text, { color: theme.success, wrap: 'truncate' }, `${props.message}`) : null;
 }
 
-export function ShortcutFooter(props: { columns: number; mode: TuiLayoutMode; unicode: boolean; focus: 'navigation' | 'list' | 'inspector'; route?: string; filePreview?: boolean; notice?: string }): ReactElement {
+export function ShortcutFooter(props: { columns: number; mode: TuiLayoutMode; unicode: boolean; focus: 'navigation' | 'list' | 'inspector'; route?: string; filePreview?: boolean; filesAvailable?: boolean; notice?: string }): ReactElement {
   const vertical = props.unicode ? '↑↓' : 'Up/Down';
   const focus = props.focus === 'navigation' ? 'Sections' : props.focus === 'inspector' ? 'Inspector' : 'List';
-  const keys = props.route==='files'&&props.filePreview
+  const keys = props.route === 'files' && props.filesAvailable === false
+    ? `${vertical} Move  Esc Back  q Quit`
+    : props.route==='files'&&props.filePreview
     ? props.columns<50?`${vertical}L ←→C hH dD uR sS aA nN`:props.columns<80?`${vertical}Line ←→Col hHover dDef uRef sSym aAct nRen`:`${vertical}Line ←→Column h Hover d Definition u References s Symbols a Actions n Rename`
     : props.route === 'problems'
     ? `${vertical} Move  Enter Open  r Refresh  f Filter  s Sort  c Clear  q Quit`
@@ -706,7 +708,8 @@ export function ShortcutFooter(props: { columns: number; mode: TuiLayoutMode; un
       : props.columns < 118
         ? `${vertical} Move  Enter Inspect  Tab Focus  ←→ Sections  / Search  ^P Actions  q Quit`
         : `${vertical} Move  Enter Inspect  Tab Focus  ←→ Sections  / Search  Ctrl+P Actions  r Refresh  q Quit`;
-  const viewKeys = props.route === 'library' ? 'f Filter  t Type  c AI tool  s Sort  m Manage'
+  const viewKeys = props.route === 'files' && props.filesAvailable === false ? ''
+    : props.route === 'library' ? 'f Filter  t Type  c AI tool  s Sort  m Manage'
     : props.route === 'discover' ? 'Type Search  Esc Clear/Back  / Workspace search  Ctrl+C Quit  m Manage'
     : props.route === 'files' && props.filePreview ? ''
     : props.route === 'files' ? 'n New text file  / Search  Enter Preview  e Edit draft  Backspace Up  g Root'

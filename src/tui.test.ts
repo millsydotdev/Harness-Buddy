@@ -11,7 +11,7 @@ import { addContext } from './context.js';
 import { listTuiLocalResourceMetadata, searchTuiLocalResourceMetadata } from './tui/local_resources.js';
 import type { TuiDashboardModel } from './tui/model.js';
 import { harnessStatusLabel, isUserFacingHarness } from './tui/model.js';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -168,16 +168,24 @@ test('Tasks route renders project scope and truthful empty and read-error states
 });
 
 test('Files route lists actual project text files and labels previews read only', () => {
-  const root = mkdtempSync(join(tmpdir(), 'hb-tui-files-render-'));
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'hb-tui-files-render-')));
   try {
     mkdirSync(join(root, 'src'));
     writeFileSync(join(root, 'src', 'main.ts'), 'export const answer = 42;\n');
     const snapshot = renderToString(createElement(TuiApp, { model: { ...fixture, projectPath: root }, initialRoute: 'files' }), { columns: 140 });
     assert.match(snapshot, /Project files/);
-    assert.match(snapshot, /src/);
-    const shortcuts = renderToString(createElement(ShortcutFooter, { columns: 140, mode: 'wide', unicode: true, focus: 'list', route: 'files' }), { columns: 140 });
-    assert.match(shortcuts, /n New text file/);
-    assert.doesNotMatch(snapshot, /Saving|Save/);
+    if (process.platform === 'linux') {
+      assert.match(snapshot, /src/);
+      assert.doesNotMatch(snapshot, /Saving|Save/);
+      const shortcuts = renderToString(createElement(ShortcutFooter, { columns: 140, mode: 'wide', unicode: true, focus: 'list', route: 'files', filesAvailable: true }), { columns: 140 });
+      assert.match(shortcuts, /n New text file/);
+    } else {
+      assert.match(snapshot, /Files unavailable:/);
+      assert.doesNotMatch(snapshot, /main\.ts/);
+      const shortcuts = renderToString(createElement(ShortcutFooter, { columns: 140, mode: 'wide', unicode: true, focus: 'list', route: 'files', filesAvailable: false }), { columns: 140 });
+      assert.match(shortcuts, /Esc Back/);
+      assert.doesNotMatch(shortcuts, /New text file|Enter Preview|Edit draft/);
+    }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -270,6 +278,13 @@ test('LSP navigation preview keeps exact locations and read-only controls visibl
   assert.match(narrowText,/Action 11/);assert.match(narrowText,/Lines 11–12 of 15/);assert.match(narrowText,/↑↓ scroll/);
   const wideText=renderToString(createElement(Box,{width:132,height:24},createElement(LspNavigationDialog,{operation:'hover',filePath:'src/main.ts',line:0,character:0,loading:false,result:{...result,operation:'hover',text:longText},locations:[],selected:0,textOffset:8,columns:132,rows:24,unicode:true})),{columns:132});
   assert.match(wideText,/Action 9/);assert.match(wideText,/Lines 9–12 of 15/);assert.match(wideText,/↑↓ scroll/);
+});
+
+
+test('Files footer hides filesystem actions when the safe platform backend is unavailable', () => {
+  const view=renderToString(createElement(ShortcutFooter,{columns:132,mode:'wide',unicode:true,focus:'list',route:'files',filesAvailable:false}),{columns:132});
+  assert.match(view,/Esc Back/);
+  assert.doesNotMatch(view,/New text file|Enter Preview|Edit draft/);
 });
 
 test('Files preview shortcut footer exposes only explicit read-only language navigation',()=>{

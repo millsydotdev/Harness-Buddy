@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
@@ -7,7 +7,7 @@ import { importCapability, inspectCapability, openCodePluginScopedStatus } from 
 import { handleGovernanceCliCommand } from './cli_governance.js';
 
 function fixture(){
-  const root=mkdtempSync(join(tmpdir(),'hb-opencode-scope-'));
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-opencode-scope-')));
   const source=join(root,'source');mkdirSync(source);writeFileSync(join(source,'index.ts'),'export const plugin = () => ({})\n');
   const home=join(root,'hb-home'),library=join(root,'library');mkdirSync(home);mkdirSync(library);
   const item=importCapability('plugin',source,{name:'scope-probe',home:library});
@@ -74,7 +74,7 @@ test('scoped status refuses linked project roots and does not follow a linked in
 });
 
 test('CLI requires an explicit scope and refuses project activation before any configuration change',()=>{
-  const root=mkdtempSync(join(tmpdir(),'hb-opencode-cli-scope-'));
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-opencode-cli-scope-')));
   try{
     const home=join(root,'library'),project=join(root,'project');mkdirSync(home);mkdirSync(project);
     const run=(rest:string[],out:{value?:unknown}={})=>{
