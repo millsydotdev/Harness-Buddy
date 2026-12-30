@@ -76,7 +76,7 @@ test('OpenCode checked native definition never replaces foreign bytes and rollba
     assert.equal(lstatSync(file,{bigint:true}).mtimeNs,before.mtimeNs);
     restoreWiring(second.transaction,data,project);assert.equal(readFileSync(file,'utf8'),authoredTool);
     renameSync(file,file+'.retired');writeFileSync(file,authoredTool);
-    assert.throws(()=>restoreWiring(first.transaction,data,project),/physical identity changed/);
+    assert.throws(()=>restoreWiring(first.transaction,data,project),process.platform==='win32'?/physical identity changed|Windows native file physical owner\/DACL or bytes changed after publication/i:/physical identity changed/);
     assert.equal(readFileSync(file,'utf8'),authoredTool);
   }finally{rmSync(root,{recursive:true,force:true});}
 });
