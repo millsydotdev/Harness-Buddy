@@ -188,6 +188,21 @@ test('imports complete packages, deduplicates identical content, rebuilds FTS, a
   assert.equal(basename(one), basename(two));
 });
 
+test('skill import progress is bounded metadata and never exposes package identity or content', () => {
+  const root = temp(), home = join(temp(), 'data');
+  createSkill(root, 'private-looking-fixture-name', 'private-looking-fixture-name', 'Authored diagnostic fixture only.');
+  const scan = scanSkills(root, [{ path: root, harness: 'fixture' }]);
+  const events: Parameters<NonNullable<Parameters<typeof importSkills>[4]>>[0][] = [];
+  const result = importSkills(scan, home, undefined, false, event => events.push(event));
+  assert.equal(result.imported, 1);
+  assert.deepEqual(events.filter(event => event.phase === 'item').map(event => event.state), ['begin', 'done']);
+  assert.deepEqual(events.filter(event => event.phase === 'registry-publish').map(event => event.state), ['begin', 'done']);
+  assert.deepEqual(events.filter(event => event.phase === 'index-rebuild').map(event => event.state), ['begin', 'done']);
+  assert.ok(events.every(event => Object.keys(event).every(key => ['phase', 'state', 'index', 'total', 'fileCount', 'packageBytes', 'elapsedMs', 'imported', 'duplicated', 'excluded', 'failed'].includes(key))));
+  assert.ok(events.every(event => event.elapsedMs >= 0));
+  assert.ok(!JSON.stringify(events).includes('private-looking-fixture-name'));
+});
+
 test('keeps one package identity for identical harness-root copies and hides legacy local duplicates from resolve', () => {
   const root = temp();
   const home = join(temp(), 'data');

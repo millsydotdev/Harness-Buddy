@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { parsePiPrompt, renderPiPrompt } from './pi_prompt.js';
 import { pathToFileURL } from 'node:url';
@@ -209,6 +209,31 @@ test('Pi prompts use the native home and file URL directory across preview, appl
   }
 });
 
+function piFixtureEntries(root: string, home: string): { path: string; kind: string; dev: string; ino: string; size: string; mode: string; birthtimeNs: string }[] {
+  const rows: { path: string; kind: string; dev: string; ino: string; size: string; mode: string; birthtimeNs: string }[] = [];
+  const visit = (directory: string, depth: number): void => {
+    for (const name of fs.readdirSync(directory).sort()) {
+      if (rows.length >= 256) throw new Error('Pi home fixture snapshot exceeded its entry limit.');
+      const path = join(directory, name), stat = fs.lstatSync(path, { bigint: true });
+      rows.push({ path: relative(root, path).split(sep).join('/'), kind: stat.isDirectory() ? 'directory' : stat.isFile() ? 'file' : stat.isSymbolicLink() ? 'link' : 'other', dev: String(stat.dev), ino: String(stat.ino), size: String(stat.size), mode: String(stat.mode), birthtimeNs: String(stat.birthtimeNs) });
+      if (stat.isDirectory() && !stat.isSymbolicLink() && depth < 3) visit(path, depth + 1);
+    }
+  };
+  visit(home, 0);
+  return rows;
+}
+
+function isolatedProfileEnvShape(root: string): { APPDATA: { set: boolean; absolute: boolean; insideFixture: boolean }; LOCALAPPDATA: { set: boolean; absolute: boolean; insideFixture: boolean } } {
+  const classify = (key: 'APPDATA' | 'LOCALAPPDATA') => {
+    const value = process.env[key];
+    if (value === undefined) return { set: false, absolute: false, insideFixture: false };
+    if (!isAbsolute(value)) return { set: true, absolute: false, insideFixture: false };
+    const rel = relative(resolve(root), resolve(value));
+    return { set: true, absolute: true, insideFixture: rel === '' || (rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel)) };
+  };
+  return { APPDATA: classify('APPDATA'), LOCALAPPDATA: classify('LOCALAPPDATA') };
+}
+
 test('Pi refuses ambiguous global prompt roots without redirecting project or isolated-home prompts', () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'hb-pi-prompt-scope-')));
   const home = join(root, 'user'), other = join(root, 'other'), project = join(root, 'project');
@@ -216,29 +241,48 @@ test('Pi refuses ambiguous global prompt roots without redirecting project or is
   const env = ['HOME', 'USERPROFILE', 'PI_CODING_AGENT_DIR'] as const;
   const before = env.map(key => process.env[key]);
   let homeEntriesBefore: string[] = [];
+  const stageSnapshots: { stage: string; entries: ReturnType<typeof piFixtureEntries> }[] = [];
+  const snapshot = (stage: string) => stageSnapshots.push({ stage, entries: piFixtureEntries(root, home) });
+  let profileEnvShape: ReturnType<typeof isolatedProfileEnvShape> | undefined;
+  let homeTreeBefore: ReturnType<typeof piFixtureEntries> = [];
   try {
     for (const path of [home, other, project, source]) mkdirSync(path, { mode: 0o700 });
     process.env.HOME = process.env.USERPROFILE = home;
     homeEntriesBefore = fs.readdirSync(home).sort();
+    profileEnvShape = isolatedProfileEnvShape(root);
+    homeTreeBefore = piFixtureEntries(root, home);
+    assert.deepEqual(homeTreeBefore, [], 'isolated user-home fixture must begin empty');
+    snapshot('after-profile-env-setup');
     writeFileSync(join(source, 'note.md'), 'Project note.');
     const item = importCapability('workflow', source, { home: data, name: 'scoped-workflow' });
     trustCapability(item.id, data);
     approveCapabilityActivation(item.id, data, 'pi');
-    for (const bad of ['relative', '~someone/agent', '~/../outside', 'file://remote/agent',
-      'file:///broken%ZZ', 'file:///tmp/agent?extra', 'file:///tmp/agent%00']) {
+    for (const [index, bad] of ['relative', '~someone/agent', '~/../outside', 'file://remote/agent',
+      'file:///broken%ZZ', 'file:///tmp/agent?extra', 'file:///tmp/agent%00'].entries()) {
       process.env.PI_CODING_AGENT_DIR = bad;
       assert.throws(() => previewCapabilityWiring(item.id, 'pi', home, data), /Pi prompt/);
+      snapshot(`before-invalid-global-wire-${index}`);
       assert.throws(() => wireCapability(item.id, 'pi', home, data), /Pi prompt/);
+      snapshot(`after-invalid-global-wire-${index}`);
       assert.equal(previewCapabilityWiring(item.id, 'pi', other, data).target, join(other, '.pi/agent/prompts'));
     }
+    snapshot('before-invalid-project-wire');
     assert.throws(() => wireCapability(item.id, 'pi', project, data, 'project'), /Pi prompt/);
+    snapshot('after-invalid-project-wire');
     delete process.env.PI_CODING_AGENT_DIR;
+    snapshot('before-valid-project-wire');
     const receipt = wireCapability(item.id, 'pi', project, data, 'project');
+    snapshot('after-valid-project-wire');
     assert.equal(receipt.target, join(project, '.pi/prompts'));
     assert.ok(existsSync(join(receipt.target, 'scoped-workflow.md')));
+    snapshot('before-project-rollback');
     restoreWiring(receipt.transaction, data, project);
+    snapshot('after-project-rollback');
     assert.equal(existsSync(join(receipt.target, 'scoped-workflow.md')), false);
-    assert.deepEqual(fs.readdirSync(home).sort(), homeEntriesBefore, 'project wiring must not create or remove user-home entries');
+    for (const row of stageSnapshots) {
+      assert.deepEqual(row.entries, homeTreeBefore, 'project operation changed isolated home tree; redacted attribution=' + JSON.stringify({ stage: row.stage, profileEnvShape }));
+    }
+    assert.deepEqual(fs.readdirSync(home).sort(), homeEntriesBefore, 'project wiring must not create or remove user-home entries; redacted attribution=' + JSON.stringify({ profileEnvShape, stageSnapshots }));
     assert.deepEqual(fs.readdirSync(other), []);
   } finally {
     env.forEach((key, i) => { if (before[i] === undefined) delete process.env[key]; else process.env[key] = before[i]; });

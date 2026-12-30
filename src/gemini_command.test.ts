@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, linkSync, symlinkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, symlinkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { parseGeminiCommand, renderGeminiCommand } from './gemini_command.js';
 import { importCapability, trustCapability, approveCapabilityActivation, previewCapabilityWiring, wireCapability, restoreWiring } from './capabilities.js';
 import { verifyNativeConfigHealth } from './native_config.js';
+import { windowsPrivateAcl } from './windows_acl.js';
 
 test('Gemini declarative TOML supports literal and multiline strings, quotes, comments and args without executing tools', () => {
   const prompt = 'Summarize "quoted" notes.\nLiteral C:\\path. {{args}} 😀';
@@ -71,8 +72,12 @@ test('Gemini prompt and workflow commands wire TOML on correct global/project pa
       assert.equal(parseGeminiCommand(readFileSync(target, 'utf8')).prompt, suffix === 'md' ? raw : 'Check changes. {{args}}');
       assert.equal(existsSync(join(targetRoot, '.gemini/commands', name + '.md')), false);
       const installed = readFileSync(target);
+      const installedWindowsOwner = process.platform === 'win32' ? lstatSync(target, { bigint: true }) : undefined;
+      const installedWindowsAcl = process.platform === 'win32' ? windowsPrivateAcl(target) : undefined;
+      if (installedWindowsOwner) assert.ok(installedWindowsAcl);
+      const backup = join(library, 'backups', 'capability-wire-' + receipt.transaction + '.json');
       const confirmation = join(library, 'backups', 'capability-wire-' + receipt.transaction + '.json.confirmed');
-      const marker = readFileSync(confirmation);
+      const backupBytes = readFileSync(backup), marker = readFileSync(confirmation);
       rmSync(confirmation);
       assert.throws(() => restoreWiring(receipt.transaction, library, targetRoot), /not confirmed/);
       assert.deepEqual(readFileSync(target), installed);
@@ -94,13 +99,31 @@ test('Gemini prompt and workflow commands wire TOML on correct global/project pa
         ? /Windows native file physical owner\/DACL or bytes changed after publication; explicit review required\./
         : /changed after activation/);
       assert.equal(readFileSync(target, 'utf8'), old);
+      assert.deepEqual(readFileSync(backup), backupBytes);
+      assert.deepEqual(readFileSync(confirmation), marker);
       writeFileSync(target, installed);
-      // Restoring the bytes is not restoring the physical publication receipt.
-      assert.throws(() => restoreWiring(receipt.transaction, library, targetRoot), process.platform === 'win32'
-        ? /Windows native file physical owner\/DACL or bytes changed after publication; explicit review required\./
-        : /physical identity changed/);
-      assert.deepEqual(readFileSync(target), installed);
-      assert.equal(existsSync(confirmation), true);
+      if (installedWindowsOwner) {
+        // Windows publication authority uses stable physical identity, DACL,
+        // mode, size and exact bytes. A same-file edit whose exact admitted
+        // state is restored is eligible for normal rollback; timestamps are
+        // intentionally not historical identity.
+        const restored = lstatSync(target, { bigint: true });
+        assert.equal(restored.dev, installedWindowsOwner.dev);
+        assert.equal(restored.ino, installedWindowsOwner.ino);
+        assert.equal(restored.birthtimeNs, installedWindowsOwner.birthtimeNs);
+        assert.equal(restored.mode, installedWindowsOwner.mode);
+        assert.equal(restored.size, installedWindowsOwner.size);
+        assert.equal(windowsPrivateAcl(target), installedWindowsAcl);
+        restoreWiring(receipt.transaction, library, targetRoot);
+        assert.equal(readFileSync(target, 'utf8'), old);
+        assert.equal(existsSync(confirmation), false);
+        assert.equal(existsSync(backup), false);
+      } else {
+        // POSIX physical-identity receipts retain the detected edit history.
+        assert.throws(() => restoreWiring(receipt.transaction, library, targetRoot), /physical identity changed/);
+        assert.deepEqual(readFileSync(target), installed);
+        assert.equal(existsSync(confirmation), true);
+      }
       rmSync(target); // Explicit fixture-owner cleanup, not automatic rollback.
       const fresh = wireCapability(entry.id, 'gemini', targetRoot, library, scope);
       restoreWiring(fresh.transaction, library, targetRoot);

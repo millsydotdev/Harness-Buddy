@@ -923,7 +923,7 @@ async function main(): Promise<void> {
       }
       if (codexActive) preflightCodexMcp();
       runInitPhase('initialize-library', initializeLibrary);
-      const imported = runInitPhase('import-skills', () => importSkills(scan));
+      const imported = runInitPhase('import-skills', () => importSkills(scan, undefined, undefined, false, observeInit ? event => writeSync(2, 'HB_TEST_INIT_DETAIL ' + JSON.stringify({ ...event, elapsedSinceInitMs: Math.round(performance.now() - initStarted) }) + '\n') : undefined));
       const nativeLinks = runInitPhase('native-links', () => linkGatewaySkill(targets));
       const codexGateway = codexActive ? connectCodex(codexGatewayPath(), includeHooks) : { connected: false, skipped: `Active harness is ${activeHarness}.` };
       const codexMcp = codexActive ? connectCodexMcp() : { connected: false, skipped: `Active harness is ${activeHarness}.` };

@@ -407,7 +407,8 @@ export function scanSkills(cwd = process.cwd(), rootOverrides?: { path: string; 
 
 function exists(path: string): boolean { try { statSync(path); return true; } catch { return false; } }
 
-export function importSkills(scan = scanSkills(), home = dataHome(), expectedRevision?: string | null, refuseRegistryRecovery = false): { discovered: number; imported: number; duplicated: number; excluded: number; failed: number; complete: boolean; incompleteReasons: string[]; skills: SkillRecord[] } {
+type SkillImportProgress = (event: { phase: 'item' | 'registry-publish' | 'index-rebuild'; state: 'begin' | 'done'; index?: number; total?: number; fileCount?: number; packageBytes?: number; elapsedMs: number; imported?: number; duplicated?: number; excluded?: number; failed?: number }) => void;
+export function importSkills(scan = scanSkills(), home = dataHome(), expectedRevision?: string | null, refuseRegistryRecovery = false, progress?: SkillImportProgress): { discovered: number; imported: number; duplicated: number; excluded: number; failed: number; complete: boolean; incompleteReasons: string[]; skills: SkillRecord[] } {
   const indexExisted = existsSync(join(home, 'index.sqlite'));
   const registry = readRegistry(home, refuseRegistryRecovery);
   const byHash = new Map(registry.skills.map(skill => [skill.sha256, skill]));
@@ -419,7 +420,11 @@ export function importSkills(scan = scanSkills(), home = dataHome(), expectedRev
   const transactionId = `transaction-${randomUUID()}`;
   const packageMoves: { staged: string; target: string }[] = [];
   const scannedHashes = new Set<string>();
-  for (const item of scan.skills) {
+  for (const [itemIndex, item] of scan.skills.entries()) {
+    const itemStarted = performance.now();
+    const reportItem = (state: 'begin' | 'done') => { if (itemIndex < 128) try { progress?.({ phase: 'item', state, index: itemIndex + 1, total: scan.skills.length, fileCount: item.files.length, packageBytes: item.files.reduce((total, file) => total + file.size, 0), elapsedMs: Math.round(performance.now() - itemStarted), imported, duplicated, excluded, failed }); } catch { /* Diagnostic observers must not affect import. */ } };
+    reportItem('begin');
+    try {
     if (!item.valid) { excluded++; continue; }
     const duplicateCopy = scannedHashes.has(item.sha256);
     scannedHashes.add(item.sha256);
@@ -477,11 +482,14 @@ export function importSkills(scan = scanSkills(), home = dataHome(), expectedRev
       failed++;
       rmSync(join(home, 'transactions', transactionId, `${item.name}--${item.sha256.slice(0, 16)}`), { recursive: true, force: true });
     }
+    } finally { reportItem('done'); }
   }
   consolidateContentBoundPackageVersions(registry);
   registry.skills.sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
   let publishRegistry = registry;
   let publishMoves = packageMoves;
+  const publishStarted = performance.now();
+  try { progress?.({ phase: 'registry-publish', state: 'begin', elapsedMs: 0, imported, duplicated, excluded, failed }); } catch { /* Diagnostic observers must not affect import. */ }
   for (let attempt = 0; ; attempt++) {
     try {
       writeRegistry(publishRegistry, home, expectedRevision, publishMoves.length ? { id: transactionId, moves: publishMoves } : undefined);
@@ -512,8 +520,14 @@ export function importSkills(scan = scanSkills(), home = dataHome(), expectedRev
       publishMoves = keptMoves;
     }
   }
+  try { progress?.({ phase: 'registry-publish', state: 'done', elapsedMs: Math.round(performance.now() - publishStarted), imported, duplicated, excluded, failed }); } catch { /* Diagnostic observers must not affect import. */ }
   if (!publishMoves.length) rmSync(join(home, 'transactions', transactionId), { recursive: true, force: true });
-  if (!indexExisted && !refuseRegistryRecovery) rebuildIndex(home);
+  if (!indexExisted && !refuseRegistryRecovery) {
+    const indexStarted = performance.now();
+    try { progress?.({ phase: 'index-rebuild', state: 'begin', elapsedMs: 0, imported, duplicated, excluded, failed }); } catch { /* Diagnostic observers must not affect import. */ }
+    rebuildIndex(home);
+    try { progress?.({ phase: 'index-rebuild', state: 'done', elapsedMs: Math.round(performance.now() - indexStarted), imported, duplicated, excluded, failed }); } catch { /* Diagnostic observers must not affect import. */ }
+  }
   return { discovered: scan.skills.length, imported, duplicated, excluded, failed, complete: scan.complete, incompleteReasons: scan.incompleteReasons, skills: registry.skills };
 }
 
