@@ -55,7 +55,10 @@ test('Cursor project rule safely creates and restores only the exact physical ow
     const first=wireCapability(cap.id,'cursor',project,home,'project');assert.equal(readFileSync(file,'utf8'),native);
     restoreWiring(first.transaction,home,project);assert.equal(existsSync(file),false);assert.equal(readFileSync(join(dir,'foreign.mdc'),'utf8'),'Keep foreign bytes.');
     const next=wireCapability(cap.id,'cursor',project,home,'project');renameSync(file,file+'.retired');writeFileSync(file,native);
-    assert.throws(()=>restoreWiring(next.transaction,home,project),/physical identity changed/);assert.equal(readFileSync(file,'utf8'),native);
+    const retainedBackup=join(home,'backups',`capability-wire-${next.transaction}.json`);
+    assert.ok(existsSync(retainedBackup));
+    assert.throws(()=>restoreWiring(next.transaction,home,project),process.platform==='win32'?/physical identity changed|Windows native file physical owner\/DACL or bytes changed after publication/i:/physical identity changed/);
+    assert.equal(readFileSync(file,'utf8'),native);assert.equal(existsSync(retainedBackup),true,'a refused rollback must retain its recovery receipt');
   }finally{rmSync(root,{recursive:true,force:true});}
 });
 test('Cursor bundle preflight shares actual MDC namespace and current owner before import',()=>{

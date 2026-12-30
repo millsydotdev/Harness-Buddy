@@ -146,8 +146,11 @@ test('authored native workflows wire only exact independently approved files in 
       const repeat=wireCapability(row.id,harness,base,library,scope);
       restoreWiring(repeat.transaction,library,base); assert.equal(readFileSync(destination,'utf8'),raw);
       rmSync(destination); writeFileSync(destination,raw);
-      assert.throws(()=>restoreWiring(receipt.transaction,library,base),/physical identity changed/i);
+      const retainedBackup=join(library,'backups',`capability-wire-${receipt.transaction}.json`);
+      assert.ok(existsSync(retainedBackup));
+      assert.throws(()=>restoreWiring(receipt.transaction,library,base),process.platform==='win32'?/physical identity changed|Windows native file physical owner\/DACL or bytes changed after publication/i:/physical identity changed/i);
       assert.equal(readFileSync(destination,'utf8'),raw);
+      assert.equal(existsSync(retainedBackup),true,'a refused rollback must retain its recovery receipt');
       rmSync(destination); const fresh=wireCapability(row.id,harness,base,library,scope);
       restoreWiring(fresh.transaction,library,base); assert.equal(existsSync(destination),false);
     }

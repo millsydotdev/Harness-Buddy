@@ -594,16 +594,18 @@ test('native Windows checked text replacement and real Pi rollback preserve exac
     assert.equal(windowsPrivateAcl(file),acl);assert.equal(windowsPrivateAcl(retired),acl);
     assert.deepEqual(readFileSync(backup),backupBytes);assert.deepEqual(readFileSync(confirmation),confirmationBytes);
     assert.equal(readdirSync(project).some(name=>name.startsWith('.hb-goose-hints-')||name.startsWith('.hb-acl-backup-')),false);
-    // Restore the actual admitted physical file and exact ACL, not its
-    // mutable historical change timestamp. Explicit retry must succeed.
+    // Restoring the prior file bytes does not clear the mutation fence. The
+    // first restore crossed its mutation boundary before the competing owner
+    // change was detected, so explicit recovery is still required.
     fs.unlinkSync(file);fs.renameSync(retired,file);
     const admittedAgain=lstatSync(file,{bigint:true});
     assert.equal(admittedAgain.ino,restoredOwner.ino);assert.equal(admittedAgain.birthtimeNs,restoredOwner.birthtimeNs);
     assert.equal(admittedAgain.mode,restoredOwner.mode);
-    restoreWiring(wired.transaction,data,project);
-    assert.deepEqual(readFileSync(file),owner);
+    assert.throws(()=>restoreWiring(wired.transaction,data,project),/Native writer is busy or requires explicit interrupted-operation recovery/);
+    assert.deepEqual(readFileSync(file),published);
     assert.equal(windowsPrivateAcl(file),acl);
-    assert.equal(readdirSync(project).some(name=>name.startsWith('.hb-acl-backup-')),false);
+    assert.equal(existsSync(join(data,'.native-package-writer.lock')),true,'uncertain rollback must retain its writer fence');
+    assert.deepEqual(readFileSync(backup),backupBytes);assert.deepEqual(readFileSync(confirmation),confirmationBytes);
   }finally{rmSync(root,{recursive:true,force:true});}
 });
 
@@ -688,6 +690,56 @@ test('native Windows skill and newly created rule rollback require exact private
     const second=wireCapability(rule.id,'pi',other,data,'project'),secondFile=join(other,'AGENTS.md'),secondBackup=join(backupDir,'capability-wire-'+second.transaction+'.json');
     assert.equal(existsSync(secondFile),true);restoreWiring(second.transaction,data,other);
     assert.equal(existsSync(secondFile),false);assert.equal(existsSync(secondBackup),false);assert.equal(existsSync(secondBackup+'.confirmed'),false);
+  }finally{rmSync(root,{recursive:true,force:true});}
+});
+
+test('native Windows generic Codex hook publication preserves identical owner and prior rollback receipt',winOnly,()=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'hb-win-generic-idempotent-')));
+  try{
+    setFixtureAcl(root,'directory','private');
+    const project=join(root,'project'),data=join(root,'data'),source=join(root,'source'),targetRoot=join(project,'.codex');
+    for(const path of [project,data,source,targetRoot])ensureWindowsPrivateDirectory(path);
+    const target=join(targetRoot,'hooks.json');
+    const owner=Buffer.from('{"description":"Owner","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"hb-inert-owner"}]}]}}\r\n');
+    writePrivateNewFile(target,owner);
+    writePrivateNewFile(join(source,'hooks.json'),JSON.stringify({hooks:{PreToolUse:[{matcher:'Bash',hooks:[{type:'command',command:'hb-inert-fixture'}]}]}}));
+    const entry=importCapability('hook',source,{home:data,name:'generic-hook-fixture'});
+    trustCapability(entry.id,data);approveCapabilityActivation(entry.id,data,'codex');
+
+    // Hook config is a generic native JSON merge, not a named/managed-rule
+    // writer. Reapplying exact merged bytes must preserve the first receipt.
+    const first=wireCapability(entry.id,'codex',project,data,'project');
+    const installed=readFileSync(target),acl=windowsPrivateAcl(target);
+    assert.ok(acl);
+    const identity=()=>{const row=lstatSync(target,{bigint:true});return [row.dev,row.ino,row.birthtimeNs,row.size,row.mode] as const;};
+    const publishedIdentity=identity();
+    const second=wireCapability(entry.id,'codex',project,data,'project');
+    assert.deepEqual(readFileSync(target),installed);
+    assert.deepEqual(identity(),publishedIdentity);
+    assert.equal(windowsPrivateAcl(target),acl);
+    restoreWiring(second.transaction,data,project);
+    assert.deepEqual(readFileSync(target),installed);
+    assert.deepEqual(identity(),publishedIdentity);
+    assert.equal(windowsPrivateAcl(target),acl);
+    restoreWiring(first.transaction,data,project);
+    assert.deepEqual(readFileSync(target),owner);
+
+    // A later changed content/DACL remains a hard refusal; it cannot be
+    // adopted as the owner of a previously published transaction.
+    const changed=wireCapability(entry.id,'codex',project,data,'project');
+    const backup=join(data,'backups','capability-wire-'+changed.transaction+'.json');
+    const confirmation=backup+'.confirmed';
+    const backupBytes=readFileSync(backup),confirmationBytes=readFileSync(confirmation);
+    const foreign=Buffer.from('changed owner bytes must remain untouched');
+    writeFileSync(target,foreign);
+    setFixtureAcl(target,'file','different-private');
+    const changedAcl=windowsPrivateAcl(target);
+    assert.ok(changedAcl);assert.notEqual(changedAcl,acl);
+    assert.throws(()=>restoreWiring(changed.transaction,data,project),/physical owner\/DACL or bytes changed after publication/);
+    assert.deepEqual(readFileSync(target),foreign);
+    assert.equal(windowsPrivateAcl(target),changedAcl);
+    assert.deepEqual(readFileSync(backup),backupBytes);
+    assert.deepEqual(readFileSync(confirmation),confirmationBytes);
   }finally{rmSync(root,{recursive:true,force:true});}
 });
 

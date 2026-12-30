@@ -545,6 +545,51 @@ test('OpenAI Agents SDK examples allowlist only tools exposed by the runtime ser
   }
 });
 
+test('runtime MCP keeps contentId and logicalId distinct across discover, resolve, and load', async () => {
+  const root = temp();
+  createSkill(root, 'gateway-identity', 'gateway-identity', 'Native gateway identity schema fixture.');
+  const home = join(temp(), 'gateway-identity-home');
+  const skill = importSkills(scanSkills(root, [{ path: root, harness: 'fixture' }]), home).skills[0]!;
+  trustSkill(skill.id, home);
+  await withMcpSession(home, async request => {
+    const listed = await request('tools/list');
+    const entries = (listed as unknown as { tools: { name: string; inputSchema: { properties?: Record<string, { pattern?: string; description?: string }> } }[] }).tools;
+    assert.deepEqual(new Set(entries.map(item => item.name)), new Set(runtimeToolNames), 'stdio MCP must expose exactly its documented runtime profile');
+    for (const name of ['skill_discover', 'skill_resolve', 'skill_load_v1', 'skill_load', 'skill_read_resource']) assert.ok(entries.some(item => item.name === name), `${name} must be present in the runtime profile`);
+    for (const name of ['skill_load', 'skill_load_v1', 'skill_read_resource']) {
+      const schema = entries.find(item => item.name === name)?.inputSchema.properties;
+      assert.equal(schema?.id?.pattern, '^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$');
+      assert.match(schema?.id?.description ?? '', /contentId/);
+      assert.match(schema?.logicalId?.description ?? '', /package logicalId/);
+    }
+
+    const discovered = await request('tools/call', { name: 'skill_discover', arguments: { requiredSkill: 'gateway-identity' } });
+    assert.equal(discovered?.isError, false);
+    assert.equal((JSON.parse(discovered?.content?.[0]?.text ?? '{}') as { status?: string }).status, 'already-available');
+
+    const resolved = await request('tools/call', { name: 'skill_resolve', arguments: { query: 'Native gateway identity schema fixture.' } });
+    assert.equal(resolved?.isError, false);
+    const shortlist = JSON.parse(resolved?.content?.[0]?.text ?? '{}') as { candidates?: { contentId: string; logicalId: string }[] };
+    const candidate = shortlist.candidates?.find(item => item.contentId === skill.id);
+    assert.ok(candidate, 'resolver should expose the exact content and package identities');
+
+    const loaded = await request('tools/call', { name: 'skill_load_v1', arguments: { id: candidate!.contentId, logicalId: candidate!.logicalId } });
+    assert.equal(loaded?.isError, false);
+    assert.match(loaded?.content?.[0]?.text ?? '', /Native gateway identity schema fixture/);
+
+    const compatibility = await request('tools/call', { name: 'skill_load', arguments: { id: candidate!.contentId, logicalId: candidate!.logicalId } });
+    assert.equal(compatibility?.isError, false, 'the legacy tool name retains its exact-ID contract');
+    assert.match(compatibility?.content?.[0]?.text ?? '', /Native gateway identity schema fixture/);
+
+    const swapped = await request('tools/call', { name: 'skill_load_v1', arguments: { id: candidate!.logicalId, logicalId: candidate!.contentId } });
+    assert.equal(swapped?.isError, true);
+    assert.match(swapped?.content?.[0]?.text ?? '', /id is a package logicalId.*contentId as id/i);
+    const displayName = await request('tools/call', { name: 'skill_load_v1', arguments: { id: 'gateway-identity' } });
+    assert.equal(displayName?.isError, true);
+    assert.match(displayName?.content?.[0]?.text ?? '', /exact contentId.*not a display name/i);
+  }, 'runtime');
+});
+
 test('MCP pages large trusted skill packages without splitting Unicode or exceeding budget', async () => {
   const root = temp();
   const source = createSkill(root, 'large-skill', 'large-skill', 'Large MCP package instructions.');

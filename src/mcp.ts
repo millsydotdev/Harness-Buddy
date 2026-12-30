@@ -147,12 +147,35 @@ if (!isMainThread && workerData?.harnessBuddyMcpPoolWorker) {
 
 type McpToolResult = { content: { type: 'text'; text: string }[]; isError?: boolean; structuredContent?: Record<string, unknown>; delivery?: ReceiptDelivery };
 type ValidatedTool = { name: string; args: Record<string, unknown> };
+const skillLoadToolNames = new Set(['skill_load', 'skill_load_v1', 'skill_read_resource']);
+const skillContentId = /^[a-z0-9]+(?:-[a-z0-9]+)*--[a-f0-9]{16}$/;
+const skillLogicalId = /^pkg--[a-f0-9]{32}$/;
+function skillIdentityHint(name: string, args: unknown): string | undefined {
+  if (!skillLoadToolNames.has(name) || !args || typeof args !== 'object' || Array.isArray(args)) return undefined;
+  const values = args as Record<string, unknown>;
+      if (typeof values.id === 'string' && skillLogicalId.test(values.id)) {
+    return 'arguments.id is a package logicalId; use the matching name--16hex contentId as id and keep the pkg--32hex value in logicalId.';
+  }
+  if (typeof values.id === 'string' && !skillContentId.test(values.id)) {
+    if (typeof values.logicalId === 'string' && skillContentId.test(values.logicalId)) {
+      return 'arguments.id must be a contentId (name--16 lowercase hex); arguments.logicalId looks like the contentId and the two fields may be swapped.';
+    }
+    return 'arguments.id must be an exact contentId (name--16 lowercase hex), not a display name or package logicalId; pass pkg--32hex separately as logicalId.';
+  }
+  if (typeof values.logicalId === 'string' && !skillLogicalId.test(values.logicalId)) {
+    if (skillContentId.test(values.logicalId)) return 'arguments.logicalId is a contentId; pass it as id and put the pkg--32hex package logicalId in logicalId.';
+    return 'arguments.logicalId must be a package logicalId (pkg--32 lowercase hex), separate from the contentId passed as id.';
+  }
+  return undefined;
+}
 function validateMcpTool(params: Record<string, unknown>, mode: 'runtime'|'admin'): ValidatedTool|McpToolResult {
   const name=typeof params.name==='string'?params.name:'';
   const rawArgs=params.arguments===undefined?{}:params.arguments;
   if(mode==='runtime'&&!runtimeTools.has(name))return {...result('Tool is unavailable in runtime mode.'),isError:true};
   const definition=tools.find(tool=>tool.name===name);
   if(!definition)return {...result('Unknown tool.'),isError:true};
+  const identityHint=skillIdentityHint(name,rawArgs);
+  if(identityHint){const detail={schemaVersion:1,error:{code:'INVALID_ARGUMENTS',message:'Invalid tool arguments: '+identityHint}};return {...result(JSON.stringify(detail)),structuredContent:detail,isError:true};}
   const invalid=validateToolArguments(rawArgs,definition.inputSchema as Record<string,unknown>);
   if(invalid){
     const detail={schemaVersion:1,error:{code:'INVALID_ARGUMENTS',message:'Invalid tool arguments: '+invalid+'.'}};

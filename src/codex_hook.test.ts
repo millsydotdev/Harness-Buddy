@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -72,10 +72,17 @@ test('Codex global and project preserve meaningful filters, explicit match-all, 
     assert.deepEqual(readFileSync(f.file), f.owner);
     const first = f.wire();
     const merged = readFileSync(f.file);
+    const publishedOwner = process.platform === 'win32' ? statSync(f.file, { bigint: true }) : undefined;
     const prior = JSON.parse(f.owner.toString());
     assert.deepEqual(JSON.parse(merged.toString()), { ...prior, hooks: { ...prior.hooks, ...events } });
     const again = f.wire();
     assert.deepEqual(readFileSync(f.file), merged);
+    if (publishedOwner) {
+      const repeatedOwner = statSync(f.file, { bigint: true });
+      assert.equal(repeatedOwner.dev, publishedOwner.dev);
+      assert.equal(repeatedOwner.ino, publishedOwner.ino);
+      assert.equal(repeatedOwner.birthtimeNs, publishedOwner.birthtimeNs);
+    }
     restoreWiring(again.transaction, f.data, f.base);
     restoreWiring(first.transaction, f.data, f.base);
     assert.deepEqual(readFileSync(f.file), f.owner);

@@ -158,8 +158,10 @@ try {
   const tuiImport = spawnSync(process.execPath, [tuiRenderer], { encoding: 'utf8', env });
   assert.equal(tuiImport.status, 0, `packed TUI module graph failed to load\n${tuiImport.stderr}`);
   timingStart = Date.now();
-  const initialized = spawnSync(process.execPath, [cli, 'init', '--json'], { encoding: 'utf8', env, timeout: 30_000 });
+  const initEnv={...env,HARNESS_BUDDY_TESTING:'1',HARNESS_BUDDY_TEST_INIT_PROGRESS:'1'};
+  const initialized = spawnSync(process.execPath, [cli, 'init', '--json'], { encoding: 'utf8', env:initEnv, timeout: 30_000 });
   const firstCoreOperationMs = Date.now() - timingStart;
+  const initPhases=[...String(initialized.stderr??'').matchAll(/^HB_TEST_INIT_PHASE (begin|done|failed) ([a-z-]+) (\d+)ms$/gm)].map(match=>({state:match[1],phase:match[2],elapsedMs:Number(match[3])}));
   assert.equal(initialized.status, 0, JSON.stringify({
     event: 'packed-init-spawn-failed',
     status: initialized.status,
@@ -168,8 +170,11 @@ try {
     elapsedMs: firstCoreOperationMs,
     stdoutBytes: Buffer.byteLength(initialized.stdout ?? ''),
     stderrBytes: Buffer.byteLength(initialized.stderr ?? ''),
+    phases: initPhases,
     output: 'redacted',
   }));
+  assert.deepEqual(initPhases.filter(item=>item.state==='done').map(item=>item.phase),['cli-ready','scan-skills','initialize-library','import-skills','native-links','user-gateways','harness-mcp','emit-result'],'packed init must complete each instrumented bounded first-run phase');
+  timings.initializationPhases=initPhases;
   timings.firstCoreOperationMs = firstCoreOperationMs;
   timingStart = Date.now();
   const version = spawnSync(process.execPath, [cli, '--version'], { encoding: 'utf8', env });

@@ -110,6 +110,8 @@
     "dist/windows_acl.js",
     "scripts/verify-native-host-discovery.mjs",
     "dist/opencode_setup.js",
+    "dist/opencode_visibility.js",
+    "dist/opencode_visibility_inspection.js",
     "dist/onboard.js",
     "dist/packages.js",
     "dist/pack_catalog.js",

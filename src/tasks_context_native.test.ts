@@ -134,6 +134,25 @@ test('Antigravity agent wire accepts a real package behind an OS-style aliased l
     mkdirSync(agentSrc, { recursive: true });
     writeFileSync(join(agentSrc, 'reviewer.md'), '---\nname: code-reviewer\ndescription: Reviews diffs for correctness and security.\nmodel: inherit\n---\n\nReview carefully.\n');
 
+    if (process.platform === 'win32') {
+      // Windows private registry authority currently refuses junction-backed
+      // registry roots. Assert that refusal happens before staging or registry
+      // bytes are created; this is not Windows retarget-race coverage.
+      assert.throws(()=>importCapability('agent',agentSrc,{home:library,name:'code-reviewer',description:'Synthetic declarative agent path-alias fixture.',allowDeclarativeAgents:true,nativeEntrypoints:{version:1,byHarness:{antigravity:'reviewer.md'}}}),/Windows private storage authority is linked or noncanonical/);
+      assert.equal(existsSync(join(physicalBase,'library')),false,'no registry directory may be created through a junction');
+      assert.equal(existsSync(join(physicalBase,'library','transactions')),false,'no package staging may be created through a junction');
+      assert.equal(existsSync(join(physicalBase,'library','registry.json')),false,'no registry bytes may be published through a junction');
+      const canonicalLibrary=join(physicalBase,'canonical-library'),linkedTarget=join(physicalBase,'linked-target');
+      mkdirSync(canonicalLibrary);mkdirSync(linkedTarget);
+      symlinkSync(linkedTarget,join(canonicalLibrary,'transactions'),'junction');
+      const sourceEntriesBefore=fs.readdirSync(canonicalLibrary),targetEntriesBefore=fs.readdirSync(linkedTarget);
+      assert.throws(()=>importCapability('agent',agentSrc,{home:canonicalLibrary,name:'canonical-root-fixture',description:'Synthetic transaction-parent junction fixture.',allowDeclarativeAgents:true,nativeEntrypoints:{version:1,byHarness:{antigravity:'reviewer.md'}}}),/Windows private storage authority is linked or noncanonical/);
+      assert.deepEqual(fs.readdirSync(canonicalLibrary),sourceEntriesBefore,'a linked transactions parent must remain the only library entry');
+      assert.deepEqual(fs.readdirSync(linkedTarget),targetEntriesBefore,'no staging bytes may be written through the transactions junction');
+      assert.equal(existsSync(join(canonicalLibrary,'registry.json')),false);
+      return;
+    }
+
     const cap = importCapability('agent', agentSrc, {
       home: library,
       name: 'code-reviewer',
@@ -175,7 +194,7 @@ test('Antigravity agent wire accepts a real package behind an OS-style aliased l
   }
 });
 
-test('verified capability read refuses an enclosing alias retarget between path capture and package hashing', () => {
+test('aliased registry paths refuse before write on Windows; POSIX rechecks an enclosing alias retarget during package hashing', () => {
   const physicalA = realpathSync(temp('harness-buddy-native-retarget-a-'));
   const physicalB = realpathSync(temp('harness-buddy-native-retarget-b-'));
   const aliasBase = join(dirname(physicalA), `${basename(physicalA)}-retarget-alias`);
@@ -186,6 +205,14 @@ test('verified capability read refuses an enclosing alias retarget between path 
     const agentSrc = join(physicalA, 'agent-src');
     mkdirSync(agentSrc, { recursive: true });
     writeFileSync(join(agentSrc, 'reviewer.md'), '---\nname: code-reviewer\ndescription: Reviews diffs for correctness and security.\nmodel: inherit\n---\n\nReview carefully.\n');
+    if (process.platform === 'win32') {
+      // The Windows authority boundary refuses this aliased registry before
+      // staging. This is deliberately tested as refusal, not as race coverage.
+      assert.throws(()=>importCapability('agent',agentSrc,{home:library,name:'code-reviewer',description:'Synthetic alias-retarget fixture.',allowDeclarativeAgents:true,nativeEntrypoints:{version:1,byHarness:{antigravity:'reviewer.md'}}}),/Windows private storage authority is linked or noncanonical/);
+      assert.equal(existsSync(join(physicalA,'library')),false);
+      assert.equal(existsSync(join(physicalB,'library')),false);
+      return;
+    }
     const cap = importCapability('agent', agentSrc, {
       home: library,
       name: 'code-reviewer',

@@ -179,9 +179,9 @@ test('Gemini CLI global skills, rule, and settings use the selected home; collis
     approveCapabilityActivation(mcp.id, library, 'gemini');
     const mcpPreview = previewCapabilityWiring(mcp.id, 'gemini', home, library, 'global');
     assert.equal(mcpPreview.target, config);
-    assert.deepEqual(mcpPreview.destinations.map(destination => destination.path), ['.gemini/settings.json']);
     const mcpReceipt = wireCapability(mcp.id, 'gemini', home, library, 'global');
     const selectedSettings = join(config, '.gemini/settings.json');
+    assert.deepEqual(mcpPreview.destinations.map(destination => destination.path), [join('.gemini','settings.json')]);
     assert.equal(JSON.parse(readFileSync(selectedSettings, 'utf8')).mcpServers.fixture.command, 'not-launched-fixture');
     assert.equal(existsSync(join(home, '.gemini/settings.json')), false);
     process.env.GEMINI_CLI_HOME = changedConfig;
@@ -194,7 +194,7 @@ test('Gemini CLI global skills, rule, and settings use the selected home; collis
     const hook = importCapability('hook', hookSource, { home: library, name: 'home-scope-hook' });
     const hookPreview = previewCapabilityWiring(hook.id, 'gemini', home, library, 'global');
     assert.equal(hookPreview.target, config);
-    assert.deepEqual(hookPreview.destinations.map(destination => destination.path), ['.gemini/settings.json']);
+    assert.deepEqual(hookPreview.destinations.map(destination => destination.path), [join('.gemini','settings.json')]);
     assert.equal(existsSync(join(home, '.gemini/settings.json')), false);
 
     const oldLegacyTarget = join(config, '.gemini/skills');

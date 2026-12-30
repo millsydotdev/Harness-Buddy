@@ -45,8 +45,8 @@ afterEach(() => {
   if (failed) throw new Error('Owned test fixture removal failed; remaining fixture bytes were retained.');
 });
 
-export async function withMcpSession(home: string, run: (request: (method: string, params?: Record<string, unknown>) => Promise<{ content?: { text?: string }[]; isError?: boolean } | undefined>) => Promise<void>): Promise<void> {
-  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', join(process.cwd(), 'dist/cli.js'), 'mcp', 'serve', '--admin'], { cwd: temp(), env: { ...process.env, HARNESS_BUDDY_HOME: home }, stdio: ['pipe', 'pipe', 'pipe'] });
+export async function withMcpSession(home: string, run: (request: (method: string, params?: Record<string, unknown>) => Promise<{ content?: { text?: string }[]; isError?: boolean } | undefined>) => Promise<void>, mode: 'admin' | 'runtime' = 'admin'): Promise<void> {
+  const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', join(process.cwd(), 'dist/cli.js'), 'mcp', 'serve', ...(mode === 'admin' ? ['--admin'] : [])], { cwd: temp(), env: { ...process.env, HARNESS_BUDDY_HOME: home }, stdio: ['pipe', 'pipe', 'pipe'] });
   // Capture the exact test-owned roots (including cwd) before any async work.
   // An abnormal child exit cannot prove retirement of its nested native workers.
   const ownedRoots = [...temporaryDirectories];

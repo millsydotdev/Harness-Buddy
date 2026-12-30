@@ -11,11 +11,12 @@ import { readNativeDriftInventory, importCapability, trustCapability, approveCap
 
 test('Pi project prompt refuses an existing global name because the native loader selects global first', () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'hb-pi-prompt-shadow-')));
-  const previousHome = process.env.HOME, previousAgent = process.env.PI_CODING_AGENT_DIR;
+  const keys = ['HOME', 'USERPROFILE', 'PI_CODING_AGENT_DIR'] as const;
+  const before = keys.map(key => process.env[key]);
   try {
     const home = join(root, 'home'), project = join(root, 'project'), agent = join(root, 'agent'), library = join(root, 'registry'), source = join(root, 'source');
     for (const dir of [home, project, agent, source]) mkdirSync(dir);
-    process.env.HOME = home; process.env.PI_CODING_AGENT_DIR = agent;
+    process.env.HOME = process.env.USERPROFILE = home; process.env.PI_CODING_AGENT_DIR = agent;
     mkdirSync(join(agent, 'prompts'));
     const owner = join(agent, 'prompts', 'review.md');
     writeFileSync(owner, '---\ndescription: Global owner\n---\nUse global content.');
@@ -27,8 +28,7 @@ test('Pi project prompt refuses an existing global name because the native loade
     assert.equal(existsSync(join(project, '.pi', 'prompts', 'review.md')), false);
     assert.equal(readFileSync(owner, 'utf8'), '---\ndescription: Global owner\n---\nUse global content.');
   } finally {
-    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
-    if (previousAgent === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = previousAgent;
+    keys.forEach((key, i) => { if (before[i] === undefined) delete process.env[key]; else process.env[key] = before[i]; });
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -45,7 +45,7 @@ test('Pi prompt templates preserve native argument syntax and reject ambiguous m
 
 test('Pi explicit prompt/workflow wiring uses the selected global agent root or project path, never overwrites unrelated bytes, and rolls back only current authority', () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'hb-pi-prompt-')));
-  const keys = ['HOME', 'PI_CODING_AGENT_DIR'] as const;
+  const keys = ['HOME', 'USERPROFILE', 'PI_CODING_AGENT_DIR'] as const;
   const before = keys.map(key => process.env[key]);
   try {
     const home = join(root, 'home');
@@ -54,7 +54,7 @@ test('Pi explicit prompt/workflow wiring uses the selected global agent root or 
     const other = join(root, 'different-agent');
     const library = join(root, 'registry');
     for (const dir of [home, project, agent, other]) mkdirSync(dir);
-    process.env.HOME = home;
+    process.env.HOME = process.env.USERPROFILE = home;
     process.env.PI_CODING_AGENT_DIR = agent;
     assert.equal(capabilitySupport('prompt-command', 'pi'), 'native');
     assert.equal(capabilitySupport('workflow', 'pi', 'project'), 'native');
@@ -112,7 +112,7 @@ test('Pi explicit prompt/workflow wiring uses the selected global agent root or 
       const oldIdentity = fs.statSync(oldFile,{bigint:true});
       const replacementIdentity = fs.statSync(target,{bigint:true});
       assert.notEqual(replacementIdentity.ino,oldIdentity.ino);
-      assert.throws(()=>restoreWiring(replaced.transaction,library,base),/physical identity changed/);
+        assert.throws(()=>restoreWiring(replaced.transaction,library,base),process.platform==='win32'?/Windows native file physical owner\/DACL or bytes changed after publication; explicit review required\./:/physical identity changed/);
       assert.deepEqual(readFileSync(target),installed);
       assert.deepEqual(readFileSync(oldFile),installed);
       assert.equal(existsSync(join(library,'backups','capability-wire-' + replaced.transaction + '.json.confirmed')),true);
@@ -215,9 +215,11 @@ test('Pi refuses ambiguous global prompt roots without redirecting project or is
   const data = join(root, 'library'), source = join(root, 'source');
   const env = ['HOME', 'USERPROFILE', 'PI_CODING_AGENT_DIR'] as const;
   const before = env.map(key => process.env[key]);
+  let homeEntriesBefore: string[] = [];
   try {
     for (const path of [home, other, project, source]) mkdirSync(path, { mode: 0o700 });
     process.env.HOME = process.env.USERPROFILE = home;
+    homeEntriesBefore = fs.readdirSync(home).sort();
     writeFileSync(join(source, 'note.md'), 'Project note.');
     const item = importCapability('workflow', source, { home: data, name: 'scoped-workflow' });
     trustCapability(item.id, data);
@@ -236,7 +238,7 @@ test('Pi refuses ambiguous global prompt roots without redirecting project or is
     assert.ok(existsSync(join(receipt.target, 'scoped-workflow.md')));
     restoreWiring(receipt.transaction, data, project);
     assert.equal(existsSync(join(receipt.target, 'scoped-workflow.md')), false);
-    assert.deepEqual(fs.readdirSync(home), []);
+    assert.deepEqual(fs.readdirSync(home).sort(), homeEntriesBefore, 'project wiring must not create or remove user-home entries');
     assert.deepEqual(fs.readdirSync(other), []);
   } finally {
     env.forEach((key, i) => { if (before[i] === undefined) delete process.env[key]; else process.env[key] = before[i]; });

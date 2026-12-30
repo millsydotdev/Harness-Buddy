@@ -192,6 +192,10 @@ export function importCapability(kind: CapabilityKind, source: string, options: 
   };
   assertReviewedRuleReferenceRecord(record);
   const transactionId = `transaction-${randomUUID()}`;
+  // Qualify the exact staging parent before writing package bytes. Registry
+  // publication repeats this check, but that later check is too late to
+  // prevent staging through an unsupported Windows alias or linked parent.
+  ensureWindowsPrivateDirectory(join(home, 'transactions'));
   const packageRoot = join(home, 'transactions', transactionId, 'capabilities', id, name);
   try {
     mkdirSync(packageRoot, { recursive: true, mode: 0o700 });
@@ -1883,7 +1887,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
   const snapshot: WiringSnapshot = { version: 1, id, kind: capability.kind, harness, scope, homeDir: resolve(homeDir), target, createdAt: new Date().toISOString(), files: [] };
   let confirmedNamedIdentity: NamedFileIdentity | undefined;
   const windowsWritten=new Map<string,WindowsPostAuthority>();
-  const windowsManagedPrior=new Map<string,WindowsPostAuthority>();
+  const windowsPriorOwners=new Map<string,WindowsPostAuthority>();
   let publication: ManagedSkillPublication | undefined;
   let publicationPath: string | undefined;
   let previousManifest: string | undefined;
@@ -1968,13 +1972,13 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
       if(isSharedProjectInstructions(capability.kind,harness,scope)&&(target!==resolve(homeDir)||payload.path!=='AGENTS.md'))throw new Error('Shared project instruction target changed while preparing the checked merge.');
       if(isPiRule(capability.kind,harness)&&(piRuleAuthority(homeDir,scope)!==target||piRuleDestination(homeDir,scope)!==payload.path))throw new Error('Pi context rule target changed while preparing the checked merge.');
       if (harness === 'opencode' && openCodeRuleDestination(resolve(homeDir), scope) !== payload.path) throw new Error('OpenCode rule target changed while preparing the checked merge.');
-      const existing = readNativeDefinitionForMerge(destination,label,Boolean(missingRepair),owner=>{windowsManagedPrior.set(destination,owner);});
+      const existing = readNativeDefinitionForMerge(destination,label,Boolean(missingRepair),owner=>{windowsPriorOwners.set(destination,owner);});
       const current = existing ? new TextDecoder('utf-8', { fatal: true }).decode(existing) : '';
       const ruleFile = capability.sources.some(source => source.harness === 'pinned GitHub rule') ? capability.files.find(file => file.path === capability.name + '.instructions.md') : capability.files[0];
       if (!ruleFile) throw new Error('Managed rule source identity is unavailable.');
       const originalRule = new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(join(packageRoot, ruleFile.path)));
       if (existing && !Buffer.from(current,'utf8').equals(existing) || !Buffer.from(mergeCheckedManagedRule(current,capability.name,originalRule,harness,scope),'utf8').equals(payload.content)) throw new Error(label + ' changed while preparing the checked merge; no write performed.');
-      const owner=windowsManagedPrior.get(destination);
+      const owner=windowsPriorOwners.get(destination);
       const acl=existing===undefined?{}:windowsAclReceipt(destination);
       if(existing!==undefined&&process.platform==='win32'){
         if(!owner||typeof acl.windowsAcl!=='string'||owner.aclSha256!==shaBytes(acl.windowsAcl))throw new Error(label+' checked owner/DACL changed before backup.');
@@ -2003,8 +2007,14 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
     }
     if (existsSync(destination)) {
       if (lstatSync(destination).isSymbolicLink() || !statSync(destination).isFile()) throw new Error(`Refusing to overwrite non-file harness target: ${destination}`);
-      const bytes=process.platform==='win32'?windowsPrivateRecord(destination,MAX_CAPABILITY_FILE_BYTES).bytes:readFileSync(destination);
-      snapshot.files.push({ path: payload.path, existed: true, content: bytes.toString('base64'), mode: statSync(destination).mode & 0o777,...windowsAclReceipt(destination), afterSha256: createHash('sha256').update(payload.content).digest('hex') });
+      const checked=process.platform==='win32'?windowsPrivateRecord(destination,MAX_CAPABILITY_FILE_BYTES):undefined;
+      const bytes=checked?.bytes??readFileSync(destination);
+      const acl=windowsAclReceipt(destination);
+      if(checked){
+        if(typeof acl.windowsAcl!=='string'||checked.authority.aclSha256!==shaBytes(acl.windowsAcl))throw new Error('Native Windows prior owner/DACL changed before snapshot.');
+        windowsPriorOwners.set(destination,checked.authority);
+      }
+      snapshot.files.push({ path: payload.path, existed: true, content: bytes.toString('base64'), mode: checked?Number(BigInt(checked.authority.identity.mode)&0o777n):statSync(destination).mode & 0o777,...acl, afterSha256: createHash('sha256').update(payload.content).digest('hex') });
     } else snapshot.files.push({ path: payload.path, existed: false, afterSha256: createHash('sha256').update(payload.content).digest('hex') });
   }
   if (missingRepair) assertNativeRepairInventoryCurrent(missingRepair,home,id,harness,scope,homeDir);
@@ -2096,7 +2106,7 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
           requireWindowsAclReceipt(destination,prior.windowsAcl);
           if((statSync(destination).mode&0o777)!==prior.mode)throw new Error(label+' mode changed before idempotent publication.');
           if(process.platform==='win32'){
-            const owner=windowsManagedPrior.get(destination);
+            const owner=windowsPriorOwners.get(destination);
             if(!owner)throw new Error(label+' checked physical owner receipt missing before idempotent publication.');
             // Preserve the normal checked-write parent ACL gate without creating or
             // rewriting anything. This receipt must bind the original checked owner.
@@ -2119,7 +2129,16 @@ export function wireCapability(id: string, harness: NativeHarness, homeDir = pro
         writeGooseHints(destination,expected,payload.content,payload.mode?0o700:0o600,'Gemini managed skill',false,false,prior.windowsAcl,capture);
       } else if(process.platform==='win32'){
         const prior=snapshot.files.find(file=>file.path===payload.path)!;
-        writeGooseHints(destination,prior.existed?Buffer.from(prior.content??'','base64'):undefined,payload.content,prior.mode??0o600,'Native Windows definition',false,false,prior.windowsAcl,capture);
+        const expected=prior.existed?Buffer.from(prior.content??'','base64'):undefined;
+        const priorOwner=windowsPriorOwners.get(destination);
+        if(expected?.equals(payload.content)){
+          if(!priorOwner)throw new Error('Native Windows idempotent publication owner receipt is missing.');
+          windowsPrivateAcl(dirname(destination),'directory',true);
+          requireWindowsPost(destination,priorOwner);
+          const current=windowsPrivateRecord(destination,MAX_CAPABILITY_FILE_BYTES);
+          if(!current.bytes.equals(expected)||typeof prior.windowsAcl!=='string'||current.authority.aclSha256!==shaBytes(prior.windowsAcl)||Number(BigInt(current.authority.identity.mode)&0o777n)!==prior.mode)throw new Error('Native Windows idempotent publication owner, bytes, DACL, or mode changed.');
+          capture?.(current.authority);
+        }else writeGooseHints(destination,expected,payload.content,prior.mode??0o600,'Native Windows definition',false,false,prior.windowsAcl,capture,expected===undefined?undefined:priorOwner);
       } else {
         mkdirSync(dirname(destination), { recursive: true, mode: 0o700 });
         writeFileSync(destination, payload.content, { mode: payload.mode ? 0o700 : 0o600 });
@@ -2741,6 +2760,7 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
   const restoreFiles: typeof snapshot.files = [];
   const unchangedManagedRules: typeof snapshot.files = [];
   const unchangedWindowsNamed: typeof snapshot.files = [];
+  const unchangedWindowsChecked: typeof snapshot.files = [];
   for (const file of snapshot.files) {
     const target = resolve(snapshot.target, file.path);
     if (!target.startsWith(`${resolve(snapshot.target)}${sep}`)) throw new Error('Unsafe path in wiring backup.');
@@ -2808,6 +2828,11 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
         requireWindowsPost(target,windowsPostRow.authority);
         unchangedWindowsNamed.push(file);
       }
+      continue;
+    }
+    if(winPost&&file.existed&&Buffer.from(file.content??'','base64').equals(currentBytes)){
+      if((statSync(target).mode&0o777)!==file.mode)throw new Error('Native Windows unchanged definition mode changed before rollback.');
+      unchangedWindowsChecked.push(file);
       continue;
     }
     restoreFiles.push(file);
@@ -2927,6 +2952,14 @@ export function restoreWiring(transaction: string, home = dataHome(), homeDir = 
     const target=resolve(snapshot.target,file.path);
     const row=winPost?.value.files.find(item=>item.path===file.path);
     if(!row||!('authority' in row))throw new Error('Windows named rollback owner receipt is missing.');
+    requireWindowsPost(target,row.authority);
+  }
+  for(const file of unchangedWindowsChecked){
+    const target=resolve(snapshot.target,file.path);
+    const row=winPost?.value.files.find(item=>item.path===file.path);
+    if(!row||!('authority' in row))throw new Error('Windows native rollback post-write receipt missing.');
+    requireWindowsAclReceipt(target,file.windowsAcl);
+    if((statSync(target).mode&0o777)!==file.mode)throw new Error('Native Windows checked definition mode changed before receipt retirement.');
     requireWindowsPost(target,row.authority);
   }
   if(winBackup&&winPost){

@@ -37,6 +37,8 @@ import { deleteSkillFeedback, recentSkillFeedback } from './feedback.js';
 import { normalizeRegistry } from './packages.js';
 import { applyPackageLifecycle, applyUntrustedRemoval, dedupeDuplicateSkillGroups, diffPackageVersions, packageLifecycleHistory, packageLifecycleStatus, planPackageLifecycle, planUntrustedRemoval, type LifecycleIntent } from './lifecycle.js';
 import { runtimeEligibility } from './lifecycle-state.js';
+import { opencodeGatewayVisibility } from './opencode_visibility.js';
+import { inspectOpenCodeVisibility } from './opencode_visibility_inspection.js';
 import type { DependencyRoot } from './dependencies.js';
 import { compatibilityReport } from './compatibility.js';
 import { BUILD_ID, NODE_ENGINE, PRODUCT_VERSION } from './product.js';
@@ -173,6 +175,7 @@ Review and permissions
 
 Harness integrations
   harness status | harness detect | harness adapters | harness matrix | harness inventory [--project PATH] | harness mcp-inventory [--project PATH] [--harness NAME]
+  harness visibility opencode [--dry-run [--project PATH] | --inspect --project PATH [--agent NAME]]
   harness connect <name> | harness disconnect <name>
   aider-rule plan|verify <rule-id> [--project PATH] [--plan-id SHA256]  Native read-only Aider conventions (manual launch)
   mcp serve [--admin] [--project PATH | --global] [--http]
@@ -199,7 +202,7 @@ function contextualHelp(group: string, action?: string): string {
     watch: `Watch — poll known skill roots in the foreground\n\n  watch [--interval-ms N] [--json]\n\nDefault interval is 30000 ms; minimum is 1000 ms. Stop with Ctrl-C.`,
     packages: `Packages — list and manage immutable package versions\n\n  packages list [--offset N --limit N] [--json]\n  packages show <logical-id> | versions <logical-id> | status <logical-id>\n  packages select|deselect|pin|unpin|archive|unarchive|uninstall|rollback <logical-id> [content-id] --dry-run|--apply --plan-id ID\n  packages outdated --source ID|--all | update <logical-id> --source ID --candidate ID --dry-run\n\nMutations require a preview and exact plan ID. Unambiguous display names are accepted only by read commands.`,
     sources: `Sources — manage explicitly approved package sources\n\n  sources list | add <source> | show <source-id> | search <query>\n  sources refresh|versions|revoke <source-id> | install <source-id> <candidate-id>\n  sources relocate <source-id> <new-location> [--apply --plan-id ID]\n\nSource discovery is read-only; installation uses exact candidate identities.`,
-    harness: `Harness — inspect or explicitly configure integrations\n\n  harness status | detect | list | adapters | matrix\n  harness inventory [--project PATH] | harness mcp-inventory [--project PATH] [--harness NAME]\n  harness connect <name> | disconnect <name>\n  harness consolidate codex --dry-run|--apply\n\nInventory is project-scoped and read-only. MCP inventory reads bounded known config files, returns only safe metadata and never starts or authenticates a server. Diagnostics do not start external model processes. Setup does not connect detected harnesses unless selected.`,
+    harness: `Harness — inspect or explicitly configure integrations\n\n  harness status | detect | list | adapters | matrix\n  harness inventory [--project PATH] | harness mcp-inventory [--project PATH] [--harness NAME]\n  harness visibility opencode [--dry-run [--project PATH] | --inspect --project PATH [--agent NAME]]\n  harness connect <name> | disconnect <name>\n  harness consolidate codex --dry-run|--apply\n\nInventory is project-scoped and read-only. MCP inventory reads bounded known config files, returns only safe metadata and never starts or authenticates a server. OpenCode visibility changes remain preview-only until its native writer has a transaction lease. --inspect is an explicit opt-in that starts the installed OpenCode CLI and its configured project plugins with model downloads disabled.`,
     import: `Import — import packages from known skill roots\n\n  import --all\n  import --candidate <name--hash> --dry-run\n  import --candidate <name--hash> --apply --plan-id <id>\n\nCandidate plans bind the exact package hash and registry revision. Imports remain untrusted.`,
     setup: `Setup — guided, preview-first onboarding\n\n  setup --guided [--core-only] [--library PATH ...] [--harness <name>] [--project PATH]\n  setup --guided --apply [same selections]\n  setup --guided --preview-only\n\nThe legacy 'init' command configures only a uniquely detected active harness; without one it initializes the shared library only.`,
     registrations: `Registrations — explicit private library/project scope inventory\n\n  registrations list | status [--path ABS_CANONICAL]\n  registrations register global --dry-run|--apply\n  registrations register project --path ABS_CANONICAL --dry-run|--apply\n  registrations remove ID --dry-run|--apply\n\nRegistration grants no trust, permissions or host connection. Project paths must be exact canonical existing directories.`,
@@ -886,6 +889,17 @@ async function main(): Promise<void> {
         if (failure) process.exitCode = 1;
         return;
       }
+      const observeInit = command === 'init' && process.env.HARNESS_BUDDY_TESTING === '1' && process.env.HARNESS_BUDDY_TEST_INIT_PROGRESS === '1';
+      const initStarted = performance.now();
+      const observeInitPhase = (state: 'begin' | 'done' | 'failed', phase: string): void => {
+        if (observeInit) writeSync(2, 'HB_TEST_INIT_PHASE ' + state + ' ' + phase + ' ' + Math.round(performance.now() - initStarted) + 'ms\n');
+      };
+      const runInitPhase = <T,>(phase: string, operation: () => T): T => {
+        observeInitPhase('begin', phase);
+        try { const value = operation(); observeInitPhase('done', phase); return value; }
+        catch (error) { observeInitPhase('failed', phase); throw error; }
+      };
+      observeInitPhase('done', 'cli-ready');
       const projectFlag = rest.indexOf('--project');
       const requestedPath = projectFlag >= 0 ? rest[projectFlag + 1] : undefined;
       const projectPath = projectFlag >= 0 ? resolve(requestedPath && !requestedPath.startsWith('--') ? requestedPath : process.cwd()) : undefined;
@@ -902,24 +916,24 @@ async function main(): Promise<void> {
         ? connectFreebuffGatewaySkill(undefined, dry)
         : { path: join(process.env.HOME ?? '', '.agents/skills/harness-buddy/SKILL.md'), action: 'skipped' as const, reason: `Active harness is ${activeHarness}.` };
       const projectPreview = projectPath ? initializeProject(projectPath, true) : undefined;
-      const scan = scanSkills(projectPath ?? process.cwd());
+      const scan = runInitPhase('scan-skills', () => scanSkills(projectPath ?? process.cwd()));
       if (dryRun) {
         output({ initialized: false, libraryInitialized: false, scope: 'user', dryRun: true, activeHarness: activeHarness || null, allHarnesses, ...projectPreview, dataHome: home, project: projectPreview, skills: skillImportSummary(scan), nativeLinks: linkGatewaySkill(targets, true), projectNativeLinks: projectPath && freebuffActive ? linkGatewaySkill(['freebuff'], true, projectPath) : [], freebuffGatewaySkill: freebuffGateway(true), userGateways: connectUserGateways(undefined, true, targets), promptHooks: includeHooks ? connectPromptHooksAll(undefined, true, targets) : [], hooksRequested: includeHooks, harnessMcp: connectHarnessMcpAll(undefined, true, targets), imported: 0 });
         return;
       }
       if (codexActive) preflightCodexMcp();
-      initializeLibrary();
-      const imported = importSkills(scan);
-      const nativeLinks = linkGatewaySkill(targets);
+      runInitPhase('initialize-library', initializeLibrary);
+      const imported = runInitPhase('import-skills', () => importSkills(scan));
+      const nativeLinks = runInitPhase('native-links', () => linkGatewaySkill(targets));
       const codexGateway = codexActive ? connectCodex(codexGatewayPath(), includeHooks) : { connected: false, skipped: `Active harness is ${activeHarness}.` };
       const codexMcp = codexActive ? connectCodexMcp() : { connected: false, skipped: `Active harness is ${activeHarness}.` };
-      const userGateways = connectUserGateways(undefined, false, targets);
+      const userGateways = runInitPhase('user-gateways', () => connectUserGateways(undefined, false, targets));
       const promptHooks = includeHooks ? connectPromptHooksAll(undefined, false, targets) : [];
-      const harnessMcp = connectHarnessMcpAll(undefined, false, targets);
+      const harnessMcp = runInitPhase('harness-mcp', () => connectHarnessMcpAll(undefined, false, targets));
       const project = projectPath ? initializeProject(projectPath) : undefined;
       const projectNativeLinks = projectPath && freebuffActive ? linkGatewaySkill(['freebuff'], false, projectPath) : [];
       const freebuffGatewaySkill = freebuffGateway(false);
-      output({ initialized: true, libraryInitialized: true, scope: 'user', activeHarness: activeHarness || null, allHarnesses, ...project, dataHome: home, project, skills: skillImportSummary(scan), imported: imported.imported, duplicated: imported.duplicated, excluded: imported.excluded, failed: imported.failed, registry: registryCounts(), nativeLinks, projectNativeLinks, freebuffGatewaySkill, codexGateway, codexMcp, userGateways, promptHooks, hooksRequested: includeHooks, harnessMcp });
+      runInitPhase('emit-result', () => output({ initialized: true, libraryInitialized: true, scope: 'user', activeHarness: activeHarness || null, allHarnesses, ...project, dataHome: home, project, skills: skillImportSummary(scan), imported: imported.imported, duplicated: imported.duplicated, excluded: imported.excluded, failed: imported.failed, registry: registryCounts(), nativeLinks, projectNativeLinks, freebuffGatewaySkill, codexGateway, codexMcp, userGateways, promptHooks, hooksRequested: includeHooks, harnessMcp }));
       return;
     }
     case 'scan': {
@@ -1448,6 +1462,27 @@ async function main(): Promise<void> {
       }
       if (action === 'matrix') {
         output(harnessCapabilityMatrix(undefined, process.cwd(), home, rest.includes('--scoped')));
+        return;
+      }
+      if (action === 'visibility') {
+        if (target !== 'opencode') throw new Error('Usage: harness-buddy harness visibility opencode [--dry-run [--project PATH] | --inspect --project PATH [--agent NAME]]');
+        const projectIndex = rest.indexOf('--project');
+        const projectValue = projectIndex >= 0 ? rest[projectIndex + 1] : undefined;
+        if (projectIndex >= 0 && (!projectValue || projectValue.startsWith('--'))) throw new Error('--project requires an explicit path.');
+        const agentIndex = rest.indexOf('--agent');
+        const agentValue = agentIndex >= 0 ? rest[agentIndex + 1] : undefined;
+        if (agentIndex >= 0 && (!agentValue || agentValue.startsWith('--'))) throw new Error('--agent requires an explicit agent name.');
+        const projectDir = projectValue ? resolve(projectValue) : undefined;
+        const inspect = rest.includes('--inspect');
+        const restore = rest.includes('--restore');
+        const apply = rest.includes('--apply');
+        const dryRun = rest.includes('--dry-run');
+        if (apply || restore) throw new Error('OpenCode visibility is preview-only until its configuration writer has a native transaction lease.');
+        if (Number(inspect) + Number(dryRun) > 1) throw new Error('Choose exactly one OpenCode visibility operation.');
+        if (!inspect && agentIndex >= 0) throw new Error('--agent is only valid with --inspect.');
+        if (inspect && !projectDir) throw new Error('OpenCode inspection requires an explicit project path; it starts the installed host and its configured project plugins.');
+        if (inspect) output(await inspectOpenCodeVisibility({ project: projectDir!, ...(agentValue ? { agent: agentValue } : {}) }));
+        else output(opencodeGatewayVisibility({ ...(projectDir ? { projectDir } : {}) }));
         return;
       }
       if (action === 'verify-live') {

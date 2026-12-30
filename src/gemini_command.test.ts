@@ -90,11 +90,15 @@ test('Gemini prompt and workflow commands wire TOML on correct global/project pa
       restoreWiring(repeated.transaction, library, targetRoot);
       assert.deepEqual(readFileSync(target), installed);
       writeFileSync(target, old);
-      assert.throws(() => restoreWiring(receipt.transaction, library, targetRoot), /changed after activation/);
+      assert.throws(() => restoreWiring(receipt.transaction, library, targetRoot), process.platform === 'win32'
+        ? /Windows native file physical owner\/DACL or bytes changed after publication; explicit review required\./
+        : /changed after activation/);
       assert.equal(readFileSync(target, 'utf8'), old);
       writeFileSync(target, installed);
       // Restoring the bytes is not restoring the physical publication receipt.
-      assert.throws(() => restoreWiring(receipt.transaction, library, targetRoot), /physical identity changed/);
+      assert.throws(() => restoreWiring(receipt.transaction, library, targetRoot), process.platform === 'win32'
+        ? /Windows native file physical owner\/DACL or bytes changed after publication; explicit review required\./
+        : /physical identity changed/);
       assert.deepEqual(readFileSync(target), installed);
       assert.equal(existsSync(confirmation), true);
       rmSync(target); // Explicit fixture-owner cleanup, not automatic rollback.
